@@ -1472,6 +1472,9 @@ static int draw_setup(int32_t pipeline, int32_t bindings, int32_t vertices, int3
     if (use != set_pipe) { wgpuRenderPassEncoderSetPipeline(pass, use); set_pipe = use; }
     if (use_bind && use_bind != set_bind) { wgpuRenderPassEncoderSetBindGroup(pass, 0, use_bind, 0, NULL); set_bind = use_bind; }
     if (d->vb && d->vb->buffer != set_vb) { wgpuRenderPassEncoderSetVertexBuffer(pass, 0, d->vb->buffer, 0, (uint64_t)d->vb->bytes); set_vb = d->vb->buffer; }
+    /* a pipeline with per-instance attributes only still has an empty slot 0, and
+     * the GPU wants a buffer there: give it the instance buffer, which it reads nothing from */
+    if (!d->vb && d->nb && d->nb->buffer != set_vb) { wgpuRenderPassEncoderSetVertexBuffer(pass, 0, d->nb->buffer, 0, (uint64_t)d->nb->bytes); set_vb = d->nb->buffer; }
     if (d->nb && d->nb->buffer != set_nb) { wgpuRenderPassEncoderSetVertexBuffer(pass, 1, d->nb->buffer, 0, (uint64_t)d->nb->bytes); set_nb = d->nb->buffer; }
     if (d->ib && d->ib->buffer != set_ib) { wgpuRenderPassEncoderSetIndexBuffer(pass, d->ib->buffer, WGPUIndexFormat_Uint32, 0, (uint64_t)d->ib->bytes); set_ib = d->ib->buffer; }
     return 0;

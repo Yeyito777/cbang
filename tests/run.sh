@@ -1547,7 +1547,7 @@ start "$d" && {
 d=$(mkprog gpu4)
 cat > "$d/changeable/main.cbang" <<'X'
 int ready; int refused; int frames; int rate; int many; int gone;
-int pA; int quad; int inst; int quad4; int idx; int pB; int bB; int instB; int layers;
+int pA; int quad; int inst; int quad4; int idx; int pB; int bB; int instB; int layers; int pC; int instC;
 byte msg[400];
 
 void setup() {
@@ -1586,6 +1586,13 @@ void setup() {
     float whereB[] = { 0.0, -1.0, 2.0,   0.5, -1.0, 0.0 };
     instB = try gpu_buffer(24, GPU_VERTEX);
     try gpu_write_floats(instB, 0, whereB);
+
+    // per-instance attributes only: the corners come from the vertex index, and no vertex buffer is given
+    int oC[] = { GPU_INSTANCE_ATTRS, 2, 3 };
+    pC = try gpu_pipeline_with(try gpu_shader("struct V { @builtin(position) pos: vec4f, @location(0) col: vec3f }; @vertex fn vs_main(@builtin(vertex_index) i: u32, @location(0) off: vec2f, @location(1) col: vec3f) -> V { var c = array<vec2f, 6>(vec2f(-1.0, 1.0), vec2f(-0.5, 1.0), vec2f(-1.0, 0.5), vec2f(-0.5, 1.0), vec2f(-0.5, 0.5), vec2f(-1.0, 0.5)); var o: V; o.pos = vec4f(c[i] + off, 0.0, 1.0); o.col = col; return o; } @fragment fn fs_main(v: V) -> @location(0) vec4f { return vec4f(v.col, 1.0); }"), oC);
+    float whereC[] = { 1.0, -1.0, 0.0, 1.0, 0.0 };
+    instC = try gpu_buffer(20, GPU_VERTEX);
+    try gpu_write_floats(instC, 0, whereC);
 
     // far more GPU objects than a small table would hold
     for (int i = 0; i < 9000; i++) {
@@ -1626,6 +1633,8 @@ void draw() {
     int ilist[] = { 0, 6, 4, 5, 1 };
     try gpu_draw_indexed_list(pA, 0, quad4, inst, idx, ilist, 1);
     try gpu_draw_instanced(pB, bB, quad, instB, 0, 6, 2);
+    int clist[] = { 0, 6, 0, 1 };
+    try gpu_draw_list(pC, 0, 0, instC, clist, 1);
     try gpu_end();
     frames += 1;
 }
@@ -1658,6 +1667,7 @@ start "$d" && {
         has "nothing else was drawn" "$(pixel "$d/s.ppm" 40 24)" "16 16 16"
         has "an array texture: layer 2" "$(pixel "$d/s.ppm" 8 40)" "128 128 128"
         has "an array texture: layer 0" "$(pixel "$d/s.ppm" 24 40)" "255 0 255"
+        has "a pipeline with per-instance attributes only, and no vertex buffer" "$(pixel "$d/s.ppm" 40 40)" "0 255 0"
     else
         echo "    (no GPU: list draw and array texture checks skipped)"
     fi
