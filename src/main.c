@@ -24,6 +24,7 @@ static void usage(void) {
         "  cbang shot DIR FILE    write the pixel buffer to FILE as PPM\n"
         "  cbang audio DIR        how much sound was pushed, its peak and rms\n"
         "  cbang gpu DIR          the GPU canvas, frames, draws and live objects\n"
+        "  cbang net DIR          sockets, connections and traffic\n"
         "  cbang wav DIR FILE     write the last 4 seconds of sound to FILE\n"
         "  cbang key DIR KEY 0|1  press (1) or release (0) a key, e.g. KEY_LEFT, KEY_A, KEY_F5\n"
         "  cbang mouse DIR X Y    move the pointer, in buffer pixels\n"
@@ -44,11 +45,14 @@ static int key_code(const char *s) {
     return *s && !*end && v >= 0 && v < CBK_COUNT ? (int)v : -1;
 }
 
+static int running_floor = 5;       /* what the running game's holder offers; holders older than level 6 do not say */
+
 static int running_version(const char *dir, char source[17], char schema[17], char assets[17]) {
     char *reply = NULL;
     if (cb_client(dir, "status", 1, &reply)) return 0;
-    char *c = strstr(reply, "source="), *s = strstr(reply, "schema="), *a = strstr(reply, "assets=");
+    char *c = strstr(reply, "source="), *s = strstr(reply, "schema="), *a = strstr(reply, "assets="), *f = strstr(reply, "floor=");
     if (!c || !s || !a) return 0;
+    running_floor = f ? atoi(f + 6) : 5;
     snprintf(source, 17, "%.16s", c + 7);
     snprintf(schema, 17, "%.16s", s + 7);
     snprintf(assets, 17, "%.16s", a + 7);
@@ -92,7 +96,7 @@ static int cmd_apply(const char *dir, int check_only, int quick) {
     CompileResult res;
     char *layout = NULL;
     if (running && cb_client(dir, "schema", 1, &layout)) running = 0;
-    if (cb_compile(dir, running ? schema : NULL, layout, &res)) {
+    if (cb_compile(dir, running ? schema : NULL, layout, running ? running_floor : 0, &res)) {
         fputs(cb_diag.p ? cb_diag.p : "", stderr);
         fprintf(stderr, running && !check_only ? "cbang: not applied; the running program is unchanged\n" : "cbang: does not compile\n");
         return 1;
@@ -139,7 +143,7 @@ int main(int argc, char **argv) {
         if (cb_client(argv[2], "perf reset", 0, NULL)) { fprintf(stderr, "cbang: %s is not running\n", argv[2]); return 1; }
         return 0;
     }
-    static const char *simple[] = { "status", "dump", "errors", "quit", "perf", "audio", "gpu", NULL };
+    static const char *simple[] = { "status", "dump", "errors", "quit", "perf", "audio", "gpu", "net", NULL };
     for (int i = 0; simple[i]; i++) {
         if (strcmp(cmd, simple[i])) continue;
         if (argc != 3) { usage(); return 1; }
@@ -192,6 +196,11 @@ int main(int argc, char **argv) {
                 if (!strcmp(a, names[i])) a = xfmt("%d", i);
         }
         if (cb_client(argv[2], xfmt("%s %s %s", cmd, a, argv[4]), 0, NULL)) { fprintf(stderr, "cbang: %s is not running\n", argv[2]); return 1; }
+        return 0;
+    }
+    if (!strcmp(cmd, "window")) {       /* for tests: `cbang window DIR hide|show` takes the window off the screen and back */
+        if (argc != 4) { usage(); return 1; }
+        if (cb_client(argv[2], xfmt("window %s", argv[3]), 0, NULL)) { fprintf(stderr, "cbang: %s is not running\n", argv[2]); return 1; }
         return 0;
     }
     if (!strcmp(cmd, "type")) {

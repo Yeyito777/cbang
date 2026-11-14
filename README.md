@@ -35,7 +35,11 @@ running), `code` (the build of it, which also depends on what it was migrated
 from), `schema` (its memory layout) and the tick count.
 
 `examples/swarm` updates 40,000 objects on every core and draws them on the
-GPU. `examples/sparks` keeps its shaders in asset files: edit
+GPU. `examples/galaxy` leaves the work to the GPU itself: 100,000 stars moved
+by a compute shader and drawn in one call, with depth. `examples/punch` lets
+two machines behind home routers exchange UDP packets with no port forwarding
+(its header says how). `examples/sparks` keeps
+its shaders in asset files: edit
 `changeable/assets/back.wgsl` while it runs.
 `examples/cave` loads its level and font from assets, draws its own text and
 makes sound; edit `changeable/assets/level.txt` while it runs.
@@ -57,8 +61,17 @@ For automation there is `--headless --paused` with `cbang step DIR N`,
 - Bytes and text, and arrays passed to functions as views.
 - `parallel for` and `parallel { }`: work on every core, with a compile-time
   proof that no two jobs can touch the same memory with one writing.
-- A GPU device: WGSL shaders, buffers, textures, pipelines and draw calls
-  through checked handles.
+- A GPU device through checked handles: WGSL shaders, buffers, textures in
+  several formats including cubes, arrays and 3D, pipelines, instanced and indexed draws,
+  depth, antialiasing, several targets at once, compute shaders, and memory a
+  compute shader writes and a draw reads. Frames go from the GPU to the window without passing through
+  the CPU.
+- The network: UDP packets, TCP connections and local sockets to other
+  programs on the machine, with name lookup, none of it ever waiting.
+- A program can read and write its own source and apply it to itself, so a
+  server can hand new code to its clients.
+- Floor levels: a newer cbang keeps applying changes to a game an older one is
+  holding, and refuses only calls that older one does not have.
 - A floor with a pixel buffer, the whole keyboard (by symbol and by position,
   with press and release events and typed text), the whole mouse (every
   button, wheel, movement, capture), time, random numbers, sound output,
@@ -70,11 +83,15 @@ For automation there is `--headless --paused` with `cbang step DIR N`,
 ## Not built yet
 
 - Islands: work with its own memory and clock, joined by queues.
-- GPU: direct presentation (frames currently come back through the CPU),
-  depth buffers, instancing. Shader files are compiled ahead of a swap; a
-  shader written as text inside the code still costs a few frames the first
-  time it is built.
-- Game controllers, sound input, network.
+- GPU: stencil, drawing into a cube's faces or a 3D texture, many draws from
+  one GPU-side list. Shader files are
+  compiled ahead of a swap; a shader written as text inside the code still
+  costs a few frames the first time it is built. On Linux, frames reach the
+  window through SDL unless `CBANG_PRESENT=gpu` is set: drawing straight onto
+  an X11 or Wayland window is written but has not been tried on a real
+  display.
+- Moving a running game to a newer cbang without losing its memory.
+- Game controllers, sound input.
 - A project's own `floor/` directory.
 - Growable arrays, multi-dimensional arrays, saving memory to disk.
 - The stack is checked against a fixed 6 MB limit, not resized at each swap.

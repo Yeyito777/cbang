@@ -1,0 +1,302 @@
+// Temperature (feature #3). A coarse heat field over the tank, one cell per
+// interaction radius (the same cells as head/nxt), in degrees C.
+//
+// Each tick (heatTick, from tick()):
+//   1. every particle marks its cell's material (air, solid, liquid, ice,
+//      lava), and hot things stamp their heat in: lava 700..1200 C, embers,
+//      sparks, the laser's hit and meteors in flight;
+//   2. the field diffuses, one parallel pass: solids and liquids conduct
+//      well among themselves and only slowly into air; air conducts weakly,
+//      draws its heat from below (hot air rises) and relaxes to the ambient
+//      air temperature, which follows the season (ambientAt(phase): about
+//      24 C in summer, -10 C in midwinter);
+//   3. particles react to their cell: water boils to steam above 100 C,
+//      calm surface water freezes to ICE below -1.5 C (a sheet at most two
+//      cells thick, on top), ice thaws above 0.5 C, plants above IGNITE catch
+//      fire (ignite()), and lava cools faster when what is round it is cold
+//      (lavaChill(), which scales COOLING in step()).
+// Latent heat: boiling takes heat out of the cell, freezing puts a little in.
+
+const int ICE = 45;                 // frozen water: solid, sits on top of the pond
+const int TX = 48;                  // temperature cells across: GW
+const int TY = 64;                  // and down: GMAX
+const float BOIL = 100.0;
+const float FREEZE = 0.0;
+const float IGNITE = 260.0;         // plants catch fire above this
+const int H_AIR = 0;
+const int H_SOLID = 1;
+const int H_LIQUID = 2;
+const int H_ICE = 3;
+const int H_LAVA = 4;
+
+float temp[TX * TY];                // degrees C, row-major like head[]
+float tnext[TX * TY];
+int occ[TX * TY];                   // what fills the cell: H_AIR .. H_LAVA
+float ambient = 10.0;               // the air's temperature this season
+bool heatReady;
+int froze;
+int thawed;
+int heatBoiled;
+int heatLit;
+
+// The air's temperature at season phase ph (0 spring, 0.25 summer, 0.5
+// autumn, 0.75 winter): below freezing from late autumn to the first days
+// of spring.
+float ambientAt(float ph) {
+    return 7.0 + 17.0 * sin(6.2831853 * (ph - 0.08));
+}
+
+int tcell(float x, float y) {
+    int cx = try clampi((int)x, 0, TX - 1);
+    int cy = try clampi((int)y, 0, TY - 1);
+    return cy * TX + cx;
+}
+
+// ---- interface for other features ----------------------------------------
+
+// Temperature in C at tank position (x, y), in radii like px/py.
+float tempAt(float x, float y) {
+    return try temp[try tcell(x, y)];
+}
+
+// Temperature in C round particle i.
+float heatAt(int i) {
+    return try tempAt(try px[i], try py[i]);
+}
+
+// Raise the cell at (x, y) to at least t C (a heat source, e.g. magma).
+void heatTo(float x, float y, float t) {
+    int c = try tcell(x, y);
+    if (try temp[c] < t) { try temp[c] = t; }
+}
+
+// Add d C (negative to cool) to the cell at (x, y).
+void addHeat(float x, float y, float d) {
+    int c = try tcell(x, y);
+    try temp[c] += d;
+}
+
+// ---------------------------------------------------------------------------
+
+int heatClass(int k) {
+    if (k == LAVA) { return H_LAVA; }
+    if (k == ICE) { return H_ICE; }
+    if (k == WATER || k == ALGAE || k == MUD) { return H_LIQUID; }
+    if (k == STEAM || k == SPARK || k == ASH) { return H_AIR; }
+    return H_SOLID;
+}
+
+// How fast heat moves within a cell of class o, per tick at 1x.
+float conduct(int o) {
+    if (o == H_LIQUID) { return 0.4; }
+    if (o == H_LAVA) { return 0.4; }
+    if (o == H_ICE) { return 0.3; }
+    return 0.3;
+}
+
+// One cell's next temperature. Reads temp and occ only: safe in parallel.
+float diffuse(int c, int rows, float ts) {
+    int y = c / TX;
+    if (y >= rows) { return ambient; }
+    int x = c % TX;
+    float t = try temp[c];
+    int o = try occ[c];
+    float l = t;
+    float r = t;
+    float up = ambient;              // the top of the tank is open air
+    float d = t;
+    int ol = o;
+    int orr = o;
+    int ou = H_AIR;
+    int od = o;
+    if (x > 0) { l = try temp[c - 1]; ol = try occ[c - 1]; }
+    if (x < TX - 1) { r = try temp[c + 1]; orr = try occ[c + 1]; }
+    if (y > 0) { up = try temp[c - TX]; ou = try occ[c - TX]; }
+    if (y < rows - 1) { d = try temp[c + TX]; od = try occ[c + TX]; }
+    if (o == H_AIR) {
+        // air: weak, and it draws from below, so heat rises; it settles to the season's air
+        float avg = (l + r + d * 2.0) * 0.25;
+        float a = 0.35 * ts;
+        if (a > 0.9) { a = 0.9; }
+        float b = 0.05 * ts;
+        if (b > 0.9) { b = 0.9; }
+        float nt = t + (avg - t) * a;
+        return nt + (ambient - nt) * b;
+    }
+    // stuff: conducts well to stuff, slowly to air
+    float wl = ol == H_AIR ? 0.06 : 1.0;
+    float wr = orr == H_AIR ? 0.06 : 1.0;
+    float wu = ou == H_AIR ? 0.06 : 1.0;
+    float wd = od == H_AIR ? 0.06 : 1.0;
+    float flow = (wl * (l - t) + wr * (r - t) + wu * (up - t) + wd * (d - t)) * 0.25;
+    float k = try conduct(o) * ts;
+    if (k > 1.0) { k = 1.0; }
+    float nt = t + flow * k;
+    float g = 0.0005 * ts;          // and very slowly to the season
+    if (g > 0.5) { g = 0.5; }
+    return nt + (ambient - nt) * g;
+}
+
+// How hot particle i burns, or -1000 if it is not a heat source.
+float sourceTemp(int i, int k) {
+    if (k == LAVA) { return 700.0 + 500.0 * try clampf(heat[i], 0.0, 1.0); }
+    if (k == EMBER) { return 450.0 + 250.0 * try clampf(heat[i], 0.0, 1.0); }
+    return -1000.0;
+}
+
+void heatStamp(float x, float y, float t, int reach) {
+    int cx = try clampi((int)x, 0, TX - 1);
+    int cy = try clampi((int)y, 0, TY - 1);
+    for (int gy = cy - reach; gy <= cy + reach; gy++) {
+        if (gy < 0 || gy >= TY) { continue; }
+        for (int gx = cx - reach; gx <= cx + reach; gx++) {
+            if (gx < 0 || gx >= TX) { continue; }
+            int c = gy * TX + gx;
+            if (try temp[c] < t) { try temp[c] = t; }
+        }
+    }
+}
+
+// Lava's cooling, as a multiple of COOLING, from the coldest cell beside it:
+// 0.4 inside a hot mass (it stays molten under its crust), about 1.3 at a
+// surface in the air, up to 2.5 against water or ice.
+float lavaChill(int i) {
+    if (!heatReady) { return 1.0; }
+    float x = try px[i];
+    float y = try py[i];
+    float env = try tempAt(x - 1.0, y);
+    float e2 = try tempAt(x + 1.0, y);
+    if (e2 < env) { env = e2; }
+    e2 = try tempAt(x, y - 1.0);
+    if (e2 < env) { env = e2; }
+    e2 = try tempAt(x, y + 1.0);
+    if (e2 < env) { env = e2; }
+    float self = 700.0 + 500.0 * try clampf(heat[i], 0.0, 1.0);
+    return try clampf(0.4 + (self - env) / 600.0, 0.4, 2.5);
+}
+
+void heatTick() {
+    ambient = try ambientAt(phase);
+    int rows = gh;
+    if (rows > TY) { rows = TY; }
+    if (!heatReady) {
+        fill(temp, ambient);
+        heatReady = true;
+    }
+    fill(occ, H_AIR);
+    for (int i = 0; i < n; i++) {
+        int k = try kind[i];
+        int c = try tcell(try px[i], try py[i]);
+        int cl = try heatClass(k);
+        if (cl > try occ[c]) { try occ[c] = cl; }
+        float hot = try sourceTemp(i, k);
+        if (hot > try temp[c]) { try temp[c] = hot; }
+        if (k == SPARK) { try temp[c] += (350.0 - temp[c]) * 0.2; }
+    }
+    if (beamOn) { try heatStamp(beamX, beamHit, 1500.0, 1); }
+    for (int m = 0; m < METEORS; m++) {
+        if (try metOn[m] && try metY[m] > 0.0) { try heatStamp(try metX[m], try metY[m], 1400.0, 1); }
+    }
+    float ts = timeScale;
+    parallel for (int c = 0; c < TX * TY; c++) {
+        try tnext[c] = try diffuse(c, rows, ts);
+    }
+    parallel for (int c = 0; c < TX * TY; c++) {
+        try temp[c] = tnext[c];
+    }
+    try heatReact();
+}
+
+// Whether calm water in cell c may freeze: open air or a thin ice sheet above.
+bool canFreeze(int c) {
+    if (c < TX) { return true; }
+    int above = try occ[c - TX];
+    if (above == H_AIR) { return true; }
+    if (above != H_ICE) { return false; }
+    if (c < 2 * TX) { return true; }
+    return try occ[c - 2 * TX] != H_ICE;          // at most two cells thick
+}
+
+void heatReact() {
+    int count = n;
+    for (int i = 0; i < count; i++) {
+        int k = try kind[i];
+        if (k != WATER && k != ICE && !(try matches(k, M_BURN))) { continue; }
+        if (try dead[i]) { continue; }
+        int c = try tcell(try px[i], try py[i]);
+        float t = try temp[c];
+        if (k == WATER) {
+            if (t > BOIL) {
+                if (try chance(try clampf((t - BOIL) / 300.0, 0.02, 0.3))) {
+                    try become(i, STEAM, 1.0);
+                    try speed[i] = 1.0;             // real steam: may rain back down
+                    try temp[c] -= 45.0;            // boiling takes heat
+                    heatBoiled += 1;
+                    if (rand() % 3 == 0) { hissHits += 1; }
+                }
+            } else if (t < FREEZE - 1.5 && try speed[i] < 0.2 && try canFreeze(c) && try chance(1.0 / 90.0)) {
+                try become(i, ICE, 0.0);
+                try temp[c] += 1.0;                 // freezing gives a little back
+                froze += 1;
+            }
+        } else if (k == ICE) {
+            if (t > FREEZE + 0.5 && try chance(try clampf(t / 300.0, 0.002, 0.2))) {
+                try become(i, WATER, 1.0);
+                try speed[i] = 0.0;
+                try temp[c] -= 1.0;                 // melting takes heat
+                thawed += 1;
+            } else if (try loose[i] || (frame + i) % 4 == 0) {
+                int held = try iceSupport(i);
+                if (held == 0 && !(try loose[i])) {
+                    try loose[i] = true;            // nothing under it: it falls
+                } else if (held == 2 && try loose[i]) {
+                    try loose[i] = false;           // landed on water: it floats there
+                    try vx[i] = 0.0;
+                    try vy[i] = 0.0;
+                }
+            }
+        } else if (t > IGNITE && try chance(1.0 / 25.0)) {
+            try ignite(i);
+            fireHits += 1;
+            heatLit += 1;
+        }
+    }
+}
+
+// How much hot obsidian glows, for its render code: 4 + this (0 .. 0.9).
+float hotGlow(int i) {
+    return try clampf((try heatAt(i) - 150.0) / 600.0, 0.0, 0.9);
+}
+
+// What holds ice i up: 0 nothing (air), 1 the floor or something solid or
+// grainy (ice is held like the other solids), 2 water (ice floats on it).
+int iceSupport(int i) {
+    float xi = try px[i];
+    float yi = try py[i];
+    if (yi >= tankH - 0.35) { return 1; }
+    int cx = try clampi((int)xi, 0, GW - 1);
+    int cy = try clampi((int)yi, 0, gh - 1);
+    int got = 0;
+    for (int gy = cy; gy <= cy + 1; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j != i && j < n && !(try dead[j])) {
+                    int kj = try kind[j];
+                    if (kj != LAVA && !(try airy(kj))) {
+                        float dx = try px[j] - xi;
+                        float dy = try py[j] - yi;
+                        if (dy > 0.1 && dy < 0.75 && fabs(dx) < 0.55) {
+                            if (kj != WATER && kj != ALGAE) { return 1; }
+                            got = 2;
+                        }
+                    }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    return got;
+}

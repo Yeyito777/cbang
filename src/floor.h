@@ -27,13 +27,24 @@ void floor_audio_stats(Buf *b);
 int floor_audio_wav(const char *path);
 void floor_after_tick(int patient);
 void floor_show_gpu(int on);
+int floor_window_show(int show);
+
+/* net.c */
+void net_fill_host(CbHost *h);
+void net_stats(Buf *b);
+void net_shutdown(void);
 
 /* gpu.c */
 void gpu_fill_host(CbHost *h);
 void gpu_set_default_size(int w, int h);
-void gpu_tick_end(void);
+void gpu_tick_end(int patient);
 void gpu_warm(const char *old_hash, const char *new_hash, const void *text, size_t n);
-const uint8_t *gpu_frame(int *w, int *h, int wait_ms);
+const uint8_t *gpu_capture(int *w, int *h, int wait_ms);
+int gpu_window_attach(int kind, void *a, void *b);
+int gpu_window_shown(void);
+void gpu_window_size(int w, int h);
+int gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas);
+void gpu_picture_size(int show_canvas, int fbw, int fbh, int *w, int *h);
 void gpu_stats(Buf *b);
 void gpu_shutdown(void);
 

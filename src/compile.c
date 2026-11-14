@@ -2,6 +2,7 @@
 #include "cbang.h"
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 extern const unsigned char cb_rt_h[];
@@ -63,6 +64,17 @@ static const char *meta_get(const char *meta, const char *key, char *out, size_t
     return NULL;
 }
 
+/* which kind of machine a built library is for: a program's directory may be copied to another */
+static const char *platform(void) {
+    static char name[160];
+    struct utsname u;
+    if (!name[0]) {
+        if (uname(&u)) snprintf(name, sizeof name, "unknown");
+        else snprintf(name, sizeof name, "%s-%s", u.sysname, u.machine);
+    }
+    return name;
+}
+
 static Program *load_program(const char *dir, const char *from_text, char **main_path, char **migrate_src, uint64_t *src_hash) {
     char *changeable = xfmt("%s/changeable", dir);
     Loc none = { 0 };
@@ -103,7 +115,7 @@ static Program *load_program(const char *dir, const char *from_text, char **main
     return p;
 }
 
-int cb_compile(const char *dir, const char *from_schema, const char *from_text, CompileResult *res) {
+int cb_compile(const char *dir, const char *from_schema, const char *from_text, int holder_level, CompileResult *res) {
     memset(res, 0, sizeof *res);
     diag_reset();
     Loc none = { 0 };
@@ -135,6 +147,11 @@ int cb_compile(const char *dir, const char *from_schema, const char *from_text, 
         }
     }
     if (cb_nerrors) return -1;
+    if (holder_level && p->floor_needed > holder_level) {
+        diag(none, "%s needs a newer cbang than the one running this game, which was started before it existed. "
+                   "Everything else can still be applied; to use it, the game must be restarted (its memory is lost)", p->floor_needed_by);
+        return -1;
+    }
     if (!changed) p->old = NULL;    /* same layout: nothing to migrate */
 
     hash_hex(h, res->source_hash);
@@ -156,11 +173,14 @@ int cb_compile(const char *dir, const char *from_schema, const char *from_text, 
 
     if (file_exists(res->lib_path) && file_exists(meta_path)) {
         char *meta = read_file(meta_path, NULL);
-        char tmp[64];
-        if (meta && meta_get(meta, "stack", tmp, sizeof tmp)) res->stack_bound = atol(tmp);
-        res->cached = 1;
-        res->ok = 1;
-        return 0;
+        char tmp[64], built_for[160];
+        /* a library built on another kind of machine is built again here */
+        if (meta && meta_get(meta, "platform", built_for, sizeof built_for) && !strcmp(built_for, platform())) {
+            if (meta_get(meta, "stack", tmp, sizeof tmp)) res->stack_bound = atol(tmp);
+            res->cached = 1;
+            res->ok = 1;
+            return 0;
+        }
     }
 
     char *c_src = cb_emit(p, res->code_hash, res->source_hash, schema_hash, changed ? from_schema : "");
@@ -188,7 +208,7 @@ int cb_compile(const char *dir, const char *from_schema, const char *from_text, 
         return -1;
     }
     if (rename(tmp_lib, res->lib_path)) { diag(none, "cannot write %s", res->lib_path); return -1; }
-    char *meta = xfmt("schema=%s\nfrom=%s\nstack=%ld\n", schema_hash, changed ? from_schema : "", res->stack_bound);
+    char *meta = xfmt("schema=%s\nfrom=%s\nstack=%ld\nplatform=%s\n", schema_hash, changed ? from_schema : "", res->stack_bound, platform());
     write_file(meta_path, meta, strlen(meta));
     unlink(o_path);
     unlink(su_path);

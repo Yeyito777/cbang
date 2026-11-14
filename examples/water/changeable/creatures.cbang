@@ -1,0 +1,945 @@
+// Creatures: rabbits graze, fish swim, foxes and hawks hunt.
+//
+//   rabbit  walks and hops on the ground, eats grass, plants, flowers, seeds
+//           and now and then a shrub; drinks at the water's edge (plants
+//           quench it a little too); breeds when well fed; flees fire, lava,
+//           foxes and hawks; floats in a flood but drowns if kept under
+//   fish    swims in water, eats algae, breeds; out of water it flops and dies
+//   fox     hunts rabbits on the ground, drinks, breeds when fed, starves
+//   hawk    glides over the tank and dives for rabbits, and fish near the top
+//
+// Everything dies of hunger, thirst or old age and falls as litter, which
+// rots into rich soil; fire and lava leave ash. So populations follow the
+// plants: a meadow fills with rabbits, they eat it bare and crash, foxes
+// follow them up and down.
+//
+// A creature is a particle of its own kind (30-33). It is solid to the
+// physics (water and grains flow round it, the solver never moves it); this
+// file moves it. Its particle keeps slot + 1 in spec[], an index into the
+// tables below; a slot no particle claims in a tick is freed, so anything
+// that turns a creature into something else (a meteor, the eraser) just works.
+//
+// Hotbar slot 8 (key 9) drops the creature shown on it; press 9 again (or
+// click the slot again) to switch between rabbit, fish, fox and hawk.
+
+const int RABBIT = 30;
+const int FISH = 31;
+const int FOX = 32;
+const int HAWK = 33;
+const int CMAX = 240;
+const float CR_FEET = 1.1;          // a walker's centre sits this far above the grain it stands on
+const float CR_G = 0.012;           // a walker's gravity, per tick
+
+const int F_WATER = 0;
+const int F_GRAZE = 1;
+const int F_ALGAE = 2;
+const int F_RABBIT = 3;
+const int F_FISH = 4;
+const int F_DANGER = 5;             // fire and lava, seen from afar
+const int F_BURN = 6;               // fire and lava, touching
+const int F_PREY = 7;               // a hawk's: rabbits and fish
+const int F_FOX = 8;
+
+const int MD_WANDER = 0;
+const int MD_FOOD = 1;
+const int MD_WATER = 2;
+const int MD_FLEE = 3;
+const int MD_HUNT = 4;
+const int MD_MATE = 5;
+const int MD_REST = 6;
+
+bool cUsed[CMAX];
+int cSeen[CMAX];                    // the frame its particle last claimed it
+float cFood[CMAX];                  // 1 fed .. 0 starved
+float cThirst[CMAX];                // 0 .. 1, when it dies of thirst
+float cAge[CMAX];                   // world seconds
+float cLife[CMAX];                  // the age it dies at
+float cBreed[CMAX];                 // world seconds until it may breed again
+float cVy[CMAX];                    // its own vertical speed
+float cGoalX[CMAX];                 // where it is heading, or -1
+float cGoalY[CMAX];
+int cFace[CMAX];                    // 1 right, -1 left
+int cMood[CMAX];
+int cThink[CMAX];                   // ticks until it next looks round
+float cHop[CMAX];                   // ticks into a hop, or a wing beat
+float cDry[CMAX];                   // fish: seconds out of water; walkers: seconds under it
+int cPrey[CMAX];                    // the particle it is after, or -1
+bool cOnGround[CMAX];
+bool cUnder[CMAX];                  // in water: drawn through it
+
+int crPop[4];                       // live rabbits, fish, foxes, hawks (last tick)
+int crNow[4];
+int crPick;                         // what slot 8 drops: 0 rabbit 1 fish 2 fox 3 hawk
+int crPrevTool;
+bool crWasDown;
+int crBorn;
+int crDied;
+int crEaten;
+int crWhy[8];                       // deaths by cause: 0 hunger 1 thirst 2 age 3 fire 4 heat 5 laser 6 drowned 7 dried out
+int chirpHits;                      // sounds: a squeak (birth),
+int chompHits;                      // a crunch (a predator eats),
+int peepHits;                       // a little peep (a rabbit eats)
+
+bool creatureKind(int k) {
+    return k >= RABBIT && k <= HAWK;
+}
+
+// ---- the pass, once a tick from react() -----------------------------------
+
+void creatures(int count) {
+    for (int s = 0; s < 4; s++) { try crNow[s] = 0; }
+    float dt = try clampf(timeScale, 0.0, 8.0) / 60.0;     // world time, but never so fast they starve in a blink
+    for (int i = 0; i < count; i++) {
+        int k = try kind[i];
+        if (k < RABBIT || k > HAWK) { continue; }
+        if (try dead[i]) { continue; }
+        int c = try crSlot(i, k);
+        if (c < 0) {
+            try dead[i] = true;
+            continue;
+        }
+        try crNow[k - RABBIT] += 1;
+        try crLive(i, c, k, dt);
+    }
+    for (int c = 0; c < CMAX; c++) {
+        if (try cUsed[c] && try cSeen[c] != frame) { try cUsed[c] = false; }
+    }
+    for (int s = 0; s < 4; s++) { try crPop[s] = crNow[s]; }
+}
+
+// The slot of creature particle i, claiming a new one if it has none.
+int crSlot(int i, int k) {
+    int s = try spec[i] - 1;
+    if (s >= 0 && s < CMAX && try cUsed[s] && try cSeen[s] != frame) {
+        try cSeen[s] = frame;
+        return s;
+    }
+    for (int c = 0; c < CMAX; c++) {
+        if (!(try cUsed[c])) {
+            try crInit(c, k, false);
+            try spec[i] = c + 1;
+            return c;
+        }
+    }
+    return -1;
+}
+
+void crInit(int c, int k, bool baby) {
+    try cUsed[c] = true;
+    try cSeen[c] = frame;
+    try cFood[c] = baby ? 0.6 : 0.8;
+    try cThirst[c] = 0.0;
+    try cAge[c] = baby ? 0.0 : 20.0;
+    float span = 100.0;
+    if (k == FISH) { span = 90.0; }
+    if (k == FOX) { span = 170.0; }
+    if (k == HAWK) { span = 220.0; }
+    try cLife[c] = span * (0.8 + (float)(rand() % 400) / 1000.0);
+    try cBreed[c] = baby ? 25.0 : 6.0;
+    try cVy[c] = 0.0;
+    try cGoalX[c] = -1.0;
+    try cGoalY[c] = -1.0;
+    try cFace[c] = rand() % 2 == 0 ? 1 : -1;
+    try cMood[c] = MD_WANDER;
+    try cThink[c] = rand() % 20;
+    try cHop[c] = 0.0;
+    try cDry[c] = 0.0;
+    try cPrey[c] = -1;
+    try cOnGround[c] = false;
+}
+
+float crAdult(int k) {
+    if (k == RABBIT) { return 12.0; }
+    if (k == FISH) { return 10.0; }
+    return 20.0;
+}
+
+int crCap(int k) {
+    if (k == RABBIT) { return 70; }
+    if (k == FISH) { return 50; }
+    if (k == FOX) { return 14; }
+    return 6;
+}
+
+// A new creature of kind k at (x, y); its particle index, or -1.
+int crSpawn(float x, float y, int k, bool baby) {
+    if (n >= MAX - 10) { return -1; }
+    int slot = -1;
+    for (int c = 0; c < CMAX; c++) {
+        if (!(try cUsed[c])) {
+            slot = c;
+            c = CMAX;
+        }
+    }
+    if (slot < 0) { return -1; }
+    int i = try spawn(try clampf(x, 0.5, (float)GW - 0.5), try clampf(y, 0.5, tankH - 0.5), k, 0.0);
+    if (i < 0) { return -1; }
+    try crInit(slot, k, baby);
+    try spec[i] = slot + 1;
+    return i;
+}
+
+// Dies: litter that rots into rich soil, or ash if it burnt.
+void crDie(int i, bool burned) {
+    try become(i, burned ? ASH : LITTER, 0.0);
+    try spec[i] = 0;
+    crDied += 1;
+}
+
+// For other features (low oxygen, say): fish i dies, if it is a fish.
+void killFish(int i) {
+    if (i < 0 || i >= n) { return; }
+    if (try kind[i] == FISH) { try crDie(i, false); }
+}
+
+// Any creature i dies (it is left as litter).
+void killCreature(int i) {
+    if (i < 0 || i >= n) { return; }
+    if (try creatureKind(kind[i])) { try crDie(i, false); }
+}
+
+void crLive(int i, int c, int k, float dt) {
+    try cAge[c] += dt;
+    try cBreed[c] -= dt;
+    float hunger = 0.012;
+    float thirst = 0.014;
+    if (k == FISH) { hunger = 0.008; thirst = 0.0; }
+    if (k == FOX) { hunger = 0.009; thirst = 0.012; }
+    if (k == HAWK) { hunger = 0.0075; thirst = 0.0; }
+    if (phase >= 0.75) { hunger *= 0.5; }              // winter: they huddle and eat less
+    try cFood[c] -= hunger * dt;
+    try cThirst[c] += thirst * dt;
+    if (try cFood[c] <= 0.0 || try cThirst[c] >= 1.0 || try cAge[c] > try cLife[c]) {
+        int why = try cFood[c] <= 0.0 ? 0 : (try cThirst[c] >= 1.0 ? 1 : 2);
+        try crWhy[why] += 1;
+        try crDie(i, false);
+        return;
+    }
+    // fire, lava and the laser kill what they touch
+    if ((i + frame) % 4 == 0 && try crFind(i, try px[i], try py[i], 0.9, F_BURN) >= 0) {
+        fireHits += 2;
+        crWhy[3] += 1;
+        try crDie(i, true);
+        return;
+    }
+    if ((i + frame) % 8 == 1 && try tempAt(try px[i], try py[i]) > 160.0) {  // heat.cbang: scorched
+        crWhy[4] += 1;
+        try crDie(i, true);
+        return;
+    }
+    if (beamOn && fabs(try px[i] - beamX) < try beamWidth() + 0.4 && try py[i] > beamHit - 1.2) {
+        fireHits += 2;
+        try crDie(i, true);
+        return;
+    }
+    try cThink[c] -= 1;
+    if (try cThink[c] <= 0) {
+        try cThink[c] = 14 + rand() % 14;
+        try crThink(i, c, k);
+        if (try kind[i] != k) { return; }
+    }
+    if (k == FISH) { try crSwim(i, c, dt); }
+    else if (k == HAWK) { try crFly(i, c); }
+    else { try crWalk(i, c, k, dt); }
+}
+
+// ---- deciding what to do ---------------------------------------------------
+
+void crThink(int i, int c, int k) {
+    float x = try px[i];
+    float y = try py[i];
+    bool adult = try cAge[c] > try crAdult(k);
+    bool ready = adult && try cBreed[c] <= 0.0 && try cFood[c] > 0.62 && try cThirst[c] < 0.6 && try crPop[k - RABBIT] < try crCap(k);
+    try cPrey[c] = -1;
+    if (k == RABBIT || k == FOX) {
+        int d = try crFind(i, x, y, 4.0, F_DANGER);
+        if (d < 0 && k == RABBIT) { d = try crFind(i, x, y, 4.5, F_FOX); }
+        if (d < 0 && try tempAt(x, y) > 70.0) { d = i; }   // hot here: run (either way)
+        if (d >= 0) {
+            try cMood[c] = MD_FLEE;
+            if (d != i) { try cFace[c] = try px[d] > x ? -1 : 1; }
+            else { try cFace[c] = try tempAt(x + 3.0, y) > try tempAt(x - 3.0, y) ? -1 : 1; }   // away from the heat
+            try cGoalX[c] = -1.0;
+            try cThink[c] = 8;
+            return;
+        }
+        // eat or drink what is here
+        if (k == RABBIT && try cFood[c] < 0.92) {
+            int f = try crFind(i, x, y + 0.4, 1.1, F_GRAZE);
+            if (f >= 0) {
+                int fk = try kind[f];
+                if (fk == SHRUB || fk == WOOD) {
+                    if (rand() % 3 == 0) { try become(f, LITTER, 0.0); }   // nibbled to death
+                } else {
+                    try dead[f] = true;
+                }
+                try cFood[c] = clampf(cFood[c] + 0.28, 0.0, 1.0);
+                try cThirst[c] = clampf(cThirst[c] - 0.08, 0.0, 1.0);      // greens hold some water
+                try cMood[c] = MD_REST;
+                peepHits += 1;
+            }
+        }
+        if (try cThirst[c] > 0.15) {
+            int w = try crFind(i, x, y + 0.6, 1.5, F_WATER);
+            if (w >= 0) {
+                try cThirst[c] = 0.0;
+                blupHits += 1;
+                try cMood[c] = MD_REST;
+            }
+        }
+        // what next
+        if (k == FOX && try cFood[c] < 0.75) {
+            int p = try crFind(i, x, y, 14.0, F_RABBIT);
+            if (p >= 0) {
+                try cPrey[c] = p;
+                try cMood[c] = MD_HUNT;
+                return;
+            }
+        }
+        if (try cThirst[c] > 0.45) {
+            int w = try crFind(i, x, y, 12.0, F_WATER);
+            if (w >= 0) {
+                try cMood[c] = MD_WATER;
+                try cGoalX[c] = px[w];
+                return;
+            }
+        }
+        if (k == RABBIT && try cFood[c] < 0.8) {
+            int f = try crFind(i, x, y, 8.0, F_GRAZE);
+            if (f >= 0) {
+                try cMood[c] = MD_FOOD;
+                try cGoalX[c] = px[f];
+                return;
+            }
+        }
+        if (ready) {
+            int m = try crFind(i, x, y, 7.0, k == RABBIT ? F_RABBIT : F_FOX);
+            if (m >= 0) {
+                float dx = try px[m] - x;
+                float dy = try py[m] - y;
+                if (dx * dx + dy * dy < 2.5) {
+                    try crBirth(c, x, y - 0.3, k);
+                    return;
+                }
+                try cMood[c] = MD_MATE;
+                try cGoalX[c] = px[m];
+                return;
+            }
+        }
+        try cGoalX[c] = -1.0;
+        int near = try crFind(i, x, y, 0.8, k == RABBIT ? F_RABBIT : F_FOX);
+        if (near >= 0) {                                // too crowded: spread out
+            try cMood[c] = MD_WANDER;
+            try cFace[c] = try px[near] > x ? -1 : 1;
+            return;
+        }
+        int roll = rand() % 10;
+        if (roll < 3) { try cMood[c] = MD_REST; }
+        else {
+            try cMood[c] = MD_WANDER;
+            if (roll < 6) { try cFace[c] = -cFace[c]; }
+        }
+    } else if (k == FISH) {
+        if (try cFood[c] < 0.95) {
+            int a = try crFind(i, x, y, 1.1, F_ALGAE);
+            if (a >= 0) {
+                try become(a, WATER, 1.0);
+                try cFood[c] = clampf(cFood[c] + 0.3, 0.0, 1.0);
+            }
+        }
+        if (ready) {
+            int m = try crFind(i, x, y, 5.0, F_FISH);
+            if (m >= 0) {
+                float dx = try px[m] - x;
+                float dy = try py[m] - y;
+                if (dx * dx + dy * dy < 3.0) {
+                    try crBirth(c, x, y, k);
+                    return;
+                }
+                try cGoalX[c] = px[m];
+                try cGoalY[c] = py[m];
+                try cMood[c] = MD_MATE;
+                return;
+            }
+        }
+        if (try cFood[c] < 0.8) {
+            int a = try crFind(i, x, y, 7.0, F_ALGAE);
+            if (a >= 0) {
+                try cGoalX[c] = px[a];
+                try cGoalY[c] = py[a];
+                try cMood[c] = MD_FOOD;
+                return;
+            }
+        }
+        try cMood[c] = MD_WANDER;
+        try cGoalX[c] = -1.0;
+        if (rand() % 4 == 0) { try cFace[c] = -cFace[c]; }
+        try cVy[c] = (float)(rand() % 100 - 50) * 0.0004;
+    } else {                                            // hawk
+        if (try cFood[c] < 0.7) {
+            int p = try crFind(i, x, y, 16.0, F_PREY);
+            if (p >= 0 && try py[p] > y + 2.0) {
+                try cPrey[c] = p;
+                try cMood[c] = MD_HUNT;
+                return;
+            }
+        }
+        if (ready) {
+            int m = try crFind(i, x, y, 10.0, F_PREY + 100);   // another hawk
+            if (m >= 0) {
+                float dx = try px[m] - x;
+                float dy = try py[m] - y;
+                if (dx * dx + dy * dy < 6.0) {
+                    try crBirth(c, x, y, k);
+                    return;
+                }
+            }
+        }
+        try cMood[c] = MD_WANDER;
+        if (rand() % 6 == 0) { try cFace[c] = -cFace[c]; }
+    }
+}
+
+void crBirth(int c, float x, float y, int k) {
+    int b = try crSpawn(x + (float)(rand() % 60 - 30) * 0.01, y, k, true);
+    if (b < 0) { return; }
+    try cBreed[c] = k == RABBIT ? 14.0 : (k == FISH ? 18.0 : (k == FOX ? 30.0 : 60.0));
+    try cFood[c] -= k == RABBIT ? 0.25 : 0.3;
+    try cMood[c] = MD_REST;
+    crBorn += 1;
+    chirpHits += 1;
+}
+
+// ---- moving ----------------------------------------------------------------
+
+// What a walker can stand on: soil, rock, litter, ash, and the solid kinds of
+// other features (ice, basalt, peat...). Not water, lava, plants or creatures.
+bool crGroundKind(int k) {
+    if (k == STONE || k == DIRT || k == PACKED || k == MUD || k == BRICK || k == SEED ||
+        k == LITTER || k == ASH || k == RUBBLE || k == SANDSTONE || k == SHALE || k == ROCK) { return true; }
+    return k == 45 || (k >= 50 && k <= 52) || k == 55 || k == 57 || k == 58 || (k >= 65 && k <= 67);   // ice, sand, springs, drains, bedrock, basalt, granite, detritus, peat, coal
+}
+
+// The height a walker at x would stand at: the highest ground under it that
+// is no more than `up` above y; 1000 if there is none in reach.
+float crStand(int i, float x, float y, float up) {
+    float best = tankH - 0.6;
+    if (best < y - up) { best = 1000.0; }
+    int cx = try clampi((int)x, 0, GW - 1);
+    int cy0 = (int)(y - up + CR_FEET) - 1;
+    int cy1 = (int)(y + CR_FEET) + 3;
+    for (int gy = cy0; gy <= cy1; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j != i && j < n && try crGroundKind(kind[j]) && !(try dead[j])) {
+                    if (fabs(try px[j] - x) < 0.45) {
+                        float top = try py[j] - CR_FEET;
+                        if (top >= y - up && top < best) { best = top; }
+                    }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    return best;
+}
+
+// How many water particles are within r of (x, y).
+int crWet(float x, float y, float r) {
+    int cx = try clampi((int)x, 0, GW - 1);
+    int cy = try clampi((int)y, 0, gh - 1);
+    int wet = 0;
+    for (int gy = cy - 1; gy <= cy + 1; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j < n) {
+                    int kj = try kind[j];
+                    if (kj == WATER || kj == ALGAE) {
+                        float dx = try px[j] - x;
+                        float dy = try py[j] - y;
+                        if (dx * dx + dy * dy < r * r) { wet += 1; }
+                    }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    return wet;
+}
+
+// Whether grains or rock fill the spot at (x, y): buried.
+bool crBuried(int i, float x, float y) {
+    int cx = try clampi((int)x, 0, GW - 1);
+    int cy = try clampi((int)y, 0, gh - 1);
+    for (int gy = cy - 1; gy <= cy + 1; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j != i && j < n && try crGroundKind(kind[j])) {
+                    float dx = try px[j] - x;
+                    float dy = try py[j] - y;
+                    if (dx * dx + dy * dy < 0.2) { return true; }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    return false;
+}
+
+void crWalk(int i, int c, int k, float dt) {
+    float x = try px[i];
+    float y = try py[i];
+    int mood = try cMood[c];
+    float sp = k == FOX ? 0.028 : 0.022;
+    if (mood == MD_REST) { sp = 0.0; }
+    if (mood == MD_FLEE) { sp = k == FOX ? 0.06 : 0.058; }
+    if (mood == MD_HUNT) {
+        sp = 0.064;
+        int p = try cPrey[c];
+        if (p >= 0 && p < n && try kind[p] == RABBIT) {
+            float dx = try px[p] - x;
+            float dy = try py[p] - y;
+            try cFace[c] = dx > 0.0 ? 1 : -1;
+            if (dx * dx + dy * dy < 0.9) {                  // caught
+                try crDie(p, false);
+                crDied -= 1;
+                crEaten += 1;
+                try cFood[c] = clampf(cFood[c] + 0.55, 0.0, 1.0);
+                try cMood[c] = MD_REST;
+                try cPrey[c] = -1;
+                chompHits += 1;
+                sp = 0.0;
+            }
+        } else {
+            try cMood[c] = MD_WANDER;
+            try cThink[c] = 0;
+        }
+    }
+    float gx = try cGoalX[c];
+    if ((mood == MD_FOOD || mood == MD_WATER || mood == MD_MATE) && gx >= 0.0) {
+        if (fabs(gx - x) < 0.4) {
+            sp = 0.0;
+            try cThink[c] = cThink[c] > 4 ? 4 : cThink[c];
+        } else {
+            try cFace[c] = gx > x ? 1 : -1;
+        }
+    }
+    float mult = try clampf(timeScale, 1.0, 2.0);
+    sp *= mult;
+    // in water: float up and paddle; under it too long and it drowns
+    int wetHere = try crWet(x, y + 0.2, 0.7);
+    try cUnder[c] = wetHere > 1;
+    if (wetHere > 1) {
+        try cVy[c] = clampf(cVy[c] - 0.008, -0.07, 0.04);
+        sp *= 0.5;
+        if (try crWet(x, y - 0.6, 0.6) > 0) {
+            try cDry[c] += dt;
+            if (try cDry[c] > 7.0) {
+                crWhy[6] += 1;
+                try crDie(i, false);
+                return;
+            }
+        }
+    } else {
+        try cDry[c] = 0.0;
+    }
+    if (try crBuried(i, x, y)) {                         // dug in: climbs out
+        try py[i] = y - 0.06;
+        try cVy[c] = 0.0;
+        return;
+    }
+    float face = (float)(try cFace[c]);
+    float nx = x + face * sp;
+    if (nx < 0.5 || nx > (float)GW - 0.5) {
+        try cFace[c] = -cFace[c];
+        nx = x;
+    }
+    bool ground = try cOnGround[c];
+    float stand = try crStand(i, nx, y, 0.75);
+    // a wall ahead: hop it if it is low, else turn
+    float wall = try crStand(i, nx + face * 0.3, y, 1.8);
+    if (sp > 0.0 && wall < y - 0.7 && wall < 999.0) {
+        if (ground && wall > y - 1.7 && try cHop[c] <= 0.0) {
+            try cVy[c] = -0.19;
+            try cHop[c] = 18.0;
+            ground = false;
+        } else if (ground) {
+            try cFace[c] = -cFace[c];
+            nx = x;
+            stand = try crStand(i, nx, y, 0.75);
+        }
+    }
+    // little hops while it moves (rabbits), a trot (foxes)
+    if (ground && sp > 0.0 && try cHop[c] <= 0.0 && k == RABBIT && wetHere <= 1) {
+        try cVy[c] = mood == MD_FLEE ? -0.12 : -0.085;
+        try cHop[c] = mood == MD_WANDER ? (float)(16 + rand() % 30) : 14.0;   // ambling: a pause between hops
+        ground = false;
+    }
+    if (try cHop[c] > 0.0) { try cHop[c] -= 1.0; }
+    if (k == RABBIT && ground && sp > 0.0) { nx = x; }    // rabbits only move mid-hop
+    float ny = y;
+    float fv = try cVy[c];
+    if (wetHere > 1) {
+        ny = y + fv;
+        if (ny > stand) { ny = stand; }
+        ground = false;
+    } else if (!ground || stand > y + 0.02 || fv < 0.0) {
+        fv += CR_G;
+        if (fv > 0.3) { fv = 0.3; }
+        ny = y + fv;
+        if (ny >= stand && fv >= 0.0) {
+            ny = stand;
+            fv = 0.0;
+            ground = true;
+        } else {
+            ground = false;
+        }
+    } else {
+        ny = stand;
+        fv = 0.0;
+        ground = true;
+    }
+    try cVy[c] = fv;
+    try cOnGround[c] = ground;
+    try px[i] = nx;
+    try py[i] = try clampf(ny, 0.3, tankH - 0.6);
+}
+
+void crSwim(int i, int c, float dt) {
+    float x = try px[i];
+    float y = try py[i];
+    int wet = try crWet(x, y, 0.8);
+    try cUnder[c] = wet > 0;
+    if (wet == 0) {                                     // out of water: flops, and dies
+        try cDry[c] += dt;
+        if (try cDry[c] > 5.0) {
+            crWhy[7] += 1;
+            try crDie(i, false);
+            return;
+        }
+        float stand = try crStand(i, x, y, 0.4) + 0.5;  // lies on its side, lower
+        float fv = try cVy[c] + CR_G;
+        float ny = y + fv;
+        float nx = x;
+        if (ny >= stand) {
+            ny = stand;
+            fv = 0.0;
+            if (rand() % 25 == 0) {                     // flop toward water, if any is near
+                fv = -0.13;
+                int w = try crFind(i, x, y, 4.0, F_WATER);
+                if (w >= 0) { try cFace[c] = try px[w] > x ? 1 : -1; }
+                else if (rand() % 2 == 0) { try cFace[c] = -cFace[c]; }
+            }
+        } else {
+            nx = x + (float)(try cFace[c]) * 0.03;
+        }
+        try cVy[c] = fv;
+        try px[i] = try clampf(nx, 0.5, (float)GW - 0.5);
+        try py[i] = try clampf(ny, 0.3, tankH - 0.4);
+        return;
+    }
+    try cDry[c] = 0.0;
+    float sp = 0.03 * try clampf(timeScale, 1.0, 2.0);
+    float dy = try cVy[c];
+    if (try cGoalX[c] >= 0.0) {
+        float gx = try cGoalX[c] - x;
+        float gy = try cGoalY[c] - y;
+        if (fabs(gx) > 0.3) { try cFace[c] = gx > 0.0 ? 1 : -1; }
+        dy = try clampf(gy * 0.05, -0.025, 0.025);
+        if (gx * gx + gy * gy < 0.5) { try cThink[c] = cThink[c] > 3 ? 3 : cThink[c]; }
+    }
+    float face = (float)(try cFace[c]);
+    if (try crWet(x + face * 0.9, y, 0.7) == 0) {       // the edge of the water: turn
+        try cFace[c] = -cFace[c];
+        face = -face;
+        sp *= 0.3;
+    }
+    if (try crWet(x, y - 0.7, 0.6) == 0 && dy < 0.01) { dy = 0.015; }   // keep under the surface
+    if (try crWet(x, y + 0.7, 0.6) == 0 && dy > -0.01) { dy = -0.012; }  // and off the bottom
+    float wobble = sin((float)(frame + i * 7) * 0.15) * 0.004;
+    try px[i] = try clampf(x + face * sp, 0.5, (float)GW - 0.5);
+    try py[i] = try clampf(y + dy + wobble, 0.4, tankH - 0.4);
+    try cHop[c] += 1.0;
+}
+
+void crFly(int i, int c) {
+    float x = try px[i];
+    float y = try py[i];
+    float face = (float)(try cFace[c]);
+    float sp = 0.07;
+    float alt = tankH * 0.18 + 2.0 * sin((float)(frame + c * 37) * 0.01);
+    float nx = x;
+    float ny = y;
+    int p = try cPrey[c];
+    if (try cMood[c] == MD_HUNT && p >= 0 && p < n && (try kind[p] == RABBIT || try kind[p] == FISH)) {
+        float dx = try px[p] - x;
+        float dy = try py[p] - y;
+        float d = sqrt(dx * dx + dy * dy) + 0.001;
+        try cFace[c] = dx > 0.0 ? 1 : -1;
+        float dive = 0.16;
+        nx = x + dx / d * dive;
+        ny = y + dy / d * dive;
+        if (try crWet(nx, ny, 0.6) > 2) {               // too deep: give up
+            try cMood[c] = MD_WANDER;
+            try cPrey[c] = -1;
+        }
+        if (d < 0.9) {
+            try crDie(p, false);
+            crDied -= 1;
+            crEaten += 1;
+            try cFood[c] = clampf(cFood[c] + 0.6, 0.0, 1.0);
+            try cMood[c] = MD_WANDER;
+            try cPrey[c] = -1;
+            chompHits += 1;
+        }
+    } else {
+        if (try cMood[c] == MD_HUNT) { try cMood[c] = MD_WANDER; }
+        nx = x + face * sp;
+        if (nx < 1.0 || nx > (float)GW - 1.0) { try cFace[c] = -cFace[c]; }
+        ny = y + try clampf((alt - y) * 0.03, -0.06, 0.09);
+        if (try crBuried(i, nx, ny + 0.5) || try crWet(nx, ny, 0.6) > 0) { ny = y - 0.12; }   // pull up over hills
+    }
+    try cHop[c] += 1.0;
+    try px[i] = try clampf(nx, 0.5, (float)GW - 0.5);
+    try py[i] = try clampf(ny, 0.5, tankH - 0.5);
+}
+
+// ---- looking round ---------------------------------------------------------
+
+bool crMatches(int k, int mode) {
+    switch (mode) {
+        case F_WATER: return k == WATER || k == 40;      // 40: snow (weather.cbang) will do
+        case F_GRAZE: return k == GRASS || k == PLANT || k == FLOWER || k == SEED || k == SHRUB || k == MOSS;
+        case F_ALGAE: return k == ALGAE;
+        case F_RABBIT: return k == RABBIT;
+        case F_FISH: return k == FISH;
+        case F_DANGER: return k == LAVA || k == EMBER || k == 56;      // 56: magma (volcano.cbang)
+        case F_BURN: return k == LAVA || k == EMBER || k == 56;
+        case F_PREY: return k == RABBIT || k == FISH;
+        case F_FOX: return k == FOX;
+        default: return k == HAWK;
+    }
+}
+
+// The nearest particle within rad of (x, y) matching mode (not i), or -1.
+int crFind(int i, float x, float y, float rad, int mode) {
+    int cx = try clampi((int)x, 0, GW - 1);
+    int cy = try clampi((int)y, 0, gh - 1);
+    int reach = (int)rad + 1;
+    int best = -1;
+    float bd = rad * rad;
+    for (int gy = cy - reach; gy <= cy + reach; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - reach; gx <= cx + reach; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j != i && j < n && try crMatches(kind[j], mode) && !(try dead[j])) {
+                    float dx = try px[j] - x;
+                    float dy = try py[j] - y;
+                    float d2 = dx * dx + dy * dy;
+                    if (d2 < bd) {
+                        bd = d2;
+                        best = j;
+                    }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    return best;
+}
+
+// ---- drawing, the hotbar, sound ---------------------------------------------
+
+// The render code of creature particle i: 50 + 2 * species + 1 if it faces
+// right, + 0.2 * frame, + 0.1 while young, + 0.4 in water (see critters.wgsl).
+float creatureCode(int i) {
+    int k = try kind[i];
+    int c = try spec[i] - 1;
+    if (c < 0 || c >= CMAX) { return 50.0 + 2.0 * (float)(k - RABBIT) + 1.0; }
+    float s = 50.0 + 2.0 * (float)(k - RABBIT) + (try cFace[c] > 0 ? 1.0 : 0.0);
+    int f = 0;
+    if (k == RABBIT && !(try cOnGround[c])) { f = 1; }
+    if (k == FISH) { f = ((int)(try cHop[c]) / 10) % 2; }
+    if (k == FOX && try cMood[c] != MD_REST && ((frame + i) / 8) % 2 == 0) { f = 1; }
+    if (k == HAWK) { f = ((int)(try cHop[c]) / 12) % 2; }
+    if (k == HAWK && try cMood[c] == MD_HUNT) { f = 1; }   // wings folded in a dive
+    s += 0.2 * (float)f;
+    if (try cAge[c] < try crAdult(k)) { s += 0.1; }
+    if (try cUnder[c]) { s += 0.4; }
+    return s;
+}
+
+// Hotbar slot 8: drop the creature it shows; choose again to switch.
+void crInput(float mx, float my, bool down) {
+    if (tool == 8 && crPrevTool == 8) {
+        bool again = key_pressed(KEY_9) || (mouse_pressed(MOUSE_LEFT) && hoverSlot == 8);
+        if (again) {
+            crPick = (crPick + 1) % 4;
+            tipTimer = 75;
+            hudShown = -1;                              // repaint the icon and the tag
+            tipShown = -1;
+        }
+    }
+    if (tool == 8 && down && (!crWasDown || frame % 15 == 0)) {
+        int s = try crSpawn(mx, my, RABBIT + crPick, false);
+        if (s >= 0) { chirpHits += 1; }
+    }
+    crWasDown = down && tool == 8;
+    crPrevTool = tool;
+}
+
+void crName() {
+    switch (crPick) {
+        case 0: try tipWord("RABBIT");
+        case 1: try tipWord("FISH");
+        case 2: try tipWord("FOX");
+        default: try tipWord("HAWK");
+    }
+}
+
+// The slot's 16 x 16 icon: the creature it will drop.
+int crIcon(int x, int y) {
+    int ch = '.';
+    if (crPick == 0) { ch = try crArt("........ww..............ww.w............w..w.............www............wwwkw......wwwwwwwwwwp....wwwwwwwwwww....bwwwwwwwwww.....bwwwwwwwwwb......wwwwwwwwww......wwwbbwwkk......kkk.....kk.....", x, y - 2); }
+    if (crPick == 1) { ch = try crArt("......................ooo........o...ooooo.......oo.oooooooo.....ooooooooooko....oooooooooooo....oo.yyyyyyyyy....o....yyyy............yy........", x, y - 3); }
+    if (crPick == 2) { ch = try crArt("...........r.r.............rrr............rrrkr...........rrrrrkww........rrrr...wrrrrrrrrrww.....rrrrrrrrrw......rrrrrrrrr.......rr.....rr.......kk.....kk.....", x, y - 3); }
+    if (crPick == 3) { ch = try crArt("k................kk..........k....khh.......hk.....hhhh...hhh.......hhhhhhhh..........hhyyhhkk........hyyyh.yy.........hhh.............khk......", x, y - 3); }
+    switch (ch) {
+        case 'w': return 0xFFA08068;
+        case 'b': return 0xFFF2EEE8;
+        case 'k': return 0xFF2A1E18;
+        case 'p': return 0xFFE89AA8;
+        case 'o': return 0xFFF0841C;
+        case 'y': return 0xFFFFD872;
+        case 'r': return 0xFFE06A1E;
+        case 'h': return 0xFF8A6244;
+        default: return 0;
+    }
+}
+
+int crArt(const byte[] art, int x, int y) {
+    if (x < 0 || x >= 16 || y < 0) { return '.'; }
+    int at = y * 16 + x;
+    if (at >= len(art)) { return '.'; }
+    return try art[at];
+}
+
+// Its voice, mixed into the sound effects: squeaks, crunches and peeps.
+float crVa;
+float crVPh;
+float crVF;
+float crVEnv;
+float crCrEnv;
+float crCrLp;
+int crNoise;
+float crPEnv;
+float crPPh;
+
+float crVoice() {
+    if (chirpHits > 0 && crVEnv < 0.05) {               // a squeak that rises
+        crVEnv = 1.0;
+        crVF = 1300.0 + (float)(rand() % 500);
+        chirpHits -= 1;
+    }
+    if (chompHits > 0 && crCrEnv < 0.05) {
+        crCrEnv = 1.0;
+        chompHits -= 1;
+    }
+    if (peepHits > 4) { peepHits = 4; }
+    if (chirpHits > 4) { chirpHits = 4; }
+    if (chompHits > 3) { chompHits = 3; }
+    if (peepHits > 0 && crPEnv < 0.02 && rand() % 900 == 0) {
+        crPEnv = 1.0;
+        peepHits -= 1;
+    }
+    crNoise = crNoise * 1103515245 + 12345;
+    float nz = (float)((crNoise >> 8) & 65535) / 32768.0 - 1.0;
+    crVF *= 1.00006;
+    crVPh = try wrap(crVPh + crVF / 48000.0);
+    crVEnv *= 0.99955;
+    float squeak = sin(crVPh * TAU) * crVEnv * (crVEnv > 0.6 ? (1.0 - crVEnv) * 2.5 : 1.0);
+    crCrLp += (nz - crCrLp) * 0.3;
+    crCrEnv *= 0.9993;
+    float gate = (crNoise >> 20) & 7;
+    float crunch = crCrLp * crCrEnv * (gate < 3.0 ? 1.0 : 0.3) * 2.0;
+    crPPh = try wrap(crPPh + 2400.0 / 48000.0);
+    crPEnv *= 0.9985;
+    float peep = sin(crPPh * TAU) * crPEnv * 0.5;
+    return squeak * 0.5 + crunch * 0.6 + peep * 0.3;
+}
+
+// Its own pass, after the water (critters.wgsl), so fish show through it.
+int crPipe;
+int crPipeSeen;
+
+void crReload() {
+    if (asset_version("critters.wgsl") != crPipeSeen) {
+        crPipeSeen = asset_version("critters.wgsl");
+        int p = try pipeline("critters.wgsl", splatAttrs, GPU_BLEND_ALPHA);
+        if (p != 0) {
+            if (crPipe != 0) { gpu_free(crPipe) catch { } }
+            crPipe = p;
+        }
+    }
+}
+
+void crDraw() {
+    if (crPipe != 0 && nverts > 0) { try gpu_draw(crPipe, 0, vertices, 0, nverts); }
+}
+
+// ---- for the info lens (lens.cbang) and saves (saves.cbang) ---------------
+
+void crLensName(int i, int k) {
+    int c = try spec[i] - 1;
+    if (c >= 0 && c < CMAX && try cAge[c] < try crAdult(k)) { try lensSay("YOUNG "); }
+    switch (k) {
+        case RABBIT: try lensSay("RABBIT");
+        case FISH: try lensSay("FISH");
+        case FOX: try lensSay("FOX");
+        default: try lensSay("HAWK");
+    }
+}
+
+void crLensInfo(int i, int k) {
+    int c = try spec[i] - 1;
+    if (c < 0 || c >= CMAX) { return; }
+    try lensSay("FED ");
+    try lensInt((int)(try cFood[c] * 100.0));
+    if (k == RABBIT || k == FOX) {
+        try lensSay(" THIRST ");
+        try lensInt((int)(try cThirst[c] * 100.0));
+    }
+    try lensNl();
+    switch (try cMood[c]) {
+        case MD_FOOD: try lensSay(k == FISH ? "AFTER ALGAE" : "GRAZING");
+        case MD_WATER: try lensSay("THIRSTY");
+        case MD_FLEE: try lensSay("FLEEING");
+        case MD_HUNT: try lensSay("HUNTING");
+        case MD_MATE: try lensSay("COURTING");
+        case MD_REST: try lensSay("RESTING");
+        default: try lensSay(k == FISH && try cDry[c] > 0.0 ? "GASPING" : "WANDERING");
+    }
+    try lensNl();
+}
+
+void crFields() {
+    try svBA("cr_used", cUsed);
+    try svFA("cr_food", cFood);
+    try svFA("cr_thirst", cThirst);
+    try svFA("cr_age", cAge);
+    try svFA("cr_life", cLife);
+    try svFA("cr_breed", cBreed);
+    try svIA("cr_face", cFace);
+    crPick = try svSI("cr_pick", crPick);
+}

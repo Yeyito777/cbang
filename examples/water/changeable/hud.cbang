@@ -247,12 +247,19 @@ float hudLeft() { return ((float)gpu_width() - ((float)HUD_W * hudS)) / 2.0; }
 // Slots past 7 are free for new items: an item claims its slot by answering
 // true here, drawing itself in itemPixel and naming itself in slotName.
 bool slotUsed(int s) {
-    return s < 8;
+    if (s == STORM_SLOT) { return true; }    // weather.cbang: the storm cloud
+    if (s == 11) { return true; }            // fungi.cbang: spores
+    if (s == 9) { return true; }             // rivers.cbang: the spring
+    return s < 8 || s == 8;
 }
 
 // The name tag of slots 8 and up (0-7 are named in paintTip).
 void slotName(int s) {
     switch (s) {
+        case 10: try tipWord("STORM");
+        case 11: try tipWord("SPORES");
+        case 8: try crName();                  // creatures.cbang
+        case 9: try tipWord(key(KEY_SHIFT) ? "DRAIN" : "SPRING");
         default: { }
     }
 }

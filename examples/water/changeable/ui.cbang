@@ -40,7 +40,7 @@ void ui() {
     bool down = mouse_down();
     bool pressed = down && !uiWasDown;
     try hud(mx, my, down, pressed);
-    if (pressed) { pressOnIcon = overHud; }        // a press on the HUD never pours
+    if (pressed) { pressOnIcon = overHud || overGoals; }        // a press on the HUD never pours
     timeScale = try expf(timePos * 6.9077553);      // 1000 ^ timePos
     if (key(KEY_1)) { tool = 0; }
     if (key(KEY_2)) { tool = 1; }
@@ -190,7 +190,11 @@ int hash2(int x, int y) {
 
 // One pixel of the item drawn in slot s, at (x, y) inside its 16 x 16; 0 is empty.
 int itemPixel(int s, int x, int y) {
+    if (s == 8) { return try crIcon(x, y); }       // creatures.cbang
     int h = try hash2(x + s * 31, y);
+    if (s == STORM_SLOT) { return try stormPixel(x, y); }
+    if (s == 11) { return try fungiItem(x, y); }
+    if (s == 9) { return try riverPixel(x, y); }
     if (s == 0) {                                   // a clod of dirt
         if (x < 2 || x > 13 || y < 3 || y > 13) { return 0; }
         if ((x == 2 || x == 13) && (y == 3 || y == 13)) { return 0; }

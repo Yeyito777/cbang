@@ -18,16 +18,19 @@ const int SHALE = 22;
 const int ROCK = 23;                // hotbar 5: plain grey stone, the hardest thing here
 
 bool rockKind(int k) {
-    return k == STONE || k == BRICK || k == ROCK || k == SANDSTONE || k == SHALE || k == PACKED;
+    return k == BASALT || k == GRANITE || k == STONE || k == BRICK || k == ROCK || k == SANDSTONE || k == SHALE || k == PACKED;
 }
 
 int hardness(int k) {
     switch (k) {
         case ROCK: return 6;
+        case GRANITE: return 6;
+        case BASALT: return 5;
         case STONE: return 4;
         case BRICK: return 3;
         case SANDSTONE: return 2;
         case SHALE: return 2;
+        case COAL: return 3;
         default: return 1;
     }
 }
@@ -80,8 +83,8 @@ void geology(int i, int k) {
         }
     } else if (k == SANDSTONE) {
         if (try chance(1.0 / 3000.0) && !(try covered(i)) && try nearestMode(i, M_WET, 1.6) >= 0) {
-            try become(i, DIRT, 0.0);               // crumbles to sand
-            try food[i] = 0.1;
+            try become(i, SAND, 0.0);               // crumbles to sand
+            try food[i] = 0.0;
         }
     }
     if ((k == ROCK || k == STONE || k == SANDSTONE || k == SHALE) && phase >= 0.75 &&

@@ -129,6 +129,70 @@ typedef struct CbHost {
     /* runs body over [begin, end) in chunks, on every core; the compiler has
      * already proved the chunks cannot interfere */
     int (*par_run)(CbCtx *, int64_t begin, int64_t end, int64_t grain, int (*body)(CbCtx *, void *env, int64_t begin, int64_t end), void *env);
+    /* Everything below was added after the first games were running. New
+     * members go at the end, always: a library built against this file may be
+     * loaded by an older cbang, whose table simply stops earlier. The compiler
+     * refuses a program that calls something the running cbang does not have. */
+    /* floor level 6 */
+    int (*gpu_pipeline_with)(CbCtx *, int32_t shader, CbSlice options, int32_t *out);
+    int (*gpu_texture_with)(CbCtx *, int32_t w, int32_t h, int32_t format, int32_t flags, int32_t *out);
+    int (*gpu_texture_write_rect)(CbCtx *, int32_t texture, int32_t x, int32_t y, int32_t w, int32_t h, CbSlice pixels);
+    int (*gpu_texture_write_bytes)(CbCtx *, int32_t texture, CbSlice data);
+    int (*gpu_texture_write_floats)(CbCtx *, int32_t texture, CbSlice data);
+    int (*gpu_begin_depth)(CbCtx *, int32_t target, int32_t depth, int32_t color);
+    int (*gpu_resume_depth)(CbCtx *, int32_t target, int32_t depth);
+    int (*gpu_begin_targets)(CbCtx *, CbSlice targets, int32_t depth, int32_t color);
+    int (*gpu_draw_instanced)(CbCtx *, int32_t pipeline, int32_t bindings, int32_t vertices, int32_t instances, int32_t first, int32_t count, int32_t n);
+    int (*gpu_draw_indexed_instanced)(CbCtx *, int32_t pipeline, int32_t bindings, int32_t vertices, int32_t instances, int32_t indices, int32_t first, int32_t count, int32_t n);
+    int (*gpu_scissor)(CbCtx *, int32_t x, int32_t y, int32_t w, int32_t h);
+    int (*gpu_compute)(CbCtx *, int32_t shader, int32_t *out);
+    int (*gpu_run)(CbCtx *, int32_t compute, int32_t bindings, int32_t x, int32_t y, int32_t z);
+    int (*gpu_read_request)(CbCtx *, int32_t buffer);
+    int32_t (*gpu_read_floats)(CbCtx *, int32_t buffer, int32_t offset, CbSlice dst);
+    int32_t (*gpu_read_ints)(CbCtx *, int32_t buffer, int32_t offset, CbSlice dst);
+    int32_t (*window_width)(CbCtx *);
+    int32_t (*window_height)(CbCtx *);
+    int (*gpu_viewport)(CbCtx *, int32_t x, int32_t y, int32_t w, int32_t h);
+    /* floor level 7 */
+    int (*net_resolve)(CbCtx *, CbSlice name, int32_t port, int32_t *out);
+    int32_t (*net_address)(CbCtx *, int32_t addr, CbSlice dst);
+    int32_t (*net_port)(CbCtx *, int32_t sock);
+    int (*net_close)(CbCtx *, int32_t sock);
+    int (*udp_open)(CbCtx *, int32_t port, int32_t *out);
+    int (*udp_send)(CbCtx *, int32_t sock, int32_t addr, CbSlice data, int32_t n);
+    int (*udp_recv)(CbCtx *, int32_t sock, CbSlice dst, int32_t *out);
+    int32_t (*udp_from)(CbCtx *, int32_t sock);
+    int (*tcp_listen)(CbCtx *, int32_t port, int32_t *out);
+    int (*tcp_accept)(CbCtx *, int32_t listener, int32_t *out);
+    int (*tcp_connect)(CbCtx *, int32_t addr, int32_t *out);
+    int32_t (*tcp_state)(CbCtx *, int32_t conn);
+    int (*tcp_send)(CbCtx *, int32_t conn, CbSlice data, int32_t n, int32_t *out);
+    int (*tcp_recv)(CbCtx *, int32_t conn, CbSlice dst, int32_t *out);
+    int32_t (*tcp_peer)(CbCtx *, int32_t conn);
+    int (*source_write)(CbCtx *, CbSlice name, CbSlice src, int32_t n);
+    int (*source_read)(CbCtx *, CbSlice name, CbSlice dst, int32_t *out);
+    int (*source_size)(CbCtx *, CbSlice name, int32_t *out);
+    int (*source_remove)(CbCtx *, CbSlice name);
+    int (*source_apply)(CbCtx *);
+    int32_t (*source_state)(CbCtx *);
+    int32_t (*source_message)(CbCtx *, CbSlice dst);
+    int (*gpu_antialias)(CbCtx *, int32_t on);
+    int (*gpu_texture_write_layer)(CbCtx *, int32_t texture, int32_t layer, CbSlice pixels);
+    /* floor level 8 */
+    int (*gpu_draw_from)(CbCtx *, int32_t pipeline, int32_t bindings, int32_t vertices, int32_t instances, int32_t first, int32_t count, int32_t first_instance, int32_t n);
+    int (*gpu_draw_indexed_from)(CbCtx *, int32_t pipeline, int32_t bindings, int32_t vertices, int32_t instances, int32_t indices, int32_t first, int32_t count,
+                                 int32_t base_vertex, int32_t first_instance, int32_t n);
+    int (*gpu_draw_list)(CbCtx *, int32_t pipeline, int32_t bindings, int32_t vertices, int32_t instances, CbSlice list, int32_t n);
+    int (*gpu_draw_indexed_list)(CbCtx *, int32_t pipeline, int32_t bindings, int32_t vertices, int32_t instances, int32_t indices, CbSlice list, int32_t n);
+    int (*gpu_texture_array)(CbCtx *, int32_t w, int32_t h, int32_t layers, int32_t flags, int32_t *out);
+    int (*file_remove)(CbCtx *, CbSlice name);
+    int32_t (*tick_rate)(CbCtx *);
+    /* floor level 9 */
+    int (*local_connect)(CbCtx *, CbSlice path, int32_t *out);
+    int (*local_listen)(CbCtx *, CbSlice path, int32_t *out);
+    int32_t (*env_read)(CbCtx *, CbSlice name, CbSlice dst);
+    /* floor level 10 */
+    int (*gpu_texture_3d)(CbCtx *, int32_t w, int32_t h, int32_t d, int32_t format, int32_t flags, int32_t *out);
 } CbHost;
 
 struct CbCtx {
@@ -251,5 +315,45 @@ static inline int cb_textlen(CbSlice s) {
 }
 static inline int32_t cb_heq(CbHandle a, CbHandle b) { return a.idx == b.idx && a.gen == b.gen; }
 static inline int32_t cb_iabs(int32_t a) { return a < 0 ? cb_neg(a) : a; }
+
+/* numbers as bytes, low byte first: for packets and files */
+static inline int32_t cb_float_bits(float f) { int32_t i; memcpy(&i, &f, 4); return i; }
+static inline float cb_bits_float(int32_t i) { float f; memcpy(&f, &i, 4); return f; }
+static inline int cb_put_int(CbCtx *c, CbSlice dst, int32_t at, int32_t v) {
+    (void)c;
+    if (at < 0 || (int64_t)at + 4 > (int64_t)dst.n) return CB_E_BOUNDS;
+    uint8_t *p = (uint8_t *)dst.p + at;
+    uint32_t u = (uint32_t)v;
+    p[0] = (uint8_t)u; p[1] = (uint8_t)(u >> 8); p[2] = (uint8_t)(u >> 16); p[3] = (uint8_t)(u >> 24);
+    return 0;
+}
+static inline int cb_get_int(CbCtx *c, CbSlice src, int32_t at, int32_t *out) {
+    (void)c;
+    if (at < 0 || (int64_t)at + 4 > (int64_t)src.n) return CB_E_BOUNDS;
+    const uint8_t *p = (const uint8_t *)src.p + at;
+    *out = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
+    return 0;
+}
+static inline int cb_put_short(CbCtx *c, CbSlice dst, int32_t at, int32_t v) {
+    (void)c;
+    if (at < 0 || (int64_t)at + 2 > (int64_t)dst.n) return CB_E_BOUNDS;
+    uint8_t *p = (uint8_t *)dst.p + at;
+    p[0] = (uint8_t)v; p[1] = (uint8_t)((uint32_t)v >> 8);
+    return 0;
+}
+static inline int cb_get_short(CbCtx *c, CbSlice src, int32_t at, int32_t *out) {
+    (void)c;
+    if (at < 0 || (int64_t)at + 2 > (int64_t)src.n) return CB_E_BOUNDS;
+    const uint8_t *p = (const uint8_t *)src.p + at;
+    *out = (int32_t)p[0] | ((int32_t)p[1] << 8);
+    return 0;
+}
+static inline int cb_put_float(CbCtx *c, CbSlice dst, int32_t at, float v) { return cb_put_int(c, dst, at, cb_float_bits(v)); }
+static inline int cb_get_float(CbCtx *c, CbSlice src, int32_t at, float *out) {
+    int32_t bits = 0;
+    int e = cb_get_int(c, src, at, &bits);
+    *out = cb_bits_float(bits);
+    return e;
+}
 
 #endif

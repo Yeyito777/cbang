@@ -39,7 +39,7 @@ int smashed;
 int craters;
 
 bool plantKind(int k) {
-    return k == GRASS || k == MOSS || k == SHRUB || k == WOOD || k == LEAF || k == PLANT || k == FLOWER || k == LITTER || k == SEED;
+    return k == GRASS || k == MOSS || k == SHRUB || k == WOOD || k == LEAF || k == PLANT || k == FLOWER || k == LITTER || k == SEED || try fuelKind(k);
 }
 
 // Pushes particle i away from (x, y), harder the closer it is.
@@ -211,7 +211,7 @@ void explode(float x, float y, float size) {
                         if (d < 3.5 * scale) {              // the core: molten, or boiled away
                             if (k == WATER || k == ALGAE) { try become(j, STEAM, 1.0); try speed[j] = 1.0; }
                             else if (try plantKind(k)) { try ignite(j); }
-                            else if (!(try airy(k)) && k != EMBER) { try become(j, LAVA, 1.0); }
+                            else if (!(try airy(k)) && k != EMBER && k != BEDROCK) { try become(j, LAVA, 1.0); }
                         } else if (d < 7.2 * scale) {       // the crater wall: broken up
                             if (try rockKind(k) && (k != ROCK || rand() % 2 == 0)) { try become(j, RUBBLE, 0.0); }
                             else if (k == WOOD) { try become(j, LITTER, 0.0); }

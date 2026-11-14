@@ -1,0 +1,666 @@
+// Weather and the water cycle (feature #2).
+//
+//   evaporation  open water at the top of each column slowly turns to vapour,
+//                most in summer, least in winter; steam boiled off by lava,
+//                lasers and meteors is vapour too. Vapour is STEAM with
+//                life[] > 0.5: it rises and does not just fade away
+//   clouds       vapour that reaches the top of the tank gathers into clouds:
+//                a field of moisture, cloud[], over the top CROWS rows, that
+//                drifts with the wind (round the tank, off one side and in
+//                at the other) and billows outward as it grows
+//   rain         heavy clouds rain in a burst, one water drop per unit of
+//                cloud, until they are spent; a dry spell follows. A heavy
+//                burst is a storm: dark sky, stronger wind, and lightning
+//                that strikes the tallest thing under the cloud, sets plants
+//                alight (a wildfire), boils water, and thunders
+//   snow         in winter the clouds snow instead: flakes drift down on the
+//                wind and settle into a snow layer, which melts into runoff
+//                in spring (or at once near lava or fire)
+//   hotbar 10    STORM: hold the left button to build a rain cloud above the
+//                pointer; keep holding and it grows into a thunderstorm
+//
+// Water is conserved: every raindrop or flake was a unit of cloud, and every
+// unit of cloud a particle of vapour (only the STORM tool makes new water).
+
+const int SNOW = 40;                // a flake: drifts down while loose, then lies as a snow layer
+const int CROWS = 6;                // rows of cloud
+const int CTOP = 2;                 // the first cloud row; rows 0-1 sit under the HUD
+const int STORM_SLOT = 10;
+const float CLOUD_CAP = 2.2;        // a cell holding more than this billows into its neighbours
+const float RAIN_AT = 55.0;         // clouds this heavy (in drops) can start a burst
+const float STORM_AT = 170.0;       // and this heavy, a storm
+
+float cloud[GW * CROWS];            // moisture per cell, in drops
+float cloudOff;                     // 0..1: how far the field has drifted past its cells
+float cloudSum;
+float wind;                         // radii per tick at 1x, + to the right
+float windGoal;
+float windTimer;
+int wstate;                         // 0 dry, 1 rain (or snow), 2 storm
+float spell = 15.0;                 // world seconds left in this dry spell, or at most in this burst
+float burstStart;                   // how much cloud there was when the burst began
+float gloom;                        // how dark the sky is: 0 clear .. 1 storm
+float nextBolt;
+int boltAge = -1;                   // ticks since the last lightning, -1 none
+float boltX0;
+float boltY0;
+float boltX1;
+float boltY1;
+int boltSeed;
+int thunderHits;                    // for the sound
+float rainRate;                     // drops per tick lately, for the sound
+float seedHeld;                     // world seconds the STORM tool has been held
+float surfY[GW];                    // the top of what stands in each column
+int surfI[GW];                      // and which particle it is, or -1
+const int DROPS = 900;              // raindrops and flakes in the air
+float dropX[DROPS];
+float dropY[DROPS];
+float dropV[DROPS];                 // how fast it falls
+int dropK[DROPS];                   // 0 a raindrop that is only a streak, 1 one carrying water, 2 a flake
+int ndrops;
+int rained;
+int snowed;
+int strikes;
+int evaporated;
+int lastN;
+
+// Whether the clouds snow: the air is freezing (heat.cbang's ambient air,
+// which follows the season).
+bool snowing() {
+    return ambient < 0.0;
+}
+
+// Called from react(), once a tick, before the reactions.
+void weather() {
+    float dt = timeScale / 60.0;
+    if (boltAge >= 0) {
+        boltAge += 1;
+        if (boltAge > 40) { boltAge = -1; }
+    }
+    if (lastN - n > 300 && n < lastN / 4) { try clearWeather(); }   // the tank was emptied (R, or a new scenario)
+    lastN = n;
+    try surface();
+    try evaporate();
+    try airPass();
+    try drift();
+    try precipitate(dt);
+    try fall();
+    try lightning(dt);
+    float g = wstate == 2 ? 1.0 : (wstate == 1 ? 0.35 : 0.0);
+    gloom += (g - gloom) * 0.01;
+}
+
+int wrapX(int x) {
+    return ((x % GW) + GW) % GW;
+}
+
+// The topmost settled thing in each column (falling drops and flakes, steam
+// and sparks do not count).
+void surface() {
+    for (int x = 0; x < GW; x++) {
+        float best = tankH;
+        int bi = -1;
+        for (int gy = 0; gy < gh && bi < 0; gy++) {
+            int j = try head[gy * GW + x];
+            while (j >= 0) {
+                if (j < n && !(try dead[j])) {
+                    int k = try kind[j];
+                    if (k != STEAM && k != SPARK && !(k == SNOW && try loose[j]) && fabs(try vy[j]) < 0.06 && try py[j] < best) {
+                        best = try py[j];
+                        bi = j;
+                    }
+                }
+                j = try nxt[j];
+            }
+        }
+        try surfY[x] = best;
+        try surfI[x] = bi;
+    }
+}
+
+// Open water at the top of a column turns to vapour now and then.
+void evaporate() {
+    for (int x = 0; x < GW; x++) {
+        int j = try surfI[x];
+        if (j < 0) { continue; }
+        if (try kind[j] != WATER || try surfY[x] < (float)(CTOP + CROWS)) { continue; }
+        float warm = try clampf((try heatAt(j) + 10.0) / 34.0, 0.08, 3.0);   // 1 in summer, more if heated
+        if (try chance(warm / 350.0)) {
+            try become(j, STEAM, 1.0);
+            try speed[j] = 1.0;
+            try life[j] = 1.0;                      // vapour
+            try vy[j] = -0.03;
+            evaporated += 1;
+        }
+    }
+}
+
+void addCloud(float x, float y, float amt) {
+    int cx = try wrapX((int)floor(x - cloudOff));
+    int cy = try clampi((int)y - CTOP, 0, CROWS - 1);
+    try cloud[cy * GW + cx] += amt;
+}
+
+// Vapour (and fresh steam, which becomes vapour) rising into the clouds; and
+// the snow: melting, and falling when what held it goes.
+void airPass() {
+    int count = n;
+    float base = (float)(CTOP + CROWS) - 0.5;
+    for (int i = 0; i < count; i++) {
+        int k = try kind[i];
+        if (k == STEAM) {
+            if (try dead[i]) { continue; }
+            float lf = try life[i];
+            if (lf < 0.5) {
+                if (try speed[i] > 0.5) {           // fresh steam, not smoke
+                    try life[i] = 1.0;
+                    try heat[i] = 1.0;
+                }
+                continue;
+            }
+            try life[i] = lf + timeScale / 60.0;
+            if (try heat[i] < 0.6) { try heat[i] = 0.6; }        // vapour does not fade away
+            float y = try py[i];
+            if ((y < base && try chance(0.12)) || (y < tankH * 0.5 && try chance(0.01)) || lf > 7.0) {
+                try dead[i] = true;                 // up into the clouds (after a while, wherever it is)
+                try addCloud(try px[i], y, 1.0);
+            }
+        } else if (k == SNOW && (i + frame) % 4 == 0) {
+            if (try dead[i]) { continue; }
+            try snowStep(i);
+        }
+    }
+}
+
+void snowStep(int i) {
+    bool lo = try loose[i];
+    if (lo && try nearest(i, WATER, LAVA, 0.6) >= 0) {        // lands in water: melts into it
+        try become(i, WATER, 1.0);
+        return;
+    }
+    if (rand() % 3 == 0 && try nearest(i, LAVA, EMBER, 1.1) >= 0) {
+        try become(i, WATER, 1.0);
+        hissHits += 1;
+        return;
+    }
+    float t = try heatAt(i);
+    if (t > 0.5 && try chance(try clampf(t * 0.0012, 0.0005, 0.05) * 4.0)) {   // a thaw: it melts into runoff
+        try addHeat(try px[i], try py[i], -0.3);      // melting takes a little heat
+        try become(i, WATER, 1.0);
+        return;
+    }
+    if (!lo && rand() % 2 == 0 && !(try supported(i))) { try loose[i] = true; }
+}
+
+void shiftClouds(int dir) {
+    for (int y = 0; y < CROWS; y++) {
+        int r = y * GW;
+        if (dir > 0) {
+            float last = try cloud[r + GW - 1];
+            for (int x = GW - 1; x > 0; x--) { try cloud[r + x] = cloud[r + x - 1]; }
+            try cloud[r] = last;
+        } else {
+            float first = try cloud[r];
+            for (int x = 0; x < GW - 1; x++) { try cloud[r + x] = cloud[r + x + 1]; }
+            try cloud[r + GW - 1] = first;
+        }
+    }
+}
+
+// The wind turns now and then; the clouds drift with it, and a cell that
+// gets too full billows into a neighbour.
+void drift() {
+    windTimer -= timeScale / 60.0;
+    if (windTimer <= 0.0) {
+        windTimer = 8.0 + (float)(rand() % 200) / 10.0;
+        windGoal = (float)(rand() % 2001 - 1000) / 1000.0 * (wstate == 2 ? 0.05 : 0.02);
+    }
+    wind += (windGoal - wind) * 0.004;
+    float move = try clampf(wind * timeScale, -0.5, 0.5);
+    cloudOff += move;
+    if (cloudOff >= 1.0) {
+        cloudOff -= 1.0;
+        try shiftClouds(1);
+    }
+    if (cloudOff < 0.0) {
+        cloudOff += 1.0;
+        try shiftClouds(-1);
+    }
+    for (int c = 0; c < GW * CROWS; c++) {
+        float d = try cloud[c];
+        if (d > CLOUD_CAP) {
+            int x = c % GW;
+            int y = c / GW;
+            int r = rand() % 6;
+            int nx = x;
+            int ny = y;
+            if (r < 2) { nx = (x + 1) % GW; }
+            else if (r < 4) { nx = (x + GW - 1) % GW; }
+            else if (r == 4) { ny = y - 1; }
+            else { ny = y + 1; }
+            if (ny < 0 || ny >= CROWS) {
+                ny = y;
+                nx = (x + 1) % GW;
+            }
+            float give = (d - CLOUD_CAP) * 0.5 + 0.05;
+            try cloud[c] -= give;
+            try cloud[ny * GW + nx] += give;
+        }
+    }
+}
+
+void clearWeather() {
+    fill(cloud, 0.0);
+    ndrops = 0;
+    cloudSum = 0.0;
+    wstate = 0;
+    spell = 15.0;
+    boltAge = -1;
+}
+
+void startBurst(bool storm) {
+    wstate = storm ? 2 : 1;
+    burstStart = cloudSum;
+    spell = storm ? 30.0 : 45.0;
+    nextBolt = 0.8;
+}
+
+void precipitate(float dt) {
+    float sum = 0.0;
+    for (int c = 0; c < GW * CROWS; c++) { sum += try cloud[c]; }
+    cloudSum = sum;
+    spell -= dt * (wstate == 0 ? 1.0 + sum / 400.0 : 1.0);   // heavy clouds do not wait long
+    int drops = 0;
+    if (wstate == 0) {
+        if (spell <= 0.0 && sum >= RAIN_AT) {
+            try startBurst(sum >= STORM_AT || (rand() % 4 == 0 && phase > 0.2 && phase < 0.55));
+        }
+    } else {
+        float rate = wstate == 2 ? 0.004 : 0.0018;
+        bool snow = try snowing();
+        for (int c = 0; c < GW * CROWS; c++) {
+            float d = try cloud[c];
+            if (d >= 0.6 && n < MAX - 300 && try chance(rate * d)) {
+                try cloud[c] = d > 1.0 ? d - 1.0 : 0.0;
+                float x = (float)(c % GW) + cloudOff + (float)(rand() % 1000) / 1000.0;
+                if (x >= (float)GW - 0.3) { x -= (float)GW - 0.6; }
+                float y = (float)(CTOP + c / GW) + 0.8;
+                try dropAt(x, y, snow);
+                if (!snow) { drops += 1; }
+            }
+        }
+        if (sum < burstStart * 0.12 + 8.0 || spell <= 0.0) {
+            wstate = 0;
+            spell = 20.0 + (float)(rand() % 300) / 10.0;
+        }
+    }
+    rainRate = rainRate * 0.98 + (float)drops * 0.02;
+}
+
+// A raindrop (carrying one particle of water, with two streaks that do not)
+// or a snowflake, into the air below a cloud.
+void dropAt(float x, float y, bool snow) {
+    int extra = snow ? 0 : 2;
+    for (int e = 0; e <= extra; e++) {
+        if (ndrops >= DROPS) { return; }
+        float ex = e == 0 ? x : x + (float)(rand() % 2000 - 1000) * 0.0012;
+        try dropX[ndrops] = try clampf(ex, 0.3, (float)GW - 0.3);
+        try dropY[ndrops] = y - (float)e * 0.7;
+        try dropV[ndrops] = snow ? 0.035 + (float)(rand() % 100) * 0.0003 : 0.42 + (float)(rand() % 100) * 0.001;
+        try dropK[ndrops] = snow ? 2 : (e == 0 ? 1 : 0);
+        ndrops += 1;
+    }
+    if (snow) { snowed += 1; } else { rained += 1; }
+}
+
+// The drops fall, on the wind; where one meets the top of a column it
+// becomes water there (or snow: lying on the ground, or melting into water).
+void fall() {
+    int d = 0;
+    while (d < ndrops) {
+        int k = try dropK[d];
+        float x = try dropX[d];
+        float ts = timeScale > 4.0 ? 4.0 : timeScale;
+        float y = try dropY[d] + try dropV[d] * ts;
+        if (k == 2) {
+            x += (wind * 0.8 + sin(y * 1.7 + (float)d) * 0.012) * ts;
+        } else {
+            x += wind * 1.2 * ts;
+        }
+        if (x < 0.3 || x > (float)GW - 0.3) {
+            x = x < 0.3 ? x + (float)GW - 0.6 : x - (float)GW + 0.6;   // round the tank, as the clouds
+        }
+        int col = try clampi((int)x, 0, GW - 1);
+        float top = try surfY[col];
+        if (y >= top - 0.3) {
+            if (k != 0) { try land(col, x, top, k == 2); }
+            ndrops -= 1;                            // the last drop fills its place
+            try dropX[d] = dropX[ndrops];
+            try dropY[d] = dropY[ndrops];
+            try dropV[d] = dropV[ndrops];
+            try dropK[d] = dropK[ndrops];
+        } else {
+            try dropX[d] = x;
+            try dropY[d] = y;
+            d += 1;
+        }
+    }
+}
+
+void land(int c0, float x0, float top0, bool snow) {
+    int col = c0;
+    float x = x0;
+    float top = top0;
+    for (int t = 0; t < 6 && snow; t++) {           // a flake rolls off a heap to lower ground: a layer, not towers
+        int l = col > 0 ? col - 1 : col;
+        int r = col < GW - 1 ? col + 1 : col;
+        float tl = try surfY[l];
+        float tr = try surfY[r];
+        int go = col;
+        if (tl > top + 0.35 && (tl >= tr || rand() % 2 == 0)) { go = l; }
+        else if (tr > top + 0.35) { go = r; }
+        if (go == col) { break; }
+        col = go;
+        top = try surfY[col];
+        x = (float)col + 0.2 + (float)(rand() % 60) * 0.01;
+    }
+    int j = try surfI[col];
+    bool wet = j >= 0 && (try kind[j] == WATER || try kind[j] == ALGAE);
+    if (!snow && j >= 0 && try kind[j] == EMBER && rand() % 3 == 0) {   // rain puts fires out
+        try become(j, ASH, 0.0);
+        hissHits += 1;
+    }
+    float y = top - 0.45;
+    if (y < 0.3) { return; }
+    int s = try spawn(x, y, snow && !wet ? SNOW : WATER, 1.0);
+    if (s < 0) { return; }
+    if (snow && !wet) {
+        try surfY[col] = top - 0.28;                // the next flake lies on this one (two fit side by side)
+        try surfI[col] = s;
+    } else {
+        try vy[s] = 0.1;
+        try speed[s] = 0.8;
+    }
+}
+
+void lightning(float dt) {
+    if (wstate != 2) { return; }
+    nextBolt -= dt;
+    if (nextBolt > 0.0 || (boltAge >= 0 && boltAge < 20)) { return; }
+    nextBolt = 0.8 + (float)(rand() % 35) / 10.0;
+    try strike(-1.0);
+}
+
+// Lightning: from the heaviest cloud (or above x, if x >= 0) down to the
+// tallest thing near under it.
+void strike(float atX) {
+    int cx = 0;
+    if (atX >= 0.0) {
+        cx = try clampi((int)atX, 0, GW - 1);
+    } else {
+        float most = -1.0;
+        for (int x = 0; x < GW; x++) {
+            float col = 0.0;
+            for (int y = 0; y < CROWS; y++) { col += try cloud[y * GW + x]; }
+            if (col > most) {
+                most = col;
+                cx = x;
+            }
+        }
+        cx = try wrapX((int)((float)cx + 0.5 + cloudOff));
+    }
+    int best = cx;
+    float top = 1000000.0;
+    for (int x = cx - 5; x <= cx + 5; x++) {
+        if (x < 0 || x >= GW) { continue; }
+        float y = try surfY[x] - (float)(rand() % 100) * 0.002;   // the jitter breaks ties
+        if (y < top) {
+            top = y;
+            best = x;
+        }
+    }
+    int j = try surfI[best];
+    float hx = (float)best + 0.5;
+    float hy = tankH - 0.2;
+    if (j >= 0) {
+        hx = try px[j];
+        hy = try py[j];
+    }
+    boltX0 = (float)cx + 0.5 + (float)(rand() % 100 - 50) * 0.02;
+    boltY0 = (float)(CTOP + CROWS) - 1.0;
+    boltX1 = hx;
+    boltY1 = hy;
+    boltAge = 0;
+    boltSeed = rand();
+    try zap(j, hx, hy);
+}
+
+void zap(int j, float x, float y) {
+    if (j >= 0) {
+        int k = try kind[j];
+        if (try matches(k, M_BURN)) {               // a wildfire
+            try ignite(j);
+            for (int t = 0; t < 4; t++) {
+                int p = try nearestMode(j, M_BURN, 1.6);
+                if (p >= 0) { try ignite(p); }
+            }
+            fireHits += 6;
+        } else if (k == WATER || k == ALGAE || k == SNOW) {
+            try become(j, STEAM, 1.0);
+            try speed[j] = 1.0;
+            hissHits += 4;
+        }
+    }
+    for (int t = 0; t < 14; t++) { try spark(x, y - 0.3, 0.1, 0.45); }
+    thunderHits += 1;
+    shake = shake + 2.0 > 4.0 ? 4.0 : shake + 2.0;
+    strikes += 1;
+}
+
+// Hotbar 10, STORM: held down, it builds a cloud above the pointer that
+// soon rains, and grows into a thunderstorm if held on.
+void stormTool(float mx, float my, bool down) {
+    if (!down) {
+        seedHeld = 0.0;
+        return;
+    }
+    seedHeld += 1.0 / 60.0;
+    if (cloudSum < 1500.0) {
+        float w = 1.5 + brush * 1.5;
+        for (int t = 0; t < 3; t++) {
+            float x = mx + ((float)(rand() % 2001) / 1000.0 - 1.0) * w;
+            if (x < 0.3 || x > (float)GW - 0.3) { continue; }
+            try addCloud(x, (float)(CTOP + 1 + rand() % 3), 0.25 * (brush > 1.0 ? brush : 1.0));
+        }
+    }
+    if (seedHeld > 0.6 && wstate == 0) { try startBurst(false); }
+    if (seedHeld > 2.5 && wstate == 1 && cloudSum > 120.0) { try startBurst(true); }
+    if (wstate != 0 && spell < 6.0) { spell = 6.0; }
+}
+
+// ---- drawing -----------------------------------------------------------------
+
+// The render code for snow, and for vapour (white steam, never smoke).
+float weatherCode(int i, int k, float s) {
+    if (k == SNOW) { return 64.0; }
+    if (try life[i] > 0.5) { return 61.0 + try clampf(heat[i], 0.0, 1.0) * 0.4; }
+    return s;
+}
+
+void wQuad(int at, float x0, float y0, float x1, float y1, float s) {
+    try corner(at, x0, y0, s);
+    try corner(at + 3, x1, y0, s);
+    try corner(at + 6, x1, y1, s);
+    try corner(at + 9, x0, y0, s);
+    try corner(at + 12, x1, y1, s);
+    try corner(at + 15, x0, y1, s);
+}
+
+// The sky behind everything: darker under storm clouds, and the flash.
+// Called first in build(); returns where the particles start.
+int weatherSky() {
+    if (n > MAX - 4) { return 0; }
+    int at = 0;
+    float g = try clampf(gloom, 0.0, 1.0);
+    if (g > 0.02) {
+        try wQuad(at, -1.0, -1.0, 1.0, 1.0, 63.0 + g * 0.45);
+        at += FLOATS;
+    }
+    if (boltAge >= 0 && boltAge < 9 && boltAge != 3) {
+        try wQuad(at, -1.0, -1.0, 1.0, 1.0, 63.5 + (1.0 - (float)boltAge / 9.0) * 0.45);
+        at += FLOATS;
+    }
+    return at;
+}
+
+// A segment of the bolt, from (ax, ay) to (bx, by) in the tank, half w wide.
+void boltSeg(int at, float ax, float ay, float bx, float by, float w, float s) {
+    float dx = bx - ax;
+    float dy = by - ay;
+    float d = sqrt(dx * dx + dy * dy) + 0.0001;
+    float nx = -dy / d * w;
+    float ny = dx / d * w;
+    try corner(at, try ndcX(ax - nx), try ndcY(ay - ny), s);
+    try corner(at + 3, try ndcX(ax + nx), try ndcY(ay + ny), s);
+    try corner(at + 6, try ndcX(bx + nx), try ndcY(by + ny), s);
+    try corner(at + 9, try ndcX(ax - nx), try ndcY(ay - ny), s);
+    try corner(at + 12, try ndcX(bx + nx), try ndcY(by + ny), s);
+    try corner(at + 15, try ndcX(bx - nx), try ndcY(by - ny), s);
+}
+
+// The clouds and the lightning, after the particles; returns the new end.
+int weatherQuads(int at0) {
+    int at = at0;
+    int cap = MAX * FLOATS - FLOATS;
+    float dark = try clampf(gloom * 0.85, 0.0, 1.0);
+    for (int row = 0; row < CROWS; row++) {         // top row first: lower puffs' lit tops overlap
+        for (int x = 0; x < GW; x++) {
+            int c = row * GW + x;
+            float d = try cloud[c];
+            if (d < 0.15) { continue; }
+            if (at > cap) { return at; }
+            int h = (c * 7919 + 104729) % 10007;
+            float jx = (float)(h % 100) / 100.0 * 0.6 - 0.3;
+            float jy = (float)((h / 100) % 100) / 100.0 * 0.5 - 0.25;
+            float wx = (float)x + 0.5 + cloudOff + jx;
+            if (wx > (float)GW + 0.5) { wx -= (float)GW; }
+            float wy = (float)(CTOP + row) + 0.5 + jy;
+            float f = try clampf(d / 3.0, 0.0, 1.0);
+            float r = 0.75 + 0.85 * sqrt(f);
+            float shade = try clampf(dark + f * 0.25, 0.0, 1.0);
+            try wQuad(at, try ndcX(wx - r), try ndcY(wy + r), try ndcX(wx + r), try ndcY(wy - r), 60.0 + shade * 0.95);
+            at += FLOATS;
+        }
+    }
+    for (int d = 0; d < ndrops; d++) {
+        if (at > cap) { return at; }
+        float x = try dropX[d];
+        float y = try dropY[d];
+        if (try dropK[d] == 2) {
+            try wQuad(at, try ndcX(x - 0.22), try ndcY(y + 0.22), try ndcX(x + 0.22), try ndcY(y - 0.22), 64.6);
+        } else {
+            float lean = wind * 1.2 * 2.0;
+            try boltSeg(at, x - lean, y - 0.9, x, y, 0.06, 61.5 + (try dropK[d] == 1 ? 0.45 : 0.3));
+        }
+        at += FLOATS;
+    }
+    if (boltAge >= 0 && boltAge <= 12 && boltAge != 3 && boltAge != 4 && boltAge != 8) {
+        float bright = 62.0 + (1.0 - (float)boltAge / 13.0) * 0.9;
+        int seed = boltSeed;
+        float x = boltX0;
+        float y = boltY0;
+        float forkX = 0.0;
+        float forkY = 0.0;
+        for (int sg = 1; sg <= 10; sg++) {
+            float t = (float)sg / 10.0;
+            seed = seed * 1103515245 + 12345;
+            float jit = sg == 10 ? 0.0 : (float)((seed >> 16) & 1023) / 1023.0 - 0.5;
+            float nx = boltX0 + (boltX1 - boltX0) * t + jit * 2.0;
+            float ny = boltY0 + (boltY1 - boltY0) * t;
+            if (at > cap) { return at; }
+            try boltSeg(at, x, y, nx, ny, 0.3, bright);
+            at += FLOATS;
+            if (sg == 3) {
+                forkX = nx;
+                forkY = ny;
+            }
+            x = nx;
+            y = ny;
+        }
+        float side = (seed & 1) == 0 ? 1.0 : -1.0;     // a fork off the third joint
+        for (int sg = 1; sg <= 3; sg++) {
+            seed = seed * 1103515245 + 12345;
+            float nx = forkX + side * (0.9 + (float)((seed >> 16) & 255) / 255.0);
+            float ny = forkY + 1.3;
+            if (at > cap) { return at; }
+            try boltSeg(at, forkX, forkY, nx, ny, 0.2, bright - 0.2);
+            at += FLOATS;
+            forkX = nx;
+            forkY = ny;
+        }
+    }
+    return at;
+}
+
+// The STORM item in the hotbar: a grey cloud, a yellow bolt and rain.
+int stormPixel(int x, int y) {
+    int c = try charAt("......................WWW...........WWWWWWW.......WWWWWWWWWWW....WWWWWWWWWWWWWW.LWWWWWWWWWWWWWWLLLLLWWWWWWWWLLLLGLLLLLLLLLLLLLLG.GGGGGGYYGGGGGG...DDDDYYDDDDDD.......YYYYY.........B...YY...B.....B...YY...B..........Y..........B...Y.....B....................", y * 16 + x);
+    switch (c) {
+        case 'W': return 0xFFF0F3F8;
+        case 'L': return 0xFFC4CAD6;
+        case 'G': return 0xFF8C93A3;
+        case 'D': return 0xFF5E6474;
+        case 'Y': return 0xFFFFE04A;
+        case 'B': return 0xFF4FA8F0;
+        default: return 0;
+    }
+}
+
+// ---- sound ---------------------------------------------------------------------
+
+float rainEnvS;
+float rainLp;
+float rainHp;
+float pitEnv;
+float thunderEnv;
+float crackEnv;
+float thLp1;
+float thLp2;
+float thLfo;
+int thunderWait;
+int wNoise = 12345;
+
+// One sample of rain and thunder, mixed into the sound effects (not the
+// music) in render_chunk.
+float weatherSound(float nz) {
+    if (thunderHits > 0) {
+        thunderHits = 0;
+        thunderWait = 6000 + (rand() % 9000);       // the sound comes after the flash
+    }
+    if (thunderWait > 0) {
+        thunderWait -= 1;
+        if (thunderWait == 0) {
+            thunderEnv = 1.0;
+            crackEnv = 1.0;
+        }
+    }
+    wNoise = wNoise * 1103515245 + 12345;
+    float nz2 = (float)((wNoise >> 8) & 65535) / 32768.0 - 1.0;
+    float target = rainRate * 2.2;
+    if (target > 1.0) { target = 1.0; }
+    rainEnvS += (target - rainEnvS) * 0.00008;
+    rainLp += (nz2 - rainLp) * 0.3;
+    rainHp += ((nz2 - rainLp) - rainHp) * 0.5;
+    if (((wNoise >> 20) & 2047) < (int)(rainEnvS * 6.0)) { pitEnv = 1.0; }   // drops pattering
+    pitEnv *= 0.993;
+    float rain = rainHp * rainEnvS * 0.22 + (nz2 - rainLp) * pitEnv * 0.25 * rainEnvS;
+    thLp1 += (nz - thLp1) * 0.01;
+    thLp2 += (thLp1 - thLp2) * 0.02;
+    thLfo += 0.00004;
+    if (thLfo > 1.0) { thLfo -= 1.0; }
+    thunderEnv *= 0.99996;
+    crackEnv *= 0.9993;
+    float roll = 0.7 + 0.3 * sin(thLfo * 6.2831853 * 3.0);
+    float thunder = thLp2 * 17.0 * thunderEnv * roll + (nz - thLp1) * crackEnv * 0.6;
+    return rain + thunder * 0.6;
+}

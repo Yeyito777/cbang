@@ -89,6 +89,7 @@ void tick() {
     if (tankH > (float)GMAX - 1.0) { tankH = (float)GMAX - 1.0; }
     gh = (int)tankH + 1;
     try ui();
+    try lens();
     if (try svTick()) {             // saves.cbang: a replay is showing; the world is paused
         try music();
         if (gpu_ok()) { try render(); }
@@ -100,6 +101,11 @@ void tick() {
     try music();
     for (int s = 0; s < SUBSTEPS; s++) { try step(); }
     try react();
+    try microbes();                 // microbes.cbang: oxygen, sludge, peat, coal, oil
+    try volcano();
+    try rivers();
+    try scenarios();                // scenarios.cbang: goals and starting worlds
+    try heatTick();                 // heat.cbang: temperature, boiling, ice
     if (!gpu_ok()) {
         clear(0x301018);            // no GPU on this machine: say so in red
         return;
@@ -126,7 +132,11 @@ void input() {
     if (down && tool < 5 && frame % 3 == 0) { try droplet(mx, my, try toolKind()); }
     if (down && tool == 5 && (!toolWasDown || frame % 12 == 0)) { try hammer(mx, my); }
     if (down && tool == 6) { try laser(mx); }
+    if (down && tool == 11 && frame % 3 == 0) { try scatterSpores(mx, my); }
     if (down && tool == 7 && (!toolWasDown || frame % 20 == 0)) { try launch(mx, my); }
+    try crInput(mx, my, down);                      // slot 8: creatures
+    if (down && tool == 9) { try springTool(mx, my, !toolWasDown); }
+    if (tool == STORM_SLOT) { try stormTool(mx, my, down); }
     toolWasDown = down;
     shake *= 0.85;
     if (key(KEY_L) && frame % 3 == 0) {
@@ -177,6 +187,8 @@ void droplet(float x, float y, int k) {
             try age[n] = 0.0;
             try food[n] = 0.4;
             try life[n] = 0.0;
+            try myc[n] = 0.0;
+            try carry[n] = 0;
             n += 1;
             poured += 1;
             made += 1;
@@ -265,8 +277,8 @@ void step() {
             try vy[i] = nvy * keep;
         }
         if (k == LAVA) {
-            try heat[i] -= COOLING * timeScale;
-            if (try heat[i] <= 0.0) { try kind[i] = STONE; }
+            try heat[i] -= COOLING * timeScale * try lavaChill(i);   // heat.cbang: slower inside a hot mass
+            if (try heat[i] <= 0.0) { try kind[i] = try cooledLava(i); }
         }
         float sp = sqrt(nvx * nvx + nvy * nvy) * 4.0 - 0.4;
         try speed[i] = speed[i] * 0.9 + clampf(sp, 0.0, 1.0) * 0.1;
@@ -397,6 +409,8 @@ void moveParticle(int from, int to) {
     try age[to] = age[from];
     try food[to] = food[from];
     try life[to] = life[from];
+    try myc[to] = myc[from];
+    try carry[to] = carry[from];
     try dead[to] = dead[from];
     try dead[from] = false;
 }
@@ -486,9 +500,10 @@ bool solid(int i) {
 }
 
 bool solidKind(int k) {
-    return k == STONE || k == PACKED || k == BRICK || k == PLANT || k == FLOWER || k == EMBER ||
+    return k == SNOW || (k >= BEDROCK && k <= GRANITE) || k == SPRING || k == DRAIN || k == STONE || k == PACKED || k == BRICK || k == PLANT || k == FLOWER || k == EMBER ||
            k == GRASS || k == MOSS || k == SHRUB || k == WOOD || k == LEAF ||
-           k == ROCK || k == SANDSTONE || k == SHALE;
+           k == ROCK || k == SANDSTONE || k == SHALE || k == ICE || k == COAL ||
+           (k >= RABBIT && k <= HAWK) || k == MUSHROOM;     // creatures: moved by creatures.cbang, not the solver
 }
 
 // ---- reactions, once a tick ------------------------------------------------
@@ -570,6 +585,8 @@ int spawn(float x, float y, int k, float h) {
     try age[n] = 0.0;
     try food[n] = 0.0;
     try life[n] = 0.0;
+    try myc[n] = 0.0;
+    try carry[n] = 0;
     n += 1;
     return n - 1;
 }
@@ -587,15 +604,16 @@ void become(int i, int k, float h) {
 void react() {
     int count = n;
     try seasons();
+    try weather();
     for (int i = 0; i < count; i++) {
         if (try dead[i]) { continue; }
         int k = try kind[i];
         if (k >= GRASS || k == WATER || k == STONE || k == BRICK || k == PACKED || k == DIRT || k == MUD) { try ecology(i, k, count); }
         if (try dead[i]) { continue; }
         k = try kind[i];
-        bool stands = k == STONE || k == BRICK || k == PACKED || k == PLANT || k == FLOWER ||
+        bool stands = k == BASALT || k == GRANITE || k == STONE || k == BRICK || k == PACKED || k == PLANT || k == FLOWER ||
                       k == GRASS || k == MOSS || k == SHRUB || k == WOOD ||
-                      k == ROCK || k == SANDSTONE || k == SHALE;     // leaves hang from branches
+                      k == ROCK || k == SANDSTONE || k == SHALE || k == SPRING || k == DRAIN;     // leaves hang from branches
         if (stands && !(try loose[i]) && !(try supported(i))) {
             try loose[i] = true;                        // nothing under it: it falls
         }
@@ -708,6 +726,8 @@ void react() {
             }
         }
     }
+    try creatures(count);
+    try fungi(count);
     try compact();
 }
 

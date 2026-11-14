@@ -71,7 +71,11 @@ int svPix[TST_W * TST_H];
 
 // Every array and value a save holds. Others: append your line here.
 void svFields() {
+    try svF("myc", myc);                  // fungi.cbang: mycelium per particle
     try svF("px", px);
+    try crFields();                       // creatures.cbang: its tables
+    try svFA("heat_temp", temp);          // heat.cbang: the temperature field
+    try svFA("oxy", oxy);                 // microbes.cbang: dissolved oxygen per cell
     try svF("py", py);
     try svF("ox", ox);
     try svF("oy", oy);
@@ -101,6 +105,7 @@ void svFields() {
     brush = try svSF("brush", brush);
     muted = try svSB("muted", muted);
     track = try svSI("track", track);
+    scGoal = try svSI("scGoal", scGoal); scGoalCount = try svSI("scGoalCount", scGoalCount); scGoalTarget = try svSI("scGoalTarget", scGoalTarget); scGoalYear = try svSI("scGoalYear", scGoalYear); scFireDelay = try svSI("scFireDelay", scFireDelay); scGroveStart = try svSI("scGroveStart", scGroveStart); scBase = try svSI("scBase", scBase); scCardDirty = true;   // scenarios.cbang
 }
 
 // ---------------------------------------------------------------- bytes

@@ -1,0 +1,587 @@
+// Volcanoes and the deep earth.
+//
+//   bedrock        two rows along the floor: nothing breaks it; if it goes
+//                  (eraser, R) it grows back
+//   magma chamber  a pocket of molten rock above the bedrock, under land. It
+//                  does not move; its pressure builds on the world clock,
+//                  faster the bigger it is
+//   eruption       once the pressure beats the rock above, magma bores up
+//                  through the weakest column (dirt and sandstone give way
+//                  quickly, granite slowly), the ground rumbles and shakes,
+//                  the vent blows open and spews lava, ash, sparks and smoke.
+//                  The chamber drains (its roof may cave in) and slowly
+//                  melts its walls back to full size
+//   rock cycle     lava that sets in the open is BASALT (dark, columnar);
+//                  set under cover it is GRANITE (coarse, speckled); quenched
+//                  in water it is obsidian (STONE). The magma left in a vent
+//                  plugs it and crystallises. Basalt weathers to rich soil.
+//
+// V puts a magma chamber at the pointer (sized by the brush); in open air
+// it is just a molten blob that runs as lava.
+//
+// Magma's gene says what it belongs to: 0 nothing, 1..6 chamber c+1, 101..106
+// the vent of chamber c.
+
+const int BEDROCK = 55;
+const int MAGMA = 56;
+const int BASALT = 57;
+const int GRANITE = 58;
+const int TEPHRA = 59;              // a lava bomb flung from a vent: flies, lands as lava
+const int CHAMBERS = 6;
+const float BUILD = 110.0;          // world seconds for a mid-sized chamber to reach pressure 1
+
+bool chOn[CHAMBERS];
+float chX[CHAMBERS];
+float chY[CHAMBERS];
+float chR[CHAMBERS];
+float chP[CHAMBERS];                // pressure: erupts at 1 + what the rock above can hold
+int chState[CHAMBERS];              // 0 building, 1 boring up, 2 spewing
+int chCount[CHAMBERS];              // magma in it, recounted every 10 ticks
+int chTarget[CHAMBERS];             // the size it grows back to
+int chTicks[CHAMBERS];              // ticks in the current state
+float chVent[CHAMBERS];             // the vent's column
+float chFront[CHAMBERS];            // how far up the magma has bored
+float chDebt[CHAMBERS];             // magma owed to the lava that came out
+int chCountNew[CHAMBERS];
+bool deepReady;
+int deepTick;
+int eruptions;
+float quakeTarget;                  // the sound: deep rumble,
+float roarTarget;                   // and the roar of a vent
+bool wasV;
+
+void volcano() {
+    deepTick += 1;
+    if (!deepReady) {
+        try layBedrock(true);
+        deepReady = true;
+    } else if (deepTick % 30 == 0) {
+        try layBedrock(false);
+    }
+    if (key(KEY_V) && !wasV) {
+        float mx = (float)mouse_x() / (float)width() * (float)GW;
+        float my = (float)mouse_y() / (float)height() * tankH;
+        int c = try makeChamber(mx, my, try clampf(0.9 + 0.8 * brush, 1.2, 4.5), 1.0);
+    }
+    wasV = key(KEY_V);
+    if (deepTick % 300 == 150) { try seedChamber(); }
+    try deepParticles();
+    quakeTarget = 0.0;
+    roarTarget = 0.0;
+    for (int c = 0; c < CHAMBERS; c++) {
+        if (try chOn[c]) { try chamber(c); }
+    }
+}
+
+// The floor: bedrock slots on a half-radius grid, two rows. `all` (the first
+// time) turns everything already lying there into bedrock.
+void layBedrock(bool all) {
+    float y0 = tankH - 0.25;
+    if (all) {
+        for (int i = 0; i < n; i++) {
+            if (try py[i] > tankH - 0.9 && try kind[i] != BEDROCK) {
+                try become(i, BEDROCK, 0.0);
+                try py[i] = py[i] > tankH - 0.5 ? y0 : y0 - 0.5;
+            }
+        }
+    }
+    int first = n;
+    for (int row = 0; row < 2; row++) {
+        float y = y0 - 0.5 * (float)row;
+        for (int c = 0; c < GW * 2; c++) {
+            float x = 0.25 + 0.5 * (float)c;
+            int j = try closeTo(x, y, 0.3);
+            if (j >= 0) {
+                if (try kind[j] != BEDROCK) {
+                    try become(j, BEDROCK, 0.0);
+                    try px[j] = x;
+                    try py[j] = y;
+                }
+            } else if (!(try occupied(x, y, first)) || all) {
+                int s = try spawn(x, y, BEDROCK, 0.0);
+            }
+        }
+    }
+}
+
+// The first particle within rad of (x, y), or -1.
+int closeTo(float x, float y, float rad) {
+    int cx = try clampi((int)x, 0, GW - 1);
+    int cy = try clampi((int)y, 0, gh - 1);
+    for (int gy = cy - 1; gy <= cy + 1; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j < n && !(try dead[j])) {
+                    float dx = try px[j] - x;
+                    float dy = try py[j] - y;
+                    if (dx * dx + dy * dy < rad * rad) { return j; }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    return -1;
+}
+
+// How much solid ground lies over (x, y) in a column a radius wide, counted
+// up to `most` (lava and water above do not count).
+int loadAbove(float x, float y, int most) {
+    int cx = try clampi((int)x, 0, GW - 1);
+    int cy = try clampi((int)y, 0, gh - 1);
+    int count = 0;
+    for (int gy = cy; gy >= 0; gy--) {
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                int kj = try kind[j];
+                if (j < n && !(try airy(kj)) && kj != LAVA && kj != WATER && kj != ALGAE) {   // what insulates: not liquid
+                    if (try py[j] < y - 0.2 && fabs(try px[j] - x) < 0.5) {
+                        count += 1;
+                        if (count >= most) { return count; }
+                    }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    return count;
+}
+
+// How hard it is to push up through the column over (x, y).
+float resist(int k) {
+    if (k == BEDROCK) { return 40.0; }
+    if (k == MAGMA || k == LAVA || try airy(k)) { return 0.0; }
+    if (try rockKind(k)) { return (float)(try hardness(k)); }
+    if (k == WATER || k == ALGAE) { return 0.3; }
+    return 0.8;
+}
+
+float columnStrength(float x, float y) {
+    int cx = try clampi((int)x, 0, GW - 1);
+    int cy = try clampi((int)y, 0, gh - 1);
+    float s = 0.0;
+    for (int gy = cy; gy >= 0; gy--) {
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j < n && try py[j] < y && fabs(try px[j] - x) < 0.6) { s += try resist(try kind[j]); }
+                j = try nxt[j];
+            }
+        }
+    }
+    return s;
+}
+
+// A magma chamber of radius r round (x, y): what is there melts, the gaps
+// fill. Buried, it is a chamber with pressure p; in the open, a molten blob.
+int makeChamber(float x, float y, float r, float p) {
+    float yy = try clampf(y, 0.5, tankH - 1.1 - r * 0.5);
+    bool buried = try loadAbove(x, yy - r, 6) >= 6;
+    int c = -1;
+    if (buried) {
+        for (int k = 0; k < CHAMBERS; k++) {
+            if (c < 0 && !(try chOn[k])) { c = k; }
+        }
+    }
+    int g = c + 1;
+    int made = 0;
+    int reach = (int)r + 1;
+    int cx = try clampi((int)x, 0, GW - 1);
+    int cy = try clampi((int)yy, 0, gh - 1);
+    for (int gy = cy - reach; gy <= cy + reach; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - reach; gx <= cx + reach; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j < n && !(try dead[j]) && try kind[j] != BEDROCK) {
+                    float dx = try px[j] - x;
+                    float dy = try py[j] - yy;
+                    if (dx * dx + dy * dy < r * r) {
+                        try become(j, MAGMA, 1.0);
+                        try gene[j] = g;
+                        made += 1;
+                    }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    int first = n;
+    int steps = (int)(r / 0.5);
+    for (int sy = -steps; sy <= steps; sy++) {
+        for (int sx = -steps; sx <= steps; sx++) {
+            float ax = x + 0.5 * (float)sx;
+            float ay = yy + 0.5 * (float)sy;
+            if ((float)(sx * sx + sy * sy) * 0.25 > r * r || ax < 0.3 || ax > (float)GW - 0.3 || ay < 0.3 || ay > tankH - 1.1) { continue; }
+            if (n < MAX - 200 && !(try occupied(ax, ay, first))) {
+                int s = try spawn(ax, ay, MAGMA, 1.0);
+                if (s >= 0) {
+                    try gene[s] = g;
+                    made += 1;
+                }
+            }
+        }
+    }
+    if (c >= 0) {
+        try chOn[c] = true;
+        try chX[c] = x;
+        try chY[c] = yy;
+        try chR[c] = r;
+        try chP[c] = p;
+        try chState[c] = 0;
+        try chTicks[c] = 0;
+        try chCount[c] = made;
+        try chTarget[c] = made;
+        try chDebt[c] = 0.0;
+    }
+    try rumbleKick(0.4);
+    return c;
+}
+
+void rumbleKick(float s) {
+    if (shake < s) { shake = s; }
+}
+
+// Now and then a new chamber forms deep under land, up to two at a time.
+void seedChamber() {
+    int on = 0;
+    for (int c = 0; c < CHAMBERS; c++) {
+        if (try chOn[c]) { on += 1; }
+    }
+    if (on >= 2 || n > MAX - 3000) { return; }
+    if (on > 0 && !(try chance(0.25))) { return; }
+    float r = 1.6 + (float)(rand() % 100) * 0.008;
+    float x = 5.0 + (float)(rand() % 1000) * 0.001 * ((float)GW - 10.0);
+    float y = tankH - 1.2 - r;
+    for (int c = 0; c < CHAMBERS; c++) {
+        if (try chOn[c] && fabs(try chX[c] - x) < 12.0) { return; }
+    }
+    if (try loadAbove(x, y - r, 14) < 14) { return; }
+    int made = try makeChamber(x, y, r, 0.0);
+}
+
+// Every particle of the deep earth, once a tick.
+void deepParticles() {
+    bool recount = deepTick % 10 == 0;
+    for (int c = 0; c < CHAMBERS; c++) { try chCountNew[c] = 0; }
+    for (int i = 0; i < n; i++) {
+        int k = try kind[i];
+        if (k < BEDROCK || k > TEPHRA) { continue; }
+        if (try dead[i]) { continue; }
+        if (k == MAGMA) {
+            try heat[i] = 1.0;
+            if (deepTick % 4 == 0) { try heatTo(try px[i], try py[i], 1100.0); }   // heat.cbang: magma is hot
+            int g = try gene[i];
+            int c = g > 100 ? g - 101 : g - 1;
+            bool live = c >= 0 && c < CHAMBERS && try chOn[c];
+            if (live && g < 100) {
+                try chCountNew[c] += 1;
+                if (try chDebt[c] >= 1.0) {                 // drained into the eruption
+                    try chDebt[c] -= 1.0;
+                    try dead[i] = true;
+                    continue;
+                }
+            }
+            if (try chance(1.0 / 12.0)) {
+                int w = try nearest(i, WATER, ALGAE, 0.6);
+                if (w >= 0) {                               // quenched: obsidian, and a burst of steam
+                    try become(w, STEAM, 1.0);
+                    try speed[w] = 1.0;
+                    try become(i, STONE, 0.0);
+                    hissHits += 2;
+                    continue;
+                }
+            }
+            if (!live) {                                    // a stray blob: runs if open, else sets
+                if (try chance(1.0 / 10.0) && !(try covered(i))) { try become(i, LAVA, 1.0); }
+                else if (try chance(1.0 / 500.0)) { try crystallise(i); }
+            } else if (g > 100 && try chState[c] == 0) {    // a vent after its eruption: plugs and sets
+                if (try chance(1.0 / 20.0) && !(try covered(i))) { try become(i, BASALT, 0.0); }
+                else if (try chance(1.0 / 400.0)) { try crystallise(i); }
+            }
+        } else if (k == TEPHRA) {                       // in flight; lands as lava
+            try jolt[i] += 1.0;
+            float v2 = try vx[i] * vx[i] + try vy[i] * vy[i];
+            if ((try jolt[i] > 8.0 && try vy[i] > 0.0 && (try dens[i] > 0.6 || v2 < 0.002)) || try jolt[i] > 400.0) {   // on the way down, it hits
+                try become(i, LAVA, 1.0);
+                try speed[i] = 1.0;
+            }
+        } else if (k == BEDROCK) {
+            if (try py[i] < tankH - 1.0) { try become(i, GRANITE, 0.0); }   // the floor moved (window resized)
+        } else if (k == BASALT) {
+            if (try chance(1.0 / 6000.0) && !(try covered(i)) && try nearestMode(i, M_WET, 1.6) >= 0) {
+                try become(i, DIRT, 0.0);                   // weathered: rich volcanic soil
+                try food[i] = 0.8;
+            }
+        } else if (k == GRANITE) {
+            if (try chance(1.0 / 12000.0) && !(try covered(i)) && try nearestMode(i, M_WET, 1.6) >= 0) {
+                try become(i, RUBBLE, 0.0);                 // crumbles to grus
+            }
+        }
+    }
+    if (recount) {
+        for (int c = 0; c < CHAMBERS; c++) {
+            try chCount[c] = chCountNew[c];
+            if (try chOn[c] && try chCount[c] == 0 && try chState[c] == 0) { try chOn[c] = false; }
+        }
+    }
+}
+
+// Molten rock setting where it is: granite under cover, basalt in the open.
+void crystallise(int i) {
+    int k = try loadAbove(try px[i], try py[i], 4) >= 4 ? GRANITE : BASALT;
+    try become(i, k, 0.0);
+}
+
+// Lava that has cooled right through (called from step()).
+int cooledLava(int i) {
+    try age[i] = 0.0;
+    if (try loadAbove(try px[i], try py[i], 4) >= 4) { return GRANITE; }
+    return BASALT;
+}
+
+void chamber(int c) {
+    try chTicks[c] += 1;
+    int state = try chState[c];
+    float p = try chP[c];
+    float x = try chX[c];
+    float y = try chY[c];
+    float r = try chR[c];
+    if (state == 0) {
+        float size = try clampf((float)(try chCount[c]) / 50.0, 0.4, 1.5);
+        float add = timeScale / 60.0 / BUILD * size;
+        if (add > 0.0015) { add = 0.0015; }          // at most one eruption every ~15 s, however fast time runs
+        try chP[c] = p + add;
+        if (try chTicks[c] % 120 == 60 && try loadAbove(x, y - r, 6) < 6) {   // its roof is gone: no longer a chamber
+            try chOn[c] = false;
+            return;
+        }
+        try regrow(c);
+        if (p > 0.85) {
+            quakeTarget = quakeTarget > (p - 0.85) * 2.0 ? quakeTarget : try clampf((p - 0.85) * 2.0, 0.0, 0.45);
+            if (rand() % 90 == 0) { try rumbleKick(0.5 + p * 0.3); }
+        }
+        if (p >= 1.0 && try chTicks[c] % 20 == 0) {
+            float best = x;
+            float bestS = 1000000.0;
+            for (int t = -3; t <= 3; t++) {
+                float vx0 = try clampf(x + (float)t * r * 0.4, 1.0, (float)GW - 1.0);
+                float s = try columnStrength(vx0, y - r * 0.7);
+                if (s < bestS) {
+                    bestS = s;
+                    best = vx0;
+                }
+            }
+            if (p >= 1.0 + bestS / 250.0) {             // it breaks through
+                try chState[c] = 1;
+                try chTicks[c] = 0;
+                try chVent[c] = best;
+                try chFront[c] = y - r * 0.7;
+                try rumbleKick(2.0);
+            }
+        }
+    } else if (state == 1) {
+        try bore(c);
+        quakeTarget = 0.75;
+        if (rand() % 3 == 0) { try rumbleKick(0.7 + (float)(rand() % 100) * 0.008); }
+    } else {
+        try spew(c);
+        quakeTarget = 0.5;
+        roarTarget = try clampf(0.5 + 0.5 * p, 0.0, 1.0);
+    }
+}
+
+// The magma bores one step up: what is in the way melts into the vent.
+void bore(int c) {
+    float vx0 = try chVent[c] + (float)(rand() % 100 - 50) * 0.0008;
+    vx0 = try clampf(vx0, try chX[c] - 5.0, try chX[c] + 5.0);
+    vx0 = try clampf(vx0, 1.0, (float)GW - 1.0);
+    try chVent[c] = vx0;
+    float fy = try chFront[c];
+    float worst = 0.0;
+    int cx = try clampi((int)vx0, 0, GW - 1);
+    int cy = try clampi((int)fy, 0, gh - 1);
+    for (int gy = cy - 1; gy <= cy + 1; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j < n && !(try dead[j])) {
+                    float dx = try px[j] - vx0;
+                    float dy = try py[j] - fy;
+                    if (dx * dx + dy * dy < 0.64) {
+                        int k = try kind[j];
+                        float rs = try resist(k);
+                        if (rs > worst && k != BEDROCK) { worst = rs; }
+                        if (k == WATER || k == ALGAE) {
+                            try become(j, STEAM, 1.0);
+                            try speed[j] = 1.0;
+                            hissHits += 1;
+                        } else if (try plantKind(k)) {
+                            try ignite(j);
+                        } else if (k != BEDROCK && k != MAGMA && k != LAVA && !(try airy(k)) && k != EMBER) {
+                            try become(j, MAGMA, 1.0);
+                            try gene[j] = c + 101;
+                        }
+                    }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    fy -= 0.12 / (1.0 + worst * 0.5);
+    try chFront[c] = fy;
+    bool open = fy < 0.8;
+    if (!open) {
+        open = true;
+        int ox0 = try clampi((int)vx0, 0, GW - 1);
+        int oy0 = try clampi((int)fy, 0, gh - 1);
+        for (int gy = oy0 - 2; gy <= oy0; gy++) {
+            if (gy < 0 || gy >= gh) { continue; }
+            for (int gx = ox0 - 1; gx <= ox0 + 1; gx++) {
+                if (gx < 0 || gx >= GW) { continue; }
+                int j = try head[gy * GW + gx];
+                while (j >= 0) {
+                    if (j < n && !(try dead[j])) {
+                        int k = try kind[j];
+                        if (k != MAGMA && k != LAVA && !(try airy(k))) {
+                            float dx = try px[j] - vx0;
+                            float dy = try py[j] - fy;
+                            if (fabs(dx) < 0.9 && dy < -0.1 && dy > -1.8) { open = false; }
+                        }
+                    }
+                    j = try nxt[j];
+                }
+            }
+        }
+    }
+    if (open || try chTicks[c] > 1500) {            // it blows open
+        try chState[c] = 2;
+        try chTicks[c] = 0;
+        eruptions += 1;
+        try explode(vx0, fy - 0.2, 0.36);
+        try rumbleKick(6.0);
+    }
+}
+
+// The vent spews lava, ash, sparks and smoke while the pressure lasts.
+void spew(int c) {
+    float vx0 = try chVent[c];
+    float fy = try chFront[c] - 0.6;
+    float p = try chP[c];
+    bool room = n < MAX - 800;
+    if (room && rand() % 100 < 30 + (int)(25.0 * try clampf(p, 0.0, 1.2))) {    // the fountain: lava bombs, and lava welling out
+        bool bomb = rand() % 10 < 7;
+        int s = try spawn(vx0 + (float)(rand() % 60 - 30) * 0.01, fy, bomb ? TEPHRA : LAVA, 1.0);
+        if (s >= 0) {
+            float up = try clampf(p, 0.35, 1.0);
+            try vx[s] = (float)(rand() % 100 - 50) * (bomb ? 0.0018 : 0.0012);
+            try vy[s] = bomb ? -0.13 - (float)(rand() % 100) * 0.0012 * up : -0.1;
+            try speed[s] = 1.0;
+            try jolt[s] = 0.0;
+        }
+        try chDebt[c] += n > 6500 ? 1.0 : 0.3;
+        try chP[c] = p - 0.0045;
+    }
+    if (room && rand() % 7 == 0) {                  // ash, flung high, settling round the cone
+        int s = try spawn(vx0 + (float)(rand() % 60 - 30) * 0.01, fy - 0.3, ASH, 0.0);
+        if (s >= 0) {
+            try vx[s] = (float)(rand() % 100 - 50) * 0.0026;
+            try vy[s] = -0.2 - (float)(rand() % 100) * 0.0005;
+            try loose[s] = false;
+        }
+    }
+    if (room && rand() % 2 == 0) {                  // a plume of smoke
+        int s = try spawn(vx0 + (float)(rand() % 100 - 50) * 0.01, fy - 0.8, STEAM, 1.0);
+        if (s >= 0) {
+            try speed[s] = 0.0;
+            try vy[s] = -0.06;
+            try vx[s] = (float)(rand() % 100 - 50) * 0.0006;
+        }
+    }
+    if (rand() % 2 == 0) { try spark(vx0, fy - 0.2, 0.15, 0.42); }
+    if (rand() % 25 == 0) { blupHits += 1; }
+    if (rand() % 80 == 0) {                         // a blast in the throat
+        boomHits += 1;
+        try rumbleKick(4.0);
+        for (int t = 0; t < 8; t++) { try spark(vx0, fy - 0.3, 0.25, 0.6); }
+    }
+    try rumbleKick(1.2 + p);
+    if (try chP[c] < 0.2 || try chCount[c] < 3 || try chTicks[c] > 1800) {
+        try chState[c] = 0;
+        try chTicks[c] = 0;
+        try chP[c] = 0.05;
+        try chDebt[c] = 0.0;
+    }
+}
+
+// A chamber smaller than it was melts its walls (or fresh melt rises from
+// below) until it is whole again.
+void regrow(int c) {
+    if (try chCount[c] >= try chTarget[c] || !(try chance(1.0 / 12.0))) { return; }
+    float r = try chR[c];
+    float ang = (float)(rand() % 6283) / 1000.0;
+    float d = r * sqrt((float)(rand() % 1000) / 1000.0);
+    float x = try chX[c] + cos(ang) * d;
+    float y = try chY[c] + sin(ang) * d;
+    if (y > tankH - 1.1) { return; }
+    int j = try closeTo(x, y, 0.4);
+    if (j >= 0) {
+        int k = try kind[j];
+        if (k != MAGMA && k != BEDROCK && !(try airy(k))) {
+            try become(j, MAGMA, 1.0);
+            try gene[j] = c + 1;
+        }
+    } else if (n < 6500) {
+        int s = try spawn(x, y, MAGMA, 1.0);
+        if (s >= 0) { try gene[s] = c + 1; }
+    }
+}
+
+// The render code of a deep-earth particle (gpu.cbang's quad()).
+float volcanoCode(int i, int k) {
+    if (k == BEDROCK) { return 75.0; }
+    if (k == MAGMA) {
+        int g = try gene[i];
+        int c = g > 100 ? g - 101 : g - 1;
+        float p = 0.4;
+        if (c >= 0 && c < CHAMBERS && try chOn[c]) { p = try clampf(try chP[c], 0.0, 1.3) / 1.3; }
+        float fl = 0.5 + 0.5 * sin((float)frame * 0.09 + try px[i] * 1.7 + try py[i] * 2.3);
+        return 76.0 + try clampf(0.1 + 0.5 * p + 0.35 * fl, 0.0, 0.95);
+    }
+    if (k == TEPHRA) { return 79.0 + (float)(rand() % 90) * 0.01; }
+    float fresh = try clampf(1.0 - try age[i] / 8.0, 0.0, 0.95);
+    if (k == BASALT) { return 77.0 + fresh; }
+    return 78.0 + fresh;
+}
+
+// The rumble of the deep and the roar of a vent, a sample at a time
+// (audio.cbang mixes it into the effects).
+float qLevel;
+float qRoar;
+float qLp;
+float qLp2;
+float qPh;
+float qRoarLp;
+float qWob;
+
+float volcanoSound(float nz) {
+    qLevel += (quakeTarget - qLevel) * 0.0003;
+    qRoar += (roarTarget - qRoar) * 0.0005;
+    if (qLevel < 0.0005 && qRoar < 0.0005) { return 0.0; }
+    qLp += (nz - qLp) * 0.012;
+    qLp2 += (qLp - qLp2) * 0.03;
+    qWob = try wrap(qWob + 0.7 / (float)RATE);
+    qPh = try wrap(qPh + (26.0 + 5.0 * sin(qWob * TAU)) / (float)RATE);
+    float deep = qLp2 * 9.0 + sin(qPh * TAU) * 0.3;
+    qRoarLp += (nz - qRoarLp) * 0.07;
+    float roar = qRoarLp * 2.2 * (0.75 + 0.25 * sin(qWob * TAU * 9.0));
+    return deep * qLevel + roar * qRoar;
+}

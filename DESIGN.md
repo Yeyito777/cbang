@@ -77,21 +77,41 @@ below exists to keep the two cleanly separable.
   test is "could this be written in C!?" If yes, it is not floor: decoding,
   mixing, fonts and physics belong in the program.
 - So the fixed layer exposes devices, never game concepts: pixels, input, time,
-  audio samples, files, later GPU and network.
+  audio samples, files, the GPU, the network.
 - The floor is an interface programs depend on: it can grow but not change.
+- Growing is numbered. Each floor function carries the level at which it
+  appeared, and a running game reports the level of the cbang holding it. A
+  newer cbang still applies changes to an older running game, and refuses, by
+  name, only a change that calls a function the older one lacks. New entries
+  in the table the floor hands to programs go at the end, always.
 - Every floor call validates its arguments and cannot crash. From C! it looks
   like any other function.
 - A driver or operating-system bug underneath can still crash the process, as
   in every safe language.
+- The floor gives capabilities and no model of what a game is. The network is
+  packets and byte streams, with no notion of server, client, player or
+  session. A program can write its own source and apply it, so one program
+  can hand code to another; whether and when is the program's decision, and
+  so is whom it trusts. Nothing in cbang knows that two programs are one game.
+- No floor call waits. Whatever takes time (a name lookup, the compiler, the
+  GPU) happens elsewhere, and the call says `Busy` or returns a state to ask
+  about later.
 
 ## Threads in the holder
 
-- With a window, the game (ticks, sound, GPU work, commands, swaps) runs on
-  its own thread. The main thread belongs to the window system: it waits in
-  the OS event loop, takes input, and shows the frames the game hands over.
+- With a window there are three threads. The game (ticks, sound, GPU work,
+  commands, swaps) runs on its own. The main thread belongs to the window
+  system: it waits in the OS event loop and takes input. The presenter puts
+  each finished frame on the window, and is the only thread that ever waits
+  for the display.
 - So nothing the window system does can stall the game or its sound: a window
   manager rearranging windows, a drag, a menu, a display that stops taking
   frames.
+- The GPU library waits for the display while holding a lock the game's own
+  GPU work needs. A hidden window would stop the game through it. So the
+  presenter first waits for the display itself, holding nothing, and only then
+  asks the library, which then answers at once. On macOS it does this by
+  taking the window's next image and giving it straight back.
 - The main thread must never wait anywhere but the event loop. An app that
   waits for the display there answers the OS once per frame, and every
   accessibility client (window managers, screen readers) feels it.
@@ -125,9 +145,21 @@ below exists to keep the two cleanly separable.
   swap's background thread builds them first on a scratch device (the driver
   remembers the result), reading a new file's vertex layout from the shader
   itself. The program's own calls and their Errors are unchanged.
-- Frames are drawn offscreen and copied back for display, so output is the
-  same with and without a window. Direct presentation is a later optimisation
-  that changes nothing for programs.
+- A program draws into the canvas, a texture of the size it chose. When a tick
+  ends, the canvas is copied (on the GPU) to a second texture, and the
+  presenter draws that onto the window. The window therefore never shows a
+  frame the program is halfway through, and nothing comes back to the CPU. The
+  pixel buffer reaches the window the same way. Frames are copied back only
+  for `cbang shot` and where the window cannot be drawn to directly, so output
+  is the same with and without a window.
+- The device is whole, not a 2D subset: instancing, depth, several targets,
+  float and depth textures, compute shaders, and buffers a compute shader
+  writes and a draw reads. What stays out is what C! can do itself (matrices,
+  meshes, cameras, text).
+- Rules of the underlying API that a program could trip over without being
+  wrong are absorbed by the floor. A pipeline with no depth test can draw in a
+  pass that has depth: the floor builds the copy the GPU wants, and the copy
+  of its bindings, the first time that happens.
 - Later: a second compiler backend may emit shaders from C! itself.
 
 ## Decided, not built yet

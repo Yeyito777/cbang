@@ -1,0 +1,999 @@
+// Goals and scenarios. G opens the panel (top left, under the HUD): scPick a
+// line with UP/DOWN and ENTER, or click it.
+//
+//   NEW WORLD    builds a starting world in the tank. It wipes the tank, so it
+//                asks first: ENTER (or click) twice.
+//   CHALLENGES   an optional goal with a live progress card; a toast and a
+//                chime when it is done (or lost).
+//
+// Nothing runs while no goal is active: a census of the tank every 20 ticks
+// only while there is one. Closed and idle, only a small "G GOALS" tag shows.
+
+const int SC_WORLDS = 6;            // rows 0-5: the worlds
+const int SC_ROWS = 11;             // rows 6-10: the challenges (row 6 is none)
+const int G_NONE = 0;
+const int G_FOREST = 1;
+const int G_POND = 2;
+const int G_SPECIES = 3;
+const int G_GREEN = 4;
+const int G_FIRE = 5;               // set by the wildfire world only
+const float GROVE_X = 32.5;         // the wildfire's grove: everything right of this
+
+const int MENU_W = 104;
+const int MENU_H = 132;
+const int CARD_W = 100;
+const int CARD_H = 30;
+const int TOAST_W = 104;
+const int TOAST_H = 20;
+const int HINT_W = 31;
+const int HINT_H = 9;
+const int SC_COLS = 96;             // world columns, half a radius apart
+
+bool scMenuOpen;
+int scSel;
+int scArmed = -1;                     // the world row waiting for its second ENTER
+int scArmTimer;
+bool overGoals;                     // the pointer is on the open panel: ui() does not pour
+int scHoverRow = -1;
+
+int scGoal;
+int scGoalTarget;
+int scGoalCount;                      // the progress, up to scGoalTarget
+int scGoalTick;
+int scGoalDetail;
+int scGoalDetail2;
+int scGoalYear;
+int scBase = -1;                    // forest and green: the count when the goal began (-1: take it now)                       // pond: the last year boundary seen
+int scDryTicks;
+int scGroveStart;
+int scFireDelay;                      // wildfire: ticks before it is lit
+int scCalmChecks;
+int scToastTimer;
+int scToastKind;                      // 1 done, 2 failed
+int scToastGoal;
+bool scCardDirty = true;
+
+// the world being built
+float scA;
+float scB;
+float scC0;
+float scG;                          // this scColumn's ground height, from the floor up
+float scBed;
+float scWater;
+float scDx;
+float scH;                          // the tank's height
+float scCrX[3];
+float scCrR[3];
+float scColTop[SC_COLS];              // the highest solid in each scColumn (y, down)
+int scColKind[SC_COLS];
+
+int mTex;
+int mVerts;
+int mBind;
+int mShown = -1;
+int mPix[MENU_W * MENU_H];
+int cTex;
+int cVerts;
+int cBind;
+int cPix[CARD_W * CARD_H];
+int tTex;
+int tVerts;
+int tBind;
+int tShown = -1;
+int tPix[TOAST_W * TOAST_H];
+int hTex;
+int hVerts;
+int hBind;
+bool hPainted;
+int hPix[HINT_W * HINT_H];
+int scPipe;                         // the icon pipeline the binds were made for
+
+int chimeHits;                      // 1 a scGoal done, 2 a scGoal lost
+int chimeMode;
+int chimeStep;
+int chimeT;
+float chimeEnv;
+float chimePh;
+float chimeF;
+
+// ---- every tick ---------------------------------------------------------------
+
+void scenarios() {
+    if (key_pressed(KEY_G)) {
+        scMenuOpen = !scMenuOpen;
+        scArmed = -1;
+        scSel = scSel < 0 ? 0 : scSel;
+    }
+    overGoals = false;
+    scHoverRow = -1;
+    if (scMenuOpen) { try scMenuInput(); }
+    if (scArmTimer > 0) {
+        scArmTimer -= 1;
+        if (scArmTimer == 0) { scArmed = -1; }
+    }
+    if (scGoal != G_NONE) { try scGoalStep(); }
+    if (scToastTimer > 0) { scToastTimer -= 1; }
+}
+
+float scScale() { return hudS; }
+float scMenuLeft() { return 12.0; }
+float scMenuTop() { return (float)HUD_TOP + (float)HUD_H * hudS + 8.0; }
+
+int scRowY(int r) {
+    if (r < SC_WORLDS) { return 22 + r * 7; }
+    return 76 + (r - SC_WORLDS) * 7;
+}
+
+void scMenuInput() {
+    if (key_pressed(KEY_DOWN)) { scSel = (scSel + 1) % SC_ROWS; }
+    if (key_pressed(KEY_UP)) { scSel = (scSel + SC_ROWS - 1) % SC_ROWS; }
+    if (scArmed >= 0 && scSel != scArmed) { scArmed = -1; }
+    if (key_pressed(KEY_ENTER) || key_pressed(KEY_KP_ENTER)) { try scPick(scSel); }
+    if (!scMenuOpen) { return; }
+    int cw = gpu_ok() ? gpu_width() : width();
+    int ch = gpu_ok() ? gpu_height() : height();
+    float mx = (float)mouse_x() * (float)cw / (float)width();
+    float my = (float)mouse_y() * (float)ch / (float)height();
+    float s = try scScale();
+    float tx = (mx - try scMenuLeft()) / s;
+    float ty = (my - try scMenuTop()) / s;
+    if (tx < 0.0 || ty < 0.0 || tx >= (float)MENU_W || ty >= (float)MENU_H) { return; }
+    overGoals = true;
+    for (int r = 0; r < SC_ROWS; r++) {
+        int y = try scRowY(r);
+        if (ty >= (float)(y - 1) && ty < (float)(y + 6)) { scHoverRow = r; }
+    }
+    if (scHoverRow >= 0 && mouse_pressed(MOUSE_LEFT)) {
+        if (scSel != scHoverRow) { scArmed = -1; }
+        scSel = scHoverRow;
+        try scPick(scHoverRow);
+    }
+}
+
+void scPick(int r) {
+    if (r < SC_WORLDS) {
+        if (scArmed == r) {
+            scArmed = -1;
+            scArmTimer = 0;
+            scMenuOpen = false;
+            try scBuild(r);
+        } else {
+            scArmed = r;
+            scArmTimer = 300;
+        }
+        return;
+    }
+    scArmed = -1;
+    try scStartGoal(r - SC_WORLDS);
+    scMenuOpen = false;
+}
+
+void scStartGoal(int g) {
+    scGoal = g;
+    scGoalTick = 0;
+    scGoalCount = 0;
+    scGoalDetail = 0;
+    scGoalDetail2 = 0;
+    scDryTicks = 0;
+    scCalmChecks = 0;
+    scGoalYear = (int)floor(worldTime / YEAR);
+    scGoalTarget = 1;
+    if (g == G_FOREST) { scGoalTarget = 8; }
+    if (g == G_POND) { scGoalTarget = 3; }
+    if (g == G_SPECIES) { scGoalTarget = 5; }
+    if (g == G_GREEN) { scGoalTarget = 300; }
+    if (g == G_FIRE) { scGoalTarget = 100; }
+    scCardDirty = true;
+    scBase = -1;
+    if (g != G_NONE) { try scCensus(); }
+}
+
+void scGoalDone(bool won) {
+    scToastKind = won ? 1 : 2;
+    scToastGoal = scGoal;
+    scToastTimer = 300;
+    chimeHits = won ? 1 : 2;
+    scGoal = G_NONE;
+    scCardDirty = true;
+}
+
+void scGoalStep() {
+    scGoalTick += 1;
+    if (scGoal == G_FIRE && scFireDelay > 0) {
+        if (scFireDelay % 60 == 0) { scCardDirty = true; }
+        scFireDelay -= 1;
+        if (scFireDelay == 0) { try scLightFire(); }
+        return;
+    }
+    if (scGoal == G_FIRE && scGoalTick % 4 == 0) { try scFireSpread(); }
+    if (scGoalTick % 20 != 0) { return; }
+    try scCensus();
+}
+
+// One pass over the tank, counting what the active goal needs.
+void scCensus() {
+    int trees = 0;
+    int mask = 0;
+    int plants = 0;
+    int water = 0;
+    int lifeN = 0;
+    int flames = 0;
+    int grove = 0;
+    for (int i = 0; i < n; i++) {
+        int k = try kind[i];
+        if (k == WOOD) {
+            if (try gene[i] == 1) {
+                trees += 1;
+                int sp = try spec[i];
+                if (sp >= 0 && sp < 16) { mask = mask | (1 << sp); }
+            }
+            if (try px[i] > GROVE_X) { grove += 1; }
+        } else if (k == LEAF) {
+            plants += 1;
+            if (try px[i] > GROVE_X) { grove += 1; }
+        } else if (k == GRASS || k == MOSS || k == SHRUB || k == PLANT || k == FLOWER) {
+            plants += 1;
+        } else if (k == WATER) {
+            water += 1;
+        } else if (k == ALGAE || k == FISH) {
+            lifeN += 1;
+        } else if (k == EMBER || k == SPARK) {
+            flames += 1;
+        }
+    }
+    int was = scGoalCount * 7919 + scGoalDetail * 31 + scGoalDetail2;
+    if ((scGoal == G_FOREST || scGoal == G_GREEN) && scBase < 0) { scBase = scGoal == G_FOREST ? trees : plants; }
+    if (scGoal == G_FOREST) {
+        scGoalCount = trees - scBase < 0 ? 0 : trees - scBase;
+        scGoalDetail = 0;
+    } else if (scGoal == G_SPECIES) {
+        int c = 0;
+        for (int b = 0; b < 16; b++) {
+            if ((mask & (1 << b)) != 0) { c += 1; }
+        }
+        scGoalCount = c;
+        scGoalDetail = trees;
+    } else if (scGoal == G_GREEN) {
+        scGoalCount = plants - scBase < 0 ? 0 : plants - scBase;
+    } else if (scGoal == G_POND) {
+        scGoalDetail = water;
+        scGoalDetail2 = lifeN;
+        if (water < 30) {
+            scDryTicks += 20;
+            if (scDryTicks > 600) {                       // ten seconds without a pond
+                try scGoalDone(false);
+                return;
+            }
+        } else {
+            scDryTicks = 0;
+        }
+        int y = (int)floor(worldTime / YEAR);
+        if (y > scGoalYear) {                             // a winter just ended
+            if (lifeN == 0 || water < 30) {
+                try scGoalDone(false);
+                return;
+            }
+            scGoalCount += y - scGoalYear;
+            scGoalYear = y;
+        }
+    } else if (scGoal == G_FIRE) {
+        int pct = scGroveStart > 0 ? try (grove * 100 / scGroveStart) : 0;
+        if (pct > 100) { pct = 100; }
+        scGoalCount = pct;
+        scGoalDetail = flames;
+        if (pct < 50) {
+            try scGoalDone(false);
+            return;
+        }
+        if (flames == 0) { scCalmChecks += 1; } else { scCalmChecks = 0; }
+        if (scCalmChecks >= 6) {
+            try scGoalDone(true);
+            return;
+        }
+    }
+    if (scGoalCount * 7919 + scGoalDetail * 31 + scGoalDetail2 != was) { scCardDirty = true; }
+    if (scGoal != G_FIRE && scGoal != G_NONE && scGoalCount >= scGoalTarget) { try scGoalDone(true); }
+}
+
+// The wildfire is driven by a wind: embers leap further than plain fire,
+// and water poured on them puts them out. Only while the wildfire is on.
+void scFireSpread() {
+    int count = n;
+    for (int i = 0; i < count; i++) {
+        if (try kind[i] != EMBER || try dead[i]) { continue; }
+        if (try nearest(i, WATER, ALGAE, 0.85) >= 0) {      // doused
+            try become(i, ASH, 0.0);
+            hissHits += 1;
+            continue;
+        }
+        if (rand() % 7 == 0) {
+            int p = try nearestMode(i, M_BURN, 1.2);
+            if (p >= 0) {
+                try ignite(p);
+                fireHits += 1;
+            }
+        }
+    }
+}
+
+void scLightFire() {
+    for (int i = 0; i < n; i++) {
+        int k = try kind[i];
+        if ((k == GRASS || k == SHRUB) && try px[i] < 2.6) { try ignite(i); }
+    }
+    fireHits += 6;
+    scCardDirty = true;
+}
+
+// ---- building a world -------------------------------------------------------------
+
+float scRnd() { return (float)(rand() % 10000) / 10000.0; }
+
+float scWave(float x) {
+    return sin(x * 0.21 + scA) * 0.6 + sin(x * 0.53 + scB) * 0.3 + sin(x * 1.37 + scA * 2.0) * 0.1;
+}
+
+float scSmooth(float t) {
+    float c = try clampf(t, 0.0, 1.0);
+    return c * c * (3.0 - 2.0 * c);
+}
+
+// The scColumn at x: its ground, bedrock and water level, for the world sc.
+void scColumn(int sc, float x) {
+    float h = scH;
+    scDx = x - scC0;
+    float d = fabs(scDx);
+    scWater = 0.0;
+    if (sc == 0) {                                  // volcanic island
+        float floorH = 2.4 + try scWave(x) * 0.9;
+        float peak = h * 0.70;
+        float cone = d < 2.2 ? peak - 2.2 + d : peak - (d - 2.2) * 1.35;
+        scG = cone > floorH ? cone : floorH;
+        scBed = floorH;
+        scWater = h * 0.42;
+    } else if (sc == 1) {                           // desert oasis
+        scBed = 2.0 + try scWave(x) * 0.7;
+        float dunes = h * 0.36 + try scWave(x * 0.7 + 9.0) * h * 0.1;
+        scG = dunes;
+        float pool = scBed + 1.2;
+        if (d < 10.0) {
+            float q = 1.0 - (d / 10.0) * (d / 10.0);
+            scG = dunes - q * (dunes - pool);
+        }
+        if (d < 10.0) { scWater = pool + 3.5; }
+    } else if (sc == 2) {                           // ice age
+        scG = h * 0.30 + try scWave(x) * h * 0.17;
+        scBed = scG;
+        scWater = h * 0.25;
+    } else if (sc == 3) {                           // dead planet
+        scG = h * 0.30 + try scWave(x) * h * 0.08;
+        for (int c = 0; c < 3; c++) {
+            float cd = fabs(x - try scCrX[c]);
+            float r = try scCrR[c];
+            if (cd < r) { scG -= sqrt(r * r - cd * cd) * 0.7; }
+            else if (cd < r + 1.5) { scG += (1.5 - (cd - r)) * 0.6; }
+        }
+        scBed = scG;
+    } else if (sc == 4) {                           // river valley
+        float rise = try scSmooth((d - 4.0) / 15.0);
+        scG = h * 0.15 + rise * h * 0.36 + try scWave(x) * 1.0;
+        if (d < 4.0) { scG = h * 0.08 + (d / 4.0) * (d / 4.0) * h * 0.07; }
+        scBed = scG - 2.0;
+        if (d < 6.0) { scWater = h * 0.15 + 0.2; }
+    } else {                                        // wildfire meadow
+        scG = h * 0.22 + try scWave(x) * 0.6;
+        scBed = scG - 0.6;
+    }
+    if (scG < 1.0) { scG = 1.0; }
+}
+
+// What sits at height hu above the floor in the current scColumn, or -1.
+int scCellKind(int sc, float x, float hu) {
+    float dep = scG - hu;
+    float d = fabs(scDx);
+    if (hu < 0.8) { return ROCK; }
+    if (sc == 0) {
+        if (hu < scG) {
+            bool wet = scG < scWater;
+            if (scG > scBed + 0.3 && hu > scBed - 0.2) {            // the cone
+                if (dep < 0.7 && scG < scWater + 2.4) { return wet ? MUD : DIRT; }
+                if (dep < 0.7 && d < 6.5) { return STONE; }
+                return ROCK;
+            }
+            if (dep < 0.7) { return wet ? MUD : DIRT; }
+            return SANDSTONE;
+        }
+        if (d < 2.2 && hu < scH * 0.70 - 0.6) { return LAVA; }
+        if (hu < scWater) { return WATER; }
+        return -1;
+    }
+    if (sc == 1) {
+        if (hu < scBed) { return SANDSTONE; }
+        if (hu < scG) {
+            if (d < 11.5 && dep < 1.1 && scG < scBed + 6.5) { return MUD; }
+            return SAND;
+        }
+        if (hu < scWater) { return WATER; }
+        return -1;
+    }
+    if (sc == 2) {
+        if (hu < scG) {
+            if (dep < 1.1 && scG > scH * 0.38) { return ICE; }        // glaciers on the heights
+            if (dep < 0.6) { return scG < scWater ? MUD : PACKED; }
+            return ROCK;
+        }
+        if (hu < scWater) { return hu > scWater - 0.6 ? ICE : WATER; }
+        return -1;
+    }
+    if (sc == 3) {
+        if (hu < scG) {
+            if (dep < 0.6) {
+                if (sin(x * 0.4 + scB) > 0.75) { return STONE; }      // old lava fields
+                return ROCK;
+            }
+            int band = (int)(hu * 0.7 + sin(x * 0.15 + scA) * 1.2 + 10.0) % 4;
+            return band == 1 ? SHALE : ROCK;
+        }
+        return -1;
+    }
+    if (sc == 4) {
+        if (hu < scG) {
+            bool wet = scG < scWater;
+            if (dep < 0.6) { return wet ? MUD : DIRT; }
+            if (dep < 2.0) { return PACKED; }
+            int band = (int)(hu * 0.6 + sin(x * 0.12 + scB) * 1.5 + 10.0) % 3;
+            if (band == 0) { return sin(x * 0.31 + scA) > 0.55 ? COAL : SHALE; }
+            if (band == 1) { return SANDSTONE; }
+            return ROCK;
+        }
+        if (hu < scWater) { return WATER; }
+        return -1;
+    }
+    if (hu < scG) {
+        if (dep < 0.6) { return DIRT; }
+        if (hu < 1.6) { return ROCK; }
+        return PACKED;
+    }
+    return -1;
+}
+
+float scSoilFood(int sc, int k) {
+    if (k != DIRT && k != MUD && k != PACKED) { return 0.0; }
+    if (sc == 1) { return k == MUD ? 0.6 : 0.05; }   // desert sand is poor; the oasis is rich
+    if (sc == 2) { return 0.2; }
+    if (sc == 4 || sc == 5) { return 0.55; }
+    return 0.4;
+}
+
+void scBuild(int sc) {
+    n = 0;
+    fill(chOn, false);                              // volcano.cbang: no chambers from the old world
+    deepReady = false;                              // and lay its bedrock again
+    fill(cloud, 0.0);                               // weather.cbang: clear skies
+    ndrops = 0;
+    wstate = 0;
+    float y0 = floor(worldTime / YEAR) * YEAR + YEAR;
+    float ph = sc == 2 ? 0.76 : (sc == 5 ? 0.30 : 0.08);   // ice age in winter, wildfire in summer, the rest in spring
+    worldTime = y0 + YEAR * ph;
+    phase = ph;
+    fill(temp, sc == 2 ? -12.0 : try ambientAt(ph));    // heat.cbang: the new world starts at the air's temperature
+    scH = tankH;
+    scA = try scRnd() * 6.28;
+    scB = try scRnd() * 6.28;
+    scC0 = 24.0 + (try scRnd() - 0.5) * 9.0;
+    for (int c = 0; c < 3; c++) {
+        try scCrX[c] = 6.0 + (float)c * 16.0 + try scRnd() * 8.0;
+        try scCrR[c] = 2.0 + try scRnd() * 2.5;
+    }
+    for (int c = 0; c < SC_COLS; c++) {
+        float x = 0.25 + (float)c * 0.5;
+        try scColTop[c] = tankH;
+        try scColKind[c] = -1;
+        try scColumn(sc, x);
+        float hu = 0.25;
+        while (hu < tankH - 1.5) {
+            int k = try scCellKind(sc, x, hu);
+            if (k >= 0 && n < MAX - 400) {
+                float jx = (try scRnd() - 0.5) * 0.04;
+                int i = try spawn(x + jx, tankH - hu, k, k == LAVA ? 1.0 : 0.0);
+                if (i >= 0) {
+                    try food[i] = try scSoilFood(sc, k);
+                    if (k != WATER && k != LAVA) {
+                        try scColTop[c] = tankH - hu;
+                        try scColKind[c] = k;
+                    }
+                }
+            }
+            hu += 0.5;
+        }
+    }
+    try scDecorate(sc);
+    try grid();
+    if (sc == 0) {                                  // a magma chamber under the cone: it will erupt
+        int c = try makeChamber(scC0, tankH - 1.5 - 2.6, 2.6, 0.6);
+    }
+    poured += 1;
+    blupHits += 4;
+    dirtHits += 30;
+    if (sc == 3) {
+        try scStartGoal(G_FOREST);                            // terraform it
+    } else if (sc == 5) {
+        scGroveStart = 0;
+        for (int i = 0; i < n; i++) {
+            int k = try kind[i];
+            if ((k == WOOD || k == LEAF) && try px[i] > GROVE_X) { scGroveStart += 1; }
+        }
+        scFireDelay = 900;
+        try scStartGoal(G_FIRE);
+    } else {
+        try scStartGoal(G_NONE);
+    }
+}
+
+// A plant on top of scColumn c: something that stands on the ground there.
+int scTopSprout(int c, int k, float h) {
+    float top = try scColTop[c];
+    if (top >= tankH - 0.1) { return -1; }
+    float x = 0.25 + (float)c * 0.5;
+    int i = try spawn(x, top - 0.5, k, h);
+    if (i >= 0) { try scColTop[c] = top - 0.5; }
+    return i;
+}
+
+void scDecorate(int sc) {
+    for (int c = 1; c < SC_COLS - 1; c++) {
+        int k = try scColKind[c];
+        float x = 0.25 + (float)c * 0.5;
+        float top = try scColTop[c];
+        float hu = tankH - top;
+        if (sc == 0 && k == DIRT && c % 3 == 0) {             // a few seeds on the beaches
+            int s = try scTopSprout(c, SEED, 0.0);
+        }
+        if (sc == 1 && k == MUD && hu > scWater - 0.1) {
+            int g = try scTopSprout(c, GRASS, 0.0);
+        }
+        if (sc == 2 && k == PACKED) {
+            if (c % 4 == 0) {
+                int m = try scTopSprout(c, MOSS, 0.0);
+            } else {
+                int w = try scTopSprout(c, SNOW, 1.0);      // weather.cbang: a snow layer
+            }
+        }
+        if (sc == 4 && k == DIRT && c % 2 == 0) {
+            int g = try scTopSprout(c, GRASS, 0.0);
+        }
+        if (sc == 5 && k == DIRT) {
+            if (c % 7 == 3 && x < GROVE_X) {
+                int s = try scTopSprout(c, SHRUB, (float)(1 + rand() % 3));
+            } else {
+                int g = try scTopSprout(c, GRASS, 0.0);
+            }
+        }
+    }
+    if (sc == 1) {                                  // willows at the water's edge
+        try scTreeAt(scC0 - 8.0, WILLOW, 5);
+        try scTreeAt(scC0 + 8.0, WILLOW, 6);
+    }
+    if (sc == 2) {
+        for (int t = 0; t < 3; t++) {
+            float x = 4.0 + (float)t * 16.0 + try scRnd() * 10.0;
+            int c = try clampi((int)(x * 2.0), 0, SC_COLS - 1);
+            if (tankH - try scColTop[c] > scH * 0.27) { try scTreeAt(x, PINE, 8 + rand() % 3); }
+        }
+    }
+    if (sc == 4) {
+        int sc0 = try clampi((int)((scC0 - 15.0) * 2.0), 2, SC_COLS - 3);
+        float st = try scColTop[sc0];
+        if (st < tankH - 0.1) {
+            int w = try spawn(0.25 + (float)sc0 * 0.5, st - 0.5, SPRING, 0.0);
+        }
+        int dr = try spawn(scC0 + 4.2, tankH - scWater + 0.3, DRAIN, 0.0);   // the overflow
+        int sp = 0;
+        for (int t = 0; t < 6; t++) {
+            float x = 2.0 + (float)t * 8.0 + try scRnd() * 4.0;
+            if (fabs(x - scC0) < 8.0) { continue; }
+            try scTreeAt(x, sp % 5, 6 + rand() % 3);
+            sp += 1 + rand() % 2;
+        }
+    }
+    if (sc == 0 || sc == 1) {                       // creatures.cbang: fish in the water
+        int made = 0;
+        for (int t = 0; t < 400 && made < (sc == 0 ? 5 : 3); t++) {
+            int w = try (rand() % (n > 0 ? n : 1));
+            if (try kind[w] == WATER && try py[w] > 2.0) {
+                int fi = try crSpawn(try px[w], try py[w], FISH, false);
+                made += 1;
+            }
+        }
+    }
+    if (sc == 4 || sc == 5) {                       // and rabbits in the grass
+        for (int r = 0; r < 3; r++) {
+            float rx = sc == 5 ? 12.0 + (float)r * 6.0 : 6.0 + (float)r * 16.0 + try scRnd() * 4.0;
+            int c = try clampi((int)(rx * 2.0), 0, SC_COLS - 1);
+            int ri = try crSpawn(rx, try scColTop[c] - 0.6, RABBIT, false);
+        }
+    }
+    if (sc == 5) {                                  // the grove the fire must not reach
+        try scTreeAt(35.5, OAK, 7);
+        try scTreeAt(39.0, CHERRY, 6);
+        try scTreeAt(42.5, BIRCH, 8);
+        try scTreeAt(46.0, OAK, 7);
+    }
+}
+
+void scTreeAt(float x, int sp, int h) {
+    int c = try clampi((int)(x * 2.0), 0, SC_COLS - 1);
+    float top = try scColTop[c];
+    if (top >= tankH - 0.1) { return; }
+    try scMakeTree(0.25 + (float)c * 0.5, top, sp, h);
+}
+
+// A grown tree standing on the ground at (x, gy): a trunk and a full crown.
+void scMakeTree(float x, float gy, int sp, int h) {
+    int top = -1;
+    float ty = gy;
+    for (int t = 0; t < h; t++) {
+        float y = gy - 0.5 - 0.45 * (float)t;
+        if (y < 2.5) { break; }
+        int w = try spawn(x, y, WOOD, 0.0);
+        if (w < 0) { return; }
+        try spec[w] = sp;
+        try gene[w] = 0;
+        top = w;
+        ty = y;
+    }
+    if (top < 0) { return; }
+    try gene[top] = 1;                              // the crown is laid out
+    for (int a = -6; a <= 6; a++) {
+        for (int b = -8; b <= 10; b++) {
+            float dx = (float)a * 0.45;
+            float dy = (float)b * 0.45;
+            if (!(try inCrown(sp, dx, dy))) { continue; }
+            if (a == 0 && b >= 0) { continue; }     // the trunk
+            float lx = x + dx;
+            float ly = ty + dy;
+            if (ly > gy - 0.6 || ly < 1.0 || lx < 0.3 || lx > (float)GW - 0.3) { continue; }
+            int l = try spawn(lx, ly, LEAF, 0.0);
+            if (l >= 0) {
+                try spec[l] = sp;
+                try gene[l] = 0;
+            }
+        }
+    }
+}
+
+// ---- the chime ----------------------------------------------------------------
+
+float chimeNote(int mode, int st) {
+    if (mode == 1) {
+        switch (st) {                               // C E G C, rising
+            case 0: return 1046.5;
+            case 1: return 1318.5;
+            case 2: return 1568.0;
+            default: return 2093.0;
+        }
+    }
+    switch (st) {                                   // G Eb C, falling
+        case 0: return 392.0;
+        case 1: return 311.1;
+        default: return 261.6;
+    }
+}
+
+// One sample of the goal chime; called from audio's render_chunk.
+float goalChime() {
+    if (chimeHits != 0) {
+        chimeMode = chimeHits;
+        chimeHits = 0;
+        chimeStep = 0;
+        chimeT = 0;
+        chimeEnv = 1.0;
+        chimeF = try chimeNote(chimeMode, 0);
+    }
+    if (chimeMode == 0) { return 0.0; }
+    chimeT += 1;
+    if (chimeT >= 5400) {
+        chimeT = 0;
+        chimeStep += 1;
+        int notes = chimeMode == 1 ? 4 : 3;
+        if (chimeStep < notes) {
+            chimeEnv = 1.0;
+            chimeF = try chimeNote(chimeMode, chimeStep);
+        } else if (chimeEnv < 0.002) {
+            chimeMode = 0;
+            return 0.0;
+        }
+    }
+    chimePh = try wrap(chimePh + chimeF / (float)RATE);
+    chimeEnv *= 0.99988;
+    float v = sin(chimePh * TAU) + 0.35 * sin(chimePh * TAU * 2.0) + 0.12 * sin(chimePh * TAU * 3.0);
+    return v * chimeEnv * (chimeMode == 1 ? 0.13 : 0.16);
+}
+
+// ---- drawing ------------------------------------------------------------------
+
+void gPut(int[] pix, int w, int x, int y, int p) {
+    if (x < 0 || y < 0 || x >= w) { return; }
+    int at = y * w + x;
+    if (at < len(pix)) { try pix[at] = p; }
+}
+
+void gPanel(int[] pix, int w, int h) {
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            int p = 0xE6151821;
+            if (x == 0 || x == w - 1 || y == 0 || y == h - 1) { p = 0xF0050608; }
+            else if (y == 1 || x == 1) { p = 0xFF353B4B; }
+            else if (y == h - 2 || x == w - 2) { p = 0xFF0C0E14; }
+            try gPut(pix, w, x, y, p);
+        }
+    }
+}
+
+// Text in the HUD's 3 x 5 font with a drop shadow; returns where it ends.
+int gText(int[] pix, int w, const byte[] s, int x, int y, int col) {
+    for (int i = 0; i < len(s); i++) {
+        int g = try glyphOf(try s[i]);
+        if (g < 0) { continue; }
+        for (int gy = 0; gy < 5; gy++) {
+            for (int gx = 0; gx < 3; gx++) {
+                if (try hudGlyph(g, gx, gy)) {
+                    try gPut(pix, w, x + i * 4 + gx + 1, y + gy + 1, 0xFF05060A);
+                    try gPut(pix, w, x + i * 4 + gx, y + gy, col);
+                }
+            }
+        }
+    }
+    return x + len(s) * 4;
+}
+
+int gLabel(int[] pix, int w, const byte[] s, int x, int y, int col, bool centre) {
+    int x0 = centre ? (w - len(s) * 4 + 1) / 2 : x;
+    return try gText(pix, w, s, x0, y, col);
+}
+
+int gNum(int[] pix, int w, int v, int x, int y, int col) {
+    byte digits[8];
+    int nd = 0;
+    int t = v < 0 ? 0 : v;
+    while (nd < 8) {
+        try digits[7 - nd] = (byte)('0' + t % 10);
+        t = t / 10;
+        nd += 1;
+        if (t == 0) { break; }
+    }
+    int at = x;
+    for (int i = 8 - nd; i < 8; i++) {
+        byte one[1];
+        one[0] = try digits[i];
+        at = try gText(pix, w, one, at, y, col);
+    }
+    return at;
+}
+
+int scRowName(int[] pix, int w, int r, int x, int y, int col, bool centre) {
+    switch (r) {
+        case 0: return try gLabel(pix, w, "VOLCANIC ISLAND", x, y, col, centre);
+        case 1: return try gLabel(pix, w, "DESERT OASIS", x, y, col, centre);
+        case 2: return try gLabel(pix, w, "ICE AGE", x, y, col, centre);
+        case 3: return try gLabel(pix, w, "DEAD PLANET", x, y, col, centre);
+        case 4: return try gLabel(pix, w, "RIVER VALLEY", x, y, col, centre);
+        case 5: return try gLabel(pix, w, "WILDFIRE", x, y, col, centre);
+        case 6: return try gLabel(pix, w, "NO GOAL", x, y, col, centre);
+        case 7: return try gLabel(pix, w, "ROCK TO FOREST", x, y, col, centre);
+        case 8: return try gLabel(pix, w, "POND THREE WINTERS", x, y, col, centre);
+        case 9: return try gLabel(pix, w, "FIVE TREE SPECIES", x, y, col, centre);
+        case 10: return try gLabel(pix, w, "GREEN THE WORLD", x, y, col, centre);
+        default: return try gLabel(pix, w, "STOP THE WILDFIRE", x, y, col, centre);
+    }
+}
+
+void scRowDesc(int r, int y) {
+    int col = 0xFF8A93A8;
+    switch (r) {
+        case 0: { int e = try gText(mPix, MENU_W, "A SEA AND A VOLCANO", 4, y, col); }
+        case 1: { int e = try gText(mPix, MENU_W, "DUNES AROUND ONE POOL", 4, y, col); }
+        case 2: { int e = try gText(mPix, MENU_W, "COLD ROCK AND LAKES", 4, y, col); }
+        case 3: { int e = try gText(mPix, MENU_W, "BARE ROCK. TERRAFORM IT", 4, y, col); }
+        case 4: { int e = try gText(mPix, MENU_W, "GREEN HILLS AND A RIVER", 4, y, col); }
+        case 5: { int e = try gText(mPix, MENU_W, "SAVE THE GROVE", 4, y, col); }
+        case 6: { int e = try gText(mPix, MENU_W, "JUST PLAY", 4, y, col); }
+        case 7: { int e = try gText(mPix, MENU_W, "GROW 8 NEW TREES", 4, y, col); }
+        case 8: { int e = try gText(mPix, MENU_W, "WATER AND LIFE ALL YEAR", 4, y, col); }
+        case 9: { int e = try gText(mPix, MENU_W, "5 KINDS OF TREE AT ONCE", 4, y, col); }
+        case 10: { int e = try gText(mPix, MENU_W, "GROW 300 NEW PLANTS", 4, y, col); }
+        default: { }
+    }
+}
+
+void scPaintMenu() {
+    fill(mPix, 0);
+    try gPanel(mPix, MENU_W, MENU_H);
+    int e = try gText(mPix, MENU_W, "GOALS AND WORLDS", 4, 4, 0xFFFFD45A);
+    e = try gText(mPix, MENU_W, "NEW WORLD", 4, 14, 0xFF7FB0E0);
+    e = try gText(mPix, MENU_W, "CHALLENGES", 4, 68, 0xFF7FB0E0);
+    for (int x = 3; x < MENU_W - 3; x++) {
+        try gPut(mPix, MENU_W, x, 11, 0xFF2C3242);
+        try gPut(mPix, MENU_W, x, 110, 0xFF2C3242);
+    }
+    for (int r = 0; r < SC_ROWS; r++) {
+        int y = try scRowY(r);
+        bool on = r == scSel;
+        bool over = r == scHoverRow;
+        if (on || over) {
+            for (int yy = y - 1; yy < y + 6; yy++) {
+                for (int x = 3; x < MENU_W - 3; x++) { try gPut(mPix, MENU_W, x, yy, on ? 0xFF2A3142 : 0xFF1E2330); }
+            }
+        }
+        if (on) {                                   // a little pointer
+            try gPut(mPix, MENU_W, 4, y + 1, 0xFFFFD45A);
+            try gPut(mPix, MENU_W, 4, y + 2, 0xFFFFD45A);
+            try gPut(mPix, MENU_W, 4, y + 3, 0xFFFFD45A);
+            try gPut(mPix, MENU_W, 5, y + 2, 0xFFFFD45A);
+        }
+        int col = on ? 0xFFFFFFFF : 0xFFB8BECB;
+        if (r == scArmed) {
+            e = try gText(mPix, MENU_W, "ENTER AGAIN TO WIPE", 8, y, 0xFFFF7A5A);
+        } else {
+            e = try scRowName(mPix, MENU_W, r, 8, y, col, false);
+        }
+        if (r >= SC_WORLDS && r - SC_WORLDS == scGoal) {        // the active one
+            for (int yy = y + 1; yy < y + 4; yy++) {
+                for (int x = MENU_W - 8; x < MENU_W - 5; x++) { try gPut(mPix, MENU_W, x, yy, 0xFF7CD46A); }
+            }
+        }
+    }
+    if (scArmed >= 0 && scArmed == scSel) {
+        e = try gText(mPix, MENU_W, "IT EMPTIES THE TANK", 4, 114, 0xFFFF9A7A);
+    } else {
+        try scRowDesc(scSel, 114);
+    }
+    e = try gText(mPix, MENU_W, "UP DOWN ENTER  G CLOSE", 4, 123, 0xFF5E6678);
+}
+
+void scPaintCard() {
+    fill(cPix, 0);
+    try gPanel(cPix, CARD_W, CARD_H);
+    int g = scGoal;
+    int e = try scRowName(cPix, CARD_W, g == G_FIRE ? 99 : g + SC_WORLDS, 4, 4, 0xFFFFD45A, false);
+    int col = 0xFFE8ECF4;
+    int dim = 0xFF8A93A8;
+    int x = 4;
+    if (g == G_FOREST) {
+        x = try gText(cPix, CARD_W, "NEW TREES ", x, 12, col);
+    } else if (g == G_SPECIES) {
+        x = try gText(cPix, CARD_W, "SPECIES ", x, 12, col);
+    } else if (g == G_GREEN) {
+        x = try gText(cPix, CARD_W, "NEW PLANTS ", x, 12, col);
+    } else if (g == G_POND) {
+        x = try gText(cPix, CARD_W, "WINTERS ", x, 12, col);
+    }
+    if (g == G_FIRE) {
+        if (scFireDelay > 0) {
+            x = try gText(cPix, CARD_W, "FIRE IN ", x, 12, 0xFFFF9A5A);
+            x = try gNum(cPix, CARD_W, (scFireDelay + 59) / 60, x, 12, 0xFFFF9A5A);
+            e = try gText(cPix, CARD_W, "DIG OR SOAK A FIREBREAK", 4, 19, dim);
+        } else {
+            x = try gText(cPix, CARD_W, "GROVE ", x, 12, col);
+            x = try gNum(cPix, CARD_W, scGoalCount, x, 12, col);
+            x = try gText(cPix, CARD_W, " PCT", x, 12, col);
+            x = try gText(cPix, CARD_W, "FLAMES ", 4, 19, dim);
+            x = try gNum(cPix, CARD_W, scGoalDetail, x, 19, dim);
+        }
+    } else {
+        x = try gNum(cPix, CARD_W, scGoalCount, x, 12, col);
+        x = try gText(cPix, CARD_W, " OF ", x, 12, col);
+        x = try gNum(cPix, CARD_W, scGoalTarget, x, 12, col);
+        if (g == G_POND) {
+            x = try gText(cPix, CARD_W, "WATER ", 4, 19, dim);
+            x = try gNum(cPix, CARD_W, scGoalDetail, x, 19, dim);
+            x = try gText(cPix, CARD_W, " LIFE ", x, 19, dim);
+            x = try gNum(cPix, CARD_W, scGoalDetail2, x, 19, dim);
+        } else if (g == G_SPECIES) {
+            x = try gText(cPix, CARD_W, "TREES ", 4, 19, dim);
+            x = try gNum(cPix, CARD_W, scGoalDetail, x, 19, dim);
+        }
+    }
+    int fillTo = 0;
+    if (scGoalTarget > 0) { fillTo = try ((CARD_W - 8) * (scGoalCount < scGoalTarget ? scGoalCount : scGoalTarget) / scGoalTarget); }
+    if (g == G_FIRE && scFireDelay > 0) { fillTo = CARD_W - 8; }
+    int barCol = g == G_FIRE ? (scGoalCount < 70 ? 0xFFE8701C : 0xFF7CD46A) : 0xFFFFD45A;
+    for (int bx = 0; bx < CARD_W - 8; bx++) {
+        try gPut(cPix, CARD_W, 4 + bx, 26, bx < fillTo ? barCol : 0xFF0A0C11);
+        try gPut(cPix, CARD_W, 4 + bx, 27, bx < fillTo ? (barCol & 0xFF9F9F9F) : 0xFF2A2F3C);
+    }
+}
+
+void scPaintToast() {
+    fill(tPix, 0);
+    try gPanel(tPix, TOAST_W, TOAST_H);
+    int e = 0;
+    if (scToastKind == 1) {
+        e = try gLabel(tPix, TOAST_W, "GOAL COMPLETE", 0, 4, 0xFFFFD45A, true);
+    } else {
+        e = try gLabel(tPix, TOAST_W, "GOAL FAILED", 0, 4, 0xFFFF6A5A, true);
+    }
+    e = try scRowName(tPix, TOAST_W, scToastGoal == G_FIRE ? 99 : scToastGoal + SC_WORLDS, 0, 12, 0xFFE8ECF4, true);
+}
+
+void scPaintHint() {
+    fill(hPix, 0);
+    try gPanel(hPix, HINT_W, HINT_H);
+    int e = try gText(hPix, HINT_W, "G", 3, 2, 0xFFFFD45A);
+    e = try gText(hPix, HINT_W, "GOALS", 11, 2, 0xFF9AA2B4);
+}
+
+// Made on first use, so a running program picks it up on apply.
+void scSetup() {
+    if (iconPipe == 0) { return; }
+    if (scPipe != iconPipe) {                       // the icon pipeline was rebuilt: bind again
+        mBind = 0;
+        cBind = 0;
+        tBind = 0;
+        hBind = 0;
+        scPipe = iconPipe;
+    }
+    if (mTex == 0) {
+        mTex = try gpu_texture(MENU_W, MENU_H, GPU_NEAREST);
+        cTex = try gpu_texture(CARD_W, CARD_H, GPU_NEAREST);
+        tTex = try gpu_texture(TOAST_W, TOAST_H, GPU_NEAREST);
+        hTex = try gpu_texture(HINT_W, HINT_H, GPU_NEAREST);
+        mVerts = try gpu_buffer(120, GPU_VERTEX);
+        cVerts = try gpu_buffer(120, GPU_VERTEX);
+        tVerts = try gpu_buffer(120, GPU_VERTEX);
+        hVerts = try gpu_buffer(120, GPU_VERTEX);
+        mShown = -1;
+        tShown = -1;
+        scCardDirty = true;
+        hPainted = false;
+    }
+    int r[2];
+    if (mBind == 0) { r[0] = mTex; mBind = try gpu_bind(iconPipe, r); }
+    if (cBind == 0) { r[0] = cTex; cBind = try gpu_bind(iconPipe, r); }
+    if (tBind == 0) { r[0] = tTex; tBind = try gpu_bind(iconPipe, r); }
+    if (hBind == 0) { r[0] = hTex; hBind = try gpu_bind(iconPipe, r); }
+}
+
+void drawGoals() {
+    try scSetup();
+    if (scPipe == 0 || mBind == 0 || cBind == 0 || tBind == 0 || hBind == 0) { return; }
+    float s = try scScale();
+    float left = try scMenuLeft();
+    float top = try scMenuTop();
+    if (scMenuOpen) {
+        int want = scSel + 16 * (scArmed + 1) + 256 * (scHoverRow + 1) + 4096 * scGoal;
+        if (mShown != want) {
+            try scPaintMenu();
+            try gpu_texture_write(mTex, mPix);
+            mShown = want;
+        }
+        try drawPanel(mVerts, mBind, left, top, (float)MENU_W * s, (float)MENU_H * s);
+    } else if (scGoal != G_NONE) {
+        if (scCardDirty) {
+            try scPaintCard();
+            try gpu_texture_write(cTex, cPix);
+            scCardDirty = false;
+        }
+        try drawPanel(cVerts, cBind, left, top, (float)CARD_W * s, (float)CARD_H * s);
+    } else {
+        if (!hPainted) {
+            try scPaintHint();
+            try gpu_texture_write(hTex, hPix);
+            hPainted = true;
+        }
+        float hs = s > 2.0 ? s - 1.0 : s;
+        try drawPanel(hVerts, hBind, left, top, (float)HINT_W * hs, (float)HINT_H * hs);
+    }
+    if (scToastTimer > 0) {
+        int want = scToastKind * 100 + scToastGoal;
+        if (tShown != want) {
+            try scPaintToast();
+            try gpu_texture_write(tTex, tPix);
+            tShown = want;
+        }
+        float ts = s + 1.0;
+        float tw = (float)TOAST_W * ts;
+        float rise = scToastTimer > 280 ? (float)(scToastTimer - 280) * 2.0 : 0.0;
+        try drawPanel(tVerts, tBind, ((float)gpu_width() - tw) / 2.0, (float)gpu_height() * 0.28 + rise, tw, (float)TOAST_H * ts);
+    }
+}

@@ -124,7 +124,13 @@ typedef struct Builtin {
     const char *cfmt;       /* C expression with %s for the arguments, or NULL to call host */
     const char *host;       /* member of CbHost to call */
     int fallible;
+    int level;              /* the floor level that introduced it; 0 = always there */
 } Builtin;
+
+/* The floor only grows. A running game's holder has the floor it was started
+ * with, so a program may use a function only if that holder has it. Levels up
+ * to 5 predate this scheme. */
+#define CB_FLOOR_LEVEL 10
 
 struct Expr {
     int kind;
@@ -164,6 +170,9 @@ struct Stmt {
     int nbody;
     Var *var;               /* ST_DECL, ST_FOREACH */
     Type *decl_type;
+    Expr **inits;           /* ST_DECL: int a[] = { ... } */
+    int ninits;
+    int has_inits;
     Expr *e;                /* init / condition / value / rhs */
     Expr *lhs;
     const char *op;         /* ST_ASSIGN: "=", "+=", ... */
@@ -222,6 +231,8 @@ struct Program {
     int is_old;
     int ndepth;
     int nscc;
+    int floor_needed;           /* the newest floor level any call needs */
+    const char *floor_needed_by;
 };
 
 /* ---------- compiler passes ---------- */
@@ -250,7 +261,7 @@ typedef struct {
 /* from_schema, from_text: schema hash and layout of the running program, or
  * NULL for a fresh build.
  * Diagnostics are left in cb_diag. */
-int cb_compile(const char *dir, const char *from_schema, const char *from_text, CompileResult *out);
+int cb_compile(const char *dir, const char *from_schema, const char *from_text, int holder_level, CompileResult *out);
 char *cb_emit_only(const char *dir);
 
 /* ---------- key codes ----------

@@ -15,13 +15,29 @@ describes the language as implemented; keep it in step with the compiler.
 
 - Build with `make`; run `make test` before finishing any change, and
   `make test-sanitize` after touching the emitter, the runtime or the holder.
+- A game may be running from `./cbang` while you work. `make` moves the new
+  binary into place whole and `make test-sanitize` builds its own copy, so
+  neither disturbs it; never `make clean` or delete `binary/` directories
+  while one runs. To try a build without installing it:
+  `make BIN=build/cbang-dev && CBANG=$PWD/build/cbang-dev sh tests/run.sh`.
+- A new floor function: add it to the end of `CbHost` in `src/rt.h` (never in
+  the middle, never reorder), give its entry in the `builtins` table of
+  `src/check.c` the next floor level, and raise `CB_FLOOR_LEVEL` in
+  `src/cbang.h` to match. `CB_ABI` changes only when generated code and the
+  holder can no longer work together at all.
 - On macOS, processes started by an agent run at background priority with
   coarse timers. Launch anything timing-sensitive through `fg-run` (an
   Exocortex helper tool) or the numbers from `cbang perf` mean nothing.
 - `tests/mac/axprobe.c` measures how fast a running game answers the OS's
   accessibility requests; run it after touching the window loop.
+- `tests/mac/window.sh` runs games in real windows and checks that frames
+  reach them, and that hiding a window does not slow the game. Run it after
+  touching the window loop or how frames are shown. `cbang window DIR
+  hide|show` is the command it uses.
+- The game thread must never wait on the display, directly or through a lock
+  another thread holds while waiting. DESIGN.md, "Threads in the holder".
 - The compiler passes are `src/lex.c`, `parse.c`, `check.c`, `emit.c`;
   `effects.c` is the read/write analysis behind `parallel`;
   `src/rt.h` is the ABI shared with generated code; `src/holder.c` owns a
-  running program's memory and performs swaps; `src/floor.c` and `src/gpu.c` are the devices.
+  running program's memory and performs swaps; `src/floor.c`, `src/gpu.c` and `src/net.c` are the devices.
 - Generated C must never rely on C undefined behaviour.

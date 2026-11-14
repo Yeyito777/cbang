@@ -49,5 +49,14 @@ fn hash(v: vec2f) -> f32 {
     if (h > 0.6) { col = vec3f(0.17, 0.14, 0.22); }
     if (h > 0.93) { col = vec3f(0.32, 0.27, 0.40); }
     if (above.r + above.g < T) { col = vec3f(0.24, 0.20, 0.31); }
+    let hot = clamp(c.b / max(c.g, 0.0001), 0.0, 1.0);    // heat.cbang: hot stone glows in its cracks
+    if (hot > 0.04) {
+        let crack = hash(floor(cell / 2.0) + vec2f(3.0, 11.0));
+        if (crack < 0.15 + 0.6 * hot && h < 0.5 + 0.5 * hot) {
+            col = mix(vec3f(0.40, 0.07, 0.04), vec3f(1.0, 0.50, 0.10), hot);
+        } else {
+            col = mix(col, vec3f(0.36, 0.11, 0.07), hot * 0.6);
+        }
+    }
     return vec4f(col, 1.0);
 }

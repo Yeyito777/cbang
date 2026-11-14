@@ -23,6 +23,6 @@ struct V {
     if (d2 > 1.0 || v.speed < 2.0 || v.speed >= 5.0) { discard; }   // water and dirt are drawn elsewhere
     let k = 1.0 - d2;
     let w = 0.24 * k * k * k;
-    if (v.speed >= 3.5) { return vec4f(0.0, w, 0.0, 1.0); }
+    if (v.speed >= 3.5) { return vec4f(0.0, w, w * (v.speed - 4.0), 1.0); }   // blue: how hot the stone is (heat.cbang)
     return vec4f(w, 0.0, w * (v.speed - 2.0), 1.0);
 }

@@ -36,10 +36,14 @@ static SDL_Renderer *ren;
 static SDL_Texture *tex, *tex_gpu, *cur_tex;
 static int tex_gpu_w, tex_gpu_h;
 static Uint32 wake_event;
+static int direct;                      /* the GPU draws onto the window itself; no SDL renderer */
+static void *metal_view;
+static int win_visible = 1;
 #ifdef __APPLE__
 static void *nswindow;
 #endif
 static void update_display_period(void);
+static void update_window_pixels(void);
 #ifdef __APPLE__
 static void start_display_link(void);
 static void stop_display_link(void);
@@ -74,9 +78,11 @@ static void keep_awake(void) {
  * hands over. Nothing the window system does, from a slow redraw to a window
  * manager rearranging windows, can then stall the game or its sound. */
 static pthread_mutex_t shown_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t shown_cv = PTHREAD_COND_INITIALIZER;
 static uint32_t *shown_fb;              /* the frame handed over: pixel buffer ... */
 static uint8_t *shown_gpu;              /* ... or GPU canvas */
 static int shown_gw, shown_gh, shown_is_gpu, shown_dirty;
+static int shown_kind;                  /* 1 while the picture on the window is the GPU's; read by the window thread */
 static size_t shown_gpu_cap;
 static uint32_t display_us;             /* refresh period of the display that paces us in microseconds, or 0 */
 static pthread_mutex_t stats_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -120,6 +126,9 @@ void floor_window_stats(Buf *b, double frame) {
     buf_printf(b, "present   n %-8llu avg %-7.3f max %-8.3f %llu longer than one frame, %llu skipped while hidden or stalled\n", (unsigned long long)presents,
                present_sum / (double)presents, present_max, (unsigned long long)slow_presents, (unsigned long long)skipped_presents);
     buf_printf(b, "window    the longest the window thread was away from the OS event loop: %.3f\n", window_busy_max);
+#ifdef CB_SDL
+    buf_printf(b, "          %s\n", direct ? "frames are drawn onto the window by the GPU, on a thread of their own" : "frames are copied to the window");
+#endif
     pthread_mutex_unlock(&stats_mu);
     (void)frame;
 }
@@ -535,31 +544,67 @@ int floor_init(RunOpts *o, const char *title) {
 #ifdef CB_SDL
     SDL_SetMainReady();
     if (SDL_Init(SDL_INIT_VIDEO)) { fprintf(stderr, "cbang: SDL: %s\n", SDL_GetError()); return -1; }
-    win = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, fbw * fbscale, fbh * fbscale, SDL_WINDOW_RESIZABLE);
+    /* CBANG_PRESENT=gpu draws frames onto the window with the GPU; =copy has
+     * SDL show them, GPU frames being copied back first. On macOS the first is
+     * the default. On Linux it has not been tried on a real display yet, so
+     * there it must be asked for. */
+    const char *how = getenv("CBANG_PRESENT");
+#ifdef __APPLE__
+    int want_direct = !(how && !strcmp(how, "copy"));
+#else
+    int want_direct = how && !strcmp(how, "gpu");
+#endif
+    Uint32 flags = SDL_WINDOW_RESIZABLE;
+    if (want_direct) flags |= SDL_WINDOW_ALLOW_HIGHDPI;
+#ifdef __APPLE__
+    if (want_direct) flags |= SDL_WINDOW_METAL;
+#endif
+    win = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, fbw * fbscale, fbh * fbscale, flags);
     if (!win) { fprintf(stderr, "cbang: SDL: %s\n", SDL_GetError()); return -1; }
     const char *novsync = getenv("CBANG_VSYNC");
     int want_pacing = !(novsync && !strcmp(novsync, "0"));
-#ifdef CB_DISPLAYLINK
-    /* presenting must return at once, so the main thread stays in the event loop */
-    ren = SDL_CreateRenderer(win, -1, 0);
-#else
-    if (want_pacing) ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_PRESENTVSYNC);
-    SDL_RendererInfo info;
-    if (ren && SDL_GetRendererInfo(ren, &info) == 0) vsync_on = (info.flags & SDL_RENDERER_PRESENTVSYNC) != 0;
-    if (!ren) ren = SDL_CreateRenderer(win, -1, 0);
-#endif
-    if (!ren) { fprintf(stderr, "cbang: SDL: %s\n", SDL_GetError()); return -1; }
-    SDL_RenderSetLogicalSize(ren, fbw, fbh);
-    tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, fbw, fbh);
-    shown_fb = calloc((size_t)fbw * (size_t)fbh, sizeof *shown_fb);
-    if (!tex || !shown_fb) { fprintf(stderr, "cbang: SDL: %s\n", SDL_GetError()); return -1; }
-    cur_tex = tex;
-    wake_event = SDL_RegisterEvents(1);
     SDL_SysWMinfo wm;
     SDL_VERSION(&wm.version);
+    int have_wm = SDL_GetWindowWMInfo(win, &wm) == SDL_TRUE;
 #ifdef __APPLE__
-    if (SDL_GetWindowWMInfo(win, &wm) && wm.subsystem == SDL_SYSWM_COCOA) nswindow = (void *)wm.info.cocoa.window;
+    if (have_wm && wm.subsystem == SDL_SYSWM_COCOA) nswindow = (void *)wm.info.cocoa.window;
+    if (want_direct) {
+        metal_view = SDL_Metal_CreateView(win);
+        void *layer = metal_view ? SDL_Metal_GetLayer(metal_view) : NULL;
+        direct = layer && gpu_window_attach(1, layer, NULL);
+        if (!direct && metal_view) { SDL_Metal_DestroyView(metal_view); metal_view = NULL; }
+    }
+#else
+    if (want_direct && have_wm) {
+#if defined(SDL_VIDEO_DRIVER_X11)
+        if (wm.subsystem == SDL_SYSWM_X11) direct = gpu_window_attach(2, wm.info.x11.display, (void *)(uintptr_t)wm.info.x11.window);
 #endif
+#if defined(SDL_VIDEO_DRIVER_WAYLAND)
+        if (wm.subsystem == SDL_SYSWM_WAYLAND) direct = gpu_window_attach(3, wm.info.wl.display, wm.info.wl.surface);
+#endif
+        if (direct) vsync_on = want_pacing;     /* the presenter thread waits for the display, and says so */
+    }
+#endif
+    if (!direct) {
+#ifdef CB_DISPLAYLINK
+        /* presenting must return at once, so the main thread stays in the event loop */
+        ren = SDL_CreateRenderer(win, -1, 0);
+#else
+        if (want_pacing) ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_PRESENTVSYNC);
+        SDL_RendererInfo info;
+        if (ren && SDL_GetRendererInfo(ren, &info) == 0) vsync_on = (info.flags & SDL_RENDERER_PRESENTVSYNC) != 0;
+        if (!ren) ren = SDL_CreateRenderer(win, -1, 0);
+#endif
+        if (!ren) { fprintf(stderr, "cbang: SDL: %s\n", SDL_GetError()); return -1; }
+        SDL_RenderSetLogicalSize(ren, fbw, fbh);
+        tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, fbw, fbh);
+        if (!tex) { fprintf(stderr, "cbang: SDL: %s\n", SDL_GetError()); return -1; }
+        cur_tex = tex;
+    }
+    shown_fb = calloc((size_t)fbw * (size_t)fbh, sizeof *shown_fb);
+    if (!shown_fb) return -1;
+    update_window_pixels();
+    wake_event = SDL_RegisterEvents(1);
 #ifdef CB_DISPLAYLINK
     if (want_pacing) start_display_link();
 #endif
@@ -691,6 +736,9 @@ static void update_display_period(void) {
 
 /* whether anything of the window can be seen; drawing into one that cannot is wasted and can stall */
 static int window_visible(void) {
+    static int ignore = -1;         /* test hook: offer frames to a window even when it cannot be seen */
+    if (ignore < 0) ignore = getenv("CBANG_TEST_SHOW_HIDDEN") != NULL;
+    if (ignore) return 1;
     if (SDL_GetWindowFlags(win) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) return 0;
 #ifdef __APPLE__
     if (nswindow) {
@@ -701,8 +749,47 @@ static int window_visible(void) {
     return 1;
 }
 
+/* tells the GPU floor how many real pixels the window has */
+static void update_window_pixels(void) {
+    int w = 0, h = 0;
+#ifdef __APPLE__
+    if (metal_view) SDL_Metal_GetDrawableSize(win, &w, &h);
+#endif
+    if (w < 1 && ren) SDL_GetRendererOutputSize(ren, &w, &h);
+#if SDL_VERSION_ATLEAST(2, 26, 0)
+    if (w < 1) SDL_GetWindowSizeInPixels(win, &w, &h);
+#endif
+    if (w < 1) SDL_GetWindowSize(win, &w, &h);
+    gpu_window_size(w, h);
+}
+
+/* where a point of the window falls on the picture, in pixel-buffer units */
+static void window_to_picture(int wx, int wy, float *lx, float *ly) {
+    if (ren) { SDL_RenderWindowToLogical(ren, wx, wy, lx, ly); return; }
+    int ww = 0, wh = 0, pw = fbw, ph = fbh;
+    SDL_GetWindowSize(win, &ww, &wh);
+    gpu_picture_size(__atomic_load_n(&shown_kind, __ATOMIC_RELAXED), fbw, fbh, &pw, &ph);
+    if (ww < 1 || wh < 1 || pw < 1 || ph < 1) { *lx = *ly = -1; return; }
+    float scale = (float)ww / (float)pw < (float)wh / (float)ph ? (float)ww / (float)pw : (float)wh / (float)ph;
+    float vw = (float)pw * scale, vh = (float)ph * scale;
+    *lx = ((float)wx - ((float)ww - vw) * 0.5f) / vw * (float)fbw;
+    *ly = ((float)wy - ((float)wh - vh) * 0.5f) / vh * (float)fbh;
+}
+
+/* asks for the last picture to be drawn again, as after the window changed size */
+static void show_again(void) {
+    pthread_mutex_lock(&shown_mu);
+    shown_dirty = 1;
+    pthread_cond_signal(&shown_cv);
+    pthread_mutex_unlock(&shown_mu);
+}
+
 static void handle_event(SDL_Event *ev, int *quit) {
     if (ev->type == SDL_QUIT) { __atomic_store_n(quit, 1, __ATOMIC_RELAXED); return; }
+    if (ev->type == SDL_WINDOWEVENT && (ev->window.event == SDL_WINDOWEVENT_SIZE_CHANGED || ev->window.event == SDL_WINDOWEVENT_EXPOSED)) {
+        update_window_pixels();
+        if (direct) show_again();
+    }
     pthread_mutex_lock(&in_mu);
     switch (ev->type) {
     case SDL_KEYDOWN:
@@ -724,7 +811,7 @@ static void handle_event(SDL_Event *ev, int *quit) {
         int wx, wy;
         float lx = (float)ev->motion.x, ly = (float)ev->motion.y;
         SDL_GetMouseState(&wx, &wy);
-        SDL_RenderWindowToLogical(ren, wx, wy, &lx, &ly);
+        window_to_picture(wx, wy, &lx, &ly);
         in_move(lx, ly, (float)ev->motion.xrel, (float)ev->motion.yrel);
         pending.inside = lx >= 0 && ly >= 0 && lx < (float)fbw && ly < (float)fbh;
         break;
@@ -767,8 +854,20 @@ static double wall_ms(void) {
 void floor_publish(void) {
     if (headless) return;
 #ifdef CB_SDL
+    __atomic_store_n(&shown_kind, show_gpu, __ATOMIC_RELAXED);
+    if (direct) {
+        /* a GPU frame is already where the presenter will find it */
+        pthread_mutex_lock(&shown_mu);
+        if (!show_gpu) memcpy(shown_fb, fb, (size_t)fbw * (size_t)fbh * sizeof *fb);
+        shown_is_gpu = show_gpu;
+        shown_dirty = 1;
+        pthread_cond_signal(&shown_cv);
+        pthread_mutex_unlock(&shown_mu);
+        return;
+    }
     int gw = 0, gh = 0;
-    const uint8_t *g = show_gpu ? gpu_frame(&gw, &gh, 6) : NULL;
+    const uint8_t *g = show_gpu ? gpu_capture(&gw, &gh, 6) : NULL;
+    if (show_gpu && !g) return;         /* not back from the GPU yet: the last picture stays up */
     pthread_mutex_lock(&shown_mu);
     if (g) {
         size_t need = (size_t)gw * (size_t)gh * 4;
@@ -793,6 +892,20 @@ void floor_publish(void) {
 #endif
 }
 
+/* for tests: asks the window thread to take the window off the screen, or put it back */
+static int want_shown = 1;
+int floor_window_show(int show) {
+#ifdef CB_SDL
+    if (headless || !win) return -1;
+    __atomic_store_n(&want_shown, show, __ATOMIC_RELAXED);
+    floor_wake();
+    return 0;
+#else
+    (void)show;
+    return -1;
+#endif
+}
+
 /* wakes the window thread out of its wait */
 void floor_wake(void) {
 #ifdef CB_SDL
@@ -804,12 +917,62 @@ void floor_wake(void) {
 #endif
 }
 
+#ifdef CB_SDL
+/* The presenter: a thread whose whole job is to put each finished frame on
+ * the window. It is the only one that ever waits for the display, so a
+ * display that stops taking frames (a hidden window, a busy window manager)
+ * holds up nothing else. */
+static void *present_main(void *arg) {
+    int *quit = arg;
+#ifdef __APPLE__
+    pthread_setname_np("cbang presenter");
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+    uint32_t *mine = malloc((size_t)fbw * (size_t)fbh * sizeof *mine);
+    double holdoff = 0;
+    while (mine && !__atomic_load_n(quit, __ATOMIC_RELAXED)) {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_nsec += 50000000L;
+        if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
+        pthread_mutex_lock(&shown_mu);
+        if (!shown_dirty) pthread_cond_timedwait(&shown_cv, &shown_mu, &until);
+        int dirty = shown_dirty, is_gpu = shown_is_gpu;
+        if (dirty && !is_gpu) memcpy(mine, shown_fb, (size_t)fbw * (size_t)fbh * sizeof *mine);
+        shown_dirty = 0;
+        pthread_mutex_unlock(&shown_mu);
+        if (!dirty) continue;
+        double p0 = wall_ms();
+        int shown = 0;
+        if (p0 >= holdoff && __atomic_load_n(&win_visible, __ATOMIC_RELAXED)) shown = gpu_window_present(mine, fbw, fbh, is_gpu);
+        double took = wall_ms() - p0;
+        pthread_mutex_lock(&stats_mu);
+        if (shown) {
+            presents++;
+            present_sum += took;
+            if (took > present_max) present_max = took;
+            if (took > 1000.0 / 60) slow_presents++;
+        } else skipped_presents++;
+        pthread_mutex_unlock(&stats_mu);
+        if (took > 100) holdoff = p0 + took + 300;      /* the display is not taking frames: stop offering for a moment */
+#ifndef CB_DISPLAYLINK
+        if (shown && vsync_on) vblank_signal();
+#endif
+    }
+    free(mine);
+    return NULL;
+}
+#endif
+
 /* The main thread's whole job while a game runs: wait in the OS event loop,
- * take input, and show each frame the game hands over. */
+ * take input, and show each frame the game hands over (or, when the GPU
+ * draws onto the window itself, leave that to the presenter). */
 void floor_window_loop(int *quit) {
 #ifdef CB_SDL
     double holdoff = 0, checked = 0, stalled = 0;
-    int have_capture = 0, have_cursor = 1;
+    int have_capture = 0, have_cursor = 1, have_shown = 1;
+    pthread_t present_thread;
+    int presenting = direct && pthread_create(&present_thread, NULL, present_main, quit) == 0;
     SDL_StartTextInput();
     /* test hook: pretend the window system holds this thread for a while every second */
     const char *env = getenv("CBANG_TEST_WINDOW_STALL_MS");
@@ -823,14 +986,30 @@ void floor_window_loop(int *quit) {
 #ifdef CB_DISPLAYLINK
         int got = SDL_WaitEventTimeout(&ev, 50);
 #else
-        int got = SDL_PollEvent(&ev);
+        int got = direct ? SDL_WaitEventTimeout(&ev, 50) : SDL_PollEvent(&ev);
 #endif
         double busy0 = wall_ms();
         while (got) {
             handle_event(&ev, quit);
             got = SDL_PollEvent(&ev);
         }
-        if (busy0 - checked > 1000) { update_display_period(); checked = busy0; }
+        if (busy0 - checked > 1000) { update_display_period(); update_window_pixels(); checked = busy0; }
+        int shown_now = __atomic_load_n(&want_shown, __ATOMIC_RELAXED);
+        if (shown_now != have_shown) {
+            if (shown_now) SDL_ShowWindow(win); else SDL_HideWindow(win);
+            have_shown = shown_now;
+        }
+        if (direct) {
+            __atomic_store_n(&win_visible, window_visible(), __ATOMIC_RELAXED);
+            int capture = __atomic_load_n(&want_capture, __ATOMIC_RELAXED), cursor = __atomic_load_n(&want_cursor, __ATOMIC_RELAXED);
+            if (capture != have_capture) { SDL_SetRelativeMouseMode(capture ? SDL_TRUE : SDL_FALSE); have_capture = capture; }
+            if (cursor != have_cursor) { SDL_ShowCursor(cursor ? SDL_ENABLE : SDL_DISABLE); have_cursor = cursor; }
+            double away = wall_ms() - busy0;
+            pthread_mutex_lock(&stats_mu);
+            if (away > window_busy_max) window_busy_max = away;
+            pthread_mutex_unlock(&stats_mu);
+            continue;
+        }
         int capture = __atomic_load_n(&want_capture, __ATOMIC_RELAXED), cursor = __atomic_load_n(&want_cursor, __ATOMIC_RELAXED);
         if (capture != have_capture) { SDL_SetRelativeMouseMode(capture ? SDL_TRUE : SDL_FALSE); have_capture = capture; }
         if (cursor != have_cursor) { SDL_ShowCursor(cursor ? SDL_ENABLE : SDL_DISABLE); have_cursor = cursor; }
@@ -892,6 +1071,10 @@ void floor_window_loop(int *quit) {
         if (busy > window_busy_max) window_busy_max = busy;
         pthread_mutex_unlock(&stats_mu);
     }
+    if (presenting) {
+        show_again();
+        pthread_join(present_thread, NULL);
+    }
 #else
     (void)quit;
 #endif
@@ -899,14 +1082,8 @@ void floor_window_loop(int *quit) {
 
 /* runs after every tick, with or without a window */
 void floor_after_tick(int patient) {
-    gpu_tick_end();
+    gpu_tick_end(patient);
     floor_audio_tick();
-    if (headless && show_gpu) {
-        /* Nothing is displayed, so collect the frame here. Stepping by hand
-         * waits for it, which keeps tests exact; a running game does not. */
-        int w, h;
-        gpu_frame(&w, &h, patient ? 500 : 2);
-    }
 }
 
 void floor_shutdown(void) {
@@ -919,6 +1096,7 @@ void floor_shutdown(void) {
     if (!headless) {
         if (tex) SDL_DestroyTexture(tex);
         if (ren) SDL_DestroyRenderer(ren);
+        if (metal_view) SDL_Metal_DestroyView(metal_view);
         if (win) SDL_DestroyWindow(win);
         SDL_Quit();
     }
@@ -934,7 +1112,7 @@ int floor_shot(const char *path) {
     FILE *f = fopen(path, "wb");
     if (!f) return -1;
     int gw = 0, gh = 0;
-    const uint8_t *g = show_gpu ? gpu_frame(&gw, &gh, 2000) : NULL;
+    const uint8_t *g = show_gpu ? gpu_capture(&gw, &gh, 2000) : NULL;
     if (g) {
         fprintf(f, "P6\n%d %d\n255\n", gw, gh);
         for (int i = 0; i < gw * gh; i++) fwrite(g + (size_t)i * 4, 1, 3, f);

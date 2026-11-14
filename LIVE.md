@@ -108,10 +108,17 @@ if (asset_version("water.wgsl") != seen) {
   that reuses the name of anything already visible, globals included; when it
   does, rename, do not restructure.
 - **A new feature does nothing.** Its setup was put in `init`.
-- **The GPU says `Busy`.** The last frame is not finished. Skip drawing this
+- **The GPU says `Busy`.** The GPU is two frames behind. Skip drawing this
   tick; it is not an error.
-- **The game needs something cbang does not have** (a device, an input). That
-  is a change to cbang, not to the game, and needs a restart. Say so.
+- **`... needs a newer cbang than the one running this game`.** The game was
+  started before that floor function existed. Nothing was applied. Do the
+  change without it if you can; otherwise it needs a restart, which loses the
+  game's memory, so say so and let the player choose.
+- **The game needs something cbang does not have at all** (a device, an
+  input). That is a change to cbang, not to the game. Say so.
+- **Thousands of things drawn one call each, or moved one by one on the CPU.**
+  Draw them in one `gpu_draw_instanced`; if moving them is the cost, move them
+  in a compute shader (`gpu_run`). `cbang perf` shows where a tick's time goes.
 
 ## When the player reports a bug
 

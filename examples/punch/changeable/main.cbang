@@ -1,0 +1,99 @@
+// punch: two machines behind routers find each other with no port forwarding.
+//
+// Each side opens one UDP socket and asks two public STUN servers "what
+// address do you see me at?". That is the address its router has opened for
+// this socket. Each side is then told the other's address (here: a line in
+// data/peer.txt, "ip port") and both start sending to it. A router lets
+// packets in from an address its own machine has just sent to, so once both
+// have sent, both get through.
+//
+// If the two STUN servers report different ports (port != port2), the router
+// gives every destination its own port and this cannot work without a relay.
+
+const int PING = 0x50494E47;
+const int PONG = 0x504F4E47;
+
+int sock; int stunA; int stunB; int peer;
+int ip0; int ip1; int ip2; int ip3; int port; int port2;
+int ticks; int sent; int pingsGot; int pongsGot; int rttMs; int rttBest = 99999;
+byte req[20]; byte got[1200]; byte out[16]; byte file[64]; byte peerIp[64]; byte peerText[64];
+
+void ask(int server) {
+    // a STUN binding request: type 1, length 0, the magic number, twelve bytes of our choosing
+    fill(req, 0);
+    try req[1] = 1;
+    try req[4] = 0x21; try req[5] = 0x12; try req[6] = 0xA4; try req[7] = 0x42;
+    for (int i = 8; i < 20; i++) { try req[i] = (byte)(rand() & 255); }
+    udp_send(sock, server, req, 20) catch { }
+}
+
+// reads the address out of a STUN answer; returns the port, or 0
+int answer(int n, bool keep) {
+    if (n < 20 || try got[0] != 1 || try got[1] != 1) { return 0; }
+    int at = 20;
+    while (at + 4 <= n) {
+        int kind = (try got[at]) * 256 + try got[at + 1];
+        int size = (try got[at + 2]) * 256 + try got[at + 3];
+        if (kind == 0x0020 && size >= 8 && at + 12 <= n) {      // the address, scrambled with the magic number
+            if (keep) {
+                ip0 = (try got[at + 8]) ^ 0x21; ip1 = (try got[at + 9]) ^ 0x12;
+                ip2 = (try got[at + 10]) ^ 0xA4; ip3 = (try got[at + 11]) ^ 0x42;
+            }
+            return (((try got[at + 6]) ^ 0x21) << 8) | ((try got[at + 7]) ^ 0x12);
+        }
+        at += 4 + ((size + 3) & ~3);
+    }
+    return 0;
+}
+
+// data/peer.txt holds "1.2.3.4 5000"
+void findPeer() {
+    fill(file, 0);
+    int n = file_read("peer.txt", file) catch (e) { return; }
+    fill(peerIp, 0);
+    int i = 0;
+    while (i < n && try file[i] != ' ') { try peerIp[i] = try file[i]; i++; }
+    int p = 0;
+    for (i = i + 1; i < n && try file[i] >= '0' && try file[i] <= '9'; i++) { p = p * 10 + (try file[i]) - '0'; }
+    peer = net_resolve(peerIp, p) catch 0;
+    if (peer != 0) { net_address(peer, peerText); }
+}
+
+void run() {
+    ticks += 1;
+    if (sock == 0) { sock = try udp_open(47123); }
+    if (stunA == 0) { stunA = net_resolve("stun.l.google.com", 19302) catch 0; }
+    if (stunB == 0) { stunB = net_resolve("stun.cloudflare.com", 3478) catch 0; }
+    if (ticks % 60 == 1) {          // asking again also keeps the router's opening alive
+        if (stunA != 0) { try ask(stunA); }
+        if (stunB != 0) { try ask(stunB); }
+        if (peer == 0) { try findPeer(); }
+    }
+    for (int k = 0; k < 100; k++) {
+        int n = try udp_recv(sock, got);
+        if (n < 0) { break; }
+        int from = udp_from(sock);
+        if (from == stunA) { int p = try answer(n, true); if (p != 0) { port = p; } continue; }
+        if (from == stunB) { int p = try answer(n, false); if (p != 0) { port2 = p; } continue; }
+        if (n < 8) { continue; }
+        int kind = try get_int(got, 0);
+        if (kind == PING) {
+            pingsGot += 1;
+            try put_int(got, 0, PONG);
+            udp_send(sock, from, got, 8) catch { }          // answer whoever it came from
+        } else if (kind == PONG) {
+            pongsGot += 1;
+            rttMs = time_ms() - try get_int(got, 4);
+            if (rttMs < rttBest) { rttBest = rttMs; }
+        }
+    }
+    if (peer != 0 && ticks % 6 == 0) {
+        try put_int(out, 0, PING);
+        try put_int(out, 4, time_ms());
+        udp_send(sock, peer, out, 8) catch { }
+        sent += 1;
+    }
+}
+
+void init() { }
+void tick() { try run(); }

@@ -12,6 +12,11 @@
 #include <pthread/qos.h>
 #endif
 #include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -38,7 +43,13 @@ static int stepped;             /* ticks were run by hand since the last frame w
 /* ---------- timing ---------- */
 typedef struct { uint64_t n, over; double sum, max; float recent[1024]; } Stat;
 typedef struct { long tick; double load_ms, migrate_ms, total_ms; int migrated; } SwapRec;
-static Stat st_tick, st_interval, st_command, st_oversleep;
+static Stat st_tick, st_interval, st_command, st_oversleep, st_handover;
+
+/* which floor functions this holder has; a test can pretend to be an older cbang */
+static int floor_level(void) {
+    const char *t = getenv("CBANG_TEST_FLOOR");
+    return t ? atoi(t) : CB_FLOOR_LEVEL;
+}
 static SwapRec swaps[8];
 static int nswaps;
 static double frame_ms = 1000.0 / 60;
@@ -82,6 +93,7 @@ static void do_perf(Buf *b, const char *arg) {
         memset(&st_command, 0, sizeof st_command);
         floor_window_stats_reset();
         memset(&st_oversleep, 0, sizeof st_oversleep);
+        memset(&st_handover, 0, sizeof st_handover);
         memset(ticks_per_frame, 0, sizeof ticks_per_frame);
         nswaps = 0;
         buf_puts(b, "ok: timing reset\n");
@@ -89,6 +101,7 @@ static void do_perf(Buf *b, const char *arg) {
     }
     const struct { const char *name; Stat *s; const char *over; } rows[] = {
         { "tick()  ", &st_tick, "longer than one frame" },
+        { "handover", &st_handover, "longer than 2 ms (after a tick: sound, GPU upkeep, passing the frame on)" },
         { "frame   ", &st_interval, "late by more than half a frame" },
         { "commands", &st_command, "longer than 2 ms" },
         { "overslept", &st_oversleep, "by more than 2 ms" },
@@ -402,8 +415,11 @@ static int h_par_run(CbCtx *c, int64_t begin, int64_t end, int64_t grain, ParBod
     par_start();
     if (c->in_parallel || par_threads <= 1) return body(c, env, begin, end);    /* already on a worker: run it here */
     if (grain <= 0) {
+        /* Many pieces per core, so uneven work evens out; down to one item a
+         * piece, because a short loop is as likely sixteen chunks of a world
+         * to rebuild as sixteen numbers to add. */
         grain = n / ((int64_t)par_threads * 8);
-        if (grain < 16) grain = 16;
+        if (grain < 1) grain = 1;
     }
     if (n <= grain) return body(c, env, begin, end);
     ParJob j;
@@ -486,13 +502,14 @@ static int h_file_size(CbCtx *c, CbSlice name, int32_t *out) {
     return size_of_file(xfmt_tmp("%s/data/%s", prog_dir, rel), out);
 }
 
-static int h_file_write(CbCtx *c, CbSlice name, CbSlice src, int32_t n) {
+/* writes the file whole, or not at all, under one of the program's directories */
+static int write_under(CbCtx *c, const char *sub, CbSlice name, CbSlice src, int32_t n) {
     char rel[256];
     if (!take_name(name, rel)) return CB_E_BADNAME;
     if (n < 0 || (uint32_t)n > src.n) return CB_E_BOUNDS;
     if (n > 64 * 1024 * 1024) return CB_E_TOOBIG;
     char path[2048], tmp[2100];
-    snprintf(path, sizeof path, "%s/data/%s", prog_dir, rel);
+    snprintf(path, sizeof path, "%s/%s/%s", prog_dir, sub, rel);
     for (char *p = path + strlen(prog_dir) + 1; *p; p++) {      /* make the directories on the way */
         if (*p != '/') continue;
         *p = 0;
@@ -506,6 +523,127 @@ static int h_file_write(CbCtx *c, CbSlice name, CbSlice src, int32_t n) {
     if (fclose(f) || put != (size_t)n || rename(tmp, path)) { unlink(tmp); return CB_E_IO; }
     c->budget -= n / 64 + 16;
     return 0;
+}
+
+static int h_file_write(CbCtx *c, CbSlice name, CbSlice src, int32_t n) { return write_under(c, "data", name, src, n); }
+
+static int h_file_remove(CbCtx *c, CbSlice name) {
+    char rel[256];
+    if (!take_name(name, rel)) return CB_E_BADNAME;
+    c->budget -= 100;
+    if (unlink(xfmt_tmp("%s/data/%s", prog_dir, rel))) return errno == ENOENT ? CB_E_NOTFOUND : CB_E_IO;
+    return 0;
+}
+
+/* ticks per second this program is run at; 0 if it runs as fast as it can */
+static int tick_hz;
+static int32_t h_tick_rate(CbCtx *c) { (void)c; return tick_hz; }
+
+/* ---------- the program's own source ----------
+ * A program can read and write the files it is made of, under changeable/,
+ * and ask for them to be applied to itself: the same thing `cbang apply`
+ * does, started from inside. What it does with that is its business; a
+ * server handing new code to its clients is one use. The compiler runs as a
+ * separate process, so a tick never waits for it. */
+static int h_source_write(CbCtx *c, CbSlice name, CbSlice src, int32_t n) { return write_under(c, "changeable", name, src, n); }
+
+static int h_source_read(CbCtx *c, CbSlice name, CbSlice dst, int32_t *out) {
+    char rel[256];
+    if (!take_name(name, rel)) return CB_E_BADNAME;
+    return read_into(c, xfmt_tmp("%s/changeable/%s", prog_dir, rel), dst, out);
+}
+
+static int h_source_size(CbCtx *c, CbSlice name, int32_t *out) {
+    (void)c;
+    char rel[256];
+    if (!take_name(name, rel)) return CB_E_BADNAME;
+    return size_of_file(xfmt_tmp("%s/changeable/%s", prog_dir, rel), out);
+}
+
+static int h_source_remove(CbCtx *c, CbSlice name) {
+    char rel[256];
+    if (!take_name(name, rel)) return CB_E_BADNAME;
+    c->budget -= 100;
+    if (unlink(xfmt_tmp("%s/changeable/%s", prog_dir, rel))) return errno == ENOENT ? CB_E_NOTFOUND : CB_E_IO;
+    return 0;
+}
+
+static pid_t apply_pid;
+static int apply_fd = -1, apply_state;      /* 0 never asked, 1 under way, 2 applied, 3 refused */
+static char apply_text[8192];
+static size_t apply_len;
+
+/* the path of the cbang that is running, to start another of */
+static const char *self_path(void) {
+    static char path[4096];
+    if (path[0]) return path;
+#ifdef __APPLE__
+    uint32_t size = sizeof path;
+    if (_NSGetExecutablePath(path, &size)) path[0] = 0;
+#else
+    ssize_t n = readlink("/proc/self/exe", path, sizeof path - 1);
+    path[n > 0 ? n : 0] = 0;
+#endif
+    if (!path[0]) snprintf(path, sizeof path, "cbang");
+    return path;
+}
+
+/* takes what the compiler has said so far, and notices when it is done */
+static void apply_poll(void) {
+    if (apply_state != 1) return;
+    for (;;) {
+        char buf[1024];
+        ssize_t n = read(apply_fd, buf, sizeof buf);
+        if (n <= 0) break;
+        size_t room = sizeof apply_text - 1 - apply_len;
+        if ((size_t)n > room) n = (ssize_t)room;
+        memcpy(apply_text + apply_len, buf, (size_t)n);
+        apply_len += (size_t)n;
+        apply_text[apply_len] = 0;
+    }
+    int status = 0;
+    if (waitpid(apply_pid, &status, WNOHANG) != apply_pid) return;
+    close(apply_fd);
+    apply_fd = -1;
+    apply_state = WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 2 : 3;
+}
+
+extern char **environ;
+static int h_source_apply(CbCtx *c) {
+    apply_poll();
+    if (apply_state == 1) return CB_E_BUSY;
+    c->budget -= 5000;
+    int fds[2];
+    if (pipe(fds)) return CB_E_IO;
+    fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL, 0) | O_NONBLOCK);
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], 1);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], 2);
+    posix_spawn_file_actions_addclose(&fa, fds[1]);
+    char *argv[] = { (char *)self_path(), "apply", (char *)prog_dir, "--quick", NULL };
+    int rc = posix_spawn(&apply_pid, self_path(), &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(fds[1]);
+    if (rc) { close(fds[0]); return CB_E_IO; }
+    apply_fd = fds[0];
+    apply_len = 0;
+    apply_text[0] = 0;
+    apply_state = 1;
+    return 0;
+}
+
+static int32_t h_source_state(CbCtx *c) { (void)c; apply_poll(); return apply_state; }
+
+/* what the compiler said about the last apply: its errors, or its "ok" */
+static int32_t h_source_message(CbCtx *c, CbSlice dst) {
+    (void)c;
+    apply_poll();
+    size_t n = apply_len < dst.n ? apply_len : dst.n;
+    memcpy(dst.p, apply_text, n);
+    if (n < dst.n) memset((uint8_t *)dst.p + n, 0, dst.n - n);
+    return (int32_t)n;
 }
 
 static int h_asset_read(CbCtx *c, CbSlice name, CbSlice dst, int32_t *out) {
@@ -1062,8 +1200,8 @@ static int handle_command(char *line, Buf *reply) {
     char *arg = strchr(line, ' ');
     if (arg) *arg++ = 0;
     if (!strcmp(line, "status")) {
-        buf_printf(reply, "running code=%s source=%s schema=%s assets=%s tick=%ld errors=%ld\n", cur.m->code_hash, cur.m->source_hash,
-                   cur.m->schema_hash, assets ? assets->id : "none", tick_no, err_total);
+        buf_printf(reply, "running code=%s source=%s schema=%s assets=%s tick=%ld errors=%ld floor=%d\n", cur.m->code_hash, cur.m->source_hash,
+                   cur.m->schema_hash, assets ? assets->id : "none", tick_no, err_total, floor_level());
     } else if (!strcmp(line, "swap") && arg) {
         return swap_begin(arg, reply);
     } else if (!strcmp(line, "dump")) {
@@ -1074,6 +1212,8 @@ static int handle_command(char *line, Buf *reply) {
         do_perf(reply, arg);
     } else if (!strcmp(line, "audio")) {
         floor_audio_stats(reply);
+    } else if (!strcmp(line, "net")) {
+        net_stats(reply);
     } else if (!strcmp(line, "gpu")) {
         gpu_stats(reply);
     } else if (!strcmp(line, "wav") && arg) {
@@ -1084,6 +1224,9 @@ static int handle_command(char *line, Buf *reply) {
     } else if (!strcmp(line, "shot") && arg) {
         if (floor_shot(arg)) buf_printf(reply, "failed: cannot write %s\n", arg);
         else buf_printf(reply, "ok: wrote %s\n", arg);
+    } else if (!strcmp(line, "window") && arg) {
+        if (floor_window_show(!strcmp(arg, "show"))) buf_puts(reply, "failed: there is no window\n");
+        else buf_puts(reply, "ok\n");
     } else if (!strcmp(line, "key") && arg) {
         int code = 0, down = 0;
         if (sscanf(arg, "%d %d", &code, &down) == 2) { floor_set_key(code, down); buf_puts(reply, "ok\n"); }
@@ -1148,7 +1291,7 @@ static void server_poll(void) {
             stepped = 1;
             while (pending_steps > 0 && !quitting()) {
                 swap_poll(0);
-                floor_set_virtual_ms(tick_no * 1000 / 60);
+                floor_set_virtual_ms(tick_no * 1000 / (tick_hz > 0 ? tick_hz : 60));
                 floor_input_tick();
                 run_entry(cur.m->tick, "tick");
                 floor_after_tick(1);
@@ -1226,6 +1369,7 @@ static void *game_main(void *arg) {
 
         server_poll();
         swap_poll(0);                       /* swaps happen here, between ticks, with an empty stack */
+        apply_poll();
 
         int due = 0;
         if (paused) {
@@ -1244,19 +1388,24 @@ static void *game_main(void *arg) {
             if (due > 8) { due = 8; acc = 0; } else acc -= due * T;
         }
         if (!paused) ticks_per_frame[due < 3 ? due : 3]++;
+        double handover = 0;
         for (int i = 0; i < due && !quitting(); i++) {
-            if (o->headless) floor_set_virtual_ms(tick_no * 1000 / 60);
+            if (o->headless) floor_set_virtual_ms(tick_no * 1000 / (tick_hz > 0 ? tick_hz : 60));
             double t0 = now_ms();
             floor_input_tick();
             run_entry(cur.m->tick, "tick");
-            stat_add(&st_tick, now_ms() - t0, frame_ms);
+            double t1 = now_ms();
+            stat_add(&st_tick, t1 - t0, frame_ms);
             floor_after_tick(0);
+            handover += now_ms() - t1;
             tick_no++;
             if (o->ticks && tick_no >= o->ticks) break;
         }
         if (due > 0 || stepped) {
             stepped = 0;
+            double p0 = now_ms();
             floor_publish();
+            if (due > 0) stat_add(&st_handover, handover + now_ms() - p0, 2.0);
         }
 
         double n = now_ms();
@@ -1280,7 +1429,7 @@ static void *game_main(void *arg) {
 int cb_run(const char *dir, RunOpts *o) {
     prog_dir = dir;
     CompileResult res;
-    if (cb_compile(dir, NULL, NULL, &res)) {
+    if (cb_compile(dir, NULL, NULL, 0, &res)) {
         fputs(cb_diag.p ? cb_diag.p : "", stderr);
         fprintf(stderr, "cbang: %s does not compile\n", dir);
         return 1;
@@ -1312,6 +1461,16 @@ int cb_run(const char *dir, RunOpts *o) {
     floor_fill_host(&host);
     host.file_read = h_file_read;
     host.file_write = h_file_write;
+    host.file_remove = h_file_remove;
+    host.tick_rate = h_tick_rate;
+    host.source_write = h_source_write;
+    host.source_read = h_source_read;
+    host.source_size = h_source_size;
+    host.source_remove = h_source_remove;
+    host.source_apply = h_source_apply;
+    host.source_state = h_source_state;
+    host.source_message = h_source_message;
+    net_fill_host(&host);
     host.file_size = h_file_size;
     host.asset_read = h_asset_read;
     host.asset_size = h_asset_size;
@@ -1333,6 +1492,7 @@ int cb_run(const char *dir, RunOpts *o) {
     if (o->headless) floor_set_virtual_ms(0);
     fprintf(stderr, "cbang: running %s (code %s)%s\n", dir, m->code_hash, paused ? ", paused: advance with `cbang step`" : "");
     run_opts = o;
+    tick_hz = o->fps > 0 ? o->fps : 0;
     if (o->headless) {
         game_main(NULL);
     } else {
@@ -1349,6 +1509,7 @@ int cb_run(const char *dir, RunOpts *o) {
     swap_poll(1);
     close(srv);
     unlink(sock_path);
+    net_shutdown();
     floor_shutdown();
     fprintf(stderr, "cbang: stopped at tick %ld\n", tick_no);
     return 0;

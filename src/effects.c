@@ -11,8 +11,8 @@
  * `parallel for (Zombie@ z in Zombie)` writes only the job's own zombie. */
 #include "cbang.h"
 
-enum { DEV_SCREEN, DEV_RNG, DEV_AUDIO, DEV_GPU, DEV_FILES, DEV_WINDOW, NDEV };
-static const char *dev_names[NDEV] = { "the screen", "the random number generator", "the sound queue", "the GPU", "the data files", "the window" };
+enum { DEV_SCREEN, DEV_RNG, DEV_AUDIO, DEV_GPU, DEV_FILES, DEV_WINDOW, DEV_NET, DEV_SOURCE, NDEV };
+static const char *dev_names[NDEV] = { "the screen", "the random number generator", "the sound queue", "the GPU", "the data files", "the window", "the network", "the program's source" };
 
 typedef struct { uint64_t *w; } Set;
 struct Effects { Set r, w; Set *pr, *pw; };
@@ -157,8 +157,10 @@ static int device_of(const char *name, int *write) {
     if (!strcmp(name, "mouse_capture") || !strcmp(name, "mouse_show")) return DEV_WINDOW;
     if (!strcmp(name, "audio_push")) return DEV_AUDIO;
     if (!strcmp(name, "audio_queued")) { *write = 0; return DEV_AUDIO; }
-    if (!strcmp(name, "file_write")) return DEV_FILES;
+    if (!strcmp(name, "file_write") || !strcmp(name, "file_remove")) return DEV_FILES;
     if (!strcmp(name, "file_read") || !strcmp(name, "file_size")) { *write = 0; return DEV_FILES; }
+    if (!strncmp(name, "net_", 4) || !strncmp(name, "udp_", 4) || !strncmp(name, "tcp_", 4) || !strncmp(name, "local_", 6)) return DEV_NET;
+    if (!strncmp(name, "source_", 7)) return DEV_SOURCE;
     if (!strncmp(name, "gpu_", 4) && strcmp(name, "gpu_ok") && strcmp(name, "gpu_width") && strcmp(name, "gpu_height")) return DEV_GPU;
     return -1;
 }
@@ -185,7 +187,7 @@ static void fx_call(Expr *e) {
         const char *sig = e->bi->sig;
         for (int i = 0; i < e->nargs && sig[i + 1]; i++) {
             char k = sig[i + 1];
-            if (k == 'S') touch(e->args[i], 1);
+            if (k == 'S' || k == 'G' || k == 'J') touch(e->args[i], 1);
             else if (k == 's' || k == 'F' || k == 'I') touch(e->args[i], 0);
             else fx_expr(e->args[i]);
         }
@@ -291,7 +293,10 @@ static void fx_stmt(Stmt *s) {
         }
         for (int i = 0; i < s->nbody; i++) fx_stmt(s->body[i]);
         break;
-    case ST_DECL: fx_expr(s->e); break;
+    case ST_DECL:
+        fx_expr(s->e);
+        for (int i = 0; i < s->ninits; i++) fx_expr(s->inits[i]);
+        break;
     case ST_ASSIGN:
         fx_expr(s->e);
         if (strcmp(s->op, "=")) touch(s->lhs, 0);

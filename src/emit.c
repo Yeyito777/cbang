@@ -197,12 +197,14 @@ static void emit_call(Expr *e) {
         const Builtin *b = e->bi;
         int has_ret = b->sig[0] != 'v';
         const char *comma = e->nargs ? ", " : "";
+        /* most are entries in the holder's table; a few are helpers compiled into the program itself */
+        const char *callee = !strncmp(b->host, "cb_", 3) ? b->host : xfmt("c->host->%s", b->host);
         if (!b->fallible) {
-            O("c->host->%s(c%s%s); })", b->host, comma, args.p);
+            O("%s(c%s%s); })", callee, comma, args.p);
             return;
         }
-        if (has_ret) O("int32_t __r%d = 0; ", id);
-        O("int __c%d = c->host->%s(c%s%s%s); if (__c%d) { cb_raise(c, __c%d, \"%s\", %d); ", id, b->host, comma, args.p,
+        if (has_ret) O("%s __r%d = 0; ", b->sig[0] == 'f' ? "float" : "int32_t", id);
+        O("int __c%d = %s(c%s%s%s); if (__c%d) { cb_raise(c, __c%d, \"%s\", %d); ", id, callee, comma, args.p,
           has_ret ? xfmt(", &__r%d", id) : "", id, id, fname(), e->loc.line);
         jump(xfmt("__c%d", id));
         O(" } %s; })", has_ret ? xfmt("__r%d", id) : "(void)0");
@@ -405,6 +407,11 @@ static void emit_core(Stmt *s) {
             O("%s = ", vname(s->var));
             ee(s->e);
             O(";");
+        }
+        for (int i = 0; i < s->ninits && i < s->var->type->count; i++) {
+            O("%s[%d] = ", vname(s->var), i);
+            ee(s->inits[i]);
+            O("; ");
         }
         break;
     case ST_ASSIGN: {

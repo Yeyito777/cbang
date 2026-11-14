@@ -61,12 +61,12 @@ void seasons() {
 }
 
 bool grainKind(int k) {
-    return k == DIRT || k == SEED || k == LITTER || k == ASH || k == RUBBLE;
+    return k == DIRT || k == SEED || k == LITTER || k == ASH || k == RUBBLE || k == SAND || k == PEAT || k == SPORE;
 }
 
 bool matches(int k, int mode) {
     switch (mode) {
-        case M_BURN: return k == PLANT || k == FLOWER || k == SEED || k == GRASS || k == MOSS || k == SHRUB || k == WOOD || k == LEAF || k == LITTER;
+        case M_BURN: return k == PLANT || k == FLOWER || k == SEED || k == GRASS || k == MOSS || k == SHRUB || k == WOOD || k == LEAF || k == LITTER || try fuelKind(k) || k == MUSHROOM;
         case M_SOIL: return k == DIRT || k == MUD || k == PACKED || k == ASH || k == LITTER;
         case M_WET: return k == WATER || k == ALGAE || k == MUD || k == STEAM;
         case M_ROCK: return k == STONE || k == BRICK || k == PACKED || k == RUBBLE || k == ROCK || k == SANDSTONE || k == SHALE;
@@ -197,6 +197,7 @@ int sprout(float x, float y, int k, float h, int first) {
 
 void ignite(int p) {
     float burn = try kind[p] == WOOD ? 3.0 : 1.0;   // trunks burn longest
+    if (try kind[p] == COAL) { burn = 6.0; }        // coal longer still
     try become(p, EMBER, burn);
     burnt += 1;
 }

@@ -387,6 +387,38 @@ X
 out=$("$CB" check "$d" 2>&1)
 has "local too large for the stack is refused" "$out" "KB of stack"
 
+accept "a local array can list its values" <<'X'
+int total;
+void init() { }
+void tick() {
+    int a[] = { 1, 2, 3 };
+    float f[4] = { 1.5, 2 };
+    byte b[] = { 104, 105 };
+    total = a[0] + a[2] + len(a) + len(f) + len(b);
+}
+X
+
+reject "too many values for the array" "3 values for an array of 2" <<'X'
+void init() { }
+void tick() { int a[2] = { 1, 2, 3 }; }
+X
+
+reject "[] needs values" "takes its length from the values" <<'X'
+void init() { }
+void tick() { int a[]; }
+X
+
+reject "a value of the wrong type in a list" "1 error" <<'X'
+void init() { }
+void tick() { int a[] = { 1, true }; }
+X
+
+reject "a global array takes no list" "only a local array can be given its values" <<'X'
+int a[] = { 1, 2 };
+void init() { }
+void tick() { }
+X
+
 echo "== runtime: every crash-class operation becomes an Error"
 
 d=$(mkprog torture)
@@ -825,8 +857,8 @@ void tick() {
 }
 X
 want=""
-for T in 1 0; do
-    CBANG_THREADS=$T start "$d" && {
+for threads in 1 0; do
+    CBANG_THREADS=$threads start "$d" && {
         "$CB" step "$d" 5 >/dev/null
         out=$("$CB" dump "$d" | grep -E "^  (total|alive|ticks|a|b|caught) " | tr '\n' ' ')
         if [ -z "$want" ]; then
@@ -844,6 +876,29 @@ all: $out"
         sleep 0.2
     }
 done
+unset CBANG_THREADS
+
+# a short parallel loop of heavy jobs is still spread over the cores
+d=$(mkprog fewjobs)
+cat > "$d/changeable/main.cbang" <<'X'
+struct Job { int sum; }
+int total;
+void work(Job@ j) { int s = 0; for (int i = 0; i < 200000; i++) { s += i & 7; } try j.sum = s; }
+void init() { for (int i = 0; i < 8; i++) { Job@ j = try new Job; } }
+void tick() {
+    parallel for (Job@ j in Job) { try work(j); }
+    total = 0;
+    for (Job@ j in Job) { total += try j.sum; }
+}
+X
+CBANG_THREADS=4
+export CBANG_THREADS
+start "$d" && {
+    "$CB" step "$d" 1 >/dev/null
+    has "eight heavy jobs give the right answer" "$("$CB" dump "$d")" "total = 5600000"
+    has "and were handed out one at a time" "$("$CB" perf "$d")" "1 runs on 4 threads, 8 chunks"
+    "$CB" quit "$d" >/dev/null
+}
 unset CBANG_THREADS
 
 echo "== GPU"
@@ -953,10 +1008,749 @@ start "$d" && {
         has "clear colour" "$(pixel "$d/s.ppm" 2 2)" "32 32 64"
         has "triangle corner is red" "$(pixel "$d/s.ppm" 30 710)" "245 6 3"
         has "textured quad takes the uniform tint" "$(pixel "$d/s.ppm" 864 72)" "255 255 0"
-        has "gpu report" "$("$CB" gpu "$d")" "5 frames shown, 0 dropped"
+        has "gpu report" "$("$CB" gpu "$d")" "5 frames drawn, 0 refused as busy"
     else
         echo "    (no GPU on this machine or in this build: GPU checks skipped)"
         has "without a GPU the program still runs" "$("$CB" status "$d")" "tick=6"
+    fi
+    "$CB" quit "$d" >/dev/null
+}
+
+d=$(mkprog gpu2)
+mkdir -p "$d/changeable/assets"
+cat > "$d/changeable/assets/depth.wgsl" <<'X'
+struct V { @builtin(position) pos: vec4f, @location(0) col: vec3f };
+@vertex fn vs_main(@location(0) p: vec3f, @location(1) col: vec3f) -> V {
+    var o: V;
+    o.pos = vec4f(p, 1.0);
+    o.col = col;
+    return o;
+}
+@fragment fn fs_main(v: V) -> @location(0) vec4f { return vec4f(v.col, 1.0); }
+X
+cat > "$d/changeable/assets/double.wgsl" <<'X'
+@group(0) @binding(0) var<storage, read_write> d: array<f32>;
+@compute @workgroup_size(16) fn cs_main(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x < arrayLength(&d)) { d[id.x] = d[id.x] * 2.0 + 1.0; }
+}
+X
+cat > "$d/changeable/assets/fill.wgsl" <<'X'
+struct U { col: vec4f };
+@group(0) @binding(0) var<uniform> u: U;
+@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    var p = array<vec2f, 4>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0), vec2f(1.0, 1.0));
+    return vec4f(p[i], 0.0, 1.0);
+}
+@fragment fn fs_main() -> @location(0) vec4f { return u.col; }
+X
+cat > "$d/changeable/assets/inst.wgsl" <<'X'
+struct V { @builtin(position) pos: vec4f, @location(0) col: vec3f };
+@vertex fn vs_main(@location(0) p: vec2f, @location(1) off: vec2f, @location(2) col: vec3f, @location(3) flag: u32) -> V {
+    var o: V;
+    o.pos = vec4f(p + off, 0.0, 1.0);
+    o.col = col;
+    if (flag == 1u) { o.col = vec3f(1.0, 1.0, 1.0); }
+    return o;
+}
+@fragment fn fs_main(v: V) -> @location(0) vec4f { return vec4f(v.col, 1.0); }
+X
+cat > "$d/changeable/assets/load.wgsl" <<'X'
+@group(0) @binding(0) var a: texture_2d<f32>;
+@group(0) @binding(1) var b: texture_2d<f32>;
+struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
+@vertex fn vs_main(@location(0) p: vec2f, @location(1) uv: vec2f) -> V { var o: V; o.pos = vec4f(p, 0.0, 1.0); o.uv = uv; return o; }
+@fragment fn fs_main(v: V) -> @location(0) vec4f { return vec4f(textureLoad(a, vec2i(0, 0), 0).r, textureLoad(b, vec2i(0, 0), 0).g, 0.0, 1.0); }
+X
+cat > "$d/changeable/assets/mrt.wgsl" <<'X'
+struct O { @location(0) a: vec4f, @location(1) b: vec4f };
+@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    return vec4f(p[i], 0.0, 1.0);
+}
+@fragment fn fs_main() -> O { var o: O; o.a = vec4f(1.0, 0.0, 0.0, 1.0); o.b = vec4f(0.4, 2.0, 0.0, 1.0); return o; }
+X
+cat > "$d/changeable/assets/nocs.wgsl" <<'X'
+@compute @workgroup_size(1) fn other() { }
+X
+cat > "$d/changeable/assets/place.wgsl" <<'X'
+@group(0) @binding(0) var<storage, read_write> d: array<f32>;
+@compute @workgroup_size(1) fn cs_main() {
+    d[0] = 1.5; d[1] = -1.5; d[2] = 0.0; d[3] = 1.0; d[4] = 1.0; d[5] = bitcast<f32>(0u);
+}
+X
+cat > "$d/changeable/assets/shadow_fill.wgsl" <<'X'
+@vertex fn vs_main(@location(0) p: vec3f) -> @builtin(position) vec4f { return vec4f(p, 1.0); }
+X
+cat > "$d/changeable/assets/shadow_show.wgsl" <<'X'
+@group(0) @binding(0) var m: texture_depth_2d;
+@group(0) @binding(1) var s: sampler_comparison;
+struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
+@vertex fn vs_main(@location(0) p: vec2f, @location(1) uv: vec2f) -> V { var o: V; o.pos = vec4f(p, 0.0, 1.0); o.uv = uv; return o; }
+@fragment fn fs_main(v: V) -> @location(0) vec4f { let lit = textureSampleCompare(m, s, v.uv, 0.5); return vec4f(lit, lit, lit, 1.0); }
+X
+cat > "$d/changeable/assets/show.wgsl" <<'X'
+struct U { scale: vec4f };
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var t: texture_2d<f32>;
+@group(0) @binding(2) var s: sampler;
+struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
+@vertex fn vs_main(@location(0) p: vec2f, @location(1) uv: vec2f) -> V { var o: V; o.pos = vec4f(p, 0.0, 1.0); o.uv = uv; return o; }
+@fragment fn fs_main(v: V) -> @location(0) vec4f { return vec4f(textureSampleLevel(t, s, v.uv, u.scale.w).rgb * u.scale.rgb, 1.0); }
+X
+cat > "$d/changeable/main.cbang" <<'X'
+int ready; int refused; int frames; int busy; int wide;
+int pInst; int quad; int insts; int placed; int pPlace; int bPlace;
+int pDepth; int slabs;
+int pComp; int data; int bComp; float sum; float third; int got; int asked; int gotInts;
+int tA; int tB; int pMrt; int pShow; int bShowA; int bShowB; int uA; int uB;
+int tR8; int tF32; int pLoad; int bLoad;
+int tMip; int bMip; int uMip; int tRect; int bRect;
+int pFill; int uWhite; int uPink; int bWhite; int bPink;
+int shadowMap; int pShadowFill; int pShadowShow; int bShadow; int shadowQuad;
+int cells; int small; int big;
+byte msg[400];
+byte src[4000];
+
+int shader(const byte[] name) {
+    fill(src, 0);
+    int n = try asset_read(name, src);
+    return try gpu_shader(src);
+}
+
+// two triangles covering cell (cx, cy) of the 4x4 grid, with texture coordinates
+void cell(float[] v, int at, int cx, int cy) {
+    float x0 = -1.0 + cx * 0.5; float x1 = x0 + 0.5; float y1 = 1.0 - cy * 0.5; float y0 = y1 - 0.5;
+    float q[] = { x0, y1, 0.0, 0.0,  x1, y1, 1.0, 0.0,  x0, y0, 0.0, 1.0,  x1, y1, 1.0, 0.0,  x1, y0, 1.0, 1.0,  x0, y0, 0.0, 1.0 };
+    for (int i = 0; i < 24; i++) { try v[at * 24 + i] = q[i]; }
+}
+
+int uniform4(float a, float b, float c2, float d) {
+    int u = try gpu_buffer(16, GPU_UNIFORM);
+    float v[] = { a, b, c2, d };
+    try gpu_write_floats(u, 0, v);
+    return u;
+}
+
+void setup() {
+    try gpu_resize(64, 64);
+    wide = window_width();
+
+    // instancing: one small square, three instances, one buffer of mixed floats and a u32
+    int sInst = try shader("inst.wgsl");
+    int oInst[] = { GPU_ATTRS, 2, GPU_INSTANCE_ATTRS, 2, 3, GPU_U32, GPU_CULL, GPU_CULL_NONE };
+    pInst = try gpu_pipeline_with(sInst, oInst);
+    quad = try gpu_buffer(48, GPU_VERTEX);
+    float sq[] = { -1.0, 1.0, -0.5, 1.0, -1.0, 0.5,  -0.5, 1.0, -0.5, 0.5, -1.0, 0.5 };
+    try gpu_write_floats(quad, 0, sq);
+    insts = try gpu_buffer(72, GPU_VERTEX);
+    float rows[] = { 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,   0.5, 0.0, 0.0, 1.0, 0.0, 0.0,   1.0, 0.0, 0.0, 0.0, 1.0, 0.0 };
+    try gpu_write_floats(insts, 0, rows);
+    int one[] = { 1 };
+    try gpu_write_ints(insts, 68, one);
+
+    // the same pipeline fed from a storage buffer that a compute shader fills
+    placed = try gpu_buffer(24, GPU_STORAGE);
+    pPlace = try gpu_compute(try shader("place.wgsl"));
+    int rPlace[] = { placed };
+    bPlace = try gpu_bind(pPlace, rPlace);
+
+    // depth: the near slab is drawn first and must stay in front
+    int oDepth[] = { GPU_ATTRS, 3, 3, GPU_DEPTH_TEST, GPU_DEPTH_LESS };
+    pDepth = try gpu_pipeline_with(try shader("depth.wgsl"), oDepth);
+    slabs = try gpu_buffer(288, GPU_VERTEX);
+    float sl[] = {
+        -1.0, 0.5, 0.2, 1.0, 0.0, 0.0,   0.0, 0.5, 0.2, 1.0, 0.0, 0.0,  -1.0, 0.0, 0.2, 1.0, 0.0, 0.0,
+         0.0, 0.5, 0.2, 1.0, 0.0, 0.0,   0.0, 0.0, 0.2, 1.0, 0.0, 0.0,  -1.0, 0.0, 0.2, 1.0, 0.0, 0.0,
+        -0.5, 0.5, 0.8, 0.0, 1.0, 0.0,   0.5, 0.5, 0.8, 0.0, 1.0, 0.0,  -0.5, 0.0, 0.8, 0.0, 1.0, 0.0,
+         0.5, 0.5, 0.8, 0.0, 1.0, 0.0,   0.5, 0.0, 0.8, 0.0, 1.0, 0.0,  -0.5, 0.0, 0.8, 0.0, 1.0, 0.0 };
+    try gpu_write_floats(slabs, 0, sl);
+
+    // compute: double sixteen numbers and add one
+    data = try gpu_buffer(64, GPU_STORAGE);
+    float nums[16];
+    for (int i = 0; i < 16; i++) { try nums[i] = i; }
+    try gpu_write_floats(data, 0, nums);
+    pComp = try gpu_compute(try shader("double.wgsl"));
+    int rComp[] = { data };
+    bComp = try gpu_bind(pComp, rComp);
+
+    // two targets at once, one of them holding values above 1
+    tA = try gpu_texture_with(8, 8, GPU_RGBA8, 0);
+    tB = try gpu_texture_with(8, 8, GPU_RGBA16F, GPU_LINEAR);
+    int oMrt[] = { GPU_TARGETS, GPU_RGBA8, GPU_RGBA16F };
+    pMrt = try gpu_pipeline_with(try shader("mrt.wgsl"), oMrt);
+
+    // showing textures in cells
+    int oShow[] = { GPU_ATTRS, 2, 2 };
+    pShow = try gpu_pipeline_with(try shader("show.wgsl"), oShow);
+    cells = try gpu_buffer(96 * 6, GPU_VERTEX);
+    float cv[144];
+    try cell(cv, 0, 0, 2);
+    try cell(cv, 1, 1, 2);
+    try cell(cv, 2, 2, 2);
+    try cell(cv, 3, 3, 2);
+    try cell(cv, 4, 3, 1);
+    try cell(cv, 5, 1, 3);
+    try gpu_write_floats(cells, 0, cv);
+    uA = try uniform4(1.0, 1.0, 1.0, 0.0);
+    uB = try uniform4(0.5, 0.5, 0.5, 0.0);
+    uMip = try uniform4(1.0, 1.0, 1.0, 2.0);
+    int rA[] = { uA, tA };
+    bShowA = try gpu_bind(pShow, rA);
+    int rB[] = { uB, tB };
+    bShowB = try gpu_bind(pShow, rB);
+
+    // one byte per pixel, and 32-bit floats, read without a sampler
+    tR8 = try gpu_texture_with(1, 1, GPU_R8, 0);
+    byte grey[] = { 200 };
+    try gpu_texture_write_bytes(tR8, grey);
+    tF32 = try gpu_texture_with(1, 1, GPU_RGBA32F, 0);
+    float deep[] = { 0.0, 0.6, 0.0, 1.0 };
+    try gpu_texture_write_floats(tF32, deep);
+    pLoad = try gpu_pipeline_with(try shader("load.wgsl"), oShow);
+    int rLoad[] = { GPU_NO_SAMPLER, tR8, GPU_NO_SAMPLER, tF32 };
+    bLoad = try gpu_bind(pLoad, rLoad);
+
+    // smaller copies: a 4x4 checkerboard averages to grey at its smallest
+    tMip = try gpu_texture_with(4, 4, GPU_RGBA8, GPU_LINEAR + GPU_MIPS);
+    int checker[16];
+    for (int i = 0; i < 16; i++) { try checker[i] = ((i + i / 4) % 2 == 0) ? 0xFFFFFFFF : 0xFF000000; }
+    try gpu_texture_write(tMip, checker);
+    int rMip[] = { uMip, tMip };
+    bMip = try gpu_bind(pShow, rMip);
+
+    // replacing part of a texture
+    tRect = try gpu_texture_with(2, 2, GPU_RGBA8, 0);
+    int blue[] = { 0xFF0000FF, 0xFF0000FF, 0xFF0000FF, 0xFF0000FF };
+    try gpu_texture_write(tRect, blue);
+    int yellow[] = { 0xFFFFFF00 };
+    try gpu_texture_write_rect(tRect, 1, 1, 1, 1, yellow);
+    int rRect[] = { uA, tRect };
+    bRect = try gpu_bind(pShow, rRect);
+
+    // a strip of four corners filling whatever the scissor or viewport allows
+    int oFill[] = { GPU_TOPOLOGY, GPU_TRIANGLE_STRIP };
+    pFill = try gpu_pipeline_with(try shader("fill.wgsl"), oFill);
+    uWhite = try uniform4(1.0, 1.0, 1.0, 1.0);
+    uPink = try uniform4(1.0, 0.0, 1.0, 1.0);
+    int rW[] = { uWhite };
+    bWhite = try gpu_bind(pFill, rW);
+    int rP[] = { uPink };
+    bPink = try gpu_bind(pFill, rP);
+
+    // a depth-only pass into a texture, then compared against, as a shadow map is
+    shadowMap = try gpu_texture_with(16, 16, GPU_DEPTH, 0);
+    int oSF[] = { GPU_ATTRS, 3, GPU_DEPTH_TEST, GPU_DEPTH_LESS, GPU_TARGETS, GPU_NONE };
+    pShadowFill = try gpu_pipeline_with(try shader("shadow_fill.wgsl"), oSF);
+    shadowQuad = try gpu_buffer(72, GPU_VERTEX);
+    float half[] = { -1.0, 1.0, 0.3,  0.0, 1.0, 0.3,  -1.0, -1.0, 0.3,   0.0, 1.0, 0.3,  0.0, -1.0, 0.3,  -1.0, -1.0, 0.3 };
+    try gpu_write_floats(shadowQuad, 0, half);
+    pShadowShow = try gpu_pipeline_with(try shader("shadow_show.wgsl"), oShow);
+    int rS[] = { shadowMap };
+    bShadow = try gpu_bind(pShadowShow, rS);
+
+    small = try gpu_texture_with(4, 4, GPU_RGBA8, 0);
+    big = try gpu_texture_with(8, 8, GPU_RGBA8, 0);
+    ready = 1;
+}
+
+void misuse() {
+    int s = try shader("inst.wgsl");
+    int bad1[] = { 999, 1 };
+    int a = gpu_pipeline_with(s, bad1) catch (e) { if (e == OutOfBounds) { refused += 1; } }
+    int bad2[] = { GPU_TARGETS, GPU_DEPTH };
+    int b = gpu_pipeline_with(s, bad2) catch (e) { if (e == OutOfBounds) { refused += 1; } }
+    int two[] = { small, big };
+    gpu_begin_targets(two, 0, 0) catch (e) { if (e == OutOfBounds) { refused += 1; } }
+    gpu_begin_depth(tA, GPU_SCREEN_DEPTH, 0) catch (e) { if (e == BadHandle) { refused += 1; } }
+    gpu_begin_depth(GPU_SCREEN, tA, 0) catch (e) { if (e == BadHandle) { refused += 1; } }
+    gpu_run(pInst, 0, 1, 1, 1) catch (e) { if (e == BadHandle) { refused += 1; } }
+    gpu_run(pComp, bComp, 0, 1, 1) catch (e) { if (e == OutOfBounds) { refused += 1; } }
+    gpu_read_request(quad) catch (e) { if (e == BadHandle) { refused += 1; } }
+    int c2 = gpu_texture_with(4, 4, 99, 0) catch (e) { if (e == OutOfBounds) { refused += 1; } }
+    float f[] = { 1.0 };
+    gpu_texture_write_floats(tR8, f) catch (e) { if (e == BadHandle) { refused += 1; } }
+    gpu_scissor(0, 0, 4, 4) catch (e) { if (e == Busy) { refused += 1; } }
+    int d = gpu_compute(try shader("nocs.wgsl")) catch (e) { if (e == GpuError) { refused += 1; } }
+    gpu_begin_depth(GPU_NONE, 0, 0) catch (e) { if (e == BadHandle) { refused += 1; } }
+    // inside a pass
+    try gpu_begin(small, 0);
+    gpu_draw_instanced(pInst, 0, quad, insts, 0, 6, 4) catch (e) { if (e == OutOfBounds) { refused += 1; } }
+    gpu_viewport(0, 0, 5, 4) catch (e) { if (e == OutOfBounds) { refused += 1; } }
+    gpu_draw(pDepth, 0, slabs, 0, 6) catch (e) { if (e == BadHandle) { refused += 1; gpu_message(msg); } }    // a depth pipeline where there is no depth
+    try gpu_end();
+}
+
+void init() {
+    if (!gpu_ok()) { return; }
+    setup() catch (e) { gpu_message(msg); print("setup failed:", e, msg); }
+    if (ready == 1) { misuse() catch (e) { gpu_message(msg); print("misuse stopped at:", e, msg); } }
+}
+
+void draw() {
+    if (asked == 0) {
+        try gpu_run(pComp, bComp, 1, 1, 1);
+        try gpu_run(pPlace, bPlace, 1, 1, 1);
+        try gpu_read_request(data);
+        asked = 1;
+    } else if (got == 0) {
+        float back[16];
+        got = gpu_read_floats(data, 0, back);
+        for (int i = 0; i < got; i++) { try sum += back[i]; }
+        int raw[2];
+        gotInts = gpu_read_ints(data, 56, raw);
+        float tail[14];
+        int n = gpu_read_floats(data, 8, tail);
+        if (n == 14) { third = tail[0]; }
+    }
+    int both[] = { tA, tB };
+    try gpu_begin_targets(both, 0, 0);
+    try gpu_draw(pMrt, 0, 0, 0, 3);
+    try gpu_end();
+
+    try gpu_begin_depth(GPU_NONE, shadowMap, 0);
+    try gpu_draw(pShadowFill, 0, shadowQuad, 0, 6);
+    try gpu_end();
+
+    gpu_begin_depth(GPU_SCREEN, GPU_SCREEN_DEPTH, 0x101010) catch (e) { busy += 1; return; }
+    try gpu_draw_instanced(pInst, 0, quad, insts, 0, 6, 3);
+    try gpu_draw_instanced(pInst, 0, quad, placed, 0, 6, 1);
+    try gpu_draw(pDepth, 0, slabs, 0, 12);
+    try gpu_draw(pShow, bShowA, cells, 0, 6);       // no depth test, in a pass with depth, with bindings
+    try gpu_end();
+
+    try gpu_resume(GPU_SCREEN);
+    try gpu_draw(pShow, bShowB, cells, 6, 6);
+    try gpu_draw(pLoad, bLoad, cells, 12, 6);
+    try gpu_draw(pShow, bMip, cells, 18, 6);
+    try gpu_draw(pShow, bRect, cells, 24, 6);
+    try gpu_draw(pShadowShow, bShadow, cells, 30, 6);
+    try gpu_scissor(0, 48, 16, 16);
+    try gpu_draw(pFill, bWhite, 0, 0, 4);
+    try gpu_scissor(0, 0, 64, 64);
+    try gpu_viewport(32, 48, 16, 16);
+    try gpu_draw(pFill, bPink, 0, 0, 4);
+    try gpu_end();
+    frames += 1;
+}
+
+void tick() {
+    if (ready == 0) { return; }
+    try draw();
+}
+X
+start "$d" && {
+    "$CB" step "$d" 4 >/dev/null
+    out=$("$CB" dump "$d")
+    if echo "$out" | grep -q "ready = 1"; then
+        has "every misuse of the newer GPU calls is an Error" "$out" "refused = 16"
+        has "a depth pipeline in a pass without depth says so" "$out" "msg = .this pipeline tests depth, but the pass has none"
+        has "all four frames were drawn" "$out" "frames = 4"
+        has "a compute shader changed the buffer, and it was read back" "$out" "sum = 256.0"
+        has "a read can start partway into the buffer" "$out" "third = 5.0"
+        has "ints can be read back too" "$out" "gotInts = 2"
+        has "without a window, its size is the canvas" "$out" "wide = 64"
+        has "no Error reached the top of tick" "$("$CB" errors "$d")" "no uncaught Errors"
+        "$CB" shot "$d" "$d/s.ppm" >/dev/null
+        has "canvas resized" "$(sed -n 2p "$d/s.ppm")" "64 64"
+        has "instance 1" "$(pixel "$d/s.ppm" 8 8)" "255 0 0"
+        has "instance 2" "$(pixel "$d/s.ppm" 24 8)" "0 255 0"
+        has "instance 3 reads its u32 flag" "$(pixel "$d/s.ppm" 40 8)" "255 255 255"
+        has "nothing else was touched" "$(pixel "$d/s.ppm" 56 8)" "16 16 16"
+        has "depth: the near slab" "$(pixel "$d/s.ppm" 8 24)" "255 0 0"
+        has "depth: near wins though drawn first" "$(pixel "$d/s.ppm" 24 24)" "255 0 0"
+        has "depth: the far slab where nothing is nearer" "$(pixel "$d/s.ppm" 40 24)" "0 255 0"
+        has "part of a texture replaced: the rest" "$(pixel "$d/s.ppm" 52 20)" "0 0 255"
+        has "part of a texture replaced: the part" "$(pixel "$d/s.ppm" 60 28)" "255 255 0"
+        has "two targets: the first, drawn by a pipeline with no depth test inside a depth pass" "$(pixel "$d/s.ppm" 8 40)" "255 0 0"
+        has "two targets: the second holds values above 1" "$(pixel "$d/s.ppm" 24 40)" "51 255 0"
+        has "one-byte and 32-bit float textures, read without a sampler" "$(pixel "$d/s.ppm" 40 40)" "200 153 0"
+        has "smaller copies of a texture are made" "$(pixel "$d/s.ppm" 56 40)" "128 128 128"
+        has "scissor" "$(pixel "$d/s.ppm" 8 56)" "255 255 255"
+        has "a depth-only pass, compared against: in shadow" "$(pixel "$d/s.ppm" 20 56)" "0 0 0"
+        has "a depth-only pass, compared against: lit" "$(pixel "$d/s.ppm" 28 56)" "255 255 255"
+        has "viewport" "$(pixel "$d/s.ppm" 40 56)" "255 0 255"
+        has "instances placed by a compute shader" "$(pixel "$d/s.ppm" 56 56)" "0 255 255"
+        sed 's/\* 2.0 + 1.0/* 3.0/' "$d/changeable/assets/double.wgsl" > "$d/t.wgsl" && mv "$d/t.wgsl" "$d/changeable/assets/double.wgsl"
+        "$CB" apply "$d" --quick >/dev/null 2>&1
+        "$CB" step "$d" 1 >/dev/null
+        has "a changed compute shader is compiled ahead of its swap" "$("$CB" gpu "$d")" "1 changed shader files were compiled ahead"
+    else
+        echo "    (no GPU: newer GPU checks skipped)"
+    fi
+    "$CB" quit "$d" >/dev/null
+}
+
+# a game started by an older cbang: the compiler refuses what that cbang does not have
+d=$(mkprog oldfloor)
+printf 'int n; int w;\nvoid init() { }\nvoid tick() { n += 1; }\n' > "$d/changeable/main.cbang"
+export CBANG_TEST_FLOOR=5
+start "$d" && {
+    unset CBANG_TEST_FLOOR
+    printf 'int n; int w;\nvoid init() { }\nvoid tick() { n += 2; int a[] = { 1, 2 }; w = a[1]; }\n' > "$d/changeable/main.cbang"
+    has "an older running cbang still takes ordinary changes" "$("$CB" apply "$d" --quick 2>&1)" "ok: code swapped"
+    printf 'int n; int w;\nvoid init() { }\nvoid tick() { n += 3; w = window_width(); }\n' > "$d/changeable/main.cbang"
+    out=$("$CB" apply "$d" --quick 2>&1)
+    has "but not a call it does not have" "$out" "window_width needs a newer cbang"
+    has "and the program is left as it was" "$out" "not applied"
+    "$CB" step "$d" 2 >/dev/null
+    has "which keeps running" "$("$CB" dump "$d")" "n = 4"
+    "$CB" quit "$d" >/dev/null
+}
+unset CBANG_TEST_FLOOR
+
+d=$(mkprog gpu3)
+mkdir -p "$d/changeable/assets"
+cat > "$d/changeable/assets/flat.wgsl" <<'X'
+@vertex fn vs_main(@location(0) p: vec3f) -> @builtin(position) vec4f { return vec4f(p, 1.0); }
+@fragment fn fs_main() -> @location(0) vec4f { return vec4f(1.0, 1.0, 1.0, 1.0); }
+X
+cat > "$d/changeable/assets/show.wgsl" <<'X'
+@group(0) @binding(0) var t: texture_2d<f32>;
+@group(0) @binding(1) var s: sampler;
+struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
+@vertex fn vs_main(@location(0) p: vec2f, @location(1) uv: vec2f) -> V { var o: V; o.pos = vec4f(p, 0.0, 1.0); o.uv = uv; return o; }
+@fragment fn fs_main(v: V) -> @location(0) vec4f { return textureSample(t, s, v.uv); }
+X
+cat > "$d/changeable/assets/sky.wgsl" <<'X'
+@group(0) @binding(0) var sky: texture_cube<f32>;
+@group(0) @binding(1) var s: sampler;
+struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
+@vertex fn vs_main(@location(0) p: vec2f, @location(1) uv: vec2f) -> V { var o: V; o.pos = vec4f(p, 0.0, 1.0); o.uv = uv; return o; }
+@fragment fn fs_main(v: V) -> @location(0) vec4f {
+    var dir = vec3f(1.0, 0.0, 0.0);
+    if (v.uv.x > 0.5) { dir = vec3f(0.0, -1.0, 0.0); }
+    return textureSample(sky, s, dir);
+}
+X
+cat > "$d/changeable/main.cbang" <<'X'
+int ready; int refused; int frames;
+int pFlat; int pFlatDepth; int tri; int pSky; int bSky; int sky; int quads; int pShow; int bShow; int soft; int softDepth; int ground; int pBias;
+byte msg[400]; byte src[3000];
+
+int shader(const byte[] name) {
+    fill(src, 0);
+    int n = try asset_read(name, src);
+    return try gpu_shader(src);
+}
+
+void setup() {
+    try gpu_resize(64, 64);
+    int oFlat[] = { GPU_ATTRS, 3 };
+    pFlat = try gpu_pipeline_with(try shader("flat.wgsl"), oFlat);
+    int oDepth[] = { GPU_ATTRS, 3, GPU_DEPTH_TEST, GPU_DEPTH_LESS };
+    pFlatDepth = try gpu_pipeline_with(try shader("flat.wgsl"), oDepth);
+    int oBias[] = { GPU_ATTRS, 3, GPU_DEPTH_TEST, GPU_DEPTH_LESS, GPU_DEPTH_BIAS, 2, GPU_TARGETS, GPU_NONE };
+    pBias = try gpu_pipeline_with(try shader("flat.wgsl"), oBias);
+    // a triangle with a slanted edge, in the top half of the screen
+    tri = try gpu_buffer(36, GPU_VERTEX);
+    float t[] = { -0.9, 0.1, 0.5,   0.9, 0.3, 0.5,   -0.2, 0.95, 0.5 };
+    try gpu_write_floats(tri, 0, t);
+
+    // a cube texture with a different colour on each face
+    sky = try gpu_texture_with(2, 2, GPU_RGBA8, GPU_CUBE + GPU_LINEAR + GPU_MIPS);
+    int colours[] = { 0xFFFF0000, 0xFF00FF00, 0xFF0000FF, 0xFFFFFF00, 0xFF00FFFF, 0xFFFF00FF };
+    for (int f = 0; f < 6; f++) {
+        int face[4];
+        fill(face, try colours[f]);
+        try gpu_texture_write_layer(sky, f, face);
+    }
+    int oUv[] = { GPU_ATTRS, 2, 2 };
+    pSky = try gpu_pipeline_with(try shader("sky.wgsl"), oUv);
+    int rSky[] = { sky };
+    bSky = try gpu_bind(pSky, rSky);
+    // two quads: bottom left and bottom right quarters
+    quads = try gpu_buffer(192, GPU_VERTEX);
+    float q[] = { -1.0, 0.0, 0.0, 0.0,   0.0, 0.0, 1.0, 0.0,   -1.0, -1.0, 0.0, 1.0,   0.0, 0.0, 1.0, 0.0,   0.0, -1.0, 1.0, 1.0,   -1.0, -1.0, 0.0, 1.0,
+                  0.0, 0.0, 0.0, 0.0,    1.0, 0.0, 1.0, 0.0,   0.0, -1.0, 0.0, 1.0,    1.0, 0.0, 1.0, 0.0,   1.0, -1.0, 1.0, 1.0,   0.0, -1.0, 0.0, 1.0 };
+    try gpu_write_floats(quads, 0, q);
+
+    // a small antialiased texture with its own antialiased depth, drawn into and then shown
+    soft = try gpu_texture_with(16, 16, GPU_RGBA8, GPU_ANTIALIAS);
+    softDepth = try gpu_texture_with(16, 16, GPU_DEPTH, GPU_ANTIALIAS);
+    pShow = try gpu_pipeline_with(try shader("show.wgsl"), oUv);
+    int rShow[] = { soft };
+    bShow = try gpu_bind(pShow, rShow);
+    ground = try gpu_texture_with(8, 8, GPU_RGBA8, GPU_ANISOTROPIC + GPU_MIPS + GPU_REPEAT);
+    ready = 1;
+}
+
+void misuse() {
+    int face[4];
+    gpu_texture_write_layer(sky, 6, face) catch (e) { if (e == OutOfBounds) { refused += 1; } }
+    gpu_texture_write(sky, face) catch (e) { if (e == BadHandle) { refused += 1; } }
+    int a = gpu_texture_with(4, 2, GPU_RGBA8, GPU_CUBE) catch (e) { if (e == OutOfBounds) { refused += 1; } }
+    gpu_begin(sky, 0) catch (e) { if (e == BadHandle) { refused += 1; } }
+    int plain = try gpu_texture_with(16, 16, GPU_DEPTH, 0);
+    gpu_begin_depth(soft, plain, 0) catch (e) { if (e == OutOfBounds) { refused += 1; } }
+    int r[] = { softDepth };
+    int b = gpu_bind(pShow, r) catch (e) { if (e == BadHandle) { refused += 1; } }
+    int o[] = { GPU_DEPTH_BIAS, 5000 };
+    int p = gpu_pipeline_with(pFlat, o) catch (e) { if (e == BadHandle) { refused += 1; } }       // not a shader
+}
+
+void draw() {
+    if (frames == 3) { try gpu_antialias(true); }
+    try gpu_begin_depth(soft, softDepth, 0xFF000000);
+    try gpu_draw(pFlatDepth, 0, tri, 0, 3);
+    try gpu_end();
+
+    try gpu_begin_depth(GPU_SCREEN, GPU_SCREEN_DEPTH, 0x000000);
+    try gpu_draw(pFlat, 0, tri, 0, 3);              // no depth test, in a pass with depth, antialiased or not
+    try gpu_draw(pSky, bSky, quads, 0, 6);
+    try gpu_end();
+    try gpu_resume(GPU_SCREEN);
+    try gpu_draw(pShow, bShow, quads, 6, 6);
+    try gpu_end();
+    frames += 1;
+}
+
+void init() {
+    if (!gpu_ok()) { return; }
+    setup() catch (e) { gpu_message(msg); print("setup failed:", e, msg); }
+    if (ready == 1) { misuse() catch (e) { gpu_message(msg); print("misuse stopped at:", e, msg); } }
+}
+void tick() {
+    if (ready == 0) { return; }
+    draw() catch (e) { gpu_message(msg); print("draw failed:", e, msg); fail e; }
+}
+X
+cat > "$d/greys.sh" <<'X'
+# greys FILE Y0 Y1: how many pixels in rows Y0..Y1-1 are neither black nor white
+dims=$(sed -n 2p "$1"); w=${dims% *}; head=$((3 + ${#dims} + 1 + 4))
+od -An -v -tu1 -j $((head + $2 * w * 3)) -N $((($3 - $2) * w * 3)) "$1" | tr -s ' \n' '\n\n' | grep -v '^$' | awk 'NR % 3 == 1 { if ($1 > 0 && $1 < 255) n++ } END { print n + 0 }'
+X
+start "$d" && {
+    "$CB" step "$d" 2 >/dev/null
+    out=$("$CB" dump "$d")
+    if echo "$out" | grep -q "ready = 1"; then
+        "$CB" shot "$d" "$d/hard.ppm" >/dev/null
+        "$CB" step "$d" 4 >/dev/null
+        "$CB" shot "$d" "$d/soft.ppm" >/dev/null
+        out=$("$CB" dump "$d")
+        has "misuse of cube and antialiased textures is an Error" "$out" "refused = 7"
+        has "every frame was drawn, before and after antialiasing was switched on" "$out" "frames = 6"
+        has "no Error reached the top of tick" "$("$CB" errors "$d")" "no uncaught Errors"
+        has "without antialiasing a slanted edge has no in-between pixels" "$(sh "$d/greys.sh" "$d/hard.ppm" 0 30)" "^0$"
+        [ "$(sh "$d/greys.sh" "$d/soft.ppm" 0 30)" -gt 20 ] && ok || bad "with antialiasing it has many" "$(sh "$d/greys.sh" "$d/soft.ppm" 0 30)"
+        has "the inside of the triangle is untouched" "$(pixel "$d/soft.ppm" 30 12)" "255 255 255"
+        has "a cube texture: the +x face" "$(pixel "$d/soft.ppm" 8 48)" "255 0 0"
+        has "a cube texture: the -y face" "$(pixel "$d/soft.ppm" 24 48)" "255 255 0"
+        has "an antialiased texture was drawn into and shown" "$(pixel "$d/soft.ppm" 46 41)" "255 255 255"
+        [ "$(sh "$d/greys.sh" "$d/soft.ppm" 32 64)" -gt 10 ] && ok || bad "and its edges are smoothed" "$(sh "$d/greys.sh" "$d/soft.ppm" 32 64)"
+    else
+        echo "    (no GPU: antialiasing and cube checks skipped)"
+    fi
+    "$CB" quit "$d" >/dev/null
+}
+
+d=$(mkprog gpu4)
+cat > "$d/changeable/main.cbang" <<'X'
+int ready; int refused; int frames; int rate; int many; int gone;
+int pA; int quad; int inst; int quad4; int idx; int pB; int bB; int instB; int layers;
+byte msg[400];
+
+void setup() {
+    try gpu_resize(64, 64);
+    rate = tick_rate();
+    int oA[] = { GPU_ATTRS, 2, GPU_INSTANCE_ATTRS, 2, 3 };
+    pA = try gpu_pipeline_with(try gpu_shader("struct V { @builtin(position) pos: vec4f, @location(0) col: vec3f }; @vertex fn vs_main(@location(0) p: vec2f, @location(1) off: vec2f, @location(2) col: vec3f) -> V { var o: V; o.pos = vec4f(p + off, 0.0, 1.0); o.col = col; return o; } @fragment fn fs_main(v: V) -> @location(0) vec4f { return vec4f(v.col, 1.0); }"), oA);
+    // the top-left cell of a 4x4 grid, as six corners, and as four corners after four unused ones
+    float q[] = { -1.0, 1.0,  -0.5, 1.0,  -1.0, 0.5,   -0.5, 1.0,  -0.5, 0.5,  -1.0, 0.5 };
+    quad = try gpu_buffer(48, GPU_VERTEX);
+    try gpu_write_floats(quad, 0, q);
+    float q4[] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,   -1.0, 1.0,  -0.5, 1.0,  -1.0, 0.5,  -0.5, 0.5 };
+    quad4 = try gpu_buffer(64, GPU_VERTEX);
+    try gpu_write_floats(quad4, 0, q4);
+    int order[] = { 0, 1, 2, 2, 1, 3 };
+    idx = try gpu_buffer(24, GPU_INDEX);
+    try gpu_write_ints(idx, 0, order);
+    // where each copy goes, and its colour
+    float where[] = { 0.0, 0.0, 1.0, 0.0, 0.0,   0.5, 0.0, 0.0, 1.0, 0.0,   1.0, 0.0, 0.0, 0.0, 1.0,   1.5, 0.0, 1.0, 1.0, 1.0,
+                      0.0, -0.5, 1.0, 1.0, 0.0,  0.5, -0.5, 0.0, 1.0, 1.0 };
+    inst = try gpu_buffer(120, GPU_VERTEX);
+    try gpu_write_floats(inst, 0, where);
+
+    // an array texture: three small pictures, chosen per copy
+    layers = try gpu_texture_array(2, 2, 3, GPU_MIPS);
+    int colours[] = { 0xFFFF00FF, 0xFF00FF00, 0xFF808080 };
+    for (int k = 0; k < 3; k++) {
+        int px[4];
+        fill(px, try colours[k]);
+        try gpu_texture_write_layer(layers, k, px);
+    }
+    int oB[] = { GPU_ATTRS, 2, GPU_INSTANCE_ATTRS, 2, 1 };
+    pB = try gpu_pipeline_with(try gpu_shader("@group(0) @binding(0) var t: texture_2d_array<f32>; @group(0) @binding(1) var s: sampler; struct V { @builtin(position) pos: vec4f, @location(0) layer: f32 }; @vertex fn vs_main(@location(0) p: vec2f, @location(1) off: vec2f, @location(2) layer: f32) -> V { var o: V; o.pos = vec4f(p + off, 0.0, 1.0); o.layer = layer; return o; } @fragment fn fs_main(v: V) -> @location(0) vec4f { return textureSample(t, s, vec2f(0.5, 0.5), i32(v.layer)); }"), oB);
+    int rB[] = { layers };
+    bB = try gpu_bind(pB, rB);
+    float whereB[] = { 0.0, -1.0, 2.0,   0.5, -1.0, 0.0 };
+    instB = try gpu_buffer(24, GPU_VERTEX);
+    try gpu_write_floats(instB, 0, whereB);
+
+    // far more GPU objects than a small table would hold
+    for (int i = 0; i < 9000; i++) {
+        int b = try gpu_buffer(4, GPU_VERTEX);
+        many += 1;
+        if (i % 2 == 0) { try gpu_free(b); }
+    }
+
+    try file_write("scrap.txt", "x", 1);
+    try file_remove("scrap.txt");
+    int n = file_size("scrap.txt") catch (e) { if (e == NotFound) { gone += 1; } }
+    file_remove("scrap.txt") catch (e) { if (e == NotFound) { gone += 1; } }
+    ready = 1;
+}
+
+void misuse() {
+    int px[4];
+    gpu_texture_write_layer(layers, 3, px) catch (e) { if (e == OutOfBounds) { refused += 1; } }
+    int a = gpu_texture_array(2, 2, 0, 0) catch (e) { if (e == OutOfBounds) { refused += 1; } }
+    int b = gpu_texture_array(2, 2, 100000, 0) catch (e) { if (e == OutOfBounds) { refused += 1; } }
+    gpu_begin(layers, 0) catch (e) { if (e == BadHandle) { refused += 1; } }
+    try gpu_begin(GPU_SCREEN, 0);
+    gpu_draw_from(pA, 0, quad, inst, 0, 6, 6, 1) catch (e) { if (e == OutOfBounds) { refused += 1; } }      // there is no seventh record
+    gpu_draw_from(pA, 0, quad, inst, 0, 6, -1, 1) catch (e) { if (e == OutOfBounds) { refused += 1; } }
+    int list[] = { 0, 6, 0, 1,  0, 6, 5, 2 };
+    gpu_draw_list(pA, 0, quad, inst, list, 3) catch (e) { if (e == OutOfBounds) { refused += 1; } }         // the list holds two
+    gpu_draw_list(pA, 0, quad, inst, list, 2) catch (e) { if (e == OutOfBounds) { refused += 1; } }         // its second reads past the end
+    gpu_draw_indexed_from(pA, 0, quad4, inst, idx, 0, 6, 9, 0, 1) catch (e) { if (e == OutOfBounds) { refused += 1; } }
+    try gpu_end();
+}
+
+void draw() {
+    try gpu_begin(GPU_SCREEN, 0x101010);
+    try gpu_draw_from(pA, 0, quad, inst, 0, 6, 1, 1);
+    int list[] = { 0, 6, 0, 1,   0, 6, 2, 2 };
+    try gpu_draw_list(pA, 0, quad, inst, list, 2);
+    try gpu_draw_indexed_from(pA, 0, quad4, inst, idx, 0, 6, 4, 4, 1);
+    int ilist[] = { 0, 6, 4, 5, 1 };
+    try gpu_draw_indexed_list(pA, 0, quad4, inst, idx, ilist, 1);
+    try gpu_draw_instanced(pB, bB, quad, instB, 0, 6, 2);
+    try gpu_end();
+    frames += 1;
+}
+
+void init() {
+    if (!gpu_ok()) { return; }
+    setup() catch (e) { gpu_message(msg); print("setup failed:", e, msg); }
+    if (ready == 1) { misuse() catch (e) { gpu_message(msg); print("misuse stopped at:", e, msg); } }
+}
+void tick() {
+    if (ready == 0) { return; }
+    draw() catch (e) { gpu_message(msg); print("draw failed:", e, msg); fail e; }
+}
+X
+start "$d" && {
+    "$CB" step "$d" 3 >/dev/null
+    out=$("$CB" dump "$d")
+    has "the tick rate is known to the program" "$out" "rate = 60"
+    has "a data file can be removed" "$out" "gone = 2"
+    if echo "$out" | grep -q "ready = 1"; then
+        has "nine thousand GPU objects can be made" "$out" "many = 9000"
+        has "misuse of the list draws and array textures is an Error" "$out" "refused = 9"
+        has "no Error reached the top of tick" "$("$CB" errors "$d")" "no uncaught Errors"
+        "$CB" shot "$d" "$d/s.ppm" >/dev/null
+        has "a draw picks its instance record" "$(pixel "$d/s.ppm" 24 8)" "0 255 0"
+        has "a list of draws: the first" "$(pixel "$d/s.ppm" 8 8)" "255 0 0"
+        has "a list of draws: the second, two copies" "$(pixel "$d/s.ppm" 40 8) $(pixel "$d/s.ppm" 56 8)" "0 0 255 *255 255 255"
+        has "an indexed draw from a base vertex" "$(pixel "$d/s.ppm" 8 24)" "255 255 0"
+        has "a list of indexed draws" "$(pixel "$d/s.ppm" 24 24)" "0 255 255"
+        has "nothing else was drawn" "$(pixel "$d/s.ppm" 40 24)" "16 16 16"
+        has "an array texture: layer 2" "$(pixel "$d/s.ppm" 8 40)" "128 128 128"
+        has "an array texture: layer 0" "$(pixel "$d/s.ppm" 24 40)" "255 0 255"
+    else
+        echo "    (no GPU: list draw and array texture checks skipped)"
+    fi
+    "$CB" quit "$d" >/dev/null
+}
+
+d=$(mkprog gpu5)
+cat > "$d/changeable/main.cbang" <<'X'
+int ready; int refused; int frames;
+int pipe; int quad; int inst; int vol; int grey; int light; int bVol; int bGrey; int bLight;
+byte msg[400];
+
+void setup() {
+    try gpu_resize(64, 64);
+    int o[] = { GPU_ATTRS, 2, GPU_INSTANCE_ATTRS, 2, 1 };
+    pipe = try gpu_pipeline_with(try gpu_shader("@group(0) @binding(0) var t: texture_3d<f32>; @group(0) @binding(1) var s: sampler; struct V { @builtin(position) pos: vec4f, @location(0) w: f32 }; @vertex fn vs_main(@location(0) p: vec2f, @location(1) off: vec2f, @location(2) w: f32) -> V { var o: V; o.pos = vec4f(p + off, 0.0, 1.0); o.w = w; return o; } @fragment fn fs_main(v: V) -> @location(0) vec4f { return vec4f(textureSample(t, s, vec3f(0.5, 0.5, v.w)).rgb, 1.0); }"), o);
+    float q[] = { -1.0, 1.0,  -0.5, 1.0,  -1.0, 0.5,   -0.5, 1.0,  -0.5, 0.5,  -1.0, 0.5 };
+    quad = try gpu_buffer(48, GPU_VERTEX);
+    try gpu_write_floats(quad, 0, q);
+    // where each square goes, and how deep into the block it looks
+    float where[] = { 0.0, 0.0, 0.25,   0.5, 0.0, 0.75,   1.0, 0.0, 0.5,   0.0, -0.5, 0.625,   0.5, -0.5, 0.25 };
+    inst = try gpu_buffer(60, GPU_VERTEX);
+    try gpu_write_floats(inst, 0, where);
+
+    // two slices, red in front of blue, blended between
+    vol = try gpu_texture_3d(2, 2, 2, GPU_RGBA8, GPU_LINEAR);
+    int red[] = { 0xFFFF0000, 0xFFFF0000, 0xFFFF0000, 0xFFFF0000 };
+    int blue[] = { 0xFF0000FF, 0xFF0000FF, 0xFF0000FF, 0xFF0000FF };
+    try gpu_texture_write_layer(vol, 0, red);
+    try gpu_texture_write_layer(vol, 1, blue);
+    int rVol[] = { vol };
+    bVol = try gpu_bind(pipe, rVol);
+
+    // one byte per pixel, four deep, filled whole
+    grey = try gpu_texture_3d(1, 1, 4, GPU_R8, 0);
+    byte steps[] = { 0, 85, 170, 255 };
+    try gpu_texture_write_bytes(grey, steps);
+    int rGrey[] = { grey };
+    bGrey = try gpu_bind(pipe, rGrey);
+
+    // floats, two deep
+    light = try gpu_texture_3d(1, 1, 2, GPU_RGBA16F, GPU_LINEAR);
+    float values[] = { 0.5, 1.0, 0.0, 1.0,   0.0, 0.0, 1.0, 1.0 };
+    try gpu_texture_write_floats(light, values);
+    int rLight[] = { light };
+    bLight = try gpu_bind(pipe, rLight);
+    ready = 1;
+}
+
+void misuse() {
+    int px[4];
+    int a = gpu_texture_3d(2, 2, 0, GPU_RGBA8, 0) catch (e) { if (e == OutOfBounds) { refused += 1; } }
+    int b = gpu_texture_3d(2, 2, 2, GPU_DEPTH, 0) catch (e) { if (e == OutOfBounds) { refused += 1; } }
+    gpu_texture_write_layer(vol, 2, px) catch (e) { if (e == OutOfBounds) { refused += 1; } }
+    gpu_texture_write(vol, px) catch (e) { if (e == BadHandle) { refused += 1; } }
+    gpu_begin(vol, 0) catch (e) { if (e == BadHandle) { refused += 1; } }
+    byte few[] = { 1, 2, 3 };
+    gpu_texture_write_bytes(grey, few) catch (e) { if (e == OutOfBounds) { refused += 1; } }
+}
+
+void draw() {
+    try gpu_begin(GPU_SCREEN, 0x101010);
+    try gpu_draw_instanced(pipe, bVol, quad, inst, 0, 6, 3);
+    try gpu_draw_from(pipe, bGrey, quad, inst, 0, 6, 3, 1);
+    try gpu_draw_from(pipe, bLight, quad, inst, 0, 6, 4, 1);
+    try gpu_end();
+    frames += 1;
+}
+
+void init() {
+    if (!gpu_ok()) { return; }
+    setup() catch (e) { gpu_message(msg); print("setup failed:", e, msg); }
+    if (ready == 1) { misuse() catch (e) { gpu_message(msg); print("misuse stopped at:", e, msg); } }
+}
+void tick() {
+    if (ready == 0) { return; }
+    draw() catch (e) { gpu_message(msg); print("draw failed:", e, msg); fail e; }
+}
+X
+start "$d" && {
+    "$CB" step "$d" 2 >/dev/null
+    out=$("$CB" dump "$d")
+    if echo "$out" | grep -q "ready = 1"; then
+        has "misuse of 3D textures is an Error" "$out" "refused = 6"
+        has "no Error reached the top of tick" "$("$CB" errors "$d")" "no uncaught Errors"
+        "$CB" shot "$d" "$d/s.ppm" >/dev/null
+        has "a 3D texture: the front slice" "$(pixel "$d/s.ppm" 8 8)" "255 0 0"
+        has "a 3D texture: the back slice" "$(pixel "$d/s.ppm" 24 8)" "0 0 255"
+        has "a 3D texture: blended between slices" "$(pixel "$d/s.ppm" 40 8)" "128 0 128"
+        has "a 3D texture of bytes, filled whole" "$(pixel "$d/s.ppm" 8 24)" "170 0 0"
+        has "a 3D texture of floats" "$(pixel "$d/s.ppm" 24 24)" "128 255 0"
+    else
+        echo "    (no GPU: 3D texture checks skipped)"
     fi
     "$CB" quit "$d" >/dev/null
 }
@@ -1035,6 +1829,265 @@ start "$d" && {
     else
         echo "    (no GPU: shader swap checks skipped)"
     fi
+    "$CB" quit "$d" >/dev/null
+}
+
+echo "== numbers, network, a program's own source"
+
+d=$(mkprog numbers)
+cat > "$d/changeable/main.cbang" <<'X'
+float a; float b; float c2; int bits; float back; int gi; float gf; int gs; int bad;
+byte buf[16];
+void init() { }
+void tick() {
+    a = tan(0.5) + asin(0.5) + acos(0.5) + atan(1.0);
+    b = pow(2.0, 10.0) + exp(0.0) + log(1.0) + log2(8.0) + fmod(7.5, 2.0);
+    c2 = ceil(1.2) + round(2.6) + fmin(1.0, 2.0) + fmax(1.0, 2.0);
+    bits = float_bits(1.0);
+    back = bits_float(bits);
+    try put_int(buf, 0, -123456);
+    try put_float(buf, 4, 3.25);
+    try put_short(buf, 8, 65535);
+    gi = try get_int(buf, 0);
+    gf = try get_float(buf, 4);
+    gs = try get_short(buf, 8);
+    put_int(buf, 13, 1) catch (e) { if (e == OutOfBounds) { bad += 1; } }
+    int z = get_int(buf, -1) catch (e) { if (e == OutOfBounds) { bad += 1; } }
+}
+X
+start "$d" && {
+    "$CB" step "$d" 1 >/dev/null
+    out=$("$CB" dump "$d")
+    has "tan, asin, acos, atan" "$out" "a = 2.9025"
+    has "pow, exp, log, log2, fmod" "$out" "b = 1029.5"
+    has "ceil, round, fmin, fmax" "$out" "c2 = 8.0"
+    has "a float's bits" "$out" "bits = 1065353216"
+    has "and back" "$out" "back = 1.0"
+    has "an int through bytes" "$out" "gi = -123456"
+    has "a float through bytes" "$out" "gf = 3.25"
+    has "16 bits through bytes" "$out" "gs = 65535"
+    has "packing outside the array is an Error" "$out" "bad = 2"
+    "$CB" quit "$d" >/dev/null
+}
+
+d=$(mkprog net)
+cat > "$d/changeable/main.cbang" <<'X'
+int a; int b; int addrB; int got; float gotf; int from; int back; int phase;
+int lis; int cli; int srv; int tgot; int state; int closedSeen; int port; int tport;
+int busySeen; int notFound; int refused; int empty; int same;
+byte txt[64]; byte pkt[32]; byte inb[32];
+
+void misuse() {
+    int s = try udp_open(0);
+    int n = try udp_recv(s, inb);
+    if (n == -1) { empty = 1; }
+    udp_send(s, 12345, pkt, 4) catch (e) { if (e == BadHandle) { refused += 1; } }
+    udp_send(s, addrB, pkt, 99) catch (e) { if (e == OutOfBounds) { refused += 1; } }
+    int p = udp_open(70000) catch (e) { if (e == OutOfBounds) { refused += 1; } }
+    try net_close(s);
+    udp_send(s, addrB, pkt, 4) catch (e) { if (e == BadHandle) { refused += 1; } }
+    net_close(s) catch (e) { if (e == BadHandle) { refused += 1; } }
+    int q = tcp_accept(a) catch (e) { if (e == BadHandle) { refused += 1; } }      // a UDP socket is not a listener
+    if (tcp_state(777) == NET_CLOSED) { refused += 1; }
+    int again = try net_resolve("127.0.0.1", port);
+    if (again == addrB) { same = 1; }
+}
+
+void step() {
+    if (phase == 0) {
+        a = try udp_open(0);
+        b = try udp_open(0);
+        port = net_port(b);
+        addrB = try net_resolve("127.0.0.1", port);
+        try put_int(pkt, 0, 1234567);
+        try put_float(pkt, 4, 2.5);
+        try udp_send(a, addrB, pkt, 8);
+        lis = try tcp_listen(0);
+        tport = net_port(lis);
+        int la = try net_resolve("localhost", tport);
+        cli = try tcp_connect(la);
+        try misuse();
+        phase = 1;
+    } else if (phase == 1) {
+        int n = try udp_recv(b, inb);
+        if (n == 8) {
+            got = try get_int(inb, 0);
+            gotf = try get_float(inb, 4);
+            from = udp_from(b);
+            net_address(from, txt);
+            try put_int(inb, 0, got + 1);
+            try udp_send(b, from, inb, 4);          // answer whoever sent it
+            phase = 2;
+        }
+    } else if (phase == 2) {
+        int n = try udp_recv(a, inb);
+        if (n == 4) { back = try get_int(inb, 0); }
+        if (srv == 0) { srv = try tcp_accept(lis); }
+        if (srv != 0 && back != 0 && tcp_state(cli) == NET_OPEN) {
+            int sent = try tcp_send(cli, "hello", 5);
+            if (sent == 5) { phase = 3; }
+        }
+    } else if (phase == 3) {
+        int n = try tcp_recv(srv, inb);
+        if (n == 5) { tgot = inb[4]; try net_close(cli); phase = 4; }
+    } else if (phase == 4) {
+        int n = try tcp_recv(srv, inb);
+        if (n == -1) {
+            closedSeen = 1;
+            state = tcp_state(srv);
+            int w = tcp_send(srv, "x", 1) catch (e) { if (e == IoError) { refused += 1; } }
+            phase = 5;
+        }
+    } else if (phase == 5) {
+        // a name is looked up in the background: Busy until the answer is in
+        int nowhere = net_resolve("no-such-host.invalid", 80) catch (e) {
+            if (e == Busy) { busySeen = 1; }
+            if (e == NotFound) { phase = 6; }
+        }
+        if (nowhere != 0) { phase = 6; }        // some networks answer for every name
+    }
+}
+
+void init() { }
+void tick() { try step(); }
+X
+start "$d" && {
+    i=0
+    while [ $i -lt 100 ]; do
+        "$CB" step "$d" 1 >/dev/null
+        "$CB" dump "$d" | grep -q "phase = 6" && break
+        sleep 0.1; i=$((i + 1))
+    done
+    out=$("$CB" dump "$d")
+    has "a UDP packet arrives with its numbers intact" "$out" "got = 1234567"
+    has "floats too" "$out" "gotf = 2.5"
+    has "the sender's address is known, and can be answered" "$out" "back = 1234568"
+    has "an address as text" "$out" 'txt = "127.0.0.1:'
+    has "the same address is the same handle" "$out" "same = 1"
+    has "nothing waiting is -1, not an Error" "$out" "empty = 1"
+    has "a TCP connection carries bytes" "$out" "tgot = 111"
+    has "the other end closing is seen" "$out" "closedSeen = 1"
+    has "and the connection reads as closed" "$out" "state = 2"
+    has "every misuse is an Error" "$out" "refused = 8"
+    has "looking up a name does not hold up a tick" "$out" "busySeen = 1"
+    has "the lookup finished" "$out" "phase = 6"
+    has "no Error reached the top of tick" "$("$CB" errors "$d")" "no uncaught Errors"
+    has "network report" "$("$CB" net "$d")" "2 UDP sockets, 1 listeners, 1 connections"
+    "$CB" quit "$d" >/dev/null
+}
+
+d=$(mkprog selfapply)
+cat > "$d/changeable/main.cbang" <<'X'
+int version; int asked; int state; int badState; int stage; int size; int missing; int said;
+byte text[4000]; byte msg[400];
+
+// writes a copy of this file in which `version = 1` reads `version = 2`, and applies it
+void upgrade() {
+    size = try source_size("main.cbang");
+    int n = try source_read("main.cbang", text);
+    for (int i = 0; i + 12 < n; i++) {
+        if (try text[i] == 'n' && try text[i + 1] == ' ' && try text[i + 2] == '=' && try text[i + 3] == ' ' && try text[i + 4] == '1' && try text[i + 5] == ';') {
+            try text[i + 4] = '2';
+            break;
+        }
+    }
+    try source_write("main.cbang", text, n);
+    try source_apply();
+}
+
+void init() { }
+void tick() {
+    version = 1;
+    if (stage == 0) {
+        try source_write("broken.cbang", "this is not a program\n", 22);
+        try source_apply();
+        source_apply() catch (e) { if (e == Busy) { missing += 1; } }
+        stage = 1;
+    } else if (stage == 1 && source_state() != SOURCE_APPLYING) {
+        badState = source_state();
+        int m = source_message(msg);
+        for (int i = 0; i + 5 <= m; i++) {
+            if (try msg[i] == 'e' && try msg[i + 1] == 'r' && try msg[i + 2] == 'r' && try msg[i + 3] == 'o' && try msg[i + 4] == 'r') { said = 1; }
+        }
+        try source_remove("broken.cbang");
+        source_remove("broken.cbang") catch (e) { if (e == NotFound) { missing += 1; } }
+        try upgrade();
+        stage = 2;
+    } else if (stage == 2 && source_state() != SOURCE_APPLYING) {
+        state = source_state();
+        stage = 3;
+    }
+}
+X
+start "$d" && {
+    i=0
+    while [ $i -lt 150 ]; do
+        "$CB" step "$d" 1 >/dev/null
+        "$CB" dump "$d" | grep -q "stage = 3" && break
+        sleep 0.1; i=$((i + 1))
+    done
+    "$CB" step "$d" 1 >/dev/null
+    out=$("$CB" dump "$d")
+    has "a program can read its own source" "$out" "size = 1"
+    has "a broken file it wrote is refused, and it is told" "$out" "badState = 3"
+    has "with the compiler's words" "$out" "said = 1"
+    has "a second apply while one runs is Busy; a removed file is gone" "$out" "missing = 2"
+    has "its own rewrite was applied" "$out" "state = 2"
+    has "and it is now running the code it wrote" "$out" "version = 2"
+    [ ! -f "$d/changeable/broken.cbang" ] && ok || bad "source_remove left the file"
+    "$CB" quit "$d" >/dev/null
+}
+
+d=$(mkprog localsock)
+cat > "$d/changeable/main.cbang" <<'X'
+int lis; int cli; int srv; int got; int phase; int refused; int envLen; int noEnv; int knocks;
+byte path[300]; byte inb[32]; byte val[32];
+void run() {
+    if (phase == 0) {
+        envLen = env_read("CBANG_TEST_SOCK", path);
+        noEnv = env_read("CBANG_TEST_NOT_SET", val);
+        int none = local_connect(path) catch (e) { if (e == NotFound) { refused += 1; } }
+        lis = try local_listen(path);
+        int twice = local_listen(path) catch (e) { if (e == Busy) { refused += 1; } }
+        cli = try local_connect(path);
+        int n = try tcp_send(cli, "local", 5);
+        phase = 1;
+    } else if (phase == 1) {
+        // the check above for "is someone already listening" knocked once and left: skip callers that are gone
+        if (srv == 0) { srv = try tcp_accept(lis); }
+        if (srv != 0) {
+            int n = try tcp_recv(srv, inb);
+            if (n == 5) { got = inb[4]; phase = 2; }
+            if (n < 0) { try net_close(srv); srv = 0; knocks += 1; }
+        }
+    }
+}
+void init() { }
+void tick() { try run(); }
+X
+CBANG_TEST_SOCK="$T/l.sock"
+export CBANG_TEST_SOCK
+start "$d" && {
+    "$CB" step "$d" 8 >/dev/null
+    out=$("$CB" dump "$d")
+    has "an environment variable can be read" "$out" "envLen = ${#CBANG_TEST_SOCK}"
+    has "one that is not set reads as empty" "$out" "noEnv = 0"
+    has "a local socket carries bytes" "$out" "got = 108"
+    has "nothing listening is NotFound; a path in use is Busy" "$out" "refused = 2"
+    has "no Error reached the top of tick" "$("$CB" errors "$d")" "no uncaught Errors"
+    "$CB" quit "$d" >/dev/null
+}
+unset CBANG_TEST_SOCK
+
+# a program directory copied from another kind of machine brings that machine's library with it
+d=$(mkprog foreign)
+printf 'int n;\nvoid init() { }\nvoid tick() { n += 1; }\n' > "$d/changeable/main.cbang"
+"$CB" check "$d" >/dev/null 2>&1
+for f in "$d"/binary/*.so; do printf 'not a library for this machine' > "$f"; done
+for f in "$d"/binary/*.meta; do sed 's/^platform=.*/platform=Elsewhere-other/' "$f" > "$f.t" && mv "$f.t" "$f"; done
+start "$d" && {
+    "$CB" step "$d" 3 >/dev/null
+    has "a library built for another machine is built again, not loaded" "$("$CB" dump "$d")" "n = 3"
     "$CB" quit "$d" >/dev/null
 }
 

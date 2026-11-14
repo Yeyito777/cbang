@@ -39,5 +39,14 @@ fn hash(v: vec2f) -> f32 {
     if (up1 < T) { col = vec3f(0.50, 0.82, 1.0); }
     let foam = c.g / max(c.r, 0.0001);
     if (foam > 0.45 && h > 0.35) { col = vec3f(0.84, 0.94, 1.0); }
+    let silt = clamp(c.b / max(c.r, 0.0001), 0.0, 1.0);   // muddy water, from rivers.cbang
+    if (silt > 0.12) {
+        let brown = select(vec3f(0.50, 0.36, 0.18), vec3f(0.60, 0.45, 0.24), h > 0.6);
+        col = mix(col, brown, min(silt * 1.5, 0.85));
+    }
+    if (silt <= 0.12 && silt > 0.006) {                    // out of oxygen (microbes.cbang): murky green-brown
+        let murk = clamp(silt / 0.1, 0.0, 1.0);
+        col = mix(col, vec3f(0.25, 0.30, 0.13) * (0.85 + 0.3 * h) * select(1.0, 1.4, up1 < T), murk * 0.8);
+    }
     return vec4f(col, 0.88);
 }

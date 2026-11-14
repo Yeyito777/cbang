@@ -41,7 +41,7 @@ int skipped;
 
 float verts[MAX * FLOATS];
 float u[4];
-byte src[16384];
+byte src[65536];
 byte msg[600];
 int noAttrs[1];
 int splatAttrs[3];                  // position (2 floats), speed (1 float)
@@ -85,6 +85,7 @@ int pipeline(const byte[] name, const int[] attrs, int flags) {
 
 void reload() {
     try setupIcon();
+    try crReload();                                 // creatures.cbang
     if (asset_version("back.wgsl") != backSeen) {
         backSeen = asset_version("back.wgsl");
         int p = try pipeline("back.wgsl", noAttrs, GPU_BLEND_NONE);
@@ -175,16 +176,17 @@ void corner(int at, float x, float y, float s) {
 void build() {
     shakeX = (float)(rand() % 200 - 100) / 100.0 * shake * 6.0 / (float)gpu_width();
     shakeY = (float)(rand() % 200 - 100) / 100.0 * shake * 6.0 / (float)gpu_height();
-    int at = 0;
+    int at = try weatherSky();
     for (int pass = 0; pass < 2; pass++) {
         for (int i = 0; i < n; i++) {
             int k = try kind[i];
-            bool cover = k == GRASS || k == MOSS || k == PLANT || k == FLOWER;
+            bool cover = k == GRASS || k == MOSS || k == PLANT || k == FLOWER || (k >= RABBIT && k <= HAWK) || k == MUSHROOM;
             if (cover == (pass == 0)) { continue; }
             try quad(i, at);
             at += FLOATS;
         }
     }
+    at = try weatherQuads(at);
     nverts = at / 3;
 }
 
@@ -198,11 +200,13 @@ void quad(int i, int at) {
     float s = try speed[i];             // water: 0..1 speed; lava: 2 + heat; stone: 4
     if (k == LAVA) { s = 2.0 + try heat[i]; }
     if (k == STONE) { s = 4.0; }
+    if (k == STONE) { s = 4.0 + try hotGlow(i); }  // heat.cbang: hot obsidian glows
     if (k == DIRT) { s = 6.0 + rich; }
     if (k == PACKED) { s = 7.0 + rich; }
     if (k == SEED) { s = 15.5; }
     if (k == GRASS) { s = 16.0 + 0.95 * phase; }
     if (k == MOSS) { s = 17.0; }
+    if (k == ICE) { s = 65.0 + try clampf(-try heatAt(i) / 20.0, 0.0, 0.9); }   // heat.cbang: frostier when colder
     if (k == SHRUB) { s = 18.0 + 0.95 * phase; }
     if (k == WOOD) { s = 35.0 + (float)(try spec[i]) + (try gene[i] == 3 ? 0.5 : 0.0); }   // kind of tree; branch
     if (k == LEAF) { s = 40.0 + (float)(try spec[i]) + 0.95 * phase; }
@@ -220,6 +224,13 @@ void quad(int i, int at) {
     if (k == FLOWER) { s = 11.0 + try heat[i] * 0.3; }   // 11, 11.3, 11.6: three colours
     if (k == EMBER) { s = 12.0 + try clampf(heat[i], 0.0, 1.0) * 0.9; }
     if (k == STEAM) { s = 13.0 + try clampf(heat[i], 0.0, 1.0) * 0.9 + (try speed[i] > 0.5 ? 0.0 : 1.0); }   // 14+ is smoke
+    if (k == WATER || (k >= 50 && k < 55)) { s = try riverCode(i, k, s); }
+    if (k == WATER || (k >= DETRITUS && k <= BUBBLE)) { s = try microbeLook(i, k, s); }   // microbes.cbang
+    if (k >= BEDROCK && k <= TEPHRA) { s = try volcanoCode(i, k); }
+    if (k >= RABBIT && k <= HAWK) { s = try creatureCode(i); }
+    float fc = try fungiCode(i, k, rich);
+    if (fc >= 0.0) { s = fc; }
+    if (k == SNOW || k == STEAM) { s = try weatherCode(i, k, s); }
     try corner(at, x - sx, y - sy, s);
     try corner(at + 3, x + sx, y - sy, s);
     try corner(at + 6, x + sx, y + sy, s);
@@ -257,8 +268,11 @@ void render() {
     if (dirtPipe != 0 && nverts > 0) { try gpu_draw(dirtPipe, 0, vertices, 0, nverts); }
     if (lavaPipe != 0) { try gpu_draw(lavaPipe, lavaBind, 0, 0, 3); }
     if (waterPipe != 0) { try gpu_draw(waterPipe, waterBind, 0, 0, 3); }
+    try crDraw();                                   // creatures.cbang: after the water, so fish show
     if (dirtPipe != 0) { try drawFx(); }
+    try drawLens();
     try drawHud();
+    try drawGoals();                // scenarios.cbang
     try svDrawToast();
     try gpu_end();
 }

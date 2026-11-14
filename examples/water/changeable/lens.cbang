@@ -1,0 +1,620 @@
+// The info lens. Off by default; when off it costs two key checks a tick.
+//   I            the inspector: a small panel by the pointer naming what is under
+//                it and its state (age, nitrogen, wetness, heat, life left ...),
+//                and a gold box round it in the tank
+//   Tab          overlay views, cycled (Shift+Tab goes back): the tank is dimmed
+//                and every particle coloured by one property, with the view's
+//                name and a legend top right: nitrogen, wetness, temperature,
+//                life left, species
+//
+// Extending it for a new kind (see TEAM.md, Interfaces):
+//   lensKindName   add a case: what the inspector calls it
+//   lensKindInfo   add a case: extra lines about its state
+//   lensKindColour add a case: its colour in a view (or leave it to the defaults)
+//   lensTemp       the temperature view's 0 (freezing) .. 1 (lava) scale
+
+const int LENS_W = 60;              // the inspector's texture, in HUD pixels: 14 characters
+const int LENS_H = 45;              // 7 lines
+const int LENS_LINES = 7;
+const int LENS_CHARS = 14;
+const int LEG_W = 60;
+const int LEG_H = 70;
+const int LENS_VIEWS = 6;           // 0 none, 1 soil, 2 wet, 3 heat, 4 life, 5 species
+const int LENS_CHUNK = 256;         // particles per vertex upload
+const int LENS_SPECIES = 10;
+
+bool lensOn;                        // the inspector
+int lensView;                       // the overlay view, 0 none
+int lensPick = -1;                  // the particle under the pointer, -1 none
+byte lensTxt[LENS_LINES * LENS_CHARS];
+int lensRow;
+int lensCol;
+int lensBoxW;
+int lensBoxH;
+int lensShown = -1;                 // hash of what the inspector texture shows
+int lensTex;
+int lensVerts;
+int lensBind;
+int lensPix[LENS_W * LENS_H];
+int legTex;
+int legVerts;
+int legBind;
+int legShown = -1;
+int legBoxW;
+int legPix[LEG_W * LEG_H];
+int lensPipe;
+int lensSeen;
+int lensBuf;
+int lensCap;
+int lensN;                          // vertices in the overlay
+float lensC[LENS_CHUNK * 18];
+int lensAt;                         // floats filled in lensC
+int lensFlushed;                    // quads already uploaded
+float lensPx;                       // canvas pointer
+float lensPy;
+
+// Called from tick(), after ui(): the keys, and the shader.
+void lens() {
+    if (key_pressed(KEY_I)) { lensOn = !lensOn; }
+    if (key_pressed(KEY_TAB)) {
+        lensView = key(KEY_SHIFT) ? (lensView + LENS_VIEWS - 1) % LENS_VIEWS : (lensView + 1) % LENS_VIEWS;
+    }
+    if (gpu_ok() && asset_version("lens.wgsl") != lensSeen) {   // built up front: cbang warms it at apply
+        lensSeen = asset_version("lens.wgsl");
+        int p = try pipeline("lens.wgsl", splatAttrs, GPU_BLEND_ALPHA);
+        if (p != 0) {
+            if (lensPipe != 0) { gpu_free(lensPipe) catch { } }
+            lensPipe = p;
+        }
+    }
+}
+
+// ---- names and state --------------------------------------------------------
+
+void lensPut(int c) {
+    if (lensRow < LENS_LINES && lensCol < LENS_CHARS) {
+        try lensTxt[lensRow * LENS_CHARS + lensCol] = (byte)c;
+        lensCol += 1;
+    }
+}
+
+void lensSay(const byte[] s) {
+    for (int j = 0; j < len(s); j++) { try lensPut(try s[j]); }
+}
+
+void lensNl() {
+    if (lensCol > 0) {
+        lensRow += 1;
+        lensCol = 0;
+    }
+}
+
+void lensInt(int v) {
+    if (v < 0) {
+        try lensPut('-');
+        v = -v;
+    }
+    if (v >= 10000) { try lensInt(v / 1000); try lensPut('K'); return; }
+    if (v >= 10) { try lensInt(v / 10); }
+    try lensPut('0' + v % 10);
+}
+
+// 0.00 to 9.99
+void lensFix(float v) {
+    int c = (int)(try clampf(v, 0.0, 9.99) * 100.0 + 0.5);
+    try lensPut('0' + c / 100);
+    try lensPut('.');
+    try lensPut('0' + (c / 10) % 10);
+    try lensPut('0' + c % 10);
+}
+
+// Seconds of world time, as 12S, 5M or 3H.
+void lensTime(float s) {
+    if (s < 120.0) { try lensInt((int)s); try lensPut('S'); return; }
+    if (s < 7200.0) { try lensInt((int)(s / 60.0)); try lensPut('M'); return; }
+    try lensInt((int)(s / 3600.0));
+    try lensPut('H');
+}
+
+void lensTreeName(int sp) {
+    switch (sp) {
+        case OAK: try lensSay("OAK");
+        case PINE: try lensSay("PINE");
+        case BIRCH: try lensSay("BIRCH");
+        case WILLOW: try lensSay("WILLOW");
+        case CHERRY: try lensSay("CHERRY");
+        default: try lensSay("TREE");
+    }
+}
+
+// What the inspector calls particle i of kind k. New kinds: add a case.
+void lensKindName(int i, int k) {
+    switch (k) {
+        case WATER: try lensSay("WATER");
+        case LAVA: try lensSay("LAVA");
+        case STONE: try lensSay("OBSIDIAN");
+        case DIRT: try lensSay("DIRT");
+        case PACKED: try lensSay("PACKED EARTH");
+        case MUD: try lensSay("MUD");
+        case STEAM: {
+            if (try speed[i] > 0.5) { try lensSay("STEAM"); } else { try lensSay("SMOKE"); }
+        }
+        case BRICK: try lensSay("BRICK");
+        case MUSHROOM: try fungiName(i);       // fungi.cbang
+        case SPORE: try lensSay("SPORES");
+        case PLANT: try lensSay("WILDFLOWER");
+        case FLOWER: try lensSay("FLOWER");
+        case EMBER: try lensSay("FIRE");
+        case SEED: {
+            int sp = try spec[i];
+            if (sp > 0) { try lensTreeName(sp - 1); try lensSay(" SEED"); } else { try lensSay("SEED"); }
+        }
+        case GRASS: try lensSay("GRASS");
+        case MOSS: try lensSay("MOSS");
+        case SHRUB: try lensSay("SHRUB");
+        case WOOD: {
+            try lensTreeName(try spec[i]);
+            if (try gene[i] == 3) { try lensSay(" BRANCH"); } else { try lensSay(" WOOD"); }
+        }
+        case LEAF: { try lensTreeName(try spec[i]); try lensSay(" LEAVES"); }
+        case ALGAE: try lensSay("ALGAE");
+        case LITTER: try lensSay("LITTER");
+        case ASH: try lensSay("ASH");
+        case RUBBLE: try lensSay("RUBBLE");
+        case SANDSTONE: try lensSay("SANDSTONE");
+        case SHALE: try lensSay("SHALE");
+        case ROCK: try lensSay("ROCK");
+        case SPARK: try lensSay("SPARK");
+        case ICE: try lensSay("ICE");
+        case DETRITUS: try lensSay("SLUDGE");
+        case PEAT: try lensSay("PEAT");
+        case COAL: try lensSay("COAL");
+        case OIL: try lensSay("OIL");
+        case BUBBLE: try lensSay("METHANE");
+        case RABBIT, FISH, FOX, HAWK: try crLensName(i, k);   // creatures.cbang
+        default: { try lensSay("KIND "); try lensInt(k); }
+    }
+}
+
+// Extra inspector lines for a kind (each line: lensSay ... then lensNl). New kinds: add a case.
+void lensKindInfo(int i, int k) {
+    try fungiLens(i, k);                  // fungi.cbang: mycelium, moisture
+    switch (k) {
+        case RABBIT, FISH, FOX, HAWK: try crLensInfo(i, k);   // creatures.cbang
+        case WATER, ALGAE, DETRITUS, BUBBLE: { try lensSay("OXYGEN "); try lensInt((int)(try oxygen(i) * 100.0)); try lensNl(); }   // microbes.cbang
+        default: { }
+    }
+}
+
+void lensInfo(int i) {
+    int k = try kind[i];
+    try lensKindName(i, k);
+    try lensNl();
+    try lensSay("AGE ");
+    try lensTime(try age[i]);
+    try lensNl();
+    try lensSay("TEMP ");
+    try lensInt((int)floor(try heatAt(i) + 0.5));
+    try lensPut('C');
+    try lensNl();
+    if (k == DIRT || k == PACKED || k == MUD) {
+        try lensSay("NITROGEN ");
+        try lensFix(try food[i]);
+        try lensNl();
+    }
+    if (k == MUD) {
+        try lensSay("WET ");
+        try lensInt((int)((1.0 - try clampf(heat[i], 0.0, 1.0)) * 100.0));
+        try lensNl();
+    }
+    if (k == LAVA || k == EMBER || k == SPARK || k == STEAM) {
+        try lensSay("HEAT ");
+        try lensFix(try heat[i]);
+        try lensNl();
+    }
+    if (k == SEED) {
+        try lensSay("SPROUTED ");
+        try lensInt((int)(try clampf(heat[i], 0.0, 1.0) * 100.0));
+        try lensNl();
+    }
+    float lf = try life[i];
+    if (lf > 0.0) {
+        try lensSay("LIFE LEFT ");
+        try lensTime(lf - try age[i]);
+        try lensNl();
+    }
+    if (try rockKind(k)) {
+        try lensSay("HARDNESS ");
+        try lensInt(try hardness(k));
+        try lensNl();
+    }
+    try lensKindInfo(i, k);
+    try lensNl();
+}
+
+// ---- overlay colours -------------------------------------------------------
+
+int lensMix(int a, int b, float t) {
+    int r = ((a >> 16) & 255) + (int)((float)(((b >> 16) & 255) - ((a >> 16) & 255)) * t);
+    int g = ((a >> 8) & 255) + (int)((float)(((b >> 8) & 255) - ((a >> 8) & 255)) * t);
+    int bl = (a & 255) + (int)((float)((b & 255) - (a & 255)) * t);
+    return (r << 16) | (g << 8) | bl;
+}
+
+int lensRamp3(float t, int a, int b, int c) {
+    float tt = try clampf(t, 0.0, 1.0);
+    if (tt < 0.5) { return try lensMix(a, b, tt * 2.0); }
+    return try lensMix(b, c, tt * 2.0 - 1.0);
+}
+
+// The colour of value t (0..1) in a ramp view.
+int lensRamp(int view, float t) {
+    switch (view) {
+        case 1: return try lensRamp3(t, 0xD0482E, 0xE8C547, 0x3FB04D);   // nitrogen: spent .. rich
+        case 2: return try lensRamp3(t, 0xC9A26B, 0x5EC4D6, 0x1B4FD8);   // wetness: dry .. soaked
+        case 3: return try lensRamp3(t, 0x2F66F0, 0xECE2C8, 0xFF3010);   // temperature: freezing .. lava
+        default: return try lensRamp3(t, 0xD0302E, 0xE8C547, 0x48D060);  // life left: dying .. young
+    }
+}
+
+// Temperature for the view: 0 at -20 C, 0.45 at 25 C, 1 at 1200 C (heat.cbang's field).
+float lensTemp(int i, int k) {
+    float c = try heatAt(i);
+    if (c < 25.0) { return try clampf(0.45 * (c + 20.0) / 45.0, 0.0, 0.45); }
+    return 0.45 + 0.55 * sqrt(try clampf((c - 25.0) / 1175.0, 0.0, 1.0));
+}
+
+// Wetness 0..1, or -1 for things it does not apply to.
+float lensWet(int i, int k) {
+    switch (k) {
+        case WATER, ALGAE: return 1.0;
+        case ICE: return 0.9;
+        case STEAM: return try speed[i] > 0.5 ? 0.7 : -1.0;
+        case MUD: return 0.45 + 0.5 * (1.0 - try clampf(heat[i], 0.0, 1.0));
+        case DIRT: return 0.1;
+        case PACKED: return 0.05;
+        default: return -1.0;
+    }
+}
+
+int lensSpeciesColour(int j) {
+    switch (j) {
+        case 0: return 0xE07B39;    // oak
+        case 1: return 0x1F8A6A;    // pine
+        case 2: return 0xF0F0F0;    // birch
+        case 3: return 0xA8E04A;    // willow
+        case 4: return 0xF58AC0;    // cherry
+        case 5: return 0x9C5CD0;    // shrub
+        case 6: return 0x5DBB3F;    // grass
+        case 7: return 0xB5B83A;    // moss
+        case 8: return 0xF0D030;    // flowers
+        default: return 0x30C8C0;   // algae
+    }
+}
+
+void lensSpeciesName(int j) {
+    switch (j) {
+        case 0, 1, 2, 3, 4: try lensTreeName(j);
+        case 5: try lensSay("SHRUB");
+        case 6: try lensSay("GRASS");
+        case 7: try lensSay("MOSS");
+        case 8: try lensSay("FLOWERS");
+        default: try lensSay("ALGAE");
+    }
+}
+
+// A kind's own colour in a view: rgb, -1 for "not this view's business", or -2
+// to leave it to the defaults. New kinds: add a case.
+int lensKindColour(int i, int k, int view) {
+    switch (k) {
+        default: return -2;
+    }
+}
+
+// Particle i's colour in the current view, or -1 to draw it greyed out.
+int lensColour(int i) {
+    int k = try kind[i];
+    int own = try lensKindColour(i, k, lensView);
+    if (own != -2) { return own; }
+    switch (lensView) {
+        case 1: {
+            if (k == DIRT || k == PACKED || k == MUD) { return try lensRamp(1, try food[i]); }
+            return -1;
+        }
+        case 2: {
+            float w = try lensWet(i, k);
+            return w < 0.0 ? -1 : try lensRamp(2, w);
+        }
+        case 3: return try lensRamp(3, try lensTemp(i, k));
+        case 4: {
+            float lf = try life[i];
+            if (lf <= 0.0) { return -1; }
+            return try lensRamp(4, (lf - try age[i]) / lf);
+        }
+        default: {
+            if (k == WOOD || k == LEAF) { return try lensSpeciesColour(try clampi(spec[i], 0, 4)); }
+            if (k == SEED) { return try spec[i] > 0 ? try lensSpeciesColour(try clampi(spec[i] - 1, 0, 4)) : 0x8A6A40; }
+            if (k == SHRUB) { return try lensSpeciesColour(5); }
+            if (k == GRASS) { return try lensSpeciesColour(6); }
+            if (k == MOSS) { return try lensSpeciesColour(7); }
+            if (k == PLANT || k == FLOWER) { return try lensSpeciesColour(8); }
+            if (k == ALGAE) { return try lensSpeciesColour(9); }
+            return -1;
+        }
+    }
+}
+
+// ---- the overlay's vertices ------------------------------------------------
+
+void lensCorner(float x, float y, float s) {
+    try lensC[lensAt] = x;
+    try lensC[lensAt + 1] = y;
+    try lensC[lensAt + 2] = s;
+    lensAt += 3;
+}
+
+void lensFlush() {
+    if (lensAt == 0) { return; }
+    try gpu_write_floats(lensBuf, lensFlushed * LENS_CHUNK * 72, lensC);
+    lensFlushed += 1;
+    lensAt = 0;
+}
+
+void lensQuad(float x0, float y0, float x1, float y1, float s) {
+    try lensCorner(x0, y0, s);
+    try lensCorner(x1, y0, s);
+    try lensCorner(x1, y1, s);
+    try lensCorner(x0, y0, s);
+    try lensCorner(x1, y1, s);
+    try lensCorner(x0, y1, s);
+    lensN += 6;
+    if (lensAt >= LENS_CHUNK * 18) { try lensFlush(); }
+}
+
+void lensBuild() {
+    lensN = 0;
+    lensAt = 0;
+    lensFlushed = 0;
+    float sx = 2.0 / (float)GW;
+    float sy = 2.0 / tankH;
+    if (lensView > 0) {
+        try lensQuad(-1.0, -1.0, 1.0, 1.0, -2.0);       // dim the tank
+        for (int i = 0; i < n; i++) {
+            int c = try lensColour(i);
+            float x = try px[i] * sx - 1.0 + shakeX;
+            float y = 1.0 - try py[i] * sy + shakeY;
+            try lensQuad(x - sx, y + sy, x + sx, y - sy, c < 0 ? -1.0 : (float)c);
+        }
+    }
+    if (lensOn && lensPick >= 0 && lensPick < n) {      // a box round what is inspected
+        float x = try px[lensPick] * sx - 1.0 + shakeX;
+        float y = 1.0 - try py[lensPick] * sy + shakeY;
+        try lensQuad(x - sx * 0.75, y + sy * 0.75, x + sx * 0.75, y - sy * 0.75, -3.0);
+    }
+    try lensFlush();
+}
+
+// The particle nearest the pointer, within reach; -1 none.
+int lensFind() {
+    if (!mouse_inside() || overHud) { return -1; }
+    float best = 0.7 * 0.7;
+    int at = -1;
+    for (int i = 0; i < n; i++) {
+        float dx = try px[i] - curX;
+        float dy = try py[i] - curY;
+        float d = dx * dx + dy * dy;
+        if (d < best) {
+            best = d;
+            at = i;
+        }
+    }
+    return at;
+}
+
+// ---- the panels ------------------------------------------------------------
+
+void lensBox(int[] pix, int pw, int w, int h) {
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            int p = 0xE6151821;
+            if (x == 0 || y == 0 || x == w - 1 || y == h - 1) { p = 0xF0050608; }
+            else if (y == 1 || x == 1) { p = 0xFF353B4B; }
+            try pix[y * pw + x] = p;
+        }
+    }
+}
+
+void lensGlyph(int[] pix, int pw, int c, int x, int y, int col) {
+    if (c == '-') {                                 // the HUD font has no minus
+        for (int gx = 0; gx < 3; gx++) {
+            try pix[(y + 3) * pw + x + gx + 1] = 0xFF05060A;
+            try pix[(y + 2) * pw + x + gx] = col;
+        }
+        return;
+    }
+    int g = try glyphOf(c);
+    if (g < 0) { return; }
+    for (int gy = 0; gy < 5; gy++) {
+        for (int gx = 0; gx < 3; gx++) {
+            if (try hudGlyph(g, gx, gy)) {
+                try pix[(y + gy + 1) * pw + x + gx + 1] = 0xFF05060A;
+                try pix[(y + gy) * pw + x + gx] = col;
+            }
+        }
+    }
+}
+
+void lensWord(int[] pix, int pw, const byte[] s, int x, int y, int col) {
+    for (int j = 0; j < len(s); j++) { try lensGlyph(pix, pw, try s[j], x + j * 4, y, col); }
+}
+
+void lensPaint() {
+    fill(lensPix, 0);
+    int rows = 0;
+    int wide = 0;
+    for (int r = 0; r < LENS_LINES; r++) {
+        int l = 0;
+        for (int c = 0; c < LENS_CHARS; c++) {
+            if (try lensTxt[r * LENS_CHARS + c] != 0) { l = c + 1; }
+        }
+        if (l > 0) { rows = r + 1; }
+        if (l > wide) { wide = l; }
+    }
+    lensBoxW = wide * 4 + 3;
+    lensBoxH = rows * 6 + 3;
+    if (rows == 0) { return; }
+    try lensBox(lensPix, LENS_W, lensBoxW, lensBoxH);
+    for (int r = 0; r < rows; r++) {
+        for (int c = 0; c < LENS_CHARS; c++) {
+            int ch = try lensTxt[r * LENS_CHARS + c];
+            if (ch != 0) { try lensGlyph(lensPix, LENS_W, ch, 2 + c * 4, 2 + r * 6, r == 0 ? 0xFFFFD45A : 0xFFE8ECF4); }
+        }
+    }
+}
+
+void lensLegendName(int view) {
+    switch (view) {
+        case 1: try lensSay("NITROGEN");
+        case 2: try lensSay("WETNESS");
+        case 3: try lensSay("TEMPERATURE");
+        case 4: try lensSay("LIFE LEFT");
+        default: try lensSay("SPECIES");
+    }
+}
+
+void lensLegendEnds(int view) {
+    switch (view) {
+        case 1: { try lensSay("POOR"); try lensNl(); try lensSay("RICH"); }
+        case 2: { try lensSay("DRY"); try lensNl(); try lensSay("WET"); }
+        case 3: { try lensSay("COLD"); try lensNl(); try lensSay("HOT"); }
+        default: { try lensSay("DYING"); try lensNl(); try lensSay("YOUNG"); }
+    }
+}
+
+// Writes a short text through the inspector's text buffer (which is rebuilt each
+// frame anyway) and paints line r of it onto the legend.
+void lensLegLine(int r, int x, int y, int col, bool right) {
+    int l = 0;
+    for (int c = 0; c < LENS_CHARS; c++) {
+        if (try lensTxt[r * LENS_CHARS + c] != 0) { l = c + 1; }
+    }
+    int x0 = right ? x - l * 4 + 1 : x;
+    for (int c = 0; c < l; c++) { try lensGlyph(legPix, LEG_W, try lensTxt[r * LENS_CHARS + c], x0 + c * 4, y, col); }
+}
+
+void lensClearTxt() {
+    fill(lensTxt, 0);
+    lensRow = 0;
+    lensCol = 0;
+}
+
+void lensLegend() {
+    fill(legPix, 0);
+    int v = lensView;
+    if (v == 5) {
+        int w = 2 + 5 + 7 * 4 + 1;
+        legBoxW = w;
+        try lensBox(legPix, LEG_W, w, 9 + LENS_SPECIES * 6 + 1);
+        try lensClearTxt();
+        try lensLegendName(v);
+        try lensLegLine(0, 2, 2, 0xFFFFD45A, false);
+        for (int j = 0; j < LENS_SPECIES; j++) {
+            int y = 9 + j * 6;
+            int col = 0xFF000000 | try lensSpeciesColour(j);
+            for (int yy = 0; yy < 4; yy++) {
+                for (int xx = 0; xx < 4; xx++) { try legPix[(y + yy) * LEG_W + 2 + xx] = col; }
+            }
+            try lensClearTxt();
+            try lensSpeciesName(j);
+            try lensLegLine(0, 8, y, 0xFFE8ECF4, false);
+        }
+        return;
+    }
+    int w = 51;
+    if (v == 3) { w = 11 * 4 + 3; }
+    legBoxW = w;
+    try lensBox(legPix, LEG_W, w, 22);
+    try lensClearTxt();
+    try lensLegendName(v);
+    try lensLegLine(0, 2, 2, 0xFFFFD45A, false);
+    for (int x = 2; x < w - 2; x++) {
+        int col = 0xFF000000 | try lensRamp(v, (float)(x - 2) / (float)(w - 5));
+        for (int y = 9; y < 13; y++) { try legPix[y * LEG_W + x] = col; }
+    }
+    try lensClearTxt();
+    try lensLegendEnds(v);
+    try lensLegLine(0, 2, 15, 0xFF9AA2B4, false);
+    try lensLegLine(1, w - 4, 15, 0xFF9AA2B4, true);
+}
+
+void lensSetup() {
+    if (iconPipe == 0) { return; }
+    if (lensTex == 0) {
+        lensTex = try gpu_texture(LENS_W, LENS_H, GPU_NEAREST);
+        lensVerts = try gpu_buffer(120, GPU_VERTEX);
+        legTex = try gpu_texture(LEG_W, LEG_H, GPU_NEAREST);
+        legVerts = try gpu_buffer(120, GPU_VERTEX);
+        lensShown = -1;
+        legShown = -1;
+    }
+    int r[2];
+    if (lensBind == 0) {
+        r[0] = lensTex;
+        lensBind = try gpu_bind(iconPipe, r);
+    }
+    if (legBind == 0) {
+        r[0] = legTex;
+        legBind = try gpu_bind(iconPipe, r);
+    }
+    int want = MAX;
+    if (lensCap != want) {
+        if (lensBuf != 0) { gpu_free(lensBuf) catch { } }
+        lensBuf = try gpu_buffer((MAX + 2 + LENS_CHUNK) * 72, GPU_VERTEX);
+        lensCap = want;
+    }
+}
+
+// Called from render(), inside the screen pass, after the water and effects.
+void drawLens() {
+    if (!lensOn && lensView == 0) { return; }
+    try lensSetup();
+    if (lensBuf == 0 || lensBind == 0 || legBind == 0) { return; }
+    lensPick = lensOn ? try lensFind() : -1;
+    if (lensPipe != 0) {
+        try lensBuild();
+        if (lensN > 0) { try gpu_draw(lensPipe, 0, lensBuf, 0, lensN); }
+    }
+    int cw = gpu_width();
+    int ch = gpu_height();
+    if (lensPick >= 0) {
+        try lensClearTxt();
+        try lensInfo(lensPick);
+        int h = 7;
+        for (int j = 0; j < LENS_LINES * LENS_CHARS; j++) { h = h * 31 + try lensTxt[j]; }
+        if (h != lensShown) {
+            try lensPaint();
+            try gpu_texture_write(lensTex, lensPix);
+            lensShown = h;
+        }
+        lensPx = (float)mouse_x() * (float)cw / (float)width();
+        lensPy = (float)mouse_y() * (float)ch / (float)height();
+        float bw = (float)lensBoxW * hudS;
+        float bh = (float)lensBoxH * hudS;
+        float left = lensPx + 22.0;
+        float top = lensPy + 22.0;
+        if (left + bw > (float)cw - 4.0) { left = lensPx - 22.0 - bw; }
+        if (top + bh > (float)ch - 4.0) { top = lensPy - 22.0 - bh; }
+        try drawPanel(lensVerts, lensBind, left, top, (float)LENS_W * hudS, (float)LENS_H * hudS);
+    }
+    if (lensView > 0) {
+        if (legShown != lensView) {
+            try lensLegend();
+            try gpu_texture_write(legTex, legPix);
+            legShown = lensView;
+        }
+        float left = (float)cw - 12.0 - (float)legBoxW * hudS;     // top right, beside the HUD row or under it
+        float top = (float)HUD_TOP;
+        if (try hudLeft() + (float)HUD_W * hudS + 12.0 > left) { top = (float)HUD_TOP + (float)HUD_H * hudS + 6.0; }
+        try drawPanel(legVerts, legBind, left, top, (float)LEG_W * hudS, (float)LEG_H * hudS);
+    }
+}

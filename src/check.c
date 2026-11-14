@@ -8,7 +8,8 @@ static Type t_void = { TY_VOID }, t_int = { TY_INT }, t_float = { TY_FLOAT }, t_
             t_err = { TY_ERR }, t_str = { TY_STR }, t_null = { TY_NULL }, t_bad = { TY_BAD }, t_byte = { TY_BYTE };
 /* views of the element types the floor deals in */
 static Type v_text = { TY_SLICE, .elem = &t_byte, .readonly = 1 }, v_bytes = { TY_SLICE, .elem = &t_byte },
-            v_cfloats = { TY_SLICE, .elem = &t_float, .readonly = 1 }, v_cints = { TY_SLICE, .elem = &t_int, .readonly = 1 };
+            v_cfloats = { TY_SLICE, .elem = &t_float, .readonly = 1 }, v_cints = { TY_SLICE, .elem = &t_int, .readonly = 1 },
+            v_floats = { TY_SLICE, .elem = &t_float }, v_ints = { TY_SLICE, .elem = &t_int };
 
 Type *ty_prim(int kind) {
     switch (kind) {
@@ -84,6 +85,27 @@ static const Builtin builtins[] = {
     { "floor", "ff", "floorf(%s)" },
     { "fabs", "ff", "fabsf(%s)" },
     { "abs", "ii", "cb_iabs(%s)" },
+    { "tan", "ff", "tanf(%s)" },
+    { "asin", "ff", "asinf(%s)" },
+    { "acos", "ff", "acosf(%s)" },
+    { "atan", "ff", "atanf(%s)" },
+    { "pow", "fff", "powf(%s)" },
+    { "exp", "ff", "expf(%s)" },
+    { "log", "ff", "logf(%s)" },
+    { "log2", "ff", "log2f(%s)" },
+    { "fmod", "fff", "fmodf(%s)" },
+    { "ceil", "ff", "ceilf(%s)" },
+    { "round", "ff", "roundf(%s)" },
+    { "fmin", "fff", "fminf(%s)" },
+    { "fmax", "fff", "fmaxf(%s)" },
+    { "float_bits", "if", "cb_float_bits(%s)" },
+    { "bits_float", "fi", "cb_bits_float(%s)" },
+    { "put_int", "vSii", NULL, "cb_put_int", 1 },
+    { "get_int", "isi", NULL, "cb_get_int", 1 },
+    { "put_short", "vSii", NULL, "cb_put_short", 1 },
+    { "get_short", "isi", NULL, "cb_get_short", 1 },
+    { "put_float", "vSif", NULL, "cb_put_float", 1 },
+    { "get_float", "fsi", NULL, "cb_get_float", 1 },
     { "blit", "vIiiii", NULL, "blit", 1 },
     { "file_read", "isS", NULL, "file_read", 1 },
     { "file_write", "vssi", NULL, "file_write", 1 },
@@ -114,6 +136,60 @@ static const Builtin builtins[] = {
     { "gpu_draw_indexed", "viiiiii", NULL, "gpu_draw_indexed", 1 },
     { "gpu_end", "v", NULL, "gpu_end", 1 },
     { "gpu_free", "vi", NULL, "gpu_free", 1 },
+    { "gpu_pipeline_with", "iiI", NULL, "gpu_pipeline_with", 1, 6 },
+    { "gpu_texture_with", "iiiii", NULL, "gpu_texture_with", 1, 6 },
+    { "gpu_texture_write_rect", "viiiiiI", NULL, "gpu_texture_write_rect", 1, 6 },
+    { "gpu_texture_write_bytes", "vis", NULL, "gpu_texture_write_bytes", 1, 6 },
+    { "gpu_texture_write_floats", "viF", NULL, "gpu_texture_write_floats", 1, 6 },
+    { "gpu_begin_depth", "viii", NULL, "gpu_begin_depth", 1, 6 },
+    { "gpu_resume_depth", "vii", NULL, "gpu_resume_depth", 1, 6 },
+    { "gpu_begin_targets", "vIii", NULL, "gpu_begin_targets", 1, 6 },
+    { "gpu_draw_instanced", "viiiiiii", NULL, "gpu_draw_instanced", 1, 6 },
+    { "gpu_draw_indexed_instanced", "viiiiiiii", NULL, "gpu_draw_indexed_instanced", 1, 6 },
+    { "gpu_scissor", "viiii", NULL, "gpu_scissor", 1, 6 },
+    { "gpu_viewport", "viiii", NULL, "gpu_viewport", 1, 6 },
+    { "gpu_compute", "ii", NULL, "gpu_compute", 1, 6 },
+    { "gpu_run", "viiiii", NULL, "gpu_run", 1, 6 },
+    { "gpu_read_request", "vi", NULL, "gpu_read_request", 1, 6 },
+    { "gpu_read_floats", "iiiG", NULL, "gpu_read_floats", 0, 6 },
+    { "gpu_read_ints", "iiiJ", NULL, "gpu_read_ints", 0, 6 },
+    { "window_width", "i", NULL, "window_width", 0, 6 },
+    { "window_height", "i", NULL, "window_height", 0, 6 },
+    { "net_resolve", "isi", NULL, "net_resolve", 1, 7 },
+    { "net_address", "iiS", NULL, "net_address", 0, 7 },
+    { "net_port", "ii", NULL, "net_port", 0, 7 },
+    { "net_close", "vi", NULL, "net_close", 1, 7 },
+    { "udp_open", "ii", NULL, "udp_open", 1, 7 },
+    { "udp_send", "viisi", NULL, "udp_send", 1, 7 },
+    { "udp_recv", "iiS", NULL, "udp_recv", 1, 7 },
+    { "udp_from", "ii", NULL, "udp_from", 0, 7 },
+    { "tcp_listen", "ii", NULL, "tcp_listen", 1, 7 },
+    { "tcp_accept", "ii", NULL, "tcp_accept", 1, 7 },
+    { "tcp_connect", "ii", NULL, "tcp_connect", 1, 7 },
+    { "tcp_state", "ii", NULL, "tcp_state", 0, 7 },
+    { "tcp_send", "iisi", NULL, "tcp_send", 1, 7 },
+    { "tcp_recv", "iiS", NULL, "tcp_recv", 1, 7 },
+    { "tcp_peer", "ii", NULL, "tcp_peer", 0, 7 },
+    { "source_write", "vssi", NULL, "source_write", 1, 7 },
+    { "source_read", "isS", NULL, "source_read", 1, 7 },
+    { "source_size", "is", NULL, "source_size", 1, 7 },
+    { "source_remove", "vs", NULL, "source_remove", 1, 7 },
+    { "source_apply", "v", NULL, "source_apply", 1, 7 },
+    { "source_state", "i", NULL, "source_state", 0, 7 },
+    { "source_message", "iS", NULL, "source_message", 0, 7 },
+    { "gpu_antialias", "vb", NULL, "gpu_antialias", 1, 7 },
+    { "gpu_texture_write_layer", "viiI", NULL, "gpu_texture_write_layer", 1, 7 },
+    { "gpu_draw_from", "viiiiiiii", NULL, "gpu_draw_from", 1, 8 },
+    { "gpu_draw_indexed_from", "viiiiiiiiii", NULL, "gpu_draw_indexed_from", 1, 8 },
+    { "gpu_draw_list", "viiiiIi", NULL, "gpu_draw_list", 1, 8 },
+    { "gpu_draw_indexed_list", "viiiiiIi", NULL, "gpu_draw_indexed_list", 1, 8 },
+    { "gpu_texture_array", "iiiii", NULL, "gpu_texture_array", 1, 8 },
+    { "file_remove", "vs", NULL, "file_remove", 1, 8 },
+    { "tick_rate", "i", NULL, "tick_rate", 0, 8 },
+    { "local_connect", "is", NULL, "local_connect", 1, 9 },
+    { "local_listen", "is", NULL, "local_listen", 1, 9 },
+    { "env_read", "isS", NULL, "env_read", 0, 9 },
+    { "gpu_texture_3d", "iiiiii", NULL, "gpu_texture_3d", 1, 10 },
     { NULL, NULL, NULL }
 };
 
@@ -129,7 +205,18 @@ static const struct { const char *name; int value; } builtin_consts[] = {
     { "MOUSE_LEFT", 1 }, { "MOUSE_MIDDLE", 2 }, { "MOUSE_RIGHT", 3 }, { "MOUSE_BACK", 4 }, { "MOUSE_FORWARD", 5 },
     { "GPU_VERTEX", 1 }, { "GPU_INDEX", 2 }, { "GPU_UNIFORM", 3 }, { "GPU_NEAREST", 0 }, { "GPU_LINEAR", 1 },
     { "GPU_BLEND_NONE", 0 }, { "GPU_BLEND_ALPHA", 1 }, { "GPU_BLEND_ADD", 2 },
-    { "GPU_TRIANGLES", 0 }, { "GPU_LINES", 16 }, { "GPU_POINTS", 32 }, { NULL, 0 }
+    { "GPU_TRIANGLES", 0 }, { "GPU_LINES", 16 }, { "GPU_POINTS", 32 }, { "GPU_TRIANGLE_STRIP", 48 }, { "GPU_LINE_STRIP", 64 },
+    { "GPU_STORAGE", 4 }, { "GPU_REPEAT", 2 }, { "GPU_MIPS", 4 },
+    { "GPU_BLEND_PREMULTIPLIED", 3 }, { "GPU_BLEND_MULTIPLY", 4 },
+    { "GPU_RGBA8", 1 }, { "GPU_R8", 2 }, { "GPU_RGBA16F", 3 }, { "GPU_RGBA32F", 4 }, { "GPU_R32F", 5 }, { "GPU_DEPTH", 6 },
+    { "GPU_ATTRS", 1001 }, { "GPU_INSTANCE_ATTRS", 1002 }, { "GPU_BLEND", 1003 }, { "GPU_TOPOLOGY", 1004 }, { "GPU_DEPTH_TEST", 1005 },
+    { "GPU_CULL", 1006 }, { "GPU_TARGETS", 1007 }, { "GPU_U32", 11 }, { "GPU_I32", 12 },
+    { "GPU_DEPTH_OFF", 0 }, { "GPU_DEPTH_LESS", 1 }, { "GPU_DEPTH_READ", 2 }, { "GPU_DEPTH_LEQUAL", 3 },
+    { "GPU_CULL_NONE", 0 }, { "GPU_CULL_BACK", 1 }, { "GPU_CULL_FRONT", 2 },
+    { "GPU_SCREEN", 0 }, { "GPU_SCREEN_DEPTH", -1 }, { "GPU_NO_SAMPLER", -1 }, { "GPU_NONE", -2 },
+    { "GPU_ANTIALIAS", 8 }, { "GPU_CUBE", 16 }, { "GPU_ANISOTROPIC", 32 }, { "GPU_DEPTH_BIAS", 1008 },
+    { "NET_CONNECTING", 0 }, { "NET_OPEN", 1 }, { "NET_CLOSED", 2 },
+    { "SOURCE_IDLE", 0 }, { "SOURCE_APPLYING", 1 }, { "SOURCE_APPLIED", 2 }, { "SOURCE_REFUSED", 3 }, { NULL, 0 }
 };
 
 static Program *P;
@@ -503,6 +590,8 @@ static Type *sig_type(char c) {
     case 'S': return &v_bytes;
     case 'F': return &v_cfloats;
     case 'I': return &v_cints;
+    case 'G': return &v_floats;
+    case 'J': return &v_ints;
     default: return &t_void;
     }
 }
@@ -577,6 +666,7 @@ static Type *check_call(Expr *e, int cov) {
         int np = (int)strlen(b->sig) - 1;
         e->bi = b;
         if (find_func(e->name)) break;   /* a user function with the same name wins */
+        if (b->level > P->floor_needed) { P->floor_needed = b->level; P->floor_needed_by = b->name; }
         if (b->fallible) need(cov, e->loc, xfmt("%s", b->name));
         if (e->nargs != np) diag(e->loc, "%s takes %d argument%s, not %d", e->name, np, np == 1 ? "" : "s", e->nargs);
         for (int k = 0; k < e->nargs; k++) {
@@ -916,7 +1006,22 @@ static void cs(Stmt *s) {
         check_body(s->body, s->nbody);
         break;
     case ST_DECL: {
+        if (s->decl_type->kind == TY_ARRAY && s->decl_type->count == -1) {
+            if (!s->ninits) { diag(s->loc, "an array declared with [] takes its length from the values in { }"); s->decl_type->count = 1; }
+            else s->decl_type->count = s->ninits;
+        }
         Type *ty = resolve_type(P, s->decl_type, 0);
+        if (s->has_inits) {
+            if (ty->kind != TY_ARRAY) diag(s->loc, "only an array takes a { } list of values");
+            else {
+                if (s->ninits > ty->count) diag(s->loc, "%d values for an array of %d", s->ninits, ty->count);
+                for (int i = 0; i < s->ninits; i++) {
+                    cx(s->inits[i], cov);
+                    if (!coerce(&s->inits[i], ty->elem))
+                        diag(s->inits[i]->loc, "value %d must be %s, not %s", i + 1, type_str(ty->elem), type_str(s->inits[i]->type));
+                }
+            }
+        }
         if (s->e) {
             cx(s->e, cov);
             if (ty->kind == TY_ARRAY) diag(s->loc, "arrays start zeroed and cannot be given an initial value");

@@ -122,6 +122,17 @@ int copied = copy(dst, src);        // as many as fit; returns the count
 fill(dst, 0);                       // set every element
 ```
 
+A local array can list its values where it is declared. With `[]` the list
+sets the length; with a length, the elements not listed are zero:
+
+```c
+int primes[] = { 2, 3, 5, 7 };
+float corners[8] = { -1.0, -1.0, 1.0, -1.0 };
+```
+
+Only a local array takes a list. Fill a global array in `init`, or `copy` a
+local one into it.
+
 Text is an array of `byte`. A string literal is a `const byte[]`, and a
 character literal such as `'a'` is an `int`:
 
@@ -141,6 +152,22 @@ print("name:", name);               // byte arrays print as text, up to a zero b
 
 An `int` becomes a `byte` only through `(byte)x`, which keeps the low 8 bits,
 or when it is a constant from 0 to 255.
+
+Numbers go into bytes, and come back, with these. All *can fail* with
+`OutOfBounds`, and put the low byte first:
+
+```c
+try put_int(buf, 0, score);         // 4 bytes at offset 0
+try put_float(buf, 4, x);           // 4 bytes
+try put_short(buf, 8, 65535);       // 2 bytes: 0 to 65535
+int s = try get_int(buf, 0);
+float f = try get_float(buf, 4);
+int h = try get_short(buf, 8);
+int bits = float_bits(1.0);         // a float's 32 bits as an int, and back:
+float one = bits_float(bits);
+```
+
+They are how a program writes a packet or a save file.
 
 ## Errors
 
@@ -287,8 +314,12 @@ add them up afterwards in an ordinary loop.
 If a job returns an Error, the statement stops handing out work and returns
 that Error to the caller of the function, like a loop that ran out of budget.
 Jobs that had already started still finish. Each core has its own copy of the
-tick's budget. Small loops are run on one core automatically, and the result
-is the same whatever the number of cores.
+tick's budget. The result is the same whatever the number of cores.
+
+Work is handed out down to one object or one index at a time, so a `parallel
+for` over sixteen things that each take a millisecond uses sixteen cores. It
+costs a few tens of microseconds to start one, which only matters for a loop
+whose whole work is smaller than that: leave such loops ordinary.
 
 ## Budget
 
@@ -361,7 +392,9 @@ Key names:
 | `mouse_show(on)` | show or hide the pointer over the window |
 | `window_focused()` | whether the window has the keyboard. Held keys and buttons are released when it loses it |
 
-**Time**: `time_ms()` is milliseconds since start; `rand()` is a non-negative
+**Time**: `tick_rate()` is how many times a second `tick` is called (60
+unless the program was started with `--fps N`; a first-person game on a
+120 Hz display wants `--fps 120`). `time_ms()` is milliseconds since start; `rand()` is a non-negative
 random int.
 
 **Sound**
@@ -380,44 +413,95 @@ plays silence.
 
 Shaders are WGSL text; everything else is a number. A GPU object is an `int`
 handle: keep it in a global, and it stays valid across swaps. Every call below
-except `gpu_ok`, `gpu_width`, `gpu_height` and `gpu_message` *can fail*.
+*can fail* except `gpu_ok`, `gpu_width`, `gpu_height`, `gpu_message`,
+`gpu_read_floats`, `gpu_read_ints`, `window_width` and `window_height`.
 
-| Function | |
+A frame is drawn into the *canvas* and goes from there to the window without
+leaving the GPU.
+
+| The canvas and the window | |
 |---|---|
 | `gpu_ok()` | whether this machine has a usable GPU |
-| `gpu_width()`, `gpu_height()` | the canvas size (the window's pixels by default); `gpu_resize(w, h)` changes it |
-| `gpu_shader(wgsl)` | compile a shader from a `const byte[]`. Entry points must be named `vs_main` and `fs_main` |
+| `gpu_width()`, `gpu_height()` | the canvas size; `gpu_resize(w, h)` changes it |
+| `window_width()`, `window_height()` | the window in real pixels (on a high-density display, more than its size in points). `gpu_resize(window_width(), window_height())` draws at full sharpness; check each tick, the window can be resized. Without a window, the canvas size |
+| `gpu_antialias(on)` | smooth the edges of everything drawn on the screen from now on (four samples per pixel). Costs GPU memory, about five times the canvas, and some speed |
 | `gpu_message(dst)` | copy the text of the last GPU error into a `byte[]`, including the shader compiler's line and reason |
-| `gpu_buffer(bytes, kind)` | `GPU_VERTEX`, `GPU_INDEX` (32-bit) or `GPU_UNIFORM` |
+| `gpu_free(handle)` | release any GPU object |
+
+| Shaders and pipelines | |
+|---|---|
+| `gpu_shader(wgsl)` | compile a shader from a `const byte[]`. Entry points are named `vs_main` and `fs_main`, or `cs_main` for compute. A pipeline keeps what it needs: the shader can be freed once its pipelines are built |
+| `gpu_pipeline(shader, attrs, flags)` | the short form. `attrs`: the float count of each vertex attribute in location order, ending at 0 (`{2, 4, 0}` is a vec2 then a vec4). `flags`: a blend mode plus `GPU_TRIANGLES`, `GPU_LINES` or `GPU_POINTS` |
+| `gpu_pipeline_with(shader, options)` | the full form: a list of options, each followed by its value or values (below) |
+| `gpu_compute(shader)` | a compute pipeline |
+| `gpu_bind(pipeline, resources)` | what the shader's `@group(0)` reads, in binding order, ending at 0. A `GPU_UNIFORM` or `GPU_STORAGE` buffer takes one binding. A texture takes two, the texture and then its sampler; write `GPU_NO_SAMPLER` before a texture the shader only reads with `textureLoad`, and it takes one. Belongs to that one pipeline, render or compute |
+
+Options for `gpu_pipeline_with`, in any order:
+
+| Option | Values |
+|---|---|
+| `GPU_ATTRS` | one per vertex attribute, in location order: `1` to `4` (that many floats), `GPU_U32` or `GPU_I32` |
+| `GPU_INSTANCE_ATTRS` | the same, for attributes that change once per instance; their locations follow the vertex attributes |
+| `GPU_BLEND` | `GPU_BLEND_NONE`, `GPU_BLEND_ALPHA`, `GPU_BLEND_ADD`, `GPU_BLEND_PREMULTIPLIED`, `GPU_BLEND_MULTIPLY` |
+| `GPU_TOPOLOGY` | `GPU_TRIANGLES`, `GPU_TRIANGLE_STRIP`, `GPU_LINES`, `GPU_LINE_STRIP`, `GPU_POINTS` |
+| `GPU_DEPTH_TEST` | `GPU_DEPTH_OFF`, `GPU_DEPTH_LESS` (nearer wins, and is recorded), `GPU_DEPTH_LEQUAL`, `GPU_DEPTH_READ` (hidden by nearer things but records nothing: glows, smoke) |
+| `GPU_CULL` | `GPU_CULL_NONE`, `GPU_CULL_BACK`, `GPU_CULL_FRONT`; the front of a triangle is the side where its corners run anticlockwise |
+| `GPU_DEPTH_BIAS` | a whole number: draw this much further away than it is. A pipeline that fills a shadow map wants about `2`, or surfaces shadow themselves in stripes |
+| `GPU_TARGETS` | the format of each texture the pipeline draws to (default: one `GPU_RGBA8`), or `GPU_NONE` for a pipeline that only writes depth and needs no `fs_main` |
+
+| Buffers | |
+|---|---|
+| `gpu_buffer(bytes, kind)` | `GPU_VERTEX`, `GPU_INDEX` (32-bit), `GPU_UNIFORM`, or `GPU_STORAGE`: memory a compute shader can write, which can also be drawn from as vertices or instances and read back |
 | `gpu_write_floats(buf, offset, data)`, `gpu_write_ints(buf, offset, data)` | copy an array into a buffer at a byte offset |
-| `gpu_texture(w, h, filter)` | `GPU_NEAREST` or `GPU_LINEAR`; also usable as a draw target |
-| `gpu_texture_write(tex, pixels)` | from a `const int[]` of `0xAARRGGBB`; use `0xFF000000 \| rgb` for opaque |
-| `gpu_pipeline(shader, attrs, flags)` | `attrs`: the float count of each vertex attribute in location order, ending at 0 (`{2, 4, 0}` is a vec2 then a vec4). `flags`: `GPU_BLEND_NONE`, `GPU_BLEND_ALPHA` or `GPU_BLEND_ADD`, plus `GPU_TRIANGLES`, `GPU_LINES` or `GPU_POINTS` |
-| `gpu_bind(pipeline, resources)` | what the shader's `@group(0)` reads, in binding order: a uniform buffer takes one binding, a texture two (the texture, then its sampler). Ends at 0 |
-| `gpu_begin(target, color)` | start drawing; `target` 0 is the screen, or a texture. Clears to `0xAARRGGBB` |
-| `gpu_resume(target)` | start drawing without clearing |
+| `gpu_read_request(buf)` | ask for a copy of a `GPU_STORAGE` buffer. The GPU answers a tick or two later; `Busy` if the last request has not arrived |
+| `gpu_read_floats(buf, offset, dst)`, `gpu_read_ints(buf, offset, dst)` | copy from the latest copy that has arrived, starting at a byte offset; returns how many elements, 0 if none has arrived yet |
+
+| Textures | |
+|---|---|
+| `gpu_texture(w, h, filter)` | the short form: `GPU_RGBA8`, with `GPU_NEAREST` or `GPU_LINEAR` |
+| `gpu_texture_with(w, h, format, flags)` | `format`: `GPU_RGBA8`, `GPU_R8` (one byte per pixel), `GPU_RGBA16F` (values beyond 0 to 1, for light), `GPU_RGBA32F` and `GPU_R32F` (exact floats, for data; read them with `textureLoad`), `GPU_DEPTH`. `flags`, added together: `GPU_LINEAR`, `GPU_REPEAT`, `GPU_MIPS` (smaller copies, so a texture seen from far away does not shimmer), `GPU_ANISOTROPIC` (stays sharp seen at a slant, like a floor; use with `GPU_MIPS`), `GPU_ANTIALIAS` (what is drawn into it has smooth edges; a pass's targets and depth texture must all have it or none), `GPU_CUBE` (six square `GPU_RGBA8` faces read by direction as `texture_cube<f32>`: a sky, reflections). Every texture but a depth one or a cube can be drawn into |
+| `gpu_texture_array(w, h, layers, flags)` | many `GPU_RGBA8` pictures of one size in one texture, read in a shader as `texture_2d_array<f32>` with the layer as a number: one layer per kind of block or sprite, with no bleeding between them. Up to 256 layers on any machine, 2048 on most. Filled with `gpu_texture_write_layer`; cannot be drawn into |
+| `gpu_texture_3d(w, h, d, format, flags)` | a block of pixels read with three coordinates, as `texture_3d<f32>`: light or fog through a space, lookup tables. Any format but `GPU_DEPTH`; `flags` are `GPU_LINEAR` (blends between neighbours in all three directions) and `GPU_REPEAT`. Up to 2048 on each side. Filled whole by `gpu_texture_write_bytes` or `gpu_texture_write_floats` (slice after slice), or one slice at a time by `gpu_texture_write_layer` (`GPU_RGBA8`); cannot be drawn into |
+| `gpu_texture_write(tex, pixels)` | fill a `GPU_RGBA8` texture from a `const int[]` of `0xAARRGGBB`; use `0xFF000000 \| rgb` for opaque. Remakes the smaller copies |
+| `gpu_texture_write_rect(tex, x, y, w, h, pixels)` | replace part of it |
+| `gpu_texture_write_layer(tex, layer, pixels)` | fill one layer of an array texture, one slice of a 3D texture, or one face of a `GPU_CUBE` texture: faces 0 to 5 are +x, -x, +y, -y, +z, -z |
+| `gpu_texture_write_bytes(tex, data)` | `GPU_R8` (one byte per pixel) or `GPU_RGBA8` (red, green, blue, alpha) from a `const byte[]`, such as a decoded file |
+| `gpu_texture_write_floats(tex, data)` | the float formats: four floats per pixel, one for `GPU_R32F` |
+
+| Drawing | |
+|---|---|
+| `gpu_begin(target, color)` | start a pass. `target` is `GPU_SCREEN` (0) or a texture. Clears to `0xAARRGGBB` |
+| `gpu_resume(target)` | start a pass without clearing |
+| `gpu_begin_depth(target, depth, color)`, `gpu_resume_depth(target, depth)` | a pass with depth. `depth` is `GPU_SCREEN_DEPTH` with the screen, or a `GPU_DEPTH` texture the size of the target. `target` may be `GPU_NONE`: the pass then only fills the depth texture, which a later shader can read as `texture_depth_2d` with a `sampler_comparison` (shadows) |
+| `gpu_begin_targets(targets, depth, color)` | draw to up to four textures of one size at once; `depth` is 0 or a `GPU_DEPTH` texture |
 | `gpu_draw(pipeline, bindings, vertices, first, count)` | `bindings` and `vertices` are 0 if the shader needs none |
 | `gpu_draw_indexed(pipeline, bindings, vertices, indices, first, count)` | |
+| `gpu_draw_instanced(pipeline, bindings, vertices, instances, first, count, n)` | draw the same `count` vertices `n` times; `instances` is the buffer the `GPU_INSTANCE_ATTRS` are read from, one record per copy |
+| `gpu_draw_indexed_instanced(pipeline, bindings, vertices, instances, indices, first, count, n)` | |
+| `gpu_draw_from(pipeline, bindings, vertices, instances, first, count, first_instance, n)` | as `gpu_draw_instanced`, but the copies start at record `first_instance` of the instance buffer. With `n` 1 this picks one record: per-mesh data (where it stands, its tint) for a mesh that shares its buffers with others |
+| `gpu_draw_indexed_from(pipeline, bindings, vertices, instances, indices, first, count, base_vertex, first_instance, n)` | the same, indexed; `base_vertex` is added to every index, so one index buffer serves every mesh of the same shape |
+| `gpu_draw_list(pipeline, bindings, vertices, instances, list, n)` | many draws in one call. `list` is a `const int[]` of `n` records of four: first, count, first instance, instances |
+| `gpu_draw_indexed_list(pipeline, bindings, vertices, instances, indices, list, n)` | records of five: first, count, base vertex, first instance, instances |
+| `gpu_scissor(x, y, w, h)` | later draws of this pass touch only this rectangle of the target |
+| `gpu_viewport(x, y, w, h)` | later draws of this pass are squeezed into this rectangle (split screen, a minimap) |
 | `gpu_end()` | finish; a mistake anywhere in the pass is reported here as `GpuError` |
-| `gpu_free(handle)` | release any GPU object |
+| `gpu_run(compute, bindings, x, y, z)` | run a compute shader `x * y * z` times its workgroup size. Not inside a pass |
 
 ```c
 int shader; int pipe; int verts;
-float tri[6];
-int attrs[2];
 
 void init() {
     shader = try gpu_shader("@vertex fn vs_main(@location(0) p: vec2f) -> @builtin(position) vec4f { return vec4f(p, 0.0, 1.0); } @fragment fn fs_main() -> @location(0) vec4f { return vec4f(1.0, 0.5, 0.2, 1.0); }");
-    attrs[0] = 2;
+    int attrs[] = { 2 };
     pipe = try gpu_pipeline(shader, attrs, GPU_BLEND_NONE);
-    tri[0] = -0.5; tri[1] = -0.5; tri[2] = 0.5; tri[3] = -0.5; tri[5] = 0.5;
+    float tri[] = { -0.5, -0.5,  0.5, -0.5,  0.0, 0.5 };
     verts = try gpu_buffer(24, GPU_VERTEX);
     try gpu_write_floats(verts, 0, tri);
 }
 
 void tick() {
-    gpu_begin(0, 0x101020) catch (e) {
-        if (e == Busy) { return; }      // the GPU is still on the last frame: keep it up
+    gpu_begin(GPU_SCREEN, 0x101020) catch (e) {
+        if (e == Busy) { return; }      // the GPU is behind: skip this frame
         fail e;
     }
     try gpu_draw(pipe, 0, verts, 0, 3);
@@ -425,12 +509,72 @@ void tick() {
 }
 ```
 
+Many copies of one shape, each with its own place and colour, in one call:
+
+```c
+// the shader: @location(0) corner: vec2f, then per copy @location(1) place: vec2f, @location(2) tint: vec4f
+int options[] = { GPU_ATTRS, 2, GPU_INSTANCE_ATTRS, 2, 4, GPU_BLEND, GPU_BLEND_ALPHA };
+pipe = try gpu_pipeline_with(shader, options);
+...
+try gpu_write_floats(copies, 0, records);       // six floats per copy
+try gpu_draw_instanced(pipe, 0, square, copies, 0, 6, count);
+```
+
+A 3D scene, then a flat layer over it:
+
+```c
+try gpu_begin_depth(GPU_SCREEN, GPU_SCREEN_DEPTH, 0x000000);
+try gpu_draw_indexed(world, worldBinds, verts, indices, 0, n);  // built with GPU_DEPTH_TEST, GPU_DEPTH_LESS
+try gpu_draw(hud, hudBinds, hudVerts, 0, 6);                    // no depth test: drawn over everything
+try gpu_end();
+```
+
+A pipeline built with a depth test draws only in a pass that has depth. One
+built without draws anywhere, and ignores the depth. Any pipeline draws in an
+antialiased pass as well as a plain one.
+
+Work done by the GPU itself, on memory that never visits the CPU:
+
+```c
+// the shader: @group(0) @binding(0) var<storage, read_write> things: array<Thing>;
+//             @compute @workgroup_size(64) fn cs_main(@builtin(global_invocation_id) id: vec3u) { ... }
+things = try gpu_buffer(COUNT * 32, GPU_STORAGE);
+step = try gpu_compute(shader);
+int r[] = { things };
+stepBinds = try gpu_bind(step, r);
+...
+try gpu_run(step, stepBinds, (COUNT + 63) / 64, 1, 1);                  // every tick
+try gpu_draw_instanced(pipe, 0, square, things, 0, 6, COUNT);           // drawn straight from that memory
+```
+
+Thousands of separate meshes (the chunks of a world) should not each have
+their own buffer and their own draw call. Keep them all in one large vertex
+buffer, each in its own stretch of it, with one record per mesh in an instance
+buffer, and draw every visible one with a single call:
+
+```c
+// per mesh: where its vertices start, how many, and which record holds its origin
+int list[MAX_VISIBLE * 4];
+...
+try list[n * 4] = firstVertex; try list[n * 4 + 1] = vertexCount; try list[n * 4 + 2] = meshNumber; try list[n * 4 + 3] = 1;
+...
+try gpu_draw_list(pipe, binds, allVertices, origins, list, n);
+```
+
+Six thousand meshes drawn this way cost about 2.5 ms of a tick; one draw call
+and one buffer each costs more than twice that. cbang holds at most 65,535 GPU
+objects at once.
+
+`examples/galaxy` is this in full: 100,000 stars moved by a compute shader and
+drawn in one call, with depth.
+
 The Errors: `NoGpu`, `GpuError` (the GPU refused it; `gpu_message` says why),
 `BadHandle` (not a live object of the right kind), `Busy`, `TooMany`,
-`OutOfBounds`, `OutOfMemory`. A tick never waits for the GPU: if the last
-frame is not finished, `gpu_begin(0, ...)` returns `Busy` and the previous
-picture stays. A frame shows the GPU canvas if the tick drew to the screen
-with the GPU, otherwise the pixel buffer.
+`OutOfBounds`, `OutOfMemory`. A tick never waits for the GPU. If two frames
+are still unfinished, the first pass on the screen in a tick returns `Busy`:
+skip drawing, the previous picture stays. A frame shows the canvas if the tick
+drew to the screen with the GPU, otherwise the pixel buffer. The picture is
+scaled to fit the window and keeps its shape.
 
 Keep shaders in asset files. Building a pipeline makes the graphics driver
 compile the shader, which can take tens of milliseconds inside the tick that
@@ -468,13 +612,110 @@ void tick() {
 |---|---|
 | `file_read(name, dst)` | *can fail.* As `asset_read` |
 | `file_write(name, src, n)` | *can fail.* Replace the file with the first `n` bytes of `src` |
+| `file_remove(name)` | *can fail.* Delete the file; `NotFound` if there is none |
 | `file_size(name)` | *can fail.* |
 
 Names use letters, digits, `.`, `_`, `-` and `/` for subdirectories; anything
 that could leave the directory is `BadName`.
 
-**Other**: `sqrt sin cos atan2 floor fabs abs`, and `print(...)` for strings
-and values.
+**Network**
+
+UDP packets and TCP connections. No call waits: each does what can be done at
+once and says so. Sockets, connections and addresses are `int` handles, kept
+by cbang, so they stay valid across swaps. What the bytes mean is up to the
+program; `put_int`, `get_float` and the rest (under Arrays) pack them.
+
+| Addresses | |
+|---|---|
+| `net_resolve(name, port)` | *can fail.* The address of `"203.0.113.7"`, `"localhost"` or `"example.com"` with a port. A numeric address answers at once. A name is looked up in the background: `Busy` until the answer is in (call again next tick), then the address, or `NotFound` |
+| `net_address(addr, dst)` | write it as text, `1.2.3.4:5000`, into a `byte[]`; returns the length |
+| `net_port(socket)` | the port a socket or listener is on; useful after opening on port 0 |
+| `net_close(handle)` | *can fail.* Close a socket, listener or connection |
+
+The same address always has the same handle, so handles can be compared to
+tell peers apart. cbang remembers a few thousand addresses and forgets the
+ones unused longest; a forgotten handle is `BadHandle`, never someone else.
+
+| UDP: single packets, which may be lost, repeated or arrive out of order | |
+|---|---|
+| `udp_open(port)` | *can fail.* A socket on that port; 0 takes any free port (a client) |
+| `udp_send(socket, addr, data, n)` | *can fail.* Send the first `n` bytes of `data` as one packet. `Busy` if the system cannot take it right now. Keep packets under about 1200 bytes; larger ones are often dropped on the way |
+| `udp_recv(socket, dst)` | *can fail.* The next packet that has arrived: its length, or -1 if none is waiting. Call until -1 each tick |
+| `udp_from(socket)` | the address that sent the packet last received |
+
+| TCP: a stream of bytes that arrives complete and in order | |
+|---|---|
+| `tcp_listen(port)` | *can fail.* Start accepting connections on a port |
+| `tcp_accept(listener)` | *can fail.* The next connection someone has made, or 0 if nobody is waiting |
+| `tcp_connect(addr)` | *can fail.* Start connecting; returns the connection at once |
+| `tcp_state(conn)` | `NET_CONNECTING`, `NET_OPEN` or `NET_CLOSED` |
+| `tcp_send(conn, data, n)` | *can fail.* How many of the `n` bytes were taken: all, some, or 0 while connecting or when the other end is slow. Send the rest later. `IoError` once closed |
+| `tcp_recv(conn, dst)` | *can fail.* How many bytes were read: 0 if nothing has arrived, -1 once the other end has closed. A stream has no packet boundaries: one send may arrive in pieces, or two together |
+| `tcp_peer(conn)` | the address at the other end |
+
+| Local sockets: other programs on the same machine, named by a path | |
+|---|---|
+| `local_connect(path)` | *can fail.* Connect to a program listening at that path; `NotFound` if none is. Returns a connection, used with `tcp_state`, `tcp_send`, `tcp_recv` and `net_close` like any other |
+| `local_listen(path)` | *can fail.* Listen at a path; `Busy` if another program already is. Returns a listener for `tcp_accept` |
+| `env_read(name, dst)` | the value of an environment variable as text; returns its length, 0 if it is not set. Many programs say where their socket is this way |
+
+This is how a game reaches helper programs installed beside it, such as an AI
+agent service: the protocol spoken over the connection is the program's
+business.
+
+```c
+int sock; int server; byte packet[64]; byte got[1200];
+
+void tick() {
+    if (sock == 0) { sock = try udp_open(0); }
+    if (server == 0) {
+        server = net_resolve("example.com", 4000) catch (e) {
+            if (e == Busy) { return; }          // still looking it up
+            fail e;
+        }
+    }
+    try put_int(packet, 0, 7);                  // what the bytes mean is the program's business
+    try put_float(packet, 4, playerX);
+    udp_send(sock, server, packet, 8) catch { } // a lost packet is normal; so is a refused one
+    for (int i = 0; i < 100; i++) {
+        int n = try udp_recv(sock, got);
+        if (n < 0) { break; }
+        if (udp_from(sock) == server && n >= 8) { ... }
+    }
+}
+```
+
+A machine behind a home router cannot be reached from outside until it has
+sent something out. Two such machines can still talk directly: each learns
+its own outside address from a public server, each is told the other's, and
+both send. `examples/punch` does this in about a hundred lines. It is a
+program's job, not cbang's.
+
+Bytes from the network are checked like any others: a packet that is too
+short, or that names an object which does not exist, produces an Error where
+it is read, and nothing worse. `cbang net DIR` shows sockets and traffic.
+
+**The program's own source**: the files under `changeable/`
+
+A running program can read and write the files it is made of and have them
+applied to itself, exactly as `cbang apply` would from outside. With the
+network this lets one program hand new code to another.
+
+| Function | |
+|---|---|
+| `source_read(name, dst)`, `source_size(name)` | *can fail.* As `asset_read`; `name` is relative to `changeable/` (`"main.cbang"`, `"assets/sky.wgsl"`) |
+| `source_write(name, src, n)` | *can fail.* Create or replace a file |
+| `source_remove(name)` | *can fail.* Delete a file; `NotFound` if there is none |
+| `source_apply()` | *can fail.* Start applying what is in `changeable/` now. The compiler runs beside the program, so this returns at once; `Busy` if an apply is still under way |
+| `source_state()` | `SOURCE_IDLE` (never asked), `SOURCE_APPLYING`, `SOURCE_APPLIED` or `SOURCE_REFUSED` |
+| `source_message(dst)` | what the compiler said about the last apply (its errors, if it was refused); returns the length |
+
+A refused apply changes nothing: the program keeps running the code it had,
+and the files stay as written until it writes them again.
+
+**Other**: `print(...)` for strings and values, and the usual functions on
+`float`: `sqrt sin cos tan asin acos atan atan2 pow exp log log2 fmod floor
+ceil round fabs fmin fmax`, with `abs` for `int`.
 
 Input can also be given from outside, for testing and automation:
 `cbang key DIR KEY_F5 1`, `cbang mouse DIR X Y`, `cbang button DIR MOUSE_RIGHT 1`,
@@ -494,6 +735,10 @@ a second and reports whether the new code is returning Errors.
   member names.
 - **Assets:** part of the same change. They switch on the same tick as the
   code; if the code is refused, so are they.
+- **A floor function newer than the running cbang:** refused, by name, with
+  nothing changed. The floor is part of the process that holds the game, so a
+  game started before a function existed cannot call it until it is started
+  again. Everything else in the newer cbang still applies to it.
 - **Changed field type:** needs `changeable/migrate.cbang`:
 
 ```c

@@ -96,14 +96,15 @@ static int reject_view_here(Type *ty) {
 }
 
 /* wraps a type in an array if a '[n]' suffix follows the declared name */
-static Type *parse_array_suffix(Type *base) {
+static Type *parse_array_suffix(Type *base, int may_infer) {
     if (!at("[")) return base;
     Loc loc = advance()->loc;
     Type *arr = xalloc(sizeof *arr);
     arr->kind = TY_ARRAY;
     arr->elem = base;
     arr->loc = loc;
-    arr->count_expr = parse_ternary();
+    if (at("]") && may_infer) arr->count = -1;      /* int a[] = { ... }: as long as its values */
+    else arr->count_expr = parse_ternary();
     expect("]");
     if (at("[")) { diag(peek()->loc, "arrays have one dimension; index a flat array as [y * w + x]"); panic_stop = 1; }
     return arr;
@@ -352,10 +353,22 @@ static Stmt *parse_simple(void) {
         if (reject_view_here(ty)) return s;
         Token *nt = peek();
         const char *name = expect_ident("a variable name");
-        ty = parse_array_suffix(ty);
+        ty = parse_array_suffix(ty, 1);
         s->decl_type = ty;
         s->var = new_var(name, ty, nt->loc);
-        if (accept("=")) s->e = parse_expr();
+        if (accept("=")) {
+            if (at("{")) {
+                /* an array's values, in order; the rest stay zero */
+                advance();
+                s->has_inits = 1;
+                while (!panic_stop && !at("}")) {
+                    Expr *v = parse_expr();
+                    PUSH(s->inits, s->ninits, v);
+                    if (!accept(",")) break;
+                }
+                expect("}");
+            } else s->e = parse_expr();
+        }
         return s;
     }
     Expr *e = parse_expr();
@@ -534,7 +547,8 @@ static void parse_struct(void) {
         if (reject_view_here(ty)) break;
         f->loc = peek()->loc;
         f->name = expect_ident("a field name");
-        f->type = parse_array_suffix(ty);
+        f->type = parse_array_suffix(ty, 0);
+        if (at("=") && is_tok(peekn(1), "{")) { diag(peek()->loc, "a field's array cannot be given values here; fill it after `new`"); panic_stop = 1; break; }
         if (accept("=")) f->def = parse_expr();
         expect(";");
         PUSH(sd->fields, sd->nfields, f);
@@ -665,7 +679,12 @@ static void parse_toplevel(void) {
     Field *g = xalloc(sizeof *g);
     g->name = name;
     g->loc = nt->loc;
-    g->type = parse_array_suffix(ty);
+    g->type = parse_array_suffix(ty, 0);
+    if (at("=") && is_tok(peekn(1), "{")) {
+        diag(peek()->loc, "only a local array can be given its values where it is declared; fill a global array in init, or copy() a local one into it");
+        panic_stop = 1;
+        return;
+    }
     if (accept("=")) g->def = parse_expr();
     expect(";");
     PUSH(prog->globals, prog->nglobals, g);

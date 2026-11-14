@@ -1,0 +1,167 @@
+// galaxy: 100,000 stars moved by a compute shader and drawn in one call, with
+// cubes in front that hide the stars behind them. The CPU does almost nothing:
+// each tick it writes twelve numbers and makes four GPU calls.
+//
+// Hold the left mouse button to pull the stars toward the pointer.
+// LEFT and RIGHT turn the camera, R starts the galaxy again.
+// The three shaders are asset files: edit one, `cbang apply`, and it changes.
+
+const int STARS = 100000;
+const int CUBES = 48;
+
+int ready;
+int reset;
+int uni;            // twelve floats every shader reads: time, camera, the pull
+int stars;          // eight floats per star, written only by the GPU
+int corners; int cubeVerts; int cubeIndex; int cubeInst;
+int simPipe; int simBind; int seenSim;
+int starPipe; int starBind; int seenStar;
+int cubePipe; int cubeBind; int seenCube;
+float time; float cam;
+byte msg[400];
+byte src[8000];
+
+int shader(const byte[] name) {
+    fill(src, 0);
+    int n = try asset_read(name, src);
+    return try gpu_shader(src);
+}
+
+// A pipeline keeps what it needs of its shader, so the shader object is freed
+// as soon as the pipeline is built, or was refused.
+int render(const byte[] name, const int[] options) {
+    int s = try shader(name);
+    int p = gpu_pipeline_with(s, options) catch (e) { gpu_free(s) catch { } fail e; }
+    gpu_free(s) catch { }
+    return p;
+}
+
+int compute(const byte[] name) {
+    int s = try shader(name);
+    int p = gpu_compute(s) catch (e) { gpu_free(s) catch { } fail e; }
+    gpu_free(s) catch { }
+    return p;
+}
+
+void setup() {
+    try gpu_antialias(true);        // smooth edges on the cubes
+    uni = try gpu_buffer(48, GPU_UNIFORM);
+    stars = try gpu_buffer(STARS * 32, GPU_STORAGE);
+
+    corners = try gpu_buffer(48, GPU_VERTEX);
+    float square[] = { -1.0, -1.0,  1.0, -1.0,  -1.0, 1.0,   1.0, -1.0,  1.0, 1.0,  -1.0, 1.0 };
+    try gpu_write_floats(corners, 0, square);
+
+    // a cube: eight corners, twelve triangles
+    float cv[24];
+    for (int i = 0; i < 8; i++) {
+        try cv[i * 3] = (i % 2 == 0) ? -1.0 : 1.0;
+        try cv[i * 3 + 1] = (i / 2 % 2 == 0) ? -1.0 : 1.0;
+        try cv[i * 3 + 2] = (i / 4 == 0) ? -1.0 : 1.0;
+    }
+    cubeVerts = try gpu_buffer(96, GPU_VERTEX);
+    try gpu_write_floats(cubeVerts, 0, cv);
+    int faces[] = { 0, 1, 3,  0, 3, 2,   4, 6, 7,  4, 7, 5,   0, 4, 5,  0, 5, 1,
+                    2, 3, 7,  2, 7, 6,   0, 2, 6,  0, 6, 4,   1, 5, 7,  1, 7, 3 };
+    cubeIndex = try gpu_buffer(144, GPU_INDEX);
+    try gpu_write_ints(cubeIndex, 0, faces);
+
+    // where each cube is: position and size, then colour and how fast it spins
+    float ci[CUBES * 8];
+    for (int k = 0; k < CUBES; k++) {
+        float a = (float)k * 6.2831853 / (float)CUBES;
+        float r = 2.35 + (float)(try rand() % 100) / 300.0;
+        try ci[k * 8] = cos(a) * r;
+        try ci[k * 8 + 1] = (float)(try rand() % 100) / 250.0 - 0.2;
+        try ci[k * 8 + 2] = sin(a) * r;
+        try ci[k * 8 + 3] = 0.04 + (float)(try rand() % 100) / 1200.0;
+        try ci[k * 8 + 4] = 0.55 + (float)(try rand() % 100) / 250.0;
+        try ci[k * 8 + 5] = 0.45 + (float)(try rand() % 100) / 400.0;
+        try ci[k * 8 + 6] = 0.4;
+        try ci[k * 8 + 7] = (float)(try rand() % 100) / 50.0 - 1.0;
+    }
+    cubeInst = try gpu_buffer(CUBES * 32, GPU_VERTEX);
+    try gpu_write_floats(cubeInst, 0, ci);
+    reset = 1;
+    ready = 1;
+}
+
+// Each shader is rebuilt when its file changes. The old one stays in use until
+// the new one has been built, so a mistake in a shader costs nothing.
+void shaders() {
+    if (asset_version("sim.wgsl") != seenSim) {
+        seenSim = asset_version("sim.wgsl");
+        int p = try compute("sim.wgsl");
+        int r[] = { uni, stars };
+        int b = try gpu_bind(p, r);
+        gpu_free(simBind) catch { }
+        gpu_free(simPipe) catch { }
+        simPipe = p;
+        simBind = b;
+    }
+    if (asset_version("star.wgsl") != seenStar) {
+        seenStar = asset_version("star.wgsl");
+        // stars are tested against depth but do not write it: they glow through each other
+        int o[] = { GPU_ATTRS, 2, GPU_INSTANCE_ATTRS, 4, 4, GPU_BLEND, GPU_BLEND_ADD, GPU_DEPTH_TEST, GPU_DEPTH_READ };
+        int p = try render("star.wgsl", o);
+        int r[] = { uni };
+        int b = try gpu_bind(p, r);
+        gpu_free(starBind) catch { }
+        gpu_free(starPipe) catch { }
+        starPipe = p;
+        starBind = b;
+    }
+    if (asset_version("cube.wgsl") != seenCube) {
+        seenCube = asset_version("cube.wgsl");
+        int o[] = { GPU_ATTRS, 3, GPU_INSTANCE_ATTRS, 4, 4, GPU_DEPTH_TEST, GPU_DEPTH_LESS };
+        int p = try render("cube.wgsl", o);
+        int r[] = { uni };
+        int b = try gpu_bind(p, r);
+        gpu_free(cubeBind) catch { }
+        gpu_free(cubePipe) catch { }
+        cubePipe = p;
+        cubeBind = b;
+    }
+}
+
+void frame() {
+    // draw at the window's own resolution, whatever it is now
+    if (window_width() != gpu_width() || window_height() != gpu_height()) {
+        try gpu_resize(window_width(), window_height());
+    }
+    time += 1.0 / 60.0;
+    if (key(KEY_LEFT)) { cam -= 0.02; } else if (key(KEY_RIGHT)) { cam += 0.02; } else { cam += 0.002; }
+    if (key_pressed(KEY_R)) { reset = 1; }
+
+    // the pointer, laid onto the galaxy's plane and turned with the camera
+    float sx = (mouse_u() - 0.5) * 5.0;
+    float sz = (0.5 - mouse_v()) * 5.0;
+    float px = sx * cos(cam) + sz * sin(cam);
+    float pz = sz * cos(cam) - sx * sin(cam);
+    float strength = mouse_button(MOUSE_LEFT) ? 2.5 : 0.0;
+    float aspect = (float)gpu_width() / (float)gpu_height();
+    float u[] = { time, 1.0 / 60.0, aspect, cam,   px, 0.0, pz, strength,   (float)reset, 0.0, 0.0, 0.0 };
+    try gpu_write_floats(uni, 0, u);
+
+    gpu_begin_depth(GPU_SCREEN, GPU_SCREEN_DEPTH, 0x05060c) catch (e) {
+        if (e == Busy) { return; }      // the GPU is behind: skip this frame, stars and all
+        fail e;
+    }
+    try gpu_draw_indexed_instanced(cubePipe, cubeBind, cubeVerts, cubeInst, cubeIndex, 0, 36, CUBES);
+    try gpu_draw_instanced(starPipe, starBind, corners, stars, 0, 6, STARS);
+    try gpu_end();
+    try gpu_run(simPipe, simBind, (STARS + 63) / 64, 1, 1);
+    reset = 0;
+}
+
+void init() { }
+
+void tick() {
+    if (!gpu_ok() || ready < 0) { return; }
+    if (ready == 0) {
+        setup() catch (e) { gpu_message(msg); print("galaxy: setup failed:", e, msg); ready = -1; return; }
+    }
+    shaders() catch (e) { gpu_message(msg); print("galaxy: a shader was not built:", e, msg); }
+    if (simPipe == 0 || starPipe == 0 || cubePipe == 0) { return; }
+    frame() catch (e) { gpu_message(msg); print("galaxy: frame failed:", e, msg); }
+}

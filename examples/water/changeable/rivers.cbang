@@ -1,0 +1,278 @@
+// Erosion and rivers.
+//
+//   fast water          -> picks up a loose grain it runs over (dirt, mud,
+//                          sand, ash, litter, rubble) and carries it: it looks
+//                          muddy while it does (carry[i] is what it holds)
+//   slowing water       -> drops what it carries, coarsest first: sand and
+//                          rubble where a stream slows (bars, beaches, deltas),
+//                          fine silt as mud only in still water (lakes silt up)
+//   dirt and mud        -> sorted on the way: some of it comes out as sand
+//   buried sand         -> cements into sandstone (and sandstone weathers back
+//                          to sand, in geology.cbang)
+//   spring (hotbar 9)   -> a stone that wells up a steady trickle of water,
+//                          until water stands over it; shift-click: a drain,
+//                          which swallows the water that reaches it
+//
+// The brook: a soft babble that swells with how much water is running.
+
+const int SAND = 50;                // a pale grain, sorted out of running water
+const int SPRING = 51;              // a solid that wells up water
+const int DRAIN = 52;               // a solid that swallows water
+
+const float PICK2 = 0.00123;        // squared speed (per substep) that lifts a grain: 0.035
+const float SAND2 = 0.00032;        // below this (0.018) sand and rubble drop
+const float SILT2 = 0.000064;       // below this (0.008) silt settles out as mud
+
+int carry[MAX];                     // water: the kind of grain it carries, 0 none
+int running;                        // water moving fast enough to carry, this tick
+float flowAmt;                      // 0 .. 1, smoothed, for the brook's sound
+int eroded;
+int deposited;
+int springsAt;
+int drainsAt;
+int drained;
+
+bool sediment(int k) {
+    return k == DIRT || k == MUD || k == SAND || k == ASH || k == LITTER || k == RUBBLE;
+}
+
+void rivers() {
+    int count = n;
+    int fast = 0;
+    int sp = 0;
+    int dr = 0;
+    for (int i = 0; i < count; i++) {
+        if (try dead[i]) { continue; }
+        int k = try kind[i];
+        int c = try carry[i];
+        if (k == WATER) {
+            float v2 = try vx[i] * vx[i] + try vy[i] * vy[i];
+            if (v2 > PICK2) { fast += 1; }
+            if (c == 0) {
+                if (v2 > PICK2 && try chance(1.0 / 8.0)) { try pickUp(i, v2); }
+            } else if (try chance(1.0 / 20.0)) {
+                try settle(i, c, v2);
+            }
+        } else {
+            if (c != 0) {                               // boiled or changed: the load drops where it is
+                try carry[i] = 0;
+                int g = try spawn(try px[i], try py[i], c, 0.0);
+                if (g >= 0) { try food[g] = 0.2; }
+            }
+            if (k == SPRING) {
+                sp += 1;
+                if (try chance(1.0 / 5.0)) { try welling(i); }
+            } else if (k == DRAIN) {
+                dr += 1;
+                try swallow(i);
+            } else if (k == SAND || k == MUD || k == RUBBLE) {
+                if (try chance(1.0 / 3.0)) { try sink(i); }   // heavier than water: settles through it
+            }
+            if (k == SAND) {
+                if (try age[i] > 150.0 && try chance(1.0 / 700.0) && try burden(i, 8) >= 8) {
+                    try become(i, SANDSTONE, 0.0);
+                }
+            }
+        }
+    }
+    try compact();
+    running = fast;
+    springsAt = sp;
+    drainsAt = dr;
+    float want = try clampf((float)fast / 120.0, 0.0, 1.0);
+    flowAmt += (want - flowAmt) * 0.05;
+}
+
+// Water i is running fast: it lifts one loose grain it touches.
+void pickUp(int i, float v2) {
+    float xi = try px[i];
+    float yi = try py[i];
+    int cx = try clampi((int)xi, 0, GW - 1);
+    int cy = try clampi((int)yi, 0, gh - 1);
+    for (int gy = cy; gy <= cy + 1; gy++) {            // what it runs over, and beside it
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j < n && !(try dead[j]) && try sediment(kind[j]) && !(try loose[j])) {
+                    float dx = try px[j] - xi;
+                    float dy = try py[j] - yi;
+                    if (dx * dx + dy * dy < 0.5 && dy > -0.2) {
+                        int kj = try kind[j];
+                        if (kj == RUBBLE && v2 < PICK2 * 2.5) { return; }      // heavy: only a torrent moves it
+                        int load = kj;
+                        if (kj == DIRT) { load = MUD; }                                        // wet now
+                        if ((kj == DIRT || kj == MUD) && rand() % 100 < 30) { load = SAND; }   // the coarse part
+                        if (kj == RUBBLE && rand() % 100 < 40) { load = SAND; }               // ground down
+                        if (load == MUD && try food[j] < 0.05) { load = SAND; }               // spent soil is sand
+                        try dead[j] = true;
+                        try carry[i] = load;
+                        eroded += 1;
+                        return;
+                    }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+}
+
+// Water i carries c: if it is slow enough, it drops it.
+void settle(int i, int c, float v2) {
+    bool coarse = c == SAND || c == RUBBLE;
+    if (coarse && v2 > SAND2) { return; }
+    if (!coarse && (v2 > SILT2 || !(try chance(1.0 / 6.0)))) { return; }   // silt hangs in the water a while
+    int g = try spawn(try px[i], try py[i] + 0.15, c, 0.0);
+    if (g < 0) { return; }
+    try carry[i] = 0;
+    try vx[g] = try vx[i];
+    try vy[g] = 0.02;
+    try food[g] = c == MUD ? 0.35 : 0.0;               // silt is rich
+    deposited += 1;
+}
+
+// Sediment i swaps places with water right under it, so it settles to the bed.
+void sink(int i) {
+    float xi = try px[i];
+    float yi = try py[i];
+    int cx = try clampi((int)xi, 0, GW - 1);
+    int cy = try clampi((int)yi, 0, gh - 1);
+    for (int gy = cy; gy <= cy + 1; gy++) {
+        if (gy >= gh) { continue; }
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j < n && try kind[j] == WATER && !(try dead[j])) {
+                    float dx = try px[j] - xi;
+                    float dy = try py[j] - yi;
+                    if (dy > 0.2 && dy < 0.8 && fabs(dx) < 0.4) {
+                        try px[i] = px[j];
+                        try py[i] = py[j];
+                        try ox[i] = px[j];
+                        try oy[i] = py[j];
+                        try px[j] = xi;
+                        try py[j] = yi;
+                        try ox[j] = xi;
+                        try oy[j] = yi;
+                        return;
+                    }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+}
+
+// A spring wells up a drop, unless something already sits on its mouth.
+void welling(int i) {
+    if (n >= MAX - 1500) { return; }
+    float x = try px[i] + (float)(rand() % 40 - 20) * 0.01;
+    float y = try py[i] - 0.6;
+    if (y < 0.5 || try occupied(x, y, n)) {
+        x = try px[i] + (rand() % 2 == 0 ? 0.6 : -0.6);   // or out of its side
+        y = try py[i] - 0.1;
+        if (try occupied(x, y, n)) { return; }
+    }
+    int w = try spawn(x, y, WATER, 1.0);
+    if (w >= 0) {
+        try vx[w] = (float)(rand() % 100 - 50) * 0.0006;
+        try vy[w] = -0.03;
+    }
+}
+
+// A drain swallows up to two drops that touch it.
+void swallow(int i) {
+    float xi = try px[i];
+    float yi = try py[i];
+    int cx = try clampi((int)xi, 0, GW - 1);
+    int cy = try clampi((int)yi, 0, gh - 1);
+    int took = 0;
+    for (int gy = cy - 1; gy <= cy + 1; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j < n && !(try dead[j]) && (try kind[j] == WATER || try kind[j] == ALGAE)) {
+                    float dx = try px[j] - xi;
+                    float dy = try py[j] - yi;
+                    if (dx * dx + dy * dy < 0.9) {
+                        try dead[j] = true;
+                        try carry[j] = 0;               // its load goes down the drain too
+                        took += 1;
+                        drained += 1;
+                        if (took >= 2) { return; }
+                    }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+}
+
+// Hotbar 9: a click sets a spring (shift: a drain) on the ground under the
+// pointer, or right there if the pointer is inside the ground.
+void springTool(float x, float y, bool fresh) {
+    if (!fresh) { return; }
+    int k = key(KEY_SHIFT) ? DRAIN : SPRING;
+    float y0 = y;
+    while (y0 < tankH - 0.4 && !(try occupied(x, y0 + 0.45, n))) { y0 += 0.2; }
+    int s = try spawn(x, y0, k, 0.0);
+    if (s >= 0) { dirtHits += 4; }
+}
+
+// The render code for particle i (water, or one of ours); s is what it had.
+float riverCode(int i, int k, float s) {
+    if (k == WATER) {
+        if (try carry[i] == 0) { return s; }
+        return 71.0 + try clampf(s, 0.0, 1.0) * 0.9;   // muddy water: 71 .. 71.9
+    }
+    if (k == SAND) { return 70.0; }
+    if (k == SPRING) { return 72.0; }
+    if (k == DRAIN) { return 73.0; }
+    return s;
+}
+
+// The hotbar's slot 9: a stone spring with water welling out of it.
+int riverPixel(int x, int y) {
+    int h = try hash2(x + 9 * 31, y);
+    if (y >= 9 && y <= 14 && x >= 2 && x <= 13) {      // the stone
+        if (y == 9 && x >= 6 && x <= 9) { return 0xFF1C4FA8; }   // its mouth
+        if (y == 9 || x == 2) { return 0xFFB0B4BC; }
+        if (y == 14 || x == 13) { return 0xFF4A4C54; }
+        return h > 180 ? 0xFF6E717A : 0xFF84878F;
+    }
+    if (y == 8 && x >= 4 && x <= 11) { return x == 4 || x == 11 ? 0xFF2E7FD8 : 0xFF4FA8F0; }   // the welling
+    if (y >= 3 && y <= 7 && (x == 7 || x == 8)) { return y < 5 ? 0xFFE8F6FF : 0xFF4FA8F0; }      // the jet
+    if ((y == 4 && (x == 5 || x == 10)) || (y == 6 && (x == 4 || x == 11))) { return 0xFF8FCCF8; }   // droplets
+    return 0;
+}
+
+// ---- sound: a brook ---------------------------------------------------------
+float brookLp1;
+float brookLp2;
+float brookPh;
+float brookF;
+float bubEnv;
+
+// One sample of running water, given a noise sample and the raw noise word;
+// louder with flowAmt.
+float brook(float nz, int nb) {
+    int roll = (nb >> 3) & 4095;
+    brookLp1 += (nz - brookLp1) * 0.12;
+    brookLp2 += (brookLp1 - brookLp2) * 0.02;
+    float hush = (brookLp1 - brookLp2) * 1.6;           // a soft band of noise
+    if (flowAmt > 0.02 && roll < 1 + (int)(flowAmt * 2.0)) {   // a gurgle now and then
+        bubEnv = 0.5 + 0.5 * flowAmt;
+        brookF = 380.0 + (float)((nb >> 16) & 511);
+        brookPh = 0.0;
+    }
+    brookF *= 1.00004;
+    brookPh = brookPh + brookF / 48000.0;
+    if (brookPh >= 1.0) { brookPh -= 1.0; }
+    bubEnv *= 0.9985;
+    float bubble = sin(brookPh * 6.2831853) * bubEnv;
+    return (hush + bubble * 0.25) * flowAmt;
+}

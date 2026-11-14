@@ -1,0 +1,292 @@
+// Microbes, oxygen, eutrophication and fossil fuels.
+//
+// Water carries dissolved oxygen, kept on a coarse grid (one value per grid
+// cell, `oxy`): it dissolves in at the surface, spreads through the water,
+// algae make it in the light, and microbes rotting dead matter use it up.
+//
+//   too much food in the water -> algae bloom; crowded or wintering algae die
+//                                 and sink as detritus (dead organic sludge)
+//   detritus, with oxygen      -> microbes rot it away: it feeds the soil
+//                                 nearby (and the next bloom), using oxygen
+//   detritus, without oxygen   -> the water turns murky green-brown, methane
+//                                 bubbles rise, fish suffocate and sink, and
+//                                 the sludge piles up
+//   waterlogged sludge         -> peat, on the bottom
+//   buried peat, weight, time  -> coal (black rock; burns long)
+//   buried sludge by shale/mud,
+//   or rich buried shale       -> oil: a dark liquid that seeps up through
+//                                 soft rock, floats on water, pools under
+//                                 hard rock, and burns
+//
+// Render codes 85..89.99: 85 murky water (85 + murk), 86 detritus, 87 peat,
+// 88 coal, 89 oil, 89.5 bubble.
+
+const int DETRITUS = 65;            // dead algae and sludge: a slow grain
+const int PEAT = 66;                // a grain
+const int COAL = 67;                // solid
+const int OIL = 68;                 // a liquid lighter than water
+const int BUBBLE = 69;              // methane rising through water
+
+float oxy[GW * GMAX];               // dissolved oxygen per grid cell, 0 dead .. 1 fresh
+float oxyN[GW * GMAX];
+int cCnt[GW * GMAX];                // per cell: water (and algae) + 1024 * algae + 1048576 * rotting things
+bool oxyReady;
+int bubbled;                        // for the sound: bubbles that popped
+int fossils;                        // peat, coal and oil made, for curiosity
+int suffocated;                     // fish killed by foul water
+
+bool fuelKind(int k) {
+    return k == PEAT || k == COAL || k == OIL;
+}
+
+// Oxygen in the water round particle i.
+float oxygen(int i) {
+    int c = try cellOf(i);
+    return try oxy[c];
+}
+
+// Oxygen at a point in the tank (for the lens): 1 in air.
+float oxygenAt(float x, float y) {
+    int cx = try clampi((int)x, 0, GW - 1);
+    int cy = try clampi((int)y, 0, gh - 1);
+    return try oxy[cy * GW + cx];
+}
+
+int countCell(int c) {
+    int w = 0;
+    int al = 0;
+    int org = 0;
+    if (c / GW < gh) {
+        int j = try head[c];
+        while (j >= 0) {
+            if (j < n) {
+                int k = try kind[j];
+                if (k == WATER) { w += 1; }
+                else if (k == ALGAE) { w += 1; al += 1; }
+                else if (k == DETRITUS || k == LITTER || k == FISH) { org += 1; }   // rot, and fish breathing
+            }
+            j = try nxt[j];
+        }
+    }
+    return w + al * 1024 + org * 1048576;
+}
+
+int cWat(int c) { return (try cCnt[c]) % 1024; }
+int cAlg(int c) { return (try cCnt[c]) / 1024 % 1024; }
+int cOrg(int c) { return (try cCnt[c]) / 1048576; }
+
+float oxyStep(int c) {
+    int w = try cWat(c);
+    if (w == 0) { return 1.0; }                     // air, or freshly filled water
+    float ts = timeScale;
+    if (ts > 6.0) { ts = 6.0; }
+    float o = try oxy[c];
+    int cx = c % GW;
+    int cy = c / GW;
+    if (cy == 0 || try cWat(c - GW) == 0) {         // the surface: air dissolves in
+        o += (1.0 - o) * 0.05 * ts;
+    }
+    float sum = 0.0;
+    int m = 0;
+    if (cx > 0 && try cWat(c - 1) > 0) { sum += try oxy[c - 1]; m += 1; }
+    if (cx < GW - 1 && try cWat(c + 1) > 0) { sum += try oxy[c + 1]; m += 1; }
+    if (cy > 0 && try cWat(c - GW) > 0) { sum += try oxy[c - GW]; m += 1; }
+    if (cy < gh - 1 && try cWat(c + GW) > 0) { sum += try oxy[c + GW]; m += 1; }
+    if (m > 0) { o += (sum / (float)m - o) * 0.12 * ts; }
+    o += (float)(try cAlg(c)) * 0.0015 * growth * ts;    // photosynthesis
+    float bugs = o * 4.0;                           // microbes need oxygen to breathe
+    if (bugs > 1.0) { bugs = 1.0; }
+    o -= ((float)(try cOrg(c)) * 0.004 + 0.00008 * (float)w) * bugs * ts;
+    if (o < 0.0) { o = 0.0; }
+    if (o > 1.0) { o = 1.0; }
+    return o;
+}
+
+void oxygenate() {
+    if (!oxyReady) {
+        fill(oxy, 1.0);
+        oxyReady = true;
+    }
+    parallel for (int c = 0; c < GW * GMAX; c++) {
+        try cCnt[c] = countCell(c);
+    }
+    parallel for (int c = 0; c < GW * GMAX; c++) {
+        try oxyN[c] = oxyStep(c);
+    }
+    copy(oxy, oxyN);
+}
+
+// The particle sitting just above i that oil can seep into, or -1.
+int above(int i) {
+    float xi = try px[i];
+    float yi = try py[i];
+    int cx = try clampi((int)xi, 0, GW - 1);
+    int cy = try clampi((int)yi, 0, gh - 1);
+    for (int gy = cy - 1; gy <= cy; gy++) {
+        if (gy < 0) { continue; }
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j != i && j < n && !(try dead[j])) {
+                    float dx = try px[j] - xi;
+                    float dy = try py[j] - yi;
+                    if (dy < -0.2 && dy > -0.9 && fabs(dx) < 0.45) { return j; }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    return -1;
+}
+
+bool permeable(int k) {
+    return k == DIRT || k == PACKED || k == MUD || k == SANDSTONE || k == SHALE || k == RUBBLE ||
+           k == PEAT || k == DETRITUS || k == LITTER || k == ASH || k == SEED;
+}
+
+void swapPlaces(int i, int j) {
+    float x = try px[i];
+    float y = try py[i];
+    try px[i] = px[j];
+    try py[i] = py[j];
+    try px[j] = x;
+    try py[j] = y;
+    try ox[i] = px[i];
+    try oy[i] = py[i];
+    try ox[j] = px[j];
+    try oy[j] = py[j];
+    try vx[i] = 0.0;
+    try vy[i] = 0.0;
+    try vx[j] = 0.0;
+    try vy[j] = 0.0;
+}
+
+void microbes() {
+    try oxygenate();
+    int count = n;
+    bool killed = false;
+    for (int i = 0; i < count; i++) {
+        int k = try kind[i];
+        if (k < DETRITUS && k != ALGAE && k != SHALE && k != FISH) { continue; }
+        if (try dead[i]) { continue; }
+        if (k == FISH) {
+            // suffocates in water out of oxygen, and sinks as sludge
+            if (try chance(1.0 / 40.0) && try oxygen(i) < 0.12 && try cWat(try cellOf(i)) > 0) {
+                try killFish(i);
+                if (try kind[i] == LITTER) { try become(i, DETRITUS, 0.0); }
+                suffocated += 1;
+            }
+        } else if (k == ALGAE) {
+            // a bloom crashes: crowded, starved of oxygen, or in the cold, algae die and sink
+            int c = try cellOf(i);
+            float p = 0.0;
+            if (try cAlg(c) >= 3) { p += 1.0 / 900.0; }
+            if (phase >= 0.75) { p += 1.0 / 700.0; }
+            if (try oxy[c] < 0.15) { p += 1.0 / 400.0; }
+            if (p > 0.0 && try chance(p)) { try become(i, DETRITUS, 0.0); }
+        } else if (k == SHALE) {
+            // oil shale: rich in old life, buried deep, it cooks into oil
+            if (try food[i] > 0.6 && try age[i] > 200.0 && try chance(1.0 / 6000.0) && try burden(i, 10) >= 10) {
+                try become(i, OIL, 0.0);
+                fossils += 1;
+            }
+        } else if (k == DETRITUS) {
+            try sludgeSink(i);                            // waterlogged: heavier than water
+            if (try chance(1.0 / 60.0)) { try sludge(i, count); }
+            if (try dead[i]) { killed = true; }
+        } else if (k == PEAT) {
+            try sludgeSink(i);
+            if (try age[i] > 120.0 && try chance(1.0 / 900.0) && try burden(i, 10) >= 10) {
+                try become(i, COAL, 0.0);           // pressed and baked into coal
+                fossils += 1;
+            }
+        } else if (k == OIL) {
+            try oilFlow(i);
+        } else if (k == BUBBLE) {
+            try vy[i] = -0.04;
+            try vx[i] += (float)(rand() % 100 - 50) * 0.0004;
+            int c = try cellOf(i);
+            bool top = c < GW || try cWat(c - GW) == 0 || try cWat(c) == 0;
+            if (try age[i] > 8.0 || (top && rand() % 3 == 0)) {
+                try dead[i] = true;                 // pops at the surface
+                bubbled += 1;
+                if (rand() % 3 == 0) { blupHits += 1; }
+                killed = true;
+            }
+        }
+    }
+    if (killed) { try compact(); }
+}
+
+// Sludge and peat are heavier than water: in it, or floating on it, they sink.
+void sludgeSink(int i) {
+    int c = try cellOf(i);
+    if (try cWat(c) > 0 || (c + GW < GW * gh && try cWat(c + GW) > 0)) { try vy[i] += 0.02; }
+}
+
+// A microbe's visit to a lump of detritus.
+void sludge(int i, int first) {
+    float a = try age[i];
+    if (try nearest(i, WATER, ALGAE, 0.9) < 0) {
+        if (!(try covered(i))) {
+            try become(i, LITTER, 0.0);             // stranded: rots on land as litter
+        } else if (a > 30.0 && try burden(i, 8) >= 8 && rand() % 4 == 0 && try nearest(i, SHALE, MUD, 0.9) >= 0) {
+            try become(i, OIL, 0.0);                // buried in the muck, under weight: it cooks into oil
+            fossils += 1;
+        } else if (a > 30.0 && rand() % 10 == 0) {
+            try become(i, PEAT, 0.0);               // buried: a bog
+            try food[i] = 0.9;
+            fossils += 1;
+        }
+        return;
+    }
+    float o = try oxygen(i);
+    if (o > 0.35) {
+        if (rand() % 40 == 0) {                     // rotted away, feeding the water and the mud
+            try enrich(i, 0.2);
+            if (rand() % 3 == 0) {
+                try become(i, MUD, 0.0);
+                try food[i] = 1.0;
+            } else {
+                try dead[i] = true;
+            }
+        }
+        return;
+    }
+    if (o < 0.2 && rand() % 12 == 0) {              // nothing breathes down here: methane
+        int b = try spawn(try px[i] + (float)(rand() % 40 - 20) * 0.01, try py[i] - 0.6, BUBBLE, 0.0);
+        if (b >= 0) { try vy[b] = -0.07; }
+    }
+    if (o < 0.25 && a > 25.0 && try dens[i] > 0.5 && rand() % 8 == 0) {
+        try become(i, PEAT, 0.0);                   // waterlogged on the bottom: peat
+        try food[i] = 0.9;
+        fossils += 1;
+    }
+}
+
+// Oil floats up through water and seeps up through soft rock, and is thick.
+void oilFlow(int i) {
+    if (try cWat(try cellOf(i)) >= 2) { try vy[i] -= 0.016; }   // lighter than water: rises through it
+    try vx[i] *= 0.9;
+    if (try chance(1.0 / 25.0)) {
+        int j = try above(i);
+        if (j >= 0 && try permeable(kind[j])) { try swapPlaces(i, j); }
+    }
+}
+
+// The render code for particle i, or s unchanged.
+float microbeLook(int i, int k, float s) {
+    if (k == WATER) {
+        if (s >= 2.0) { return s; }                 // already drawn some other way (silt)
+        float o = try oxygen(i);
+        if (o >= 0.5) { return s; }
+        return 85.0 + 0.9 * (0.5 - o) / 0.5;
+    }
+    if (k == DETRITUS) { return 86.0; }
+    if (k == PEAT) { return 87.0; }
+    if (k == COAL) { return 88.0; }
+    if (k == OIL) { return 89.0 + try clampf(speed[i], 0.0, 1.0) * 0.4; }
+    if (k == BUBBLE) { return 89.6; }
+    return s;
+}

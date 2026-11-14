@@ -330,6 +330,7 @@ void render_chunk() {
         clinkEnv *= 0.99915;
         float clink = (sin(clinkPh * TAU) + 0.6 * sin(clinkPh2 * TAU) + nz * 0.3 * clinkEnv) * clinkEnv;
         float hat = (nz - hatPrev) * hatEnv * hatAmp;
+        float critter = try crVoice();              // creatures.cbang
         hatPrev = nz;
 
         // ping-pong echo on the lead, three sixteenths long
@@ -344,8 +345,15 @@ void render_chunk() {
         float r = lead * 0.24 + er * 0.16 + arpv * 0.08 + bass * 0.28 + kick * 0.25 + hat * 0.04;
         gain += (target - gain) * 0.0006;
         // the button mutes the music only; the sound effects always play
-        float fxl = crackle * 0.30 + rumble * 0.18 + sizzle * 0.14 + blup * 0.16 + thud * 0.5 + boom * 0.55 + zap * 0.06 + clink * 0.10;
-        float fxr = crackle * 0.24 + rumble * 0.18 + sizzle * 0.12 + blup * 0.16 + thud * 0.5 + boom * 0.55 + zap * 0.06 + clink * 0.10;
+        float brk = try brook(nz, noise);
+        float quake = try volcanoSound(nz);
+        float fxl = quake * 0.5 + brk * 0.16 + crackle * 0.30 + rumble * 0.18 + sizzle * 0.14 + blup * 0.16 + thud * 0.5 + boom * 0.55 + zap * 0.06 + clink * 0.10 + critter * 0.35;
+        float fxr = quake * 0.5 + brk * 0.16 + crackle * 0.24 + rumble * 0.18 + sizzle * 0.12 + blup * 0.16 + thud * 0.5 + boom * 0.55 + zap * 0.06 + clink * 0.10 + critter * 0.35;
+        float chime = try goalChime();      // scenarios.cbang: the goal chime
+        fxl += chime; fxr += chime;
+        float wsnd = try weatherSound(nz);
+        fxl += wsnd;
+        fxr += wsnd;
         float outL = (l * gain + fxl) * 0.8;
         float outR = (r * gain + fxr) * 0.8;
         if (outL != outL || outR != outR || fabs(outL) > 100.0 || fabs(outR) > 100.0) {

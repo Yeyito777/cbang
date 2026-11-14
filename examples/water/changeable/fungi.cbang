@@ -1,0 +1,347 @@
+// Fungi and decomposers.
+//
+//   spores                -> drift on the air and settle; on litter, wood or
+//                            rich damp soil they start a colony
+//   mycelium (myc[])      -> white threads through the soil: they spread grain
+//                            to grain while it is damp and there is something
+//                            to eat, and die back in drought, ash and heat
+//   litter + mycelium     -> rots into rich soil much faster
+//   mycelium + trees      -> the network carries nitrogen from where it is
+//                            plentiful to where roots have spent it, and a
+//                            tree whose roots touch it ages more slowly
+//   a damp shady colony   -> fruits: mushrooms (red caps, brown caps, ink
+//                            caps, and ghost caps that glow in autumn and
+//                            winter), most of all in autumn
+//   a mushroom            -> sheds spores, rots the litter round it, and dries
+//                            out into litter in drought; it burns
+//
+// Hotbar slot 11 scatters spores at the pointer.
+//
+// Render codes: 80 dirt, 81 packed earth, 82 mud with mycelium threads (the
+// fraction is the soil's richness, as 6/7/8); 83 + 0.25 * look + 0.2 * size a
+// mushroom; 84 + 0.2 * size (+ 0.25 lit) a ghost cap; 84.6..84.99 a spore.
+
+const int MUSHROOM = 60;            // gene: 0 red cap, 1 brown, 2 ink cap, 3 ghost cap; heat: moisture
+const int SPORE = 61;               // heat: how long it can still drift
+
+float myc[MAX];                     // soil and litter: mycelium, 0 none .. 1 dense
+int spores;                         // spores in the air, counted each tick
+int mushrooms;
+int mycGrains;                      // soil grains with live mycelium, counted each tick
+
+bool mycHost(int k) {
+    return k == DIRT || k == MUD || k == PACKED || k == LITTER;
+}
+
+// Called from react(), once a tick, before compact().
+void fungi(int count) {
+    int sp = 0;
+    int mu = 0;
+    int mg = 0;
+    for (int i = 0; i < count; i++) {
+        int k = try kind[i];
+        if (k == SPORE) {
+            sp += 1;
+            if (!(try dead[i])) { try spore(i, count); }
+        } else if (k == MUSHROOM) {
+            mu += 1;
+            if (!(try dead[i]) && try chance(1.0 / 20.0)) { try mushroom(i, count); }
+        } else if (try myc[i] > 0.0) {
+            mg += 1;
+            if (!(try mycHost(k))) {
+                try myc[i] = 0.0;
+            } else if (try chance(1.0 / 30.0)) {
+                try mycelium(i, k, count);
+            }
+        } else if (k == LITTER && try chance(1.0 / 9000.0) && !(try lit(i))) {
+            try myc[i] = 0.5;                           // a colony starts by itself in shaded litter
+        }
+    }
+    spores = sp;
+    mushrooms = mu;
+    mycGrains = mg;
+}
+
+// How good the ground under grain s is for fungi: litter and damp rich soil.
+bool fungiFood(int s) {
+    int k = try kind[s];
+    if (k == LITTER) { return true; }
+    if (try nearest(s, LITTER, WOOD, 1.0) >= 0) { return true; }
+    bool damp = k == MUD || try nearestMode(s, M_WET, 1.2) >= 0;
+    return (damp && try food[s] > 0.3) || try food[s] > 0.6;
+}
+
+void spore(int i, int first) {
+    try heat[i] -= try clampf(0.0012 * timeScale, 0.0, 0.02);
+    if (try heat[i] <= 0.0) {
+        try dead[i] = true;
+        return;
+    }
+    if (try dens[i] > 0.5) {                            // settled on something
+        if (try chance(1.0 / 20.0)) {
+            int s = try nearestMode(i, M_SOIL, 0.8);
+            if (s >= 0 && try mycHost(try kind[s])) {
+                if (try fungiFood(s)) {
+                    try myc[s] = clampf(myc[s] + 0.6, 0.0, 1.0);
+                    try dead[i] = true;
+                    return;
+                }
+            }
+            if (try nearestMode(i, M_TREE, 0.8) >= 0) { // on bark: a bracket of the wood rot
+                int w = try nearest(i, WOOD, WOOD, 0.8);
+                int g = try nearestMode(i, M_SOIL, 1.6);
+                if (w >= 0 && g >= 0 && try mycHost(try kind[g])) {
+                    try myc[g] = clampf(myc[g] + 0.4, 0.0, 1.0);
+                    try dead[i] = true;
+                    return;
+                }
+            }
+            try heat[i] -= 0.15;                        // bare ground: it waits a while, then dies
+        }
+        return;
+    }
+    // aloft: drifts, sinking slowly
+    try vy[i] = clampf(vy[i] * 0.5 - 0.0085 + (float)(rand() % 100 - 50) * 0.00006, -0.05, 0.05);
+    try vx[i] = clampf(vx[i] * 0.97 + (float)(rand() % 100 - 50) * 0.0002, -0.06, 0.06);
+}
+
+void mycelium(int i, int k, int first) {
+    float m = try myc[i];
+    // fire and lava kill it
+    if (try nearest(i, ASH, EMBER, 0.9) >= 0 || try nearest(i, LAVA, LAVA, 1.2) >= 0 || try heatAt(i) > 55.0) {
+        try myc[i] = 0.0;
+        return;
+    }
+    bool damp = k == MUD || try nearestMode(i, M_WET, 1.3) >= 0;
+    int lt = try nearest(i, LITTER, LITTER, 1.0);
+    bool fed2 = k == LITTER || lt >= 0 || try food[i] > 0.5;
+    if (!damp && !fed2) {
+        try myc[i] = m - 0.02;                          // drought: it dies back
+        if (try myc[i] <= 0.02) { try myc[i] = 0.0; }
+        return;
+    }
+    if (!damp) {
+        try myc[i] = m - 0.005;
+    } else if (m < 1.0) {
+        try myc[i] = clampf(m + 0.05, 0.0, 1.0);
+    }
+    // decomposes: litter it reaches rots into rich soil
+    if (k == LITTER && try age[i] > 6.0 && try chance(0.15)) {
+        try rot(i, damp);
+        return;
+    }
+    if (lt >= 0 && try age[lt] > 6.0 && try chance(0.12)) {
+        try rot(lt, damp);
+        try myc[lt] = clampf(myc[lt] + 0.3, 0.0, 1.0);
+    }
+    // spreads, and carries nitrogen along the network
+    int j = try randomSurfaceAny(i, 1.0);
+    if (j >= 0) {
+        float mj = try myc[j];
+        if (mj < m && m > 0.3 && (damp || fed2)) {
+            try myc[j] = clampf(mj + 0.2, 0.0, 1.0);
+        }
+        if (mj > 0.2) {                                 // linked: share the nitrogen
+            float fi = try food[i];
+            float fj = try food[j];
+            float d = (fi - fj) * 0.4;
+            try food[i] = fi - d;
+            try food[j] = fj + d;
+        }
+    }
+    // a tree whose roots it reaches: kept fed, it ages more slowly
+    if (m > 0.4) {
+        int w = try nearest(i, WOOD, WOOD, 0.9);
+        if (w >= 0) {
+            try age[w] = clampf(age[w] - 3.0, 0.0, 100000.0);
+            if (try food[i] < 0.1) {                    // pull nitrogen from further along
+                int f = try randomSurfaceAny(i, 1.4);
+                if (f >= 0 && try myc[f] > 0.2 && try food[f] > 0.15) {
+                    try food[f] -= 0.05;
+                    try food[i] += 0.05;
+                }
+            }
+        }
+    }
+    // fruits: a mushroom comes up above a colony on good ground in the shade
+    if (m > 0.6 && k != PACKED) {
+        float season = 1.0;
+        if (phase >= 0.5 && phase < 0.75) { season = 3.0; }   // autumn is mushroom season
+        if (phase >= 0.75) { season = 0.4; }
+        if (phase >= 0.25 && phase < 0.5) { season = 0.6; }
+        if (try chance(season / 25.0) && !(try covered(i))) {
+            bool shade = !(try lit(i));
+            if ((shade || k == LITTER || lt >= 0) && try nearest(i, MUSHROOM, MUSHROOM, 1.3) < 0) {
+                try fruit(i, first, shade);
+            }
+        }
+    }
+}
+
+// A young mushroom above grain s.
+void fruit(int s, int first, bool shade) {
+    int m = try sprout(try px[s] + (float)(rand() % 20 - 10) * 0.01, try py[s] - 0.5, MUSHROOM, 1.0, first);
+    if (m < 0) { return; }
+    int k = try kind[s];
+    int roll = rand() % 100;
+    int g = 0;
+    if (k == LITTER || try nearest(s, WOOD, WOOD, 1.2) >= 0) {
+        g = roll < 55 ? 1 : (roll < 85 ? 2 : 0);       // on litter and wood: brown and ink caps
+    } else {
+        g = roll < 55 ? 0 : (roll < 80 ? 1 : 2);       // on rich soil: red caps
+    }
+    if (shade && (k == MUD || try nearestMode(s, M_WET, 1.0) >= 0) && rand() % 3 == 0) { g = 3; }   // ghost caps: dark and wet
+    if (try heatAt(s) < 1.0) { g = 3; }                // and the only ones that come up in a frost
+    try gene[m] = g;
+    try life[m] = (float)(40 + rand() % 50);
+    try age[m] = 0.0;
+}
+
+// Every ~20 ticks: a mushroom's life.
+void mushroom(int i, int first) {
+    if (!(try supported(i))) {                          // its ground went: it falls as litter
+        try become(i, LITTER, 0.0);
+        return;
+    }
+    if (try life[i] == 0.0) { try life[i] = (float)(40 + rand() % 50); }
+    float a = try age[i];
+    if (a > try life[i]) {
+        try sporeBurst(i, 4);
+        try become(i, LITTER, 0.0);
+        return;
+    }
+    // moisture: refreshed by anything wet, litter keeps it a little; dries in the sun and in summer
+    float h = try heat[i];
+    if (try nearestMode(i, M_WET, 1.6) >= 0) {
+        h = 1.0;
+    } else {
+        float dry = 0.05;
+        if (try nearest(i, LITTER, LITTER, 1.0) >= 0) { dry = 0.025; }
+        if (phase >= 0.25 && phase < 0.5) { dry *= 2.0; }
+        if (try lit(i)) { dry *= 1.6; }
+        h -= dry;
+    }
+    try heat[i] = h;
+    if (h <= 0.0) {                                     // drought: it shrivels
+        try become(i, LITTER, 0.0);
+        return;
+    }
+    // too much heat nearby kills it; frost kills all but the ghost caps
+    if (try nearest(i, LAVA, EMBER, 1.0) >= 0) {
+        try ignite(i);
+        return;
+    }
+    float t = try heatAt(i);
+    if (t > 45.0 || (t < -3.0 && try gene[i] != 3)) {
+        try become(i, LITTER, 0.0);
+        return;
+    }
+    // decomposes the litter round it
+    int lt = try nearest(i, LITTER, LITTER, 1.4);
+    if (lt >= 0 && try age[lt] > 4.0 && try chance(0.25)) {
+        try rot(lt, h > 0.5);
+        try myc[lt] = clampf(myc[lt] + 0.4, 0.0, 1.0);
+    }
+    // feeds the mycelium under it
+    int s = try nearestMode(i, M_SOIL, 0.8);
+    if (s >= 0 && try mycHost(try kind[s])) { try myc[s] = clampf(myc[s] + 0.1, 0.0, 1.0); }
+    // ripe: sheds spores
+    if (a > 10.0 && try chance(0.12) && spores < 160) { try sporeBurst(i, 1); }
+}
+
+void sporeBurst(int i, int count) {
+    for (int t = 0; t < count; t++) {
+        if (spores >= 200) { return; }
+        int s = try spawn(try px[i] + (float)(rand() % 40 - 20) * 0.01, try py[i] - 0.5, SPORE, 1.0);
+        if (s < 0) { return; }
+        try vx[s] = (float)(rand() % 100 - 50) * 0.0008;
+        try vy[s] = -0.03 - (float)(rand() % 100) * 0.0003;
+        try myc[s] = 0.0;
+        try air[s] = 20;
+        spores += 1;
+    }
+}
+
+// Hotbar slot 11: a puff of spores at (x, y).
+void scatterSpores(float x, float y) {
+    int many = 2 + (int)(brush * 1.5);
+    for (int t = 0; t < many; t++) {
+        if (spores >= 400) { return; }
+        float r = 0.4 * brush + 0.3;
+        float sx = try clampf(x + (float)(rand() % 200 - 100) * 0.01 * r, 0.3, (float)GW - 0.3);
+        float sy = try clampf(y + (float)(rand() % 200 - 100) * 0.01 * r, 0.3, tankH - 0.3);
+        int s = try spawn(sx, sy, SPORE, 1.0);
+        if (s < 0) { return; }
+        try vx[s] = (float)(rand() % 100 - 50) * 0.001;
+        try vy[s] = (float)(rand() % 100 - 50) * 0.0006;
+        try air[s] = 20;
+        spores += 1;
+    }
+}
+
+// The render code of a fungal particle, or of soil threaded with mycelium; -1 if neither.
+float fungiCode(int i, int k, float rich) {
+    if (k == MUSHROOM) {
+        float size = try clampf(age[i] / 12.0, 0.25, 1.0) * 0.19;
+        int g = try gene[i];
+        if (g == 3) {
+            bool glow = phase >= 0.55 || phase < 0.05;   // ghost caps light up as the nights draw in
+            return 84.0 + size + (glow ? 0.25 : 0.0);
+        }
+        return 83.0 + 0.25 * (float)g + size;
+    }
+    if (k == SPORE) { return 84.6 + try clampf(heat[i], 0.0, 1.0) * 0.38; }
+    float m = try myc[i];
+    if (m < 0.35) { return -1.0; }
+    if (k == DIRT) { return 80.0 + rich; }
+    if (k == PACKED) { return 81.0 + rich; }
+    if (k == MUD) { return 82.0 + rich; }
+    return -1.0;
+}
+
+// Hotbar art for slot 11: a red-capped mushroom shedding spores.
+int fungiItem(int x, int y) {
+    float cx = (float)x - 7.5;
+    float cy = (float)y - 7.0;
+    if (y >= 8 && y <= 14 && x >= 6 && x <= 9) {        // the stem
+        if (y == 8) { return 0xFFB8AC98; }
+        return x == 9 ? 0xFFC8BEA8 : 0xFFF0E8D8;
+    }
+    if (y >= 3 && y <= 7) {                             // the cap: a dome
+        float d = cx * cx / 42.0 + (cy - 0.5) * (cy - 0.5) / 20.0;
+        if (d <= 1.0 && y <= 7) {
+            if (y == 7) { return 0xFF8A1A12; }
+            if ((x == 5 && y == 4) || (x == 9 && y == 5) || (x == 3 && y == 6) || (x == 12 && y == 6) || (x == 7 && y == 3)) { return 0xFFF8F4EC; }
+            return cx < -2.0 && y < 6 ? 0xFFF0483A : 0xFFD42A1E;
+        }
+    }
+    if ((x == 2 && y == 1) || (x == 13 && y == 2) || (x == 11 && y == 0) || (x == 4 && y == 0) || (x == 14 && y == 4)) { return 0xFFE8E0B0; }
+    if (y == 15 && x >= 3 && x <= 12) { return 0xFF3A2614; }
+    return 0;
+}
+
+// The info lens (lens.cbang): names, and extra lines.
+void fungiName(int i) {
+    switch (try gene[i]) {
+        case 0: try lensSay("FLY AGARIC");
+        case 1: try lensSay("BROWN CAP");
+        case 2: try lensSay("INK CAP");
+        default: try lensSay("GHOST CAP");
+    }
+}
+
+void fungiLens(int i, int k) {
+    if (k == MUSHROOM) {
+        try lensSay("MOISTURE ");
+        try lensInt((int)(try clampf(heat[i], 0.0, 1.0) * 100.0));
+        try lensNl();
+    } else if (k == SPORE) {
+        try lensSay("ADRIFT ");
+        try lensInt((int)(try clampf(heat[i], 0.0, 1.0) * 100.0));
+        try lensNl();
+    } else if (try myc[i] > 0.0) {
+        try lensSay("MYCELIUM ");
+        try lensInt((int)(try myc[i] * 100.0));
+        try lensNl();
+    }
+}
