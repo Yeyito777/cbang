@@ -1,0 +1,43 @@
+// A tiny synthesiser: each beep is a square wave that fades out.
+
+struct Voice {
+    float freq;
+    float phase;
+    float level = 0.2;
+    float fade;         // how much level is lost per sample
+}
+
+const int CHUNK = 800;          // samples per channel made per tick at 48 kHz
+float mix[CHUNK * 2];
+
+void beep(float freq, float seconds) {
+    Voice@ v = try new Voice;
+    try v.freq = freq;
+    try v.fade = 0.2 / (seconds * 48000.0);
+}
+
+void sound() {
+    if (audio_queued() > CHUNK * 2) { return; }    // enough is waiting already
+    fill(mix, 0.0);
+    for (Voice@ v in Voice) {
+        float phase = try v.phase;
+        float level = try v.level;
+        float step = try v.freq / 48000.0;
+        float fade = try v.fade;
+        for (int i = 0; i < CHUNK && level > 0.0; i++) {
+            float s = phase < 0.5 ? level : 0.0 - level;
+            try mix[i * 2] += s;
+            try mix[i * 2 + 1] += s;
+            phase += step;
+            if (phase >= 1.0) { phase -= 1.0; }
+            level -= fade;
+        }
+        if (level <= 0.0) {
+            try free v;
+        } else {
+            try v.phase = phase;
+            try v.level = level;
+        }
+    }
+    audio_push(mix);
+}

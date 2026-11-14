@@ -1,0 +1,39 @@
+byte raw[4096];     // scratch space for reading asset files
+
+// Reads level.txt into tiles. '#' wall, '.' floor, 'o' gem, 'x' spike, '@' start.
+void loadLevel(bool placePlayer) {
+    levelSeen = asset_version("level.txt");
+    int n = try asset_read("level.txt", raw);
+    fill(tiles, '#');
+    total = 0;
+    gems = 0;
+    int col = 0;
+    int row = 0;
+    for (int i = 0; i < n; i++) {
+        byte ch = try raw[i];
+        if (ch == '\n') {
+            row += 1;
+            col = 0;
+            continue;
+        }
+        if (col < COLS && row < ROWS) {
+            if (ch == '@') {
+                if (placePlayer) { px = col; py = row; }
+                ch = '.';
+            }
+            if (ch == 'o') { total += 1; }
+            try tiles[row * COLS + col] = ch;
+        }
+        col += 1;
+    }
+    // a level edited while playing may have put a wall where the player stands
+    if (try tiles[py * COLS + px] == '#') {
+        for (int i = 0; i < COLS * ROWS; i++) {
+            if (try tiles[i] == '.') {
+                px = i % COLS;
+                py = i / COLS;
+                break;
+            }
+        }
+    }
+}

@@ -1,0 +1,292 @@
+/* cbang.h: shared declarations for the C! compiler and holder. */
+#ifndef CBANG_H
+#define CBANG_H
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <stdarg.h>
+
+#define CB_VERSION "cbang-0.1"
+
+/* ---------- util ---------- */
+typedef struct { const char *file; int line, col; } Loc;
+typedef struct { char *p; size_t n, cap; } Buf;
+
+void *xalloc(size_t n);
+char *xstrdup(const char *s);
+char *xstrndup(const char *s, size_t n);
+char *xfmt(const char *fmt, ...);
+void buf_printf(Buf *b, const char *fmt, ...);
+void buf_puts(Buf *b, const char *s);
+char *read_file(const char *path, size_t *len);
+int write_file(const char *path, const char *data, size_t len);
+uint64_t fnv1a(const void *data, size_t n, uint64_t h);
+#define FNV_SEED 1469598103934665603ULL
+void hash_hex(uint64_t h, char out[17]);
+void cb_content_hash(const void *data, size_t n, char out[33]);
+int file_exists(const char *path);
+
+extern int cb_nerrors;
+extern Buf cb_diag;
+void diag(Loc loc, const char *fmt, ...);
+void diag_reset(void);
+
+#define PUSH(a, n, v) do { \
+    if (((n) & ((n) - 1)) == 0) (a) = realloc((a), sizeof(*(a)) * ((n) ? (size_t)(n) * 2 : 1)); \
+    (a)[(n)++] = (v); } while (0)
+
+/* ---------- lexer ---------- */
+enum { T_EOF, T_IDENT, T_INT, T_FLOAT, T_STR, T_PUNCT, T_KW };
+typedef struct { int kind; Loc loc; const char *text; int64_t ival; double fval; } Token;
+Token *cb_lex(const char *file, const char *src, int *ntok);
+
+/* ---------- AST ---------- */
+typedef struct Type Type;
+typedef struct Expr Expr;
+typedef struct Stmt Stmt;
+typedef struct Field Field;
+typedef struct StructDecl StructDecl;
+typedef struct EnumDecl EnumDecl;
+typedef struct Func Func;
+typedef struct Var Var;
+typedef struct Program Program;
+
+enum { TY_VOID, TY_INT, TY_FLOAT, TY_BOOL, TY_ERR, TY_ENUM, TY_STRUCT, TY_HANDLE, TY_ARRAY,
+       TY_STR, TY_NULL, TY_NAMED, TY_BAD, TY_BYTE, TY_SLICE };
+struct Type {
+    int kind;
+    const char *name;       /* TY_NAMED: unresolved name */
+    int is_handle;          /* TY_NAMED with '@' */
+    StructDecl *sd;         /* TY_STRUCT, TY_HANDLE */
+    EnumDecl *ed;           /* TY_ENUM */
+    Type *elem;             /* TY_ARRAY, TY_SLICE */
+    int readonly;           /* TY_SLICE declared const */
+    int count;
+    Expr *count_expr;
+    Loc loc;
+};
+
+struct Field {
+    const char *name;
+    Type *type;
+    Loc loc;
+    Expr *def;
+    int has_default;
+    int32_t def_i;
+    float def_f;
+};
+
+struct StructDecl {
+    const char *name;
+    Field **fields;
+    int nfields;
+    Loc loc;
+    int is_old;
+    int index;              /* type index == pool index */
+    int visiting, emitted;
+    Func *migrate;
+};
+
+struct EnumDecl {
+    const char *name;
+    const char **members;
+    int n;
+    Loc loc;
+    int is_old;
+    int index;
+};
+
+typedef struct { const char *name; int code; Loc loc; } ErrorDecl;
+typedef struct { const char *name; Type *type; Expr *value; Loc loc; int is_float; int64_t i; double f; int resolved; } ConstDecl;
+
+struct Var {
+    const char *name;
+    Type *type;
+    int id;
+    int is_ref;             /* migrate's old/new: emitted as (*name) */
+    int readonly;
+    int par_level;          /* how many parallel bodies enclose its declaration */
+    int is_param;           /* index + 1 among the function's parameters */
+    int assigned;           /* reassigned somewhere after its declaration */
+    Loc loc;
+};
+
+enum { EX_INT, EX_FLOAT, EX_BOOL, EX_NULL, EX_STR, EX_IDENT, EX_FIELD, EX_INDEX, EX_CALL,
+       EX_UNARY, EX_BINARY, EX_CAST, EX_NEW, EX_TRY, EX_CATCH, EX_COND, EX_VIEW };
+enum { SP_NONE, SP_LEN, SP_COPY, SP_FILL };
+enum { ID_VAR, ID_GLOBAL, ID_CONST, ID_ENUM, ID_ERR, ID_BUILTIN };
+
+typedef struct Builtin {
+    const char *name;
+    const char *sig;        /* return type then params: i=int f=float b=bool v=void; views:
+                               s=const byte[] S=byte[] F=const float[] I=const int[] */
+    const char *cfmt;       /* C expression with %s for the arguments, or NULL to call host */
+    const char *host;       /* member of CbHost to call */
+    int fallible;
+} Builtin;
+
+struct Expr {
+    int kind;
+    Loc loc;
+    Type *type;
+    int64_t ival;
+    double fval;
+    const char *name;
+    const char *op;
+    Expr *a, *b, *c;
+    Expr **args;
+    int nargs;
+    Type *cast_to;
+    /* resolved by the checker */
+    int ident_kind;
+    Var *var;
+    Field *field;
+    Func *fn;
+    const Builtin *bi;
+    StructDecl *sd;         /* EX_NEW target; EX_FIELD: struct that owns the field */
+    int via_handle;         /* EX_FIELD through a handle */
+    int static_ok;          /* EX_INDEX / division proven safe at compile time */
+    int is_alive;           /* EX_CALL alive(h) */
+    int is_print;
+    int special;            /* EX_CALL: SP_LEN, SP_COPY, SP_FILL */
+};
+
+enum { ST_BLOCK, ST_DECL, ST_ASSIGN, ST_EXPR, ST_IF, ST_WHILE, ST_FOR, ST_FOREACH, ST_BREAK,
+       ST_CONTINUE, ST_RETURN, ST_FAIL, ST_FREE, ST_SWITCH };
+
+typedef struct { Expr **labels; int nlabels; int is_default; Stmt **body; int nbody; Loc loc; } Case;
+
+struct Stmt {
+    int kind;
+    Loc loc;
+    Stmt **body;
+    int nbody;
+    Var *var;               /* ST_DECL, ST_FOREACH */
+    Type *decl_type;
+    Expr *e;                /* init / condition / value / rhs */
+    Expr *lhs;
+    const char *op;         /* ST_ASSIGN: "=", "+=", ... */
+    Stmt *init, *step, *then, *els;
+    const char *pool_name;  /* ST_FOREACH */
+    StructDecl *pool_sd;
+    Case **cases;
+    int ncases;
+    int is_try;
+    Stmt *catch_block;
+    Var *catch_var;
+    const char *catch_name;
+    int label;              /* loops: label number, set by the emitter */
+    int is_parallel;        /* `parallel for` or `parallel { }` */
+    Var **caps;             /* outer locals a parallel body reads */
+    int ncaps;
+    Expr *range_end;        /* parallel for (int i = a; i < END; i++) */
+};
+
+struct Func {
+    const char *name;
+    Type *ret;
+    Var **params;
+    int nparams;
+    Stmt *body;
+    Loc loc;
+    int has_depth;
+    Expr *depth_expr;
+    int depth_limit;
+    int recursive;
+    int depth_slot;
+    int index;
+    Func **callees;
+    int ncallees;
+    int is_migrate;
+    const char *mig_type, *mig_old, *mig_new;
+    StructDecl *mig_sd, *mig_old_sd;
+    /* Tarjan */
+    int t_index, t_low, t_on, scc;
+    /* stack bound */
+    long frame;
+    /* what it reads and writes, for `parallel` (effects.c) */
+    struct Effects *fx;
+};
+
+struct Program {
+    StructDecl **structs; int nstructs;
+    EnumDecl **enums; int nenums;
+    ErrorDecl **errors; int nerrors;
+    ConstDecl **consts; int nconsts;
+    Func **funcs; int nfuncs;
+    Func **migrates; int nmigrates;
+    Field **globals; int nglobals;
+    StructDecl *state;
+    Program *old;
+    int is_old;
+    int ndepth;
+    int nscc;
+};
+
+/* ---------- compiler passes ---------- */
+void cb_parse(Program *p, const char *file, const char *src);
+void cb_check(Program *p, const char *entry_file);
+void cb_effects(Program *p);
+char *cb_schema_text(Program *p);
+char *cb_emit(Program *p, const char *code_hash, const char *source_hash, const char *schema_hash, const char *from_hash);
+Type *ty_prim(int kind);
+const char *type_str(Type *t);
+long cb_stack_bound(Program *p, const char *su_text);
+
+/* ---------- driver ---------- */
+typedef struct {
+    int ok;
+    char code_hash[17];
+    char source_hash[17];
+    char schema_hash[17];
+    char lib_path[1200];
+    int cached;
+    int used_migrate;
+    int schema_changed;
+    long stack_bound;
+} CompileResult;
+
+/* from_schema, from_text: schema hash and layout of the running program, or
+ * NULL for a fresh build.
+ * Diagnostics are left in cb_diag. */
+int cb_compile(const char *dir, const char *from_schema, const char *from_text, CompileResult *out);
+char *cb_emit_only(const char *dir);
+
+/* ---------- key codes ----------
+ * Letters, digits and punctuation are their ASCII code (letters upper case). */
+enum {
+    CBK_LEFT = 256, CBK_RIGHT, CBK_UP, CBK_DOWN,
+    CBK_INSERT = 260, CBK_HOME, CBK_END, CBK_PAGEUP, CBK_PAGEDOWN, CBK_CAPSLOCK,
+    CBK_F1 = 270,       /* .. F24 = 293 */
+    CBK_LSHIFT = 300, CBK_RSHIFT, CBK_LCTRL, CBK_RCTRL, CBK_LALT, CBK_RALT, CBK_LCMD, CBK_RCMD,
+    CBK_SHIFT = 310, CBK_CTRL, CBK_ALT, CBK_CMD,     /* either side */
+    CBK_KP_0 = 320,     /* .. KP_9 = 329 */
+    CBK_KP_PERIOD = 330, CBK_KP_ENTER, CBK_KP_PLUS, CBK_KP_MINUS, CBK_KP_MULTIPLY, CBK_KP_DIVIDE, CBK_KP_EQUALS,
+    CBK_PRINTSCREEN = 340, CBK_SCROLLLOCK, CBK_PAUSE, CBK_MENU, CBK_NUMLOCK,
+    CBK_COUNT = 512
+};
+int cb_key_code(const char *name);
+
+/* ---------- assets ---------- */
+typedef struct { char *name; char hash[33]; long size; int32_t version; } Asset;
+typedef struct { Asset *items; int n; char id[17]; int32_t version; } Manifest;
+int cb_name_ok(const char *s);
+int cb_snapshot_assets(const char *dir, char id[17]);
+Manifest *cb_manifest_load(const char *dir, const char *id);
+void cb_manifest_free(Manifest *m);
+const Asset *cb_manifest_find(const Manifest *m, const char *name);
+
+/* ---------- holder ---------- */
+typedef struct {
+    int headless;
+    int paused;         /* tick only when told to with `cbang step` */
+    long ticks;         /* 0 = run until quit */
+    int fps;            /* 0 = unthrottled (headless only) */
+    int width, height, scale;
+} RunOpts;
+int cb_run(const char *dir, RunOpts *o);
+int cb_client(const char *dir, const char *cmd, int quiet, char **reply);
+void cb_sock_path(const char *dir, char *out, size_t n);
+
+#endif

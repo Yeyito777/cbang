@@ -1,0 +1,237 @@
+// Bolts, lightning strikes and mana orbs.
+
+enum BoltKind { FIRE, FROST }
+
+struct Bolt {
+    float x;
+    float y;
+    float vx;
+    float vy;
+    BoltKind kind;
+    Wizard@ owner;
+    int age;            // the AI only reacts to a bolt it has seen for a while
+    int reflected;
+    bool bounced;
+}
+
+const int HUNT = 45;    // ticks the storm cloud follows its target
+const int LOCK = 22;    // ticks it holds still before striking
+const int FADE = 14;    // ticks the bolt stays visible
+
+struct Strike {
+    float x;
+    Wizard@ owner;
+    Wizard@ target;
+    int t;
+    int stopY;          // where the lightning ends: the ground or a platform
+}
+
+struct Orb {
+    float x;
+    float y;
+    bool landed;
+    int t;
+}
+
+void shoot(Wizard@ w, BoltKind kind, float vx, float vy) {
+    if (count(Bolt) >= 60) { return; }
+    Bolt@ b = try new Bolt;
+    try b.x = w.x + (float)w.facing * 10.0;
+    try b.y = w.y - 17.0;
+    try b.vx = vx;
+    try b.vy = vy;
+    try b.kind = kind;
+    try b.owner = w;
+}
+
+int boltColor(BoltKind k) {
+    if (k == FIRE) { return 0xFF8020; }
+    return 0x80E0FF;
+}
+
+bool boltHits(Bolt@ b, Wizard@ w) {
+    if (try w.hp <= 0.0) { return false; }
+    return try b.x > w.x - 8.0 && b.x < w.x + 8.0 && b.y > w.y - 30.0 && b.y < w.y + 2.0;
+}
+
+void stepBolts() {
+    for (Bolt@ b in Bolt) {
+        try b.x += b.vx;
+        try b.y += b.vy;
+        try b.age += 1;
+        BoltKind k = try b.kind;
+        if (k == FIRE) {
+            try spark(b.x, b.y, randf() - 0.5, randf() * -0.8, 14, randf() < 0.5 ? 0xFFB040 : 0xFF4010, -0.02);
+        } else {
+            try spark(b.x, b.y, (randf() - 0.5) * 0.6, (randf() - 0.5) * 0.6, 20, randf() < 0.5 ? 0xFFFFFF : 0x80E0FF, 0.01);
+        }
+        // the first time a bolt reaches the edge of the arena it ricochets
+        if (try !b.bounced && ((b.x < 3.0 && b.vx < 0.0) || (b.x > (float)(W - 3) && b.vx > 0.0))) {
+            try b.vx = 0.0 - b.vx;
+            try b.bounced = true;
+            try b.age = 0;
+            try burst(b.x, b.y, 8, 0xFFFFFF, 1.2);
+        }
+        if (try b.x < -10.0 || b.x > (float)(W + 10) || b.y < -20.0 || b.age > 400) {
+            try free b;
+            continue;
+        }
+        if (try b.y > (float)GROUND) {
+            try burst(b.x, (float)GROUND, 10, boltColor(k), 1.5);
+            if (k == FROST) { try freezePuddle(b.x); } else { try meltIce(b.x); }
+            try free b;
+            continue;
+        }
+        Wizard@ target = try b.owner == hero ? foe : hero;
+        if (try boltHits(b, target)) {
+            if (try target.shielding) {
+                // reflected: it now belongs to the shield's owner
+                try b.vx = 0.0 - b.vx * 1.15;
+                try b.vy = 0.0 - b.vy;
+                try b.owner = target;
+                try b.reflected += 1;
+                try b.age = 0;
+                try b.x += b.vx * 2.0;
+                try target.mana = clampf(target.mana - 5.0, 0.0, 100.0);
+                try target.shieldFlash = 8;
+                try burst(b.x, b.y, 12, 0xC0F0FF, 2.0);
+                if (try target.ai) { try popWord(target.x, target.y - 44.0, WORD_HA, 0xFF6070); }
+                continue;
+            }
+            if (try target.invuln > 0) { continue; }
+            float kick = try b.vx > 0.0 ? 2.2 : -2.2;
+            if (k == FIRE) {
+                if (try target.slow > 0) {
+                    // fire on ice: the frost shatters for bonus damage
+                    try target.slow = 0;
+                    try hurt(target, 16.0, kick * 1.5, 0xC0F0FF);
+                    try burst(target.x, target.y - 14.0, 30, 0xE0FFFF, 3.0);
+                    try popWord(target.x, target.y - 50.0, WORD_SHATTER, 0xC0F0FF);
+                } else {
+                    try hurt(target, 9.0, kick, 0xFF8020);
+                }
+            } else {
+                try hurt(target, 5.0, kick * 0.4, 0x80E0FF);
+                try target.slow = 150;
+            }
+            try free b;
+            continue;
+        }
+        // opposing bolts cancel each other
+        for (Bolt@ o in Bolt) {
+            if (try o.owner != b.owner && fabs(o.x - b.x) < 7.0 && fabs(o.y - b.y) < 7.0) {
+                int c = try (o.kind == b.kind) ? boltColor(k) : 0xE0E0E0;
+                try burst(b.x, b.y, 20, c, 2.0);
+                try free o;
+                try free b;
+                break;
+            }
+        }
+    }
+}
+
+// where a lightning bolt at x ends: the highest platform over x, else the ground
+int strikeStop(float x) {
+    int stop = GROUND;
+    for (int i = 0; i < NPLAT; i++) {
+        float px = (float)(try platX[i]);
+        if (x >= px && x <= px + (float)(try platW[i]) && try platY[i] < stop) {
+            stop = try platY[i];
+        }
+    }
+    return stop;
+}
+
+void stepStrikes() {
+    for (Strike@ s in Strike) {
+        try s.t += 1;
+        int t = try s.t;
+        if (t < HUNT) {
+            float tx = try s.target.x;
+            float sx = try s.x;
+            if (tx > sx + 0.8) { try s.x += 0.8; } else if (tx < sx - 0.8) { try s.x -= 0.8; }
+        }
+        if (t == HUNT + LOCK) {
+            try s.stopY = strikeStop(s.x);
+            try zap(s, hero);
+            try zap(s, foe);
+            try burst(s.x, (float)(try s.stopY), 30, 0xFFF070, 3.5);
+            flash = 3;
+            if (shake < 6) { shake = 6; }
+        }
+        if (t >= HUNT + LOCK + FADE) { try free s; }
+    }
+}
+
+// lightning hurts anyone in its column above where it stopped, even its caster
+void zap(Strike@ s, Wizard@ w) {
+    if (try fabs(w.x - s.x) > 11.0 || w.y > (float)s.stopY + 1.0 || w.hp <= 0.0 || w.invuln > 0) {
+        return;
+    }
+    if (try w.shielding) {
+        try w.mana = clampf(w.mana - 15.0, 0.0, 100.0);
+        try w.shieldFlash = 12;
+        try hurt(w, 6.0, 0.0, 0xFFF070);
+        return;
+    }
+    try hurt(w, 24.0, 0.0, 0xFFF070);
+    try w.stun = 40;
+    try w.slow = 0;
+}
+
+void stepOrbs() {
+    if (phase == FIGHT) {
+        orbTimer -= 1;
+        if (orbTimer <= 0) {
+            orbTimer = 420;
+            if (count(Orb) < 2) {
+                Orb@ o = try new Orb;
+                try o.x = (float)(30 + rand() % (W - 60));
+                try o.y = -10.0;
+            }
+        }
+    }
+    for (Orb@ o in Orb) {
+        try o.t += 1;
+        if (!(try o.landed)) {
+            float orbY = try o.y;
+            try o.y += 0.7;
+            // orbs settle on whatever surface is under them, top-down
+            for (int i = 0; i < NPLAT; i++) {
+                float px = (float)(try platX[i]);
+                float py = (float)(try platY[i]);
+                if (try o.x >= px && o.x <= px + (float)(try platW[i]) && orbY <= py - 6.0 && o.y >= py - 6.0) {
+                    try o.y = py - 6.0;
+                    try o.landed = true;
+                }
+            }
+            if (try o.y >= (float)(GROUND - 6)) { try o.y = (float)(GROUND - 6); try o.landed = true; }
+        }
+        if (try o.t % 4 == 0) {
+            try spark(o.x + (randf() - 0.5) * 8.0, o.y, 0.0, -0.4, 24, 0x60FFA0, 0.0);
+        }
+        bool taken = false;
+        if (try takes(o, hero)) { taken = true; }
+        else if (try takes(o, foe)) { taken = true; }
+        if (taken) { try free o; }
+    }
+}
+
+bool takes(Orb@ o, Wizard@ w) {
+    if (try w.hp <= 0.0 || fabs(w.x - o.x) > 10.0 || fabs(w.y - 12.0 - o.y) > 18.0) {
+        return false;
+    }
+    try w.mana = clampf(w.mana + 35.0, 0.0, 100.0);
+    try w.hp = clampf(w.hp + 8.0, 0.0, 100.0);
+    try burst(o.x, o.y, 26, 0x60FFA0, 2.5);
+    try popNumber(w.x, w.y - 34.0, 8, 0x60FFA0);
+    return true;
+}
+
+void clearArena() {
+    for (Bolt@ b in Bolt) { try free b; }
+    for (Strike@ s in Strike) { try free s; }
+    for (Orb@ o in Orb) { try free o; }
+    for (Spark@ p in Spark) { try free p; }
+    for (Pop@ p in Pop) { try free p; }
+}

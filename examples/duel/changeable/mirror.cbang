@@ -1,0 +1,66 @@
+// When you hit Malachar he sometimes splits into mirror images: perfect
+// copies that wander and wave their staffs. A bolt pops an image; the real one
+// takes the hit. They fade after a few seconds.
+
+struct Decoy {
+    Wizard@ body;
+    int life;
+    float dir;
+}
+
+void splitImages(Wizard@ w) {
+    bool desperate = try finalRound() && w.lastStand;
+    if (count(Decoy) > 0 || (!desperate && rand() % 3 != 0) || try w.hp <= 0.0) { return; }
+    for (int k = 0; k < 2; k++) {
+        Decoy@ d = try new Decoy;
+        Wizard@ b = try new Wizard;
+        try b.x = clampf(w.x + (k == 0 ? -40.0 : 40.0), 12.0, (float)(W - 12));
+        try b.y = w.y;
+        try b.robe = w.robe;
+        try b.trim = w.trim;
+        try b.ai = true;
+        try b.facing = w.facing;
+        try b.ground = true;
+        try d.body = b;
+        try d.life = 300;
+        try d.dir = k == 0 ? -0.8 : 0.8;
+        try burst(b.x, b.y - 14.0, 20, 0xFF6070, 2.0);
+    }
+    try burst(w.x, w.y - 14.0, 20, 0xFF6070, 2.0);
+}
+
+void stepDecoys() {
+    for (Decoy@ d in Decoy) {
+        Wizard@ b = try d.body;
+        try d.life -= 1;
+        bool gone = try d.life <= 0 || phase != FIGHT;
+        if (!gone) {
+            try b.x += d.dir;
+            if (try b.x < 12.0 || b.x > (float)(W - 12) || rand() % 90 == 0) { try d.dir = 0.0 - d.dir; }
+            try b.facing = hero.x < b.x ? -1 : 1;
+            try b.vx = d.dir;
+            try b.walk += 0.2;
+            if (rand() % 70 == 0) { try b.cast = 10; try b.castColor = 0xFF8020; }
+            try b.cast = down(b.cast);
+            for (Bolt@ x in Bolt) {
+                if (try x.owner == hero && fabs(x.x - b.x) < 8.0 && x.y > b.y - 30.0 && x.y < b.y + 2.0) {
+                    try free x;
+                    gone = true;
+                    break;
+                }
+            }
+        }
+        if (gone) {
+            try burst(b.x, b.y - 14.0, 24, 0xFF6070, 2.2);
+            try free b;
+            try free d;
+        }
+    }
+}
+
+void drawDecoys() {
+    for (Decoy@ d in Decoy) {
+        if (try d.life < 60 && frame % 3 == 0) { continue; }
+        try drawWizard(try d.body);
+    }
+}

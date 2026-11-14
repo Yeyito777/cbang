@@ -1,0 +1,309 @@
+// A wizard: movement, timers and casting. The player and the AI both drive a
+// Wizard through an Intent, so neither can do anything the other cannot.
+
+const float GRAVITY = 0.32;
+const float RUN = 1.8;
+const float JUMP = 6.6;
+const float MANA_REGEN = 0.12;
+const float LAST_STAND_HP = 30.0;
+
+const float FIRE_COST = 12.0;
+const float FROST_COST = 22.0;
+const float BOLT_COST = 40.0;
+const float BLINK_COST = 18.0;
+const float SHIELD_DRAIN = 0.4;
+const float BARRAGE_EXTRA = 10.0;
+
+struct Intent {
+    int move;           // -1, 0, 1
+    bool jump;
+    bool drop;
+    bool fire;
+    bool frost;
+    bool shield;
+    bool bolt;
+    bool blink;
+    bool vortex;
+    bool ult;
+}
+
+struct Wizard {
+    float x;
+    float y;
+    float vx;
+    float vy;
+    int facing = 1;
+    float hp = 100.0;
+    float ghost = 100.0;    // trails hp down so a hit shows how much it took
+    float mana = 100.0;
+    bool ground;
+    bool shielding;
+    bool lastStand;
+    bool ai;
+    int robe;
+    int trim;
+    int cd;             // ticks until the next spell
+    int blinkCd;
+    int slow;           // frozen: half speed, low jumps
+    int stun;           // struck by lightning: no control
+    int root;           // channelling lightning: cannot move
+    int hurt;
+    int invuln;
+    int cast;           // casting pose
+    int castColor = 0xFFFFFF;
+    int shieldFlash;
+    int shieldBreak;    // ticks until a broken shield can be raised again
+    int dropTimer;
+    bool prevBlink;
+    int combo;
+    float ult;
+    int airJumps;
+    bool prevJump;
+    int comboTimer;
+    float walk;
+}
+
+void resetWizard(Wizard@ w, float x, int facing) {
+    try w.x = x;
+    try w.y = (float)GROUND;
+    try w.vx = 0.0;
+    try w.vy = 0.0;
+    try w.facing = facing;
+    try w.hp = 100.0;
+    try w.ghost = 100.0;
+    try w.mana = 100.0;
+    try w.ground = true;
+    try w.shielding = false;
+    try w.lastStand = false;
+    try w.cd = 0;
+    try w.blinkCd = 0;
+    try w.slow = 0;
+    try w.stun = 0;
+    try w.root = 0;
+    try w.hurt = 0;
+    try w.invuln = 0;
+    try w.cast = 0;
+    try w.shieldFlash = 0;
+    try w.shieldBreak = 0;
+    try w.dropTimer = 0;
+}
+
+int down(int t) {
+    if (t > 0) { return t - 1; }
+    return 0;
+}
+
+void stepWizard(Wizard@ w, Wizard@ them, Intent act) {
+    try w.cd = down(w.cd);
+    try w.comboTimer = down(w.comboTimer);
+    if (try w.comboTimer == 0) { try w.combo = 0; }
+    try w.blinkCd = down(w.blinkCd);
+    try w.slow = down(w.slow);
+    try w.stun = down(w.stun);
+    try w.root = down(w.root);
+    try w.hurt = down(w.hurt);
+    try w.invuln = down(w.invuln);
+    try w.cast = down(w.cast);
+    try w.shieldFlash = down(w.shieldFlash);
+    try w.shieldBreak = down(w.shieldBreak);
+    try w.dropTimer = down(w.dropTimer);
+    if (try w.hurt == 0 && w.ghost > w.hp) { try w.ghost -= 0.5; }
+    if (try w.ghost < w.hp) { try w.ghost = w.hp; }
+
+    bool alive = try w.hp > 0.0;
+    if (!alive || try w.stun > 0) {
+        Intent none;
+        act = none;
+    }
+    if (alive && !(try w.lastStand) && try w.hp < LAST_STAND_HP) {
+        try w.lastStand = true;
+        try burst(w.x, w.y - 14.0, 40, 0xFF5020, 3.0);
+        try popWord(w.x, w.y - 58.0, WORD_LAST_STAND, 0xFF6030);
+        shake = 6;
+    }
+
+    float regen = try w.lastStand ? MANA_REGEN * 1.8 : MANA_REGEN;
+    try w.mana = clampf(w.mana + regen * try regenBoost(), 0.0, 100.0);
+
+    // shield
+    // raising it takes some mana; running dry breaks it for a second
+    bool was = try w.shielding;
+    float need = was ? 0.0 : 8.0;
+    bool wantShield = try act.shield && w.mana > need && w.root == 0 && w.shieldBreak == 0;
+    if (wantShield) {
+        try w.mana -= SHIELD_DRAIN;
+        if (try w.mana <= 0.0) {
+            try w.mana = 0.0;
+            try w.shieldBreak = 60;
+            try burst(w.x, w.y - 14.0, 30, 0x60C8FF, 2.5);
+            wantShield = false;
+        }
+    }
+    try w.shielding = wantShield;
+
+    // always face the opponent, so either wizard can back away and still shoot
+    if (try alive && them.x < w.x) { try w.facing = -1; }
+    if (try alive && them.x > w.x) { try w.facing = 1; }
+
+    // run
+    float speed = RUN;
+    if (try w.slow > 0) { speed = speed * 0.5; }
+    if (wantShield) { speed = speed * 0.45; }
+    if (try w.root > 0) { speed = 0.0; }
+    float target = (float)act.move * speed;
+    float grip = try w.ground ? 0.35 : 0.12;
+    if (try w.ground && onIce(w)) { grip = 0.025; }
+    try w.vx += (target - w.vx) * grip;
+    if (act.move != 0 && try w.ground) { try w.walk += 0.25; }
+
+    // jump and drop
+    // a second jump in mid-air, once per landing, on a fresh press
+    bool jumpEdge = act.jump && !(try w.prevJump);
+    try w.prevJump = act.jump;
+    if (try w.ground) { try w.airJumps = 1; }
+    if (try jumpEdge && !w.ground && w.airJumps > 0 && w.root == 0 && w.hp > 0.0) {
+        try w.airJumps = 0;
+        try w.vy = (try w.slow > 0) ? 0.0 - JUMP * 0.55 : 0.0 - JUMP * 0.85;
+        try burst(w.x, w.y, 12, 0xC0C8FF, 1.6);
+    }
+    if (try act.jump && w.ground && w.root == 0) {
+        try w.vy = (try w.slow > 0) ? 0.0 - JUMP * 0.7 : 0.0 - JUMP;
+        try w.ground = false;
+        try burst(w.x, w.y, 6, 0x9090A0, 1.2);
+    }
+    if (try act.drop && w.ground && w.y < (float)GROUND) {
+        try w.dropTimer = 14;
+        try w.ground = false;
+    }
+
+    // fall and land on the ground or the top of a platform
+    float oldY = try w.y;
+    try w.vy = clampf(w.vy + try gravityNow(), -12.0, 7.5);
+    try w.x += w.vx;
+    try w.y += w.vy;
+    if (try w.x < 8.0) { try w.x = 8.0; try w.vx = 0.0; }
+    if (try w.x > (float)(W - 8)) { try w.x = (float)(W - 8); try w.vx = 0.0; }
+    try w.ground = false;
+    if (try w.vy >= 0.0) {
+        if (try w.y >= (float)GROUND) {
+            try w.y = (float)GROUND;
+            try w.vy = 0.0;
+            try w.ground = true;
+        } else if (try w.dropTimer == 0) {
+            for (int i = 0; i < NPLAT; i++) {
+                float py = (float)(try platY[i]);
+                float px = (float)(try platX[i]);
+                float pw = (float)(try platW[i]);
+                if (try oldY <= py && w.y >= py && w.x > px - 3.0 && w.x < px + pw + 3.0) {
+                    try w.y = py;
+                    try w.vy = 0.0;
+                    try w.ground = true;
+                }
+            }
+        }
+    }
+
+    if (!alive || phase != FIGHT) { return; }
+
+    // blink: on the press, towards where you are steering (or away from them)
+    bool blinkEdge = act.blink && !(try w.prevBlink);
+    try w.prevBlink = act.blink;
+    if (try blinkEdge && w.blinkCd == 0 && w.mana >= BLINK_COST && w.stun == 0) {
+        int dir = act.move;
+        if (dir == 0) { dir = try 0 - w.facing; }
+        try blink(w, dir);
+    }
+
+    // spells
+    if (try w.cd > 0 || w.root > 0 || w.stun > 0 || wantShield) { return; }
+    if (try act.ult && w.ult >= 100.0) {
+        try castStarfall(w, them);
+    } else if (try act.bolt && w.mana >= BOLT_COST) {
+        try castLightning(w, them);
+    } else if (try act.vortex && w.mana >= VORTEX_COST) {
+        try castVortex(w);
+    } else if (try act.frost && w.mana >= FROST_COST) {
+        try castFrost(w);
+    } else if (try act.fire && w.mana >= FIRE_COST) {
+        try castFire(w);
+    }
+}
+
+void blink(Wizard@ w, int dir) {
+    try burst(w.x, w.y - 14.0, 24, 0xB080FF, 2.2);
+    float nx = try clampf(w.x + (float)dir * 72.0, 8.0, (float)(W - 8));
+    try w.x = nx;
+    try w.mana -= BLINK_COST;
+    try w.blinkCd = 40;
+    try w.invuln = 14;
+    try w.vx = (float)dir * 1.0;
+    if (try w.vy > 0.0) { try w.vy = 0.0; }
+    try burst(w.x, w.y - 14.0, 24, 0xE0C0FF, 2.2);
+}
+
+float spellRate(Wizard@ w) {
+    if (try w.lastStand) { return 0.7; }
+    if (try w.ai && finalRound()) { return 0.8; }
+    return 1.0;
+}
+
+void castFire(Wizard@ w) {
+    bool barrage = try w.lastStand && w.mana >= FIRE_COST + BARRAGE_EXTRA;
+    try w.mana -= FIRE_COST;
+    try w.cd = (int)(22.0 * try spellRate(w));
+    try w.cast = 10;
+    try w.castColor = 0xFF8020;
+    float dir = (float)(try w.facing);
+    try shoot(w, FIRE, dir * 4.3, 0.0);
+    try noteCast(w, FIRE, false);
+    if (barrage) {
+        try w.mana -= BARRAGE_EXTRA;
+        try shoot(w, FIRE, dir * 4.0, -0.9);
+        try shoot(w, FIRE, dir * 4.0, 0.9);
+    }
+}
+
+void castFrost(Wizard@ w) {
+    try w.mana -= FROST_COST;
+    try w.cd = (int)(30.0 * try spellRate(w));
+    try w.cast = 10;
+    try w.castColor = 0x80E0FF;
+    try shoot(w, FROST, (float)(try w.facing) * 3.3, 0.0);
+    try noteCast(w, FROST, false);
+}
+
+void castLightning(Wizard@ w, Wizard@ them) {
+    try w.mana -= BOLT_COST;
+    try w.cd = (int)(45.0 * try spellRate(w));
+    try w.root = 22;
+    try w.cast = 22;
+    try w.castColor = 0xFFF070;
+    try noteCast(w, FIRE, true);
+    Strike@ s = try new Strike;
+    try s.x = them.x;
+    try s.owner = w;
+    try s.target = them;
+}
+
+void hurt(Wizard@ w, float amount, float kick, int color) {
+    if (try w.invuln > 0 || w.hp <= 0.0) { return; }
+    // chained hits within two seconds build the attacker's combo
+    Wizard@ by = w == hero ? foe : hero;
+    try by.combo = by.comboTimer > 0 ? by.combo + 1 : 1;
+    try by.comboTimer = 120;
+    int bonus = try (by.combo - 1) * 2;
+    if (bonus > 8) { bonus = 8; }
+    amount = amount + (float)bonus;
+    try w.hp -= amount;
+    try chargeUlt(by, amount * 1.1);
+    try chargeUlt(w, amount * 0.8);
+    if (try w.hp < 0.0) { try w.hp = 0.0; }
+    try w.hurt = 12;
+    if (try w.ai) { try splitImages(w); }
+    try w.vx += kick;
+    try w.vy -= 1.6;
+    try w.ground = false;
+    try popNumber(w.x, w.y - 34.0, (int)amount, color);
+    try burst(w.x, w.y - 14.0, 14, color, 2.0);
+    if (shake < (int)amount / 2) { shake = (int)amount / 2; }
+}

@@ -1,0 +1,143 @@
+// Everything that talks to the GPU.
+
+int uniforms;           // time and canvas size, read by the background shader
+int vertices;           // the sparks' quads, rewritten every tick
+int backShader;
+int backPipe;
+int backBind;
+int backSeen;
+int spriteShader;
+int spritePipe;
+int spriteSeen;
+int nverts;
+
+float verts[MAX_SPARKS * FLOATS_PER_SPARK];
+float u[4];
+byte src[16384];
+byte msg[600];
+int noAttrs[1];         // the background makes its own vertices
+int spriteAttrs[3];     // position (2 floats), colour (4 floats)
+
+void setupGpu() {
+    if (!gpu_ok()) { return; }
+    spriteAttrs[0] = 2;
+    spriteAttrs[1] = 4;
+    uniforms = try gpu_buffer(16, GPU_UNIFORM);
+    vertices = try gpu_buffer(MAX_SPARKS * FLOATS_PER_SPARK * 4, GPU_VERTEX);
+    try loadBack();
+    try loadSprite();
+}
+
+// Compiles an asset as a shader. Returns 0, having said why, if it cannot.
+int compile(const byte[] name) {
+    fill(src, 0);
+    int n = asset_read(name, src) catch (e) {
+        print(name, "could not be read:", e);
+        return 0;
+    }
+    int s = gpu_shader(src) catch (e) {
+        gpu_message(msg);
+        print(name, "did not compile, keeping the old shader.", msg);
+        return 0;
+    }
+    return s;
+}
+
+void loadBack() {
+    backSeen = asset_version("back.wgsl");
+    int s = try compile("back.wgsl");
+    if (s == 0) { return; }
+    int p = gpu_pipeline(s, noAttrs, GPU_BLEND_NONE) catch (e) {
+        gpu_message(msg);
+        print("back.wgsl cannot be used, keeping the old shader.", msg);
+        gpu_free(s) catch { }
+        return;
+    }
+    int r[2];
+    r[0] = uniforms;
+    int b = gpu_bind(p, r) catch (e) {
+        gpu_message(msg);
+        print("back.wgsl cannot be used, keeping the old shader.", msg);
+        gpu_free(p) catch { }
+        gpu_free(s) catch { }
+        return;
+    }
+    if (backPipe != 0) {
+        gpu_free(backBind) catch { }
+        gpu_free(backPipe) catch { }
+        gpu_free(backShader) catch { }
+    }
+    backShader = s;
+    backPipe = p;
+    backBind = b;
+}
+
+void loadSprite() {
+    spriteSeen = asset_version("sprite.wgsl");
+    int s = try compile("sprite.wgsl");
+    if (s == 0) { return; }
+    int p = gpu_pipeline(s, spriteAttrs, GPU_BLEND_ADD) catch (e) {
+        gpu_message(msg);
+        print("sprite.wgsl cannot be used, keeping the old shader.", msg);
+        gpu_free(s) catch { }
+        return;
+    }
+    if (spritePipe != 0) {
+        gpu_free(spritePipe) catch { }
+        gpu_free(spriteShader) catch { }
+    }
+    spriteShader = s;
+    spritePipe = p;
+}
+
+void corner(int at, float x, float y, float r, float g, float b, float a) {
+    try verts[at] = x;
+    try verts[at + 1] = y;
+    try verts[at + 2] = r;
+    try verts[at + 3] = g;
+    try verts[at + 4] = b;
+    try verts[at + 5] = a;
+}
+
+// Writes two triangles per spark into verts.
+void build() {
+    int at = 0;
+    for (Spark@ s in Spark) {
+        float x = try s.x;
+        float y = try s.y;
+        float life = try s.life;
+        float h = 0.004 + 0.012 * life;                 // half the quad's size
+        float w = h * (float)gpu_height() / (float)gpu_width();
+        float r = 1.0;
+        float g = 0.55;
+        float b = 0.15;
+        switch (try s.hue) {
+            case 1: r = 0.25; g = 0.8; b = 1.0;
+            case 2: r = 1.0; g = 0.3; b = 0.75;
+        }
+        try corner(at, x - w, y - h, r, g, b, life);
+        try corner(at + 6, x + w, y - h, r, g, b, life);
+        try corner(at + 12, x + w, y + h, r, g, b, life);
+        try corner(at + 18, x - w, y - h, r, g, b, life);
+        try corner(at + 24, x + w, y + h, r, g, b, life);
+        try corner(at + 30, x - w, y + h, r, g, b, life);
+        at += FLOATS_PER_SPARK;
+    }
+    nverts = at / 6;
+}
+
+void render() {
+    try build();
+    u[0] = (float)frame / 60.0;
+    u[1] = (float)gpu_width();
+    u[2] = (float)gpu_height();
+    try gpu_write_floats(uniforms, 0, u);
+    try gpu_write_floats(vertices, 0, verts);
+    gpu_begin(0, 0x000000) catch (e) {
+        if (e == Busy) { skipped += 1; return; }    // the last frame is still on its way: keep it up
+        fail e;
+    }
+    if (backPipe != 0) { try gpu_draw(backPipe, backBind, 0, 0, 3); }
+    if (spritePipe != 0 && nverts > 0) { try gpu_draw(spritePipe, 0, vertices, 0, nverts); }
+    try gpu_end();
+}

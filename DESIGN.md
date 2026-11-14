@@ -1,0 +1,182 @@
+# C! design brief
+
+Read this before proposing changes to the language or the runtime. The
+"Do not propose" section lists ideas that were already considered and rejected.
+
+## Goal
+
+A language for games that an AI rewrites while they run.
+
+1. Anything about the game can be changed at runtime.
+2. No change can crash the game.
+
+Only these two guarantees are promised. A change that runs fine but ruins the
+game is accepted and out of scope.
+
+## Model
+
+A program is `[memory] <- [code]`: code is swapped, memory stays. Every rule
+below exists to keep the two cleanly separable.
+
+## Language rules
+
+- **Explicit schema.** Every type declares its layout, and all state lives in
+  declared types. There are no hidden globals.
+- **Memory holds data only.** No function pointers, closures, coroutines or
+  anything else that is code-to-execute. Dispatch is an enum plus a switch.
+- **The runtime knows every reference.** No pointer arithmetic, casts between
+  pointer types or untagged unions. Objects are reached through checked handles.
+- **Arrays reach functions as views** that exist only for the duration of a
+  call. A view cannot be stored or returned, so memory never points into memory.
+- **Every fallible operation returns Error:** calls, indexing, integer
+  division, allocation, stale handles, and running out of budget. The caller
+  must handle it or pass it on. There is no panic, abort or undefined behaviour.
+- **An Error rolls nothing back.** The handler owns the cleanup. The AI is
+  trusted to handle Errors properly and produce them rarely.
+- **Recursion is allowed with a depth limit.** Each recursive function has a
+  default limit, overridable per function. Exceeding it returns Error. The
+  compiler bounds the worst-case stack from the limits.
+- **Budget.** Each tick has a budget, spent on loop iterations, recursive calls
+  and work done by the floor. Running out returns Error, so nothing can hang.
+- **C-like and compiled.** Native speed, no interpreter.
+
+## Swapping
+
+- Swaps happen between ticks, when the stack is empty.
+- A swap must not be felt. Everything slow (compiling, loading the new code,
+  reading the asset snapshot) happens beside the running game; only the
+  migration runs between two ticks.
+- The compiler compares the old schema with the new one: added fields get
+  defaults, removed fields are dropped, and changed fields need a migration
+  function or the swap is refused.
+- A migration belongs to a change, not to the program. It runs once and is then
+  removed from the source.
+- A migration builds the new memory beside the old. If it fails, the swap is
+  refused and nothing has changed. This is the only rollback in the system.
+- Recovery from a bad change is always another change. Therefore no change may
+  be able to break swapping: the compiler, loader and swap path are fixed.
+- There is no fallback to a previous version.
+
+## Workflow
+
+- The source directory is the program. `cbang DIR` compiles and runs it and
+  owns its memory; the compiled code is a library loaded into that process.
+- `cbang apply DIR` applies the current source as one unit. Source that does
+  not compile is never swapped in; the game keeps running and the errors go
+  back to the author.
+- Deleted code that is still called is a compile error, not a runtime Error.
+  Handles to objects of a deleted type are dropped with their fields.
+- `main.cbang` is required and defines `init` (once, on a fresh start) and
+  `tick` (every tick). A classic `main` that loops would never empty the stack.
+
+## The floor
+
+- There is one canonical floor, built into cbang, that every program uses. A
+  program is only its source directory and never ships native code.
+- It is complete in the devices it covers and minimal in what each does. The
+  test is "could this be written in C!?" If yes, it is not floor: decoding,
+  mixing, fonts and physics belong in the program.
+- So the fixed layer exposes devices, never game concepts: pixels, input, time,
+  audio samples, files, later GPU and network.
+- The floor is an interface programs depend on: it can grow but not change.
+- Every floor call validates its arguments and cannot crash. From C! it looks
+  like any other function.
+- A driver or operating-system bug underneath can still crash the process, as
+  in every safe language.
+
+## Threads in the holder
+
+- With a window, the game (ticks, sound, GPU work, commands, swaps) runs on
+  its own thread. The main thread belongs to the window system: it waits in
+  the OS event loop, takes input, and shows the frames the game hands over.
+- So nothing the window system does can stall the game or its sound: a window
+  manager rearranging windows, a drag, a menu, a display that stops taking
+  frames.
+- The main thread must never wait anywhere but the event loop. An app that
+  waits for the display there answers the OS once per frame, and every
+  accessibility client (window managers, screen readers) feels it.
+- The display's refresh reaches the game thread as a signal (a display link on
+  macOS), not by blocking a present call.
+
+## Cores
+
+- No memory is shared between cores unless all of them only read it. The
+  compiler enforces this; nothing is left to locks or to care.
+- It can, because there are no pointers and no function values: what a
+  function reads and writes is known exactly from its text and its callees.
+- Built: jobs inside a tick (`parallel for` over a pool or a range,
+  `parallel { }` blocks). A job writes only its own object or array element.
+- Not built: isolated islands, for work with its own clock or lasting many
+  ticks (real-time audio synthesis, background generation). They would have
+  their own memory and tick, joined to the rest by non-blocking queues.
+- No locks and no blocking calls, ever: a deadlock is a hang.
+
+## GPU
+
+- Shaders are data handed to a validating floor (wgpu-native, the WebGPU
+  implementation browsers use). A wrong shader or draw is an Error with a
+  message.
+- GPU objects are integer handles checked on every use, held in the floor, so
+  they survive swaps.
+- A tick never waits for the GPU. A frame still in progress makes the next one
+  Busy.
+- Compiling a shader is the driver's slow step, and it happens inside the tick
+  that builds the pipeline. For shader files that arrive with a change, the
+  swap's background thread builds them first on a scratch device (the driver
+  remembers the result), reading a new file's vertex layout from the shader
+  itself. The program's own calls and their Errors are unchanged.
+- Frames are drawn offscreen and copied back for display, so output is the
+  same with and without a window. Direct presentation is a later optimisation
+  that changes nothing for programs.
+- Later: a second compiler backend may emit shaders from C! itself.
+
+## Decided, not built yet
+
+- **Islands** (see Cores).
+- **Project floor.** A program's `floor/` directory may add a device the
+  canonical floor lacks, in C. It is an escape hatch that knowingly leaves the
+  guarantee, loaded at startup only.
+
+## Assets
+
+- Assets apply with the code: a version is the code plus a snapshot of the
+  asset files, and both switch at the same tick boundary. If the code is
+  refused, the assets are too.
+- The program reads only the snapshot, never the live directory, so a
+  half-edited file is never seen.
+- The program polls a per-asset version number and reloads what changed. The
+  decoded form lives in program memory.
+
+## Stance
+
+- **Verbosity is free.** The AI writes the code, so prefer rules that are
+  tedious but checkable over ones that are convenient but unsafe. Never relax a
+  rule for ergonomics.
+- **Guarantees come from the language, by construction,** not from wrapping
+  unsafe code in something protective.
+
+## Do not propose (already rejected)
+
+- **"Use an existing language."** The rules would be conventions, not something
+  the compiler enforces. Rust in particular is not enough: `Result` covers
+  declared errors only, and Rust still panics and hangs.
+- **"Use an interpreter or VM for safety."** Too slow, and unnecessary.
+- **"Never-crash is impossible, so settle for recovery."** It is possible by
+  construction; eBPF does it inside the Linux kernel.
+- **"Keep state in a separate store outside the language."** The schema belongs
+  in the language.
+- **"Hot-patch an existing runtime."** Tried with JVM class reloading; a mess.
+- **"Undo a function's writes when it returns Error."** Too slow.
+- **"Keep the previous version to fall back on."** Resource-heavy, and it cannot
+  run on memory that has already been migrated.
+- **"Let missing code return Error at runtime."** A typo would then compile.
+
+## How it is built
+
+`C! source -> cbang compiler -> C -> cc -> shared library`, loaded by the
+holder. The compiler rejects what the rules forbid and writes every check into
+the C it emits. The emitted C must never rely on C undefined behaviour, or the
+C compiler's optimiser could silently break the guarantee.
+
+See [LANGUAGE.md](LANGUAGE.md) for the language as implemented and
+[README.md](README.md) for what exists today.

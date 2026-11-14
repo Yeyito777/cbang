@@ -1,0 +1,385 @@
+// The background music: four calm tracks that take turns, made sample by
+// sample. A soft lead with a long ping-pong echo, a gentle arpeggio, a held
+// bass, a quiet heartbeat kick and a faint shaker. Change the notes below and `cbang apply`: the song keeps
+// its place.
+
+const int RATE = 48000;
+const int CHUNK = 800;              // one tick of sound
+const int STEPS = 128;              // sixteenths in the loop: 8 bars
+const int DELAY = 32768;
+const float TAU = 6.2831853;
+
+// One character per sixteenth: its code is the MIDI note, '-' holds the
+// previous note and '.' is silence.
+// The four tracks take turns, two times round each:
+//   0 "Shallows"  Am F C G   80 bpm
+//   1 "Dawn"      D A Bm G   72 bpm, a music-box lead
+//   2 "Rain"      Em C G D   88 bpm, a soft shaker
+//   3 "Night"     F Em Dm C  66 bpm, no drums
+int track;
+int rounds;                         // times round the current track
+const int ROUNDS = 2;
+
+int leadAt(int s) {
+    switch (track) {
+        case 1: return try charAt("N---Q---V---Q---L-------U---Q---J---N---S-------O---N-L-J---....Q-----N-J---L-N-L-------....E-I-J-----G-J---N---L---J-G-J---....", s);
+        case 2: return try charAt("G-L-O---N-L---G-H---L-O---L---..J---O-S---Q-O---N-----L-J---E---L---O---S---Q-O-L-------H---J-L-J---G---C---G-J-E-------B---....", s);
+        case 3: return try charAt("Q-------O---M---L-----------....M---L---J---E---H-------L---O---Q---T---Q---O---O-------L---G---J---M---Q---O-M-L-----------....", s);
+        default: return try charAt("L-------H---J---H-------E-------C---H---L-------J-------G---....E---H---L---O---M-------L---H---L-------C---H---G-------J---....", s);
+    }
+}
+
+float bpm() {
+    switch (track) {
+        case 1: return 72.0;
+        case 2: return 88.0;
+        case 3: return 66.0;
+        default: return 80.0;
+    }
+}
+
+int charAt(const byte[] s, int i) {
+    return try s[i];
+}
+
+float chunk[CHUNK * 2];
+float freq[128];
+float delayL[DELAY];
+float delayR[DELAY];
+int dpos;
+int stepLen;                        // samples in a sixteenth
+int stepPos;
+int step16;
+int noise;
+
+float leadPh;
+float leadF;
+float leadEnv;
+float leadAge;
+float leadLp;
+bool leadOn;
+float arpPh;
+float arpF;
+float arpEnv;
+float bassPh;
+float bassF;
+float bassEnv;
+float bassLp;
+float kickPh;
+float kickF;
+float kickEnv;
+float snEnv;
+float hatEnv;
+float hatAmp;
+float hatPrev;
+
+bool muted;
+int dirtHits;                       // grains that landed since the sound last played them
+float grainEnv;
+float grainAmp;
+float grainLp;
+float thumpEnv;
+float thumpLp;
+float hissEnv;
+float thudEnv;
+float clinkEnv;
+float clinkPh;
+float clinkPh2;
+float thudF;
+float thudPh;
+float boomEnv;
+float boomF;
+float boomPh;
+float boomLp;
+float laserEnv;
+float laserPh;
+float laserLp;
+float laserLfo;
+float hissLp;
+float blupEnv;
+float blupPh;
+float blupF;
+float gain;                         // follows muted smoothly, so muting never clicks
+int pushed;
+
+void music() {
+    if (freq[69] == 0.0) {
+        freq[69] = 440.0;
+        for (int i = 70; i < 128; i++) { try freq[i] = freq[i - 1] * 1.0594631; }
+        for (int i = 68; i >= 0; i--) { try freq[i] = freq[i + 1] / 1.0594631; }
+    }
+    if (noise == 0) { noise = 22222; }
+    stepLen = (int)((float)RATE * 60.0 / try bpm() / 4.0);
+    for (int k = 0; k < 4; k++) {
+        if (audio_queued() >= CHUNK * 3) { return; }
+        try render_chunk();
+        pushed += audio_push(chunk);
+    }
+}
+
+// Chord of bar b: root note, and whether it is minor.
+// Chord of bar b in the current track: its root note, and its third
+// (3 minor, 4 major).
+int rootOf(int bar) {
+    int c = bar % 4;
+    switch (track) {
+        case 1: return c == 0 ? 50 : (c == 1 ? 45 : (c == 2 ? 47 : 43));   // D A Bm G
+        case 2: return c == 0 ? 40 : (c == 1 ? 48 : (c == 2 ? 43 : 50));   // Em C G D
+        case 3: return c == 0 ? 41 : (c == 1 ? 40 : (c == 2 ? 38 : 48));   // F Em Dm C
+        default: return c == 0 ? 45 : (c == 1 ? 41 : (c == 2 ? 48 : 43)); // Am F C G
+    }
+}
+
+int thirdOf(int bar) {
+    int c = bar % 4;
+    switch (track) {
+        case 1: return c == 2 ? 3 : 4;
+        case 2: return c == 0 ? 3 : 4;
+        case 3: return (c == 1 || c == 2) ? 3 : 4;
+        default: return c == 0 ? 3 : 4;
+    }
+}
+
+void trigger(int s) {
+    int bar = s / 16;
+    int b = s % 16;
+    int root = try rootOf(bar);
+    int third = try thirdOf(bar);
+
+    int c = try leadAt(s);
+    if (c == '.') {
+        leadOn = false;
+    } else if (c != '-') {
+        leadOn = true;
+        leadF = try freq[c];
+        leadEnv = 1.0;
+        leadAge = 0.0;
+    }
+
+    int arp = 0;
+    switch (b % 4) {
+        case 1: arp = third;
+        case 2: arp = 7;
+        case 3: arp = (b / 4) % 2 == 0 ? 12 : third;
+    }
+    arpF = try freq[root + 24 + arp];
+    arpEnv = 1.0;
+
+    if (b == 0 || b == 8) {
+        bassF = try freq[root];
+        bassEnv = 1.0;
+    }
+    bool kick = track == 0 && (b == 0 || b == 10);
+    if (track == 1 && b == 0) { kick = true; }
+    if (track == 2 && (b == 0 || b == 8)) { kick = true; }
+    if (kick) {
+        kickF = 110.0;
+        kickEnv = 1.0;
+        kickPh = 0.0;
+    }
+    if (track == 0 && b % 4 == 2) {
+        hatEnv = 1.0;
+        hatAmp = 0.3;
+    }
+    if (track == 2 && b % 2 == 1) {         // a light shaker, like rain
+        hatEnv = 1.0;
+        hatAmp = b % 4 == 3 ? 0.3 : 0.15;
+    }
+}
+
+float tri(float ph) {
+    return 4.0 * fabs(ph - 0.5) - 1.0;
+}
+
+float wrap(float ph) {
+    if (ph >= 1.0) { return ph - 1.0; }
+    return ph;
+}
+
+void render_chunk() {
+    float target = muted ? 0.0 : 1.0;      // music volume
+    int dlen = stepLen * 3;
+    if (dlen >= DELAY) { dlen = DELAY - 1; }
+    if (thudHits > 0) {                             // the hammer lands
+        thudEnv = 1.0;
+        thudF = 150.0;
+        thudPh = 0.0;
+        thumpEnv = 1.0;
+        dirtHits += 6;
+        thudHits = 0;
+    }
+    if (clinkHits > 0) {                            // the hammer rings off hard rock
+        clinkEnv = 1.0;
+        clinkHits = 0;
+    }
+    if (boomHits > 0) {                             // a meteor strikes
+        boomEnv = 1.0;
+        boomF = 75.0;
+        boomPh = 0.0;
+        dirtHits += 30;
+        boomHits = 0;
+    }
+    for (int i = 0; i < CHUNK; i++) {
+        if (stepPos == 0) { try trigger(step16); }
+        stepPos += 1;
+        if (stepPos >= stepLen) {
+            stepPos = 0;
+            step16 = (step16 + 1) % STEPS;
+            if (step16 == 0) {                  // the end of the track: twice round, then the next
+                rounds += 1;
+                if (rounds >= ROUNDS) {
+                    rounds = 0;
+                    track = (track + 1) % 4;
+                    stepLen = (int)((float)RATE * 60.0 / try bpm() / 4.0);
+                }
+            }
+        }
+
+        noise = noise * 1103515245 + 12345;
+        float nz = (float)((noise >> 8) & 65535) / 32768.0 - 1.0;
+
+        // lead: triangle and square, a quick attack, decaying to a sustain
+        leadPh = try wrap(leadPh + leadF / (float)RATE);
+        float sq = leadPh < 0.5 ? 1.0 : -1.0;
+        float buzz = track == 1 ? 0.3 : (track == 3 ? 0.0 : 0.05);   // dawn's lead is a music box
+        float lv = (1.0 - buzz) * try tri(leadPh) + buzz * sq;
+        float sustain = leadOn ? (track == 1 ? 0.25 : 0.55) : 0.0;
+        leadEnv = sustain + (leadEnv - sustain) * (leadOn ? 0.99995 : 0.99975);
+        leadAge += 1.0;
+        float atk = leadAge < 1500.0 ? leadAge / 1500.0 : 1.0;
+        leadLp += (lv * leadEnv * atk - leadLp) * 0.12;
+        float lead = leadLp;
+
+        arpPh = try wrap(arpPh + arpF / (float)RATE);
+        arpEnv *= 0.99982;
+        float arpv = try tri(arpPh) * arpEnv;
+
+        bassPh = try wrap(bassPh + bassF / (float)RATE);
+        bassEnv *= 0.99997;
+        bassLp += ((2.0 * bassPh - 1.0) - bassLp) * 0.015;
+        float bass = (bassLp * 0.7 + 0.5 * try tri(bassPh)) * bassEnv;
+
+        kickF = 48.0 + (kickF - 48.0) * 0.99935;
+        kickPh = try wrap(kickPh + kickF / (float)RATE);
+        kickEnv *= 0.99965;
+        float kick = sin(kickPh * TAU) * kickEnv;
+
+        snEnv *= 0.99925;
+        float snare = (nz * 0.8 + 0.4 * sin(kickPh * TAU * 4.0)) * snEnv;
+        hatEnv *= 0.9985;
+
+        // dirt: each landed grain is a tiny crackle, scattered in time, over
+        // a soft low rumble that swells while a lot is falling
+        if (dirtHits > 40) { dirtHits = 40; }
+        if (dirtHits > 0 && ((noise >> 4) & 1023) < 7) {
+            grainEnv = 1.0;
+            grainAmp = 0.35 + 0.65 * (float)((noise >> 14) & 255) / 255.0;
+            thumpEnv = thumpEnv + 0.12 > 1.0 ? 1.0 : thumpEnv + 0.12;
+            dirtHits -= 1;
+        }
+        grainLp += (nz - grainLp) * 0.45;
+        grainEnv *= 0.993;
+        float crackle = (nz - grainLp) * grainEnv * grainAmp;
+        thumpLp += (nz - thumpLp) * 0.025;
+        thumpEnv *= 0.9992;
+        float rumble = thumpLp * thumpEnv * 4.0;
+
+        // fire crackles like falling grains
+        if (fireHits > 0) {
+            dirtHits += fireHits;
+            fireHits = 0;
+        }
+        // steam: a sizzle; mud: a little rising blup
+        if (hissHits > 12) { hissHits = 12; }
+        if (blupHits > 8) { blupHits = 8; }
+        int roll = (noise >> 3) & 4095;
+        if (hissHits > 0 && roll < 5) {
+            hissEnv = hissEnv + 0.4 > 1.0 ? 1.0 : hissEnv + 0.4;
+            hissHits -= 1;
+        }
+        if (blupHits > 0 && roll > 4088) {
+            blupEnv = 1.0;
+            blupF = 170.0 + (float)((noise >> 16) & 127);
+            blupPh = 0.0;
+            blupHits -= 1;
+        }
+        hissLp += (nz - hissLp) * 0.25;
+        hissEnv *= 0.99975;
+        float sizzle = (nz - hissLp) * hissEnv * (0.6 + 0.4 * nz);
+        if (blupEnv > 0.001) { blupF *= 1.00011; }     // the sweep stops with the sound
+        blupPh = try wrap(blupPh + blupF / (float)RATE);
+        blupEnv *= 0.9992;
+        float blup = sin(blupPh * TAU) * blupEnv;
+
+        thudF = 38.0 + (thudF - 38.0) * 0.9992;
+        thudPh = try wrap(thudPh + thudF / (float)RATE);
+        thudEnv *= 0.99962;
+        float thud = sin(thudPh * TAU) * thudEnv;
+        boomF = 28.0 + (boomF - 28.0) * 0.99993;
+        boomPh = try wrap(boomPh + boomF / (float)RATE);
+        boomLp += (nz - boomLp) * 0.012;
+        boomEnv *= 0.99992;
+        float boom = (sin(boomPh * TAU) * 0.7 + boomLp * 7.0) * boomEnv;
+        laserEnv += ((beamOn ? 1.0 : 0.0) - laserEnv) * 0.002;
+        laserLfo = try wrap(laserLfo + 7.0 / (float)RATE);
+        laserPh = try wrap(laserPh + (610.0 + 45.0 * sin(laserLfo * TAU)) / (float)RATE);
+        laserLp += ((2.0 * laserPh - 1.0) - laserLp) * 0.25;
+        float zap = (laserLp + nz * 0.2) * laserEnv;
+        clinkPh = try wrap(clinkPh + 1730.0 / (float)RATE);
+        clinkPh2 = try wrap(clinkPh2 + 2610.0 / (float)RATE);
+        clinkEnv *= 0.99915;
+        float clink = (sin(clinkPh * TAU) + 0.6 * sin(clinkPh2 * TAU) + nz * 0.3 * clinkEnv) * clinkEnv;
+        float hat = (nz - hatPrev) * hatEnv * hatAmp;
+        hatPrev = nz;
+
+        // ping-pong echo on the lead, three sixteenths long
+        int rd = (dpos - dlen + DELAY) % DELAY;
+        float el = try delayL[rd];
+        float er = try delayR[rd];
+        try delayL[dpos] = lead * 0.6 + er * 0.42;
+        try delayR[dpos] = el * 0.9;
+        dpos = (dpos + 1) % DELAY;
+
+        float l = lead * 0.24 + el * 0.16 + arpv * 0.05 + bass * 0.28 + kick * 0.25 + hat * 0.025;
+        float r = lead * 0.24 + er * 0.16 + arpv * 0.08 + bass * 0.28 + kick * 0.25 + hat * 0.04;
+        gain += (target - gain) * 0.0006;
+        // the button mutes the music only; the sound effects always play
+        float fxl = crackle * 0.30 + rumble * 0.18 + sizzle * 0.14 + blup * 0.16 + thud * 0.5 + boom * 0.55 + zap * 0.06 + clink * 0.10;
+        float fxr = crackle * 0.24 + rumble * 0.18 + sizzle * 0.12 + blup * 0.16 + thud * 0.5 + boom * 0.55 + zap * 0.06 + clink * 0.10;
+        float outL = (l * gain + fxl) * 0.8;
+        float outR = (r * gain + fxr) * 0.8;
+        if (outL != outL || outR != outR || fabs(outL) > 100.0 || fabs(outR) > 100.0) {
+            try heal();                                 // a NaN or blow-up: start the sound clean
+            outL = 0.0;
+            outR = 0.0;
+        }
+        try chunk[i * 2] = soft(outL);
+        try chunk[i * 2 + 1] = soft(outR);
+    }
+}
+
+float soft(float x) {
+    return x / (1.0 + fabs(x));
+}
+
+// Clears every filter, echo and voice, so one bad sample cannot poison the
+// sound for good (the echo would otherwise feed it back forever).
+void heal() {
+    fill(delayL, 0.0);
+    fill(delayR, 0.0);
+    leadPh = 0.0; leadEnv = 0.0; leadLp = 0.0;
+    arpPh = 0.0; arpEnv = 0.0;
+    bassPh = 0.0; bassEnv = 0.0; bassLp = 0.0;
+    kickPh = 0.0; kickF = 48.0; kickEnv = 0.0;
+    snEnv = 0.0; hatEnv = 0.0; hatPrev = 0.0;
+    grainEnv = 0.0; grainLp = 0.0; thumpEnv = 0.0; thumpLp = 0.0;
+    hissEnv = 0.0; hissLp = 0.0;
+    blupEnv = 0.0; blupPh = 0.0; blupF = 0.0;
+    thudEnv = 0.0; thudPh = 0.0; thudF = 40.0;
+    clinkEnv = 0.0; clinkPh = 0.0; clinkPh2 = 0.0;
+    boomEnv = 0.0; boomPh = 0.0; boomF = 30.0; boomLp = 0.0;
+    laserEnv = 0.0; laserPh = 0.0; laserLp = 0.0;
+    heals += 1;
+}
+
+int heals;

@@ -1,0 +1,79 @@
+// Sparks: a shader-drawn background with bursts of particles on top, all on
+// the GPU. Click, or press SPACE, for a burst.
+//
+// The two shaders are assets. Edit changeable/assets/back.wgsl while this runs
+// and `cbang apply`: a shader that compiles replaces the running one between
+// two ticks; one that does not is reported and the old one keeps running.
+
+const int MAX_SPARKS = 2000;
+const int FLOATS_PER_SPARK = 36;        // 6 vertices of x, y, r, g, b, a
+
+struct Spark {
+    float x;
+    float y;
+    float vx;
+    float vy;
+    float life = 1.0;
+    int hue;
+}
+
+int frame;
+int skipped;                            // ticks the GPU was still busy with the last frame
+bool wasDown;
+
+void init() {
+    try setupGpu();
+}
+
+void tick() {
+    frame += 1;
+    if (!gpu_ok()) {
+        clear(0x301018);                // no GPU on this machine: say so in red
+        return;
+    }
+    if (asset_version("back.wgsl") != backSeen) { try loadBack(); }
+    if (asset_version("sprite.wgsl") != spriteSeen) { try loadSprite(); }
+    try input();
+    try simulate();
+    try render();
+}
+
+void burst(float x, float y) {
+    int hue = rand() % 3;
+    for (int i = 0; i < 60; i++) {
+        if (count(Spark) >= MAX_SPARKS) { return; }
+        Spark@ s = try new Spark;
+        float angle = (float)(rand() % 6283) / 1000.0;
+        float speed = 0.004 + (float)(rand() % 100) / 5000.0;
+        try s.x = x;
+        try s.y = y;
+        try s.vx = cos(angle) * speed;
+        try s.vy = sin(angle) * speed;
+        try s.hue = hue;
+    }
+}
+
+void input() {
+    bool down = mouse_down() || key(KEY_SPACE);
+    if (down && !wasDown) {
+        if (mouse_down()) {
+            try burst((float)mouse_x() / (float)width() * 2.0 - 1.0, 1.0 - (float)mouse_y() / (float)height() * 2.0);
+        } else {
+            try burst((float)(rand() % 160 - 80) / 100.0, (float)(rand() % 120 - 40) / 100.0);
+        }
+    }
+    wasDown = down;
+    if (frame % 45 == 1) {              // and one on its own now and then
+        try burst((float)(rand() % 160 - 80) / 100.0, (float)(rand() % 120 - 40) / 100.0);
+    }
+}
+
+void simulate() {
+    for (Spark@ s in Spark) {
+        try s.vy -= 0.00035;
+        try s.x += s.vx;
+        try s.y += s.vy;
+        try s.life -= 0.012;
+        if (try s.life <= 0.0) { try free s; }
+    }
+}

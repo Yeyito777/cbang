@@ -1,0 +1,97 @@
+// A storm rolling over the arena: slanted rain and distant sheet lightning.
+// Purely drawn from the frame number, so it holds no memory.
+
+void drawRain() {
+    for (int i = 0; i < 160; i++) {
+        int speed = 5 + i % 4;
+        int x = (i * 71 + frame * (2 + (int)(wind * 4.0) * (event == EV_WIND ? 1 : 0)) + 4000) % (W + 40) - 20;
+        int y = (i * 113 + frame * speed) % (GROUND + 20) - 20;
+        int c = i % 3 == 0 ? 0xB8C0F0 : 0x7C86C0;
+        for (int k = 0; k < 4; k++) {
+            try dot(x - k / 2, y - k * 2, c);
+            try dot(x - k / 2, y - k * 2 - 1, c);
+        }
+        if (y > GROUND - 8 && y < GROUND) {
+            try dot(x - 2, GROUND - 2, 0xC8D0F8);
+            try dot(x + 2, GROUND - 2, 0xC8D0F8);
+            try dot(x - 3, GROUND - 3, 0x8890C0);
+            try dot(x + 3, GROUND - 3, 0x8890C0);
+        }
+    }
+}
+
+// a far-off flash every few seconds, faint compared to a real strike
+bool skyFlicker() {
+    int t = frame % 400;
+    return t == 0 || t == 4 || t == 9;
+}
+
+// the storm itself throws lightning at a random wizard every few seconds
+int stormTimer = 480;
+
+void stepStorm() {
+    if (phase != FIGHT) { return; }
+    stormTimer -= 1;
+    if (stormTimer > 0) { return; }
+    stormTimer = 420 + rand() % 300;
+    if (try finalRound()) { stormTimer = 240 + rand() % 180; }
+    Strike@ s = try new Strike;
+    Wizard@ victim = rand() % 2 == 0 ? hero : foe;
+    try s.x = victim.x;
+    try s.target = victim;
+    try s.owner = null;
+}
+
+// Rain pools on the stones. A frost bolt that hits the floor freezes the
+// puddle into a slick of ice where nobody can stop or turn quickly; fire melts it.
+
+struct Ice {
+    float x;
+    float w;
+    int life = 900;
+}
+
+void freezePuddle(float x) {
+    if (count(Ice) >= 6) { return; }
+    Ice@ i = new Ice catch null;
+    if (!alive(i)) { return; }
+    try i.x = x - 22.0;
+    try i.w = 44.0;
+}
+
+void meltIce(float x) {
+    for (Ice@ i in Ice) {
+        if (try x > i.x - 10.0 && x < i.x + i.w + 10.0) {
+            try burst(x, (float)GROUND - 2.0, 16, 0xD0E8F0, 1.5);
+            try free i;
+        }
+    }
+}
+
+bool onIce(Wizard@ w) {
+    if (try w.y < (float)GROUND) { return false; }
+    for (Ice@ i in Ice) {
+        if (try w.x > i.x && w.x < i.x + i.w) { return true; }
+    }
+    return false;
+}
+
+void stepIce() {
+    for (Ice@ i in Ice) {
+        try i.life -= 1;
+        if (try i.life <= 0 || phase == INTRO) { try free i; }
+    }
+}
+
+void drawIce() {
+    for (Ice@ i in Ice) {
+        int x = try (int)i.x;
+        int w = try (int)i.w;
+        int life = try i.life;
+        if (life < 90 && frame % 4 < 2) { continue; }
+        try box(x, GROUND - 1, w, 3, 0x9CD8F0);
+        try box(x + 2, GROUND - 1, w - 4, 1, 0xE8FAFF);
+        int glint = (frame / 3 + x) % (w + 30) catch 0;
+        if (glint < w) { try box(x + glint, GROUND - 2, 2, 1, 0xFFFFFF); }
+    }
+}

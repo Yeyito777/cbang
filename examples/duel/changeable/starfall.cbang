@@ -1,0 +1,63 @@
+// Starfall (S): an ultimate. Dealing and taking damage fills a gold meter;
+// when it is full, eight stars rain down around the opponent, 7 damage each.
+// A shield blocks them, so time it.
+
+struct Star {
+    float x;
+    float y;
+    float vx;
+    int delay;
+    Wizard@ owner;
+}
+
+void chargeUlt(Wizard@ w, float amount) {
+    try w.ult = clampf(w.ult + amount, 0.0, 100.0);
+}
+
+void castStarfall(Wizard@ w, Wizard@ them) {
+    try w.ult = 0.0;
+    try w.cast = 30;
+    try w.castColor = 0xFFE060;
+    try popWord(w.x, w.y - 58.0, WORD_STARFALL, 0xFFE060);
+    flash = 3;
+    for (int k = 0; k < 8; k++) {
+        Star@ s = try new Star;
+        try s.x = them.x + (float)(k * 13 - 52) + (float)(rand() % 9 - 4);
+        try s.y = -8.0;
+        try s.vx = (float)(rand() % 40 - 20) / 40.0;
+        try s.delay = k * 7 + rand() % 5;
+        try s.owner = w;
+    }
+}
+
+void stepStars() {
+    for (Star@ s in Star) {
+        if (phase != FIGHT) { try free s; continue; }
+        if (try s.delay > 0) { try s.delay -= 1; continue; }
+        try s.y += 4.5;
+        try s.x += s.vx;
+        try spark(s.x, s.y - 3.0, 0.0, -0.3, 12, 0xFFF0A0, 0.0);
+        Wizard@ them = try s.owner == hero ? foe : hero;
+        bool hit = try fabs(s.x - them.x) < 9.0 && s.y > them.y - 30.0 && s.y < them.y + 2.0 && them.hp > 0.0;
+        if (hit) {
+            if (try them.shielding) { try them.shieldFlash = 6; }
+            else { try hurt(them, 7.0, 0.0, 0xFFE060); }
+        }
+        bool landed = try s.y >= (float)strikeStop(s.x);
+        if (hit || landed) {
+            try burst(s.x, s.y, 12, 0xFFE060, 1.8);
+            try free s;
+        }
+    }
+}
+
+void drawStars() {
+    for (Star@ s in Star) {
+        if (try s.delay > 0) { continue; }
+        int x = try (int)s.x;
+        int y = try (int)s.y;
+        try box(x - 1, y - 3, 3, 7, 0xFFE060);
+        try box(x - 3, y - 1, 7, 3, 0xFFE060);
+        try dot(x, y, 0xFFFFFF);
+    }
+}

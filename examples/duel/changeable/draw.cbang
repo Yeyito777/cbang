@@ -1,0 +1,486 @@
+// Everything on screen. Drawing reads the world and never changes it, apart
+// from the shake offset chosen for this frame.
+
+const int CLOUD_Y = 46;
+
+int ox;     // screen shake offset for this frame
+int oy;
+
+void box(int x, int y, int w, int h, int color) {
+    rect(x + ox, y + oy, w, h, color);
+}
+
+void dot(int x, int y, int color) {
+    pixel(x + ox, y + oy, color);
+}
+
+int mix(int a, int b, float t) {
+    t = try clampf(t, 0.0, 1.0);
+    int r = (a >> 16) & 255;
+    int g = (a >> 8) & 255;
+    int bl = a & 255;
+    r = r + (int)((float)(((b >> 16) & 255) - r) * t);
+    g = g + (int)((float)(((b >> 8) & 255) - g) * t);
+    bl = bl + (int)((float)((b & 255) - bl) * t);
+    return (r << 16) | (g << 8) | bl;
+}
+
+void disc(int cx, int cy, int r, int color) {
+    for (int dy = 0 - r; dy <= r; dy++) {
+        int half = (int)sqrt((float)(r * r - dy * dy) + 0.3);
+        try box(cx - half, cy + dy, half * 2 + 1, 1, color);
+    }
+}
+
+void ring(int cx, int cy, float r, int color, int dots) {
+    for (int i = 0; i < dots; i++) {
+        float a = (float)i * 6.2832 / (float)dots + (float)frame * 0.03;
+        try dot(cx + (int)(cos(a) * r), cy + (int)(sin(a) * r), color);
+    }
+}
+
+void draw() {
+    ox = 0;
+    oy = 0;
+    if (shake > 0) {
+        ox = try rand() % (shake + 1) - shake / 2;
+        oy = try rand() % (shake + 1) - shake / 2;
+    }
+    try drawSky();
+    try drawArena();
+    try drawIce();
+    for (Strike@ s in Strike) { try drawStorm(s); }
+    for (Orb@ o in Orb) { try drawOrb(o); }
+    try drawDecoys();
+    try drawWizard(foe);
+    try drawWizard(hero);
+    try drawRaven();
+    try drawVortices();
+    try drawStars();
+    for (Bolt@ b in Bolt) { try drawBolt(b); }
+    for (Strike@ s in Strike) { try drawLightning(s); }
+    try drawRain();
+    try drawEvents();
+    try drawWalls();
+    for (Spark@ p in Spark) {
+        int x = try (int)p.x;
+        int y = try (int)p.y;
+        if (try p.life * 3 > p.max * 2) { try box(x, y, 2, 2, p.color); }
+        else { try dot(x, y, p.color); }
+    }
+    for (Pop@ p in Pop) { try drawPop(p); }
+    ox = 0;
+    oy = 0;
+    try drawHud();
+    try drawBanner();
+}
+
+void drawSky() {
+    int top = 0x0A0820;
+    int bottom = 0x2E1A48;
+    if (flash > 0) { top = 0x8080C0; bottom = 0xC0B0E0; }
+    else if (try skyFlicker()) { top = 0x302858; bottom = 0x5A4880; }
+    for (int y = 0; y < GROUND; y += 4) {
+        try box(0, y, W, 4, mix(top, bottom, (float)y / (float)GROUND));
+    }
+    for (int i = 0; i < 70; i++) {
+        int sx = (i * 97 + 13) % W;
+        int sy = (i * 53 + i * i * 7) % 150;
+        if ((frame / 9 + i * 5) % 11 != 0) {
+            try dot(sx, sy, i % 3 == 0 ? 0xFFFFFF : 0x9090C0);
+        }
+    }
+    int moon = try moonColor();
+    try disc(262, 44, 15, moon);
+    try disc(256, 40, 3, try mix(moon, 0x000000, 0.12));
+    try disc(267, 50, 2, try mix(moon, 0x000000, 0.12));
+    try disc(268, 37, 2, try mix(moon, 0x000000, 0.06));
+    // distant towers
+    try tower(14, 120, 16, 0x1C1232);
+    try tower(58, 150, 12, 0x1C1232);
+    try tower(150, 70, 20, 0x170F2A);
+    try tower(232, 130, 14, 0x1C1232);
+    try tower(292, 100, 18, 0x1C1232);
+}
+
+void tower(int x, int top, int w, int color) {
+    try box(x, top, w, GROUND - top, color);
+    for (int i = 0; i < w / 2 + 2; i++) {
+        try box(x + w / 2 - i, top - 14 + i * 14 / (w / 2 + 2), i * 2 + 1, 1, color);
+    }
+    if ((frame / 40 + x) % 5 != 0) { try box(x + w / 2 - 1, top + 12, 2, 3, 0xE0B050); }
+    try box(x + w / 2 - 1, top + 30, 2, 3, 0x806030);
+}
+
+void drawArena() {
+    try box(0, GROUND, W, H - GROUND, 0x262036);
+    try box(0, GROUND, W, 2, 0x6A5C86);
+    for (int r = 0; r < 4; r++) {
+        int y = GROUND + 4 + r * 7;
+        try box(0, y, W, 1, 0x1A1628);
+        for (int x = (r % 2) * 9; x < W; x += 18) { try box(x, y - 6, 1, 6, 0x1A1628); }
+    }
+    for (int i = 0; i < NPLAT; i++) {
+        int px = try platX[i];
+        int py = try platY[i];
+        int pw = try platW[i];
+        try box(px, py, pw, 7, 0x4A4064);
+        try box(px, py, pw, 2, 0x9484B8);
+        try box(px + 2, py + 7, pw - 4, 1, 0x2A2440);
+        for (int k = 6; k < pw - 4; k += 9) {
+            int glow = (int)(sin((float)frame * 0.05 + (float)k * 0.4) * 40.0) + 120;
+            try box(px + k, py + 4, 3, 1, (glow << 16) / 2 + (glow / 3 << 8) + glow + 60);
+        }
+    }
+}
+
+void drawStorm(Strike@ s) {
+    int x = try (int)s.x;
+    int t = try s.t;
+    int stop = try strikeStop(s.x);
+    int grow = t < 12 ? t : 12;
+    int cloud = t >= HUNT && t < HUNT + LOCK ? 0x50506C : 0x34344A;
+    try disc(x - 10, CLOUD_Y + 5, grow * 6 / 12, cloud);
+    try disc(x + 9, CLOUD_Y + 6, grow * 7 / 12, cloud);
+    try disc(x, CLOUD_Y, grow * 9 / 12, cloud);
+    try disc(x - 2, CLOUD_Y - 2, grow * 5 / 12, 0x60607A);
+    if (t >= HUNT + LOCK) { return; }
+    bool lockOn = t >= HUNT;
+    int mark = lockOn ? 0xFFF070 : 0xA09040;
+    if (!lockOn || frame % 4 < 2) {
+        try box(x - 9, stop - 1, 19, 1, mark);
+        try box(x - 5, stop - 2, 11, 1, mark);
+    }
+    if (lockOn) {
+        for (int y = CLOUD_Y + 11; y < stop - 3; y += 6) {
+            if ((y / 6 + frame / 2) % 2 == 0) { try dot(x, y, 0xFFF0A0); }
+        }
+    } else if (frame % 6 < 3) {
+        try dot(x + rand() % 13 - 6, CLOUD_Y + 11 + rand() % 4, 0xFFF070);
+    }
+}
+
+void drawLightning(Strike@ s) {
+    int t = try s.t;
+    if (t < HUNT + LOCK) { return; }
+    int x = try (int)s.x;
+    int stop = try s.stopY;
+    int y = CLOUD_Y + 9;
+    int lx = x;
+    while (y < stop) {
+        int ny = y + 10 + rand() % 8;
+        if (ny > stop) { ny = stop; }
+        int nx = ny == stop ? x : x + rand() % 13 - 6;
+        int steps = ny - y;
+        for (int k = 0; k < steps; k++) {
+            int cx = lx + (nx - lx) * k / steps catch lx;
+            try box(cx - 2, y + k, 5, 1, 0xFFE860);
+            try box(cx - 1, y + k, 3, 1, 0xFFFFFF);
+        }
+        y = ny;
+        lx = nx;
+    }
+    try disc(x, stop, 6 - (t - HUNT - LOCK) / 3, 0xFFFFC0);
+}
+
+void drawOrb(Orb@ o) {
+    int x = try (int)o.x;
+    int y = try (int)o.y;
+    int t = try o.t;
+    y = y + (int)(sin((float)t * 0.08) * 2.0);
+    try disc(x, y, 4, 0x20A060);
+    try disc(x, y, 2, 0xA0FFC0);
+    try dot(x - 1, y - 1, 0xFFFFFF);
+    if (t % 30 < 15) { try ring(x, y, 7.0, 0x40E090, 10); }
+}
+
+void drawBolt(Bolt@ b) {
+    int x = try (int)b.x;
+    int y = try (int)b.y;
+    if (try b.kind == FIRE) {
+        try disc(x, y, 4, 0xC03010);
+        try disc(x, y, 3, 0xFF7020);
+        try disc(x, y, 1, 0xFFE080);
+    } else {
+        for (int i = -4; i <= 4; i++) {
+            int w = 4 - abs(i);
+            try box(x - w, y + i, w * 2 + 1, 1, 0x60C0F0);
+        }
+        try box(x - 1, y - 2, 3, 5, 0xFFFFFF);
+    }
+    if (try b.reflected > 0) { try ring(x, y, 6.0, 0xFFFFFF, 8); }
+}
+
+void drawWizard(Wizard@ w) {
+    int x = try (int)w.x;
+    int y = try (int)w.y;
+    int f = try w.facing;
+    bool ai = try w.ai;
+    int robe = try w.robe;
+    int trim = try w.trim;
+    int hat = ai ? 0x1A1220 : 0x2444A0;
+    int skin = 0xF0C8A0;
+    bool flashing = try w.hurt > 0 && (w.hurt / 2) % 2 == 0;
+    if (try w.slow > 0) { robe = try mix(robe, 0x90E8FF, 0.55); hat = try mix(hat, 0x90E8FF, 0.4); }
+    if (flashing) { robe = 0xFFFFFF; hat = 0xFFFFFF; skin = 0xFFFFFF; trim = 0xFFFFFF; }
+
+    if (try w.hp <= 0.0) {
+        // fallen
+        if (x < 20) { x = 20; }
+        if (x > W - 14) { x = W - 14; }
+        try box(x - 9, y - 5, 16, 5, robe);
+        try box(x - 9, y - 1, 16, 1, mix(robe, 0x000000, 0.4));
+        try box(x + 7, y - 5, 5, 5, skin);
+        try box(x - 18, y - 4, 8, 3, hat);
+        try box(x - 16, y - 7, 4, 3, hat);
+        try box(x - 4, y - 2, 22, 1, 0x7A5030);
+        return;
+    }
+    if (try w.invuln > 0 && frame % 2 == 0) { return; }
+
+    if (ai && try finalRound() && phase != MATCH_OVER) {
+        for (int i = 0; i < 4; i++) {
+            try dot(x + rand() % 17 - 8, y - 30 - rand() % 8, 0xC02040);
+        }
+    }
+    if (try w.lastStand) {
+        for (int i = 0; i < 8; i++) {
+            int c = rand() % 2 == 0 ? 0xFF4020 : 0xFFA030;
+            try dot(x + rand() % 21 - 10, y - rand() % 34, c);
+        }
+    }
+
+    // robe, wider at the hem, swaying while walking
+    float walk = try w.walk;
+    bool moving = try fabs(w.vx) > 0.3 && w.ground;
+    for (int i = 0; i < 16; i++) {
+        int wd = 6 + i / 2;
+        int sway = moving && i > 10 ? (int)(sin(walk + (float)i * 0.3) * 1.5) : 0;
+        try box(x - wd / 2 + sway, y - 16 + i, wd, 1, robe);
+    }
+    try box(x - 7, y - 2, 14, 2, mix(robe, 0x000000, 0.35));
+    try box(x - 4, y - 10, 8, 1, trim);
+    // sleeve reaching for the staff
+    try box(f > 0 ? x + 2 : x - 6, y - 14, 4, 3, mix(robe, 0x000000, 0.2));
+
+    // head
+    try box(x - 3, y - 22, 6, 6, skin);
+    try dot(x + f * 2 - (f < 0 ? 1 : 0), y - 20, ai ? 0xFF3030 : 0x202040);
+    if (ai) {
+        for (int i = 0; i < 7; i++) {
+            int wd = 6 - i * 5 / 7;
+            try box(x - wd / 2 + f, y - 17 + i, wd, 1, flashing ? 0xFFFFFF : 0xC8C8D0);
+        }
+    }
+
+    // hat, its tip drooping backwards
+    try box(x - 7, y - 23, 14, 2, hat);
+    for (int i = 0; i < 13; i++) {
+        int wd = 10 - i * 10 / 13;
+        if (wd < 1) { wd = 1; }
+        int droop = 0 - f * (i * i) / 36;
+        try box(x - wd / 2 + droop, y - 24 - i, wd, 1, hat);
+    }
+    try box(x - 5, y - 25, 10, 1, ai ? 0xC02030 : 0xF0D060);
+    if (!ai) { try dot(x - f, y - 29, 0xFFF0A0); }
+
+    // staff and gem
+    int cast = try w.cast;
+    int sx = x + f * (cast > 0 ? 10 : 8);
+    int top = cast > 0 ? y - 30 : y - 26;
+    try box(sx, top, 1, y - top, 0x7A5030);
+    int gem = ai ? 0xFF3050 : 0x60C0FF;
+    if (cast > 0) {
+        gem = try w.castColor;
+        try disc(sx, top - 2, 2 + cast / 5, mix(gem, 0x000000, 0.3));
+    }
+    try box(sx - 1, top - 3, 3, 3, gem);
+    if (try w.root > 0) {
+        for (int i = 0; i < 3; i++) {
+            try dot(sx + rand() % 9 - 4, top - 4 - rand() % 8, 0xFFF070);
+        }
+    }
+
+    if (try w.stun > 0) {
+        for (int k = 0; k < 3; k++) {
+            float a = (float)frame * 0.2 + (float)k * 2.09;
+            try box(x + (int)(cos(a) * 8.0), y - 40 + (int)(sin(a) * 2.0), 2, 2, 0xFFF070);
+        }
+    }
+    if (try w.slow > 0) {
+        for (int k = 0; k < 5; k++) {
+            try dot(x - 6 + (k * 37 + frame / 6) % 13, y - 3 - (k * 11) % 14, 0xFFFFFF);
+        }
+    }
+    if (try w.shielding) {
+        int c = try w.shieldFlash > 0 ? 0xFFFFFF : 0x60C8FF;
+        float r = 18.0 + sin((float)frame * 0.3);
+        try ring(x, y - 14, r, c, 56);
+        try ring(x, y - 14, r - 2.0, mix(c, 0x000000, 0.5), 28);
+    }
+}
+
+void drawPop(Pop@ p) {
+    int life = try p.life;
+    if (life < 15 && frame % 2 == 0) { return; }
+    int x = try (int)clampf(p.x, 24.0, (float)(W - 24));
+    int y = try (int)p.y;
+    int c = try p.color;
+    switch (try p.word) {
+        case WORD_NONE:
+            try number(try p.value, x + 1, y + 1, 1, 0x000000);
+            try number(try p.value, x, y, 1, c);
+        case WORD_HA:
+            try say_HA(x + 1, y + 1, 1, 0x000000);
+            try say_HA(x, y, 1, c);
+        case WORD_SHATTER:
+            try say_SHATTER(x + 1, y + 1, 1, 0x000000);
+            try say_SHATTER(x, y, 1, c);
+        case WORD_STARFALL:
+            try say_STARFALL(x + 1, y + 1, 1, 0x000000);
+            try say_STARFALL(x, y, 1, c);
+        case WORD_LAST_STAND:
+            try say_LAST_STAND(x + 1, y + 1, 1, 0x000000);
+            try say_LAST_STAND(x, y, 1, c);
+    }
+}
+
+void healthBar(int x, Wizard@ w, bool fromRight) {
+    int bw = 120;
+    float hp = try w.hp;
+    float ghost = try w.ghost;
+    float mana = try w.mana;
+    int hpw = (int)((float)bw * hp / 100.0);
+    int gw = (int)((float)bw * ghost / 100.0);
+    int mw = (int)((float)bw * mana / 100.0);
+    try box(x - 1, 7, bw + 2, 14, 0x000000);
+    try box(x, 8, bw, 7, 0x3A1018);
+    int c = 0x40E060;
+    if (hp < 50.0) { c = 0xF0C030; }
+    if (hp < 25.0) { c = 0xE02828; }
+    if (try w.lastStand && frame % 20 < 10) { c = 0xFF6030; }
+    if (fromRight) {
+        try box(x + bw - gw, 8, gw, 7, 0xFFF0B0);
+        try box(x + bw - hpw, 8, hpw, 7, c);
+        try box(x + bw - hpw, 8, hpw, 2, mix(c, 0xFFFFFF, 0.4));
+        try box(x + bw - mw, 16, mw, 4, 0x3878F0);
+        try box(x + bw - 40 * bw / 100, 16, 1, 4, 0xFFF070);
+        int uw = try (int)((float)bw * w.ult / 100.0);
+        try box(x + bw - uw, 21, uw, 1, try w.ult >= 100.0 && frame % 10 < 5 ? 0xFFFFFF : 0xFFC020);
+    } else {
+        try box(x, 8, gw, 7, 0xFFF0B0);
+        try box(x, 8, hpw, 7, c);
+        try box(x, 8, hpw, 2, mix(c, 0xFFFFFF, 0.4));
+        try box(x, 16, mw, 4, 0x3878F0);
+        try box(x + 40 * bw / 100, 16, 1, 4, 0xFFF070);
+        int uw = try (int)((float)bw * w.ult / 100.0);
+        try box(x, 21, uw, 1, try w.ult >= 100.0 && frame % 10 < 5 ? 0xFFFFFF : 0xFFC020);
+    }
+}
+
+void spellIcon(int x, Glyph key, int color, float cost, Wizard@ w) {
+    bool ready = try w.mana >= cost && w.cd == 0 && w.hp > 0.0;
+    int c = try ready ? color : mix(color, 0x000000, 0.65);
+    try box(x, 220, 16, 14, 0x000000);
+    try box(x + 1, 221, 14, 12, mix(c, 0x000000, 0.5));
+    try box(x + 1, 221, 14, 2, c);
+    try glyph(key, x + 7, 225, 1, ready ? 0xFFFFFF : 0x707070);
+    try dot(x + 3, 226, c);
+}
+
+void drawHud() {
+    try healthBar(8, hero, false);
+    try healthBar(W - 128, foe, true);
+    try say_YOU(22, 24, 1, 0xA0C8FF);
+    try say_MALACHAR(W - 48, 24, 1, 0xFF8090);
+    try say_LV(W - 14, 24, 1, 0xFFF070);
+    try number(aiLevel, W - 8, 24, 1, 0xFFF070);
+    for (int i = 0; i < WINS_NEEDED; i++) {
+        try box(40 + i * 7, 25, 5, 5, i < heroWins ? 0xFFD040 : 0x403850);
+        try box(W - 85 - i * 7, 25, 5, 5, i < foeWins ? 0xFFD040 : 0x403850);
+    }
+    try comboHud(hero, 70);
+    try comboHud(foe, W - 70);
+    try say_ROUND(W / 2, 8, 1, 0xC0B8D8);
+    try number(round, W / 2, 15, 2, 0xFFFFFF);
+
+    try spellIcon(8, G_Z, 0xFF8020, FIRE_COST, hero);
+    try spellIcon(26, G_X, 0x80E0FF, FROST_COST, hero);
+    try spellIcon(44, G_C, 0x60C8FF, (try hero.shieldBreak > 0) ? 999.0 : 8.0, hero);
+    try spellIcon(62, G_V, 0xFFF070, BOLT_COST, hero);
+    bool blinkReady = try hero.blinkCd == 0 && hero.mana >= BLINK_COST;
+    try box(80, 220, 24, 14, 0x000000);
+    try box(81, 221, 22, 12, blinkReady ? 0x503878 : 0x201828);
+    try box(81, 221, 22, 2, blinkReady ? 0xB080FF : 0x403050);
+    int tc = blinkReady ? 0xFFFFFF : 0x707070;
+    try glyph(G_S, 82, 225, 1, tc);
+    try glyph(G_P, 86, 225, 1, tc);
+    try glyph(G_C, 90, 225, 1, tc);
+    try spellIcon(108, G_A, 0xB060FF, VORTEX_COST, hero);
+    try spellIcon(126, G_S, 0xFFE060, (try hero.ult >= 100.0) ? 0.0 : 999.0, hero);
+}
+
+void drawBanner() {
+    if (paused) {
+        try say_PAUSED(W / 2 + 2, 92, 4, 0x000000);
+        try say_PAUSED(W / 2, 90, 4, 0xFFFFFF);
+        return;
+    }
+    switch (phase) {
+        case INTRO:
+            if (phaseTimer > 35) {
+                try say_ROUND(W / 2 - 10 + 2, 82, 4, 0x000000);
+                try say_ROUND(W / 2 - 10, 80, 4, 0xFFFFFF);
+                try number(round, W / 2 + 52 + 2, 82, 4, 0x000000);
+                try number(round, W / 2 + 52, 80, 4, 0xFFD040);
+                if (try finalRound()) {
+                    try say_FINAL_ROUND(W / 2 + 1, 59, 2, 0x000000);
+                    try say_FINAL_ROUND(W / 2, 58, 2, 0xFFD040);
+                    try say_HE_IS_FURIOUS(W / 2 + 1, 113, 2, 0x000000);
+                    try say_HE_IS_FURIOUS(W / 2, 112, 2, frame % 10 < 5 ? 0xFF3040 : 0xFF8060);
+                } else if (heroWins > 0) {
+                    try say_HE_LEARNS(W / 2 + 1, 113, 2, 0x000000);
+                    try say_HE_LEARNS(W / 2, 112, 2, 0xFF6070);
+                }
+            } else {
+                int c = frame % 6 < 3 ? 0xFF6030 : 0xFFF070;
+                try say_FIGHT(W / 2 + 3, 79, 6, 0x000000);
+                try say_FIGHT(W / 2, 76, 6, c);
+            }
+        case FIGHT:
+            return;
+        case KO:
+            if (doubleKO && phaseTimer < 90) {
+                try say_DRAW(W / 2 + 3, 79, 6, 0x000000);
+                try say_DRAW(W / 2, 76, 6, 0xC0C0C0);
+            } else {
+                int c = frame % 8 < 4 ? 0xFF2020 : 0xFFFFFF;
+                try say_KO(W / 2 + 4, 74, 8, 0x000000);
+                try say_KO(W / 2, 70, 8, c);
+            }
+        case MATCH_OVER:
+            bool won = heroWins >= WINS_NEEDED;
+            int c = won ? 0xFFD040 : 0xFF3040;
+            try box(0, 62, W, 70, 0x0A0612);
+            try box(0, 62, W, 1, c);
+            try box(0, 131, W, 1, c);
+            try say_YOU(W / 2 - 34, 72, 5, c);
+            if (won) { try say_WIN(W / 2 + 34, 72, 5, c); }
+            else { try say_LOSE(W / 2 + 34, 72, 5, c); }
+            try say_MALACHAR(W / 2 - 10, 104, 1, 0xFF8090);
+            try say_LV(W / 2 + 22, 104, 1, 0xFFF070);
+            try number(aiLevel, W / 2 + 30, 104, 1, 0xFFF070);
+            if (phaseTimer <= 0 && frame % 40 < 28) {
+                try say_PRESS_ENTER(W / 2, 116, 1, 0xFFFFFF);
+            }
+    }
+}
+
+void comboHud(Wizard@ w, int x) {
+    int n = try w.combo;
+    if (n < 2) { return; }
+    int c = n >= 5 ? (frame % 6 < 3 ? 0xFF4020 : 0xFFF070) : 0xFFD040;
+    try number(n, x - 12 + 1, 37, 2, 0x000000);
+    try number(n, x - 12, 36, 2, c);
+    try say_HITS(x + 10, 40, 1, c);
+}

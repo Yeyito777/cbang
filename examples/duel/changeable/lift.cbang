@@ -1,0 +1,28 @@
+// The middle platform has come loose and drifts up and down, carrying
+// whatever stands on it. Lightning still stops on it, wherever it is.
+
+float liftPhase;
+
+void stepLift() {
+    liftPhase += 0.012;
+    int ny = 116 + (int)(sin(liftPhase) * 26.0);
+    int oy2 = try platY[2];
+    int dy = ny - oy2;
+    if (dy == 0) { return; }
+    float px = (float)(try platX[2]);
+    float pw = (float)(try platW[2]);
+    try carry(hero, oy2, dy, px, pw);
+    try carry(foe, oy2, dy, px, pw);
+    for (Orb@ o in Orb) {
+        if (try o.landed && fabs(o.y - (float)(oy2 - 6)) < 1.0 && o.x >= px && o.x <= px + pw) {
+            try o.y += (float)dy;
+        }
+    }
+    try platY[2] = ny;
+}
+
+void carry(Wizard@ w, int oldY, int dy, float px, float pw) {
+    if (try w.ground && fabs(w.y - (float)oldY) < 0.6 && w.x > px - 3.0 && w.x < px + pw + 3.0) {
+        try w.y += (float)dy;
+    }
+}

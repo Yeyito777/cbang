@@ -1,0 +1,236 @@
+// Trees: five kinds, each with its own trunk, crown, bark, leaves and seasons,
+// and each suited to its own ground.
+//
+//   oak     rich soil      a stout trunk with side branches, a broad round crown
+//   pine    poor or rocky  tall, a narrow crown in tiers down the trunk; evergreen,
+//                          snow on its needles in winter
+//   birch   poor soil      slender and white-barked, a small high crown, bright
+//                          yellow in autumn
+//   willow  near water     short, a low dome with long curtains hanging from it
+//   cherry  rich soil      small, a wide crown that blossoms pink in spring
+//
+// A trunk grows a block at a time (gene 0); oaks and cherries put out branches
+// (gene 3) on the way. At the top (gene 2) the crown is laid out: leaves are
+// added one at a time inside the kind's crown shape, each touching the tree
+// already there, until the crown's budget (heat, gene 1) is spent.
+
+const int OAK = 0;
+const int PINE = 1;
+const int BIRCH = 2;
+const int WILLOW = 3;
+const int CHERRY = 4;
+
+int spec[MAX];                      // wood and leaves: the kind of tree; seeds: kind + 1, 0 if any
+
+int trunkHeight(int sp) {
+    switch (sp) {
+        case PINE: return 9 + rand() % 5;
+        case BIRCH: return 8 + rand() % 4;
+        case WILLOW: return 5 + rand() % 3;
+        case CHERRY: return 4 + rand() % 3;
+        default: return 6 + rand() % 4;
+    }
+}
+
+int crownBudget(int sp) {
+    switch (sp) {
+        case PINE: return 42;
+        case BIRCH: return 22;
+        case WILLOW: return 48;
+        case CHERRY: return 34;
+        default: return 46;
+    }
+}
+
+// Which kind of tree suits the ground under particle i.
+int pickSpecies(int i) {
+    if (try nearestMode(i, M_WET, 2.0) >= 0 && rand() % 10 < 6) { return WILLOW; }
+    int s = try nearestMode(i, M_SOIL, 0.9);
+    float rich = s >= 0 ? try food[s] : 0.2;
+    int roll = rand() % 100;
+    if (rich < 0.3 || try nearestMode(i, M_ROCK, 1.2) >= 0) { return roll < 55 ? PINE : (roll < 90 ? BIRCH : OAK); }
+    if (rich > 0.6) { return roll < 55 ? OAK : (roll < 85 ? CHERRY : (roll < 95 ? BIRCH : PINE)); }
+    return roll < 35 ? OAK : (roll < 55 ? BIRCH : (roll < 75 ? PINE : (roll < 90 ? CHERRY : WILLOW)));
+}
+
+void plantTree(int i, int sp) {
+    try become(i, WOOD, (float)(try trunkHeight(sp)));
+    try gene[i] = 0;
+    try spec[i] = sp;
+}
+
+// Whether (dx, dy) from the top of the trunk (dy down) is inside the crown.
+bool inCrown(int sp, float dx, float dy) {
+    if (sp == PINE) {                               // tiers, widening down the trunk
+        float d = dy + 0.7;
+        if (d < 0.0 || d > 5.0) { return false; }
+        if (d - floor(d / 1.15) * 1.15 > 0.85) { return false; }
+        return fabs(dx) <= 0.25 + 0.36 * d;
+    }
+    if (sp == BIRCH) {
+        float ex = dx / 1.3;
+        float ey = (dy + 0.9) / 2.0;
+        return ex * ex + ey * ey <= 1.0;
+    }
+    if (sp == WILLOW) {
+        float ex = dx / 2.6;
+        float ey = (dy + 0.3) / 1.1;
+        if (dy <= 0.3 && ex * ex + ey * ey <= 1.0) { return true; }
+        float ax = fabs(dx);
+        return ax >= 1.3 && ax <= 2.7 && dy > 0.0 && dy < 2.2 + 0.6 * (ax - 1.3) && ax - floor(ax / 0.9) * 0.9 < 0.5;
+    }
+    if (sp == CHERRY) {
+        float ex = dx / 2.3;
+        float ey = (dy + 0.7) / 1.3;
+        return ex * ex + ey * ey <= 1.0;
+    }
+    float ex = dx / 2.6;                            // oak
+    float ey = (dy + 1.0) / 1.8;
+    return ex * ex + ey * ey <= 1.0;
+}
+
+// Whether wood or a leaf is within reach of (x, y), counting new particles.
+bool treeNear(float x, float y, int first) {
+    int cx = try clampi((int)x, 0, GW - 1);
+    int cy = try clampi((int)y, 0, gh - 1);
+    for (int gy = cy - 1; gy <= cy + 1; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j < n && !(try dead[j])) {
+                    int kj = try kind[j];
+                    if (kj == WOOD || kj == LEAF) {
+                        float dx = try px[j] - x;
+                        float dy = try py[j] - y;
+                        if (dx * dx + dy * dy < 0.5) { return true; }
+                    }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    for (int j = first; j < n; j++) {
+        int kj = try kind[j];
+        if (kj == WOOD || kj == LEAF) {
+            float dx = try px[j] - x;
+            float dy = try py[j] - y;
+            if (dx * dx + dy * dy < 0.5) { return true; }
+        }
+    }
+    return false;
+}
+
+// One new leaf somewhere in the crown of the tree whose top is wood i.
+void growLeaf(int i, int first) {
+    int sp = try spec[i];
+    float tx = try px[i];
+    float ty = try py[i];
+    for (int t = 0; t < 4; t++) {
+        float dx = floor((float)(rand() % 600 - 300) / 45.0 + 0.5) * 0.45;
+        float dy = floor((float)(rand() % 800 - 340) / 45.0 + 0.5) * 0.45;
+        if (!(try inCrown(sp, dx, dy))) { continue; }
+        float x = tx + dx;
+        float y = ty + dy;
+        if (!(try treeNear(x, y, first))) { continue; }
+        int l = try sprout(x, y, LEAF, 0.0, first);
+        if (l >= 0) {
+            try spec[l] = sp;
+            try gene[l] = 0;
+            try heat[i] -= 1.0;
+            return;
+        }
+    }
+}
+
+void woodLife(int i, int first) {
+    float x = try px[i];
+    float y = try py[i];
+    float a = try age[i];
+    int sp = try spec[i];
+    if (try life[i] == 0.0) { try life[i] = (float)(200 + rand() % 160) * (sp == PINE ? 1.4 : (sp == BIRCH ? 0.8 : 1.0)); }
+    if (a > try life[i]) {                          // old: the wood dies and falls
+        try wither(i);
+        return;
+    }
+    if (try chance(growth / 100.0) && try nearestMode(i, M_SOIL, 0.8) >= 0 && !(try eat(i, sp == PINE ? 0.03 : 0.05))) {
+        try age[i] += 20.0;                         // roots in spent soil: the tree weakens
+    }
+    int g = try gene[i];
+    if (g == 0 && try heat[i] >= 1.0 && try chance(growth / 45.0)) {      // the trunk grows
+        float rest = try heat[i] - 1.0;
+        float tx = x + (float)(rand() % 10 - 5) * 0.01;
+        float ty = y - 0.45;
+        int o = try occupant(tx, ty, first);
+        int t = -1;
+        if (o < 0) {
+            t = try sprout(tx, ty, WOOD, rest, first);
+        } else {
+            int ko = try kind[o];
+            if (ko == SHRUB || ko == GRASS || ko == LEAF || ko == LITTER || ko == SEED || ko == PLANT || ko == FLOWER) {
+                try become(o, WOOD, rest);          // grows up through the scrub
+                t = o;
+            }
+        }
+        if (t >= 0) {
+            try spec[t] = sp;
+            try gene[t] = rest < 1.0 ? 2 : 0;       // 2: the top, due a crown
+            try life[t] = try life[i] + (float)(rand() % 20);   // the tree dies from the bottom up
+            try age[t] = a;
+            // oaks and cherries branch out partway up
+            if ((sp == OAK || sp == CHERRY) && rest >= 1.0 && rest <= 3.0 && rand() % 2 == 0) {
+                float side = rand() % 2 == 0 ? -1.0 : 1.0;
+                int b = try sprout(tx + side * 0.45, ty - 0.2, WOOD, side * (float)(1 + rand() % 2), first);
+                if (b >= 0) {
+                    try spec[b] = sp;
+                    try gene[b] = 3;
+                    try life[b] = try life[t];
+                    try age[b] = a;
+                }
+            }
+        }
+        try heat[i] = 0.0;
+    }
+    if (g == 3 && fabs(try heat[i]) >= 1.0 && try chance(growth / 40.0)) {   // a branch reaches out
+        float side = try heat[i] > 0.0 ? 1.0 : -1.0;
+        int b = try sprout(x + side * 0.45, y - 0.3, WOOD, try heat[i] - side, first);
+        if (b >= 0) {
+            try spec[b] = sp;
+            try gene[b] = 3;
+            try life[b] = try life[i];
+            try age[b] = a;
+        }
+        try heat[i] = 0.0;
+    }
+    if (g == 2) {                                   // the top: lay out the crown
+        try gene[i] = 1;
+        try heat[i] = (float)(try crownBudget(sp));
+    }
+    if (g == 1 && try heat[i] >= 1.0 && try chance(growth / 6.0)) { try growLeaf(i, first); }
+}
+
+void leafLife(int i, int first) {
+    float x = try px[i];
+    float y = try py[i];
+    int sp = try spec[i];
+    if (try chance(1.0 / 20.0)) {
+        // a leaf hangs on only through a chain of leaves back to living wood:
+        // gene counts the links; cut off from the trunk, the count climbs
+        // until the leaf lets go
+        int hops = try leafHops(i);
+        try gene[i] = hops;
+        if (hops > 14) {
+            try become(i, LITTER, 0.0);
+            return;
+        }
+    }
+    bool autumn = phase >= 0.5 && phase < 0.8 && sp != PINE;
+    if (try chance(autumn ? 1.0 / 1500.0 : 1.0 / 30000.0)) {
+        int lt = try sprout(x, y + 0.5, LITTER, 0.0, first);
+    }
+    if (try chance(growth / 9000.0)) {
+        int sd = try dropSeed(x, y + 0.5, 3, first);
+        if (sd >= 0) { try spec[sd] = sp + 1; }
+    }
+}

@@ -1,0 +1,94 @@
+int glyph[128];     // one 3x5 bitmap per character, 15 bits, top row first
+
+// Each line of font.txt is a character followed by 15 cells of '#' or '.'.
+void loadFont() {
+    fontSeen = asset_version("font.txt");
+    int n = try asset_read("font.txt", raw);
+    fill(glyph, 0);
+    int i = 0;
+    while (i < n) {
+        byte ch = try raw[i];
+        int bits = 0;
+        int cells = 0;
+        i += 1;
+        while (i < n && try raw[i] != '\n') {
+            byte c = try raw[i];
+            if (c == '#' || c == '.') {
+                bits = bits * 2 + (c == '#' ? 1 : 0);
+                cells += 1;
+            }
+            i += 1;
+        }
+        i += 1;
+        if (cells == 15 && ch < 128) { try glyph[ch] = bits; }
+    }
+}
+
+void box(int x, int y, int w, int h, int color) {
+    for (int yy = y; yy < y + h; yy++) {
+        if (yy < 0 || yy >= H) { continue; }
+        for (int xx = x; xx < x + w; xx++) {
+            if (xx < 0 || xx >= W) { continue; }
+            try fb[yy * W + xx] = color;
+        }
+    }
+}
+
+// Draws text at twice the font's size. Stops at a zero byte.
+void text(int x, int y, const byte[] s, int color) {
+    for (int i = 0; i < len(s); i++) {
+        byte ch = try s[i];
+        if (ch == 0) { return; }
+        int bits = try glyph[ch & 127];
+        for (int cell = 0; cell < 15; cell++) {
+            if (((bits >> (14 - cell)) & 1) == 1) {
+                try box(x + i * 8 + (cell % 3) * 2, y + (cell / 3) * 2, 2, 2, color);
+            }
+        }
+    }
+}
+
+// Draws a number and returns the x just past it.
+int number(int x, int y, int n, int color) {
+    byte digits[12];
+    int count = 0;
+    if (n < 0) { n = 0; }
+    while (count < 11) {
+        try digits[10 - count] = (byte)('0' + n % 10);
+        count += 1;
+        n /= 10;
+        if (n == 0) { break; }
+    }
+    byte shown[12];
+    for (int i = 0; i < count; i++) {
+        try shown[i] = digits[11 - count + i];
+    }
+    try text(x, y, shown, color);
+    return x + count * 8;
+}
+
+void draw() {
+    try box(0, 0, W, HUD, 0x0D0E16);
+    for (int r = 0; r < ROWS; r++) {
+        for (int c = 0; c < COLS; c++) {
+            byte t = try tiles[r * COLS + c];
+            int x = c * TILE;
+            int y = HUD + r * TILE;
+            try box(x, y, TILE, TILE, t == '#' ? 0x3B4A63 : 0x1A1C2C);
+            if (t == '#') { try box(x, y, TILE, 2, 0x56698A); }
+            if (t == 'o') { try box(x + 5, y + 5, 6, 6, 0xFFD23F); try box(x + 6, y + 6, 2, 2, 0xFFF4B8); }
+            if (t == 'x') { try box(x + 3, y + 10, 10, 4, 0xD9414E); try box(x + 6, y + 5, 4, 5, 0xD9414E); }
+        }
+    }
+    try box(px * TILE + 3, HUD + py * TILE + 3, 10, 10, 0x5FCDE4);
+    try box(px * TILE + 5, HUD + py * TILE + 5, 2, 2, 0x10141C);
+    try box(px * TILE + 9, HUD + py * TILE + 5, 2, 2, 0x10141C);
+
+    try text(4, 3, "GEMS", 0xFFD23F);
+    int x = try number(40, 3, gems, 0xFFFFFF);
+    try text(x, 3, "/", 0x8090A8);
+    try number(x + 8, 3, total, 0xFFFFFF);
+    try text(232, 3, "WINS", 0x5FCDE4);
+    try number(268, 3, wins, 0xFFFFFF);
+    try blit(fb, W, H, 0, 0);
+}

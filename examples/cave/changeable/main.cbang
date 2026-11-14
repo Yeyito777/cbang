@@ -1,0 +1,79 @@
+// Cave: collect every gem, avoid the spikes. Arrows move.
+//
+// The level and the font are assets. While the game runs, edit
+// changeable/assets/level.txt or font.txt, then run `cbang apply`:
+// the new file takes effect between two ticks, together with any code change.
+
+const int W = 320;
+const int H = 240;
+const int TILE = 16;
+const int COLS = 20;
+const int ROWS = 14;
+const int HUD = 16;
+
+int fb[W * H];              // the picture, drawn here and shown with one blit
+byte tiles[COLS * ROWS];
+int px;
+int py;
+int gems;
+int total;
+int wins;
+int moveDelay;
+int levelSeen;
+int fontSeen;
+
+void init() {
+    try loadFont();
+    try loadLevel(true);
+}
+
+void tick() {
+    if (asset_version("level.txt") != levelSeen) {
+        loadLevel(false) catch (e) { print("level.txt could not be loaded:", e); }
+    }
+    if (asset_version("font.txt") != fontSeen) {
+        loadFont() catch (e) { print("font.txt could not be loaded:", e); }
+    }
+    try move();
+    try draw();
+    try sound();
+}
+
+void move() {
+    if (moveDelay > 0) {
+        moveDelay -= 1;
+        return;
+    }
+    int dx = 0;
+    int dy = 0;
+    if (key(KEY_LEFT)) { dx = -1; }
+    else if (key(KEY_RIGHT)) { dx = 1; }
+    else if (key(KEY_UP)) { dy = -1; }
+    else if (key(KEY_DOWN)) { dy = 1; }
+    if (dx == 0 && dy == 0) { return; }
+    int nx = px + dx;
+    int ny = py + dy;
+    if (nx < 0 || ny < 0 || nx >= COLS || ny >= ROWS) { return; }
+    byte t = try tiles[ny * COLS + nx];
+    moveDelay = 6;
+    if (t == '#') {
+        try beep(110.0, 0.04);
+        return;
+    }
+    px = nx;
+    py = ny;
+    if (t == 'o') {
+        try tiles[ny * COLS + nx] = '.';
+        gems += 1;
+        try beep(660.0 + 55.0 * gems, 0.12);
+        if (gems == total) {
+            wins += 1;
+            try beep(1320.0, 0.6);
+            try loadLevel(true);
+        }
+    }
+    if (t == 'x') {
+        try beep(70.0, 0.4);
+        try loadLevel(true);
+    }
+}

@@ -1,0 +1,9 @@
+void draw() {
+    clear(game_over ? 0x401010 : 0x101820);
+    for (Block@ b in Block) {
+        try rect((int)b.x, (int)b.y, BLOCK, BLOCK, b.color);
+    }
+    rect((int)player.x, (int)player.y, player.size, player.size, 0x40C0F0);
+    rect(0, 0, score * 4, 4, 0xF0E040);
+    rect(0, 5, best * 4, 2, 0x808080);
+}

@@ -1,0 +1,121 @@
+#include "cbang.h"
+#include <sys/stat.h>
+
+void *xalloc(size_t n) {
+    void *p = calloc(1, n ? n : 1);
+    if (!p) { fprintf(stderr, "cbang: out of memory\n"); exit(2); }
+    return p;
+}
+
+char *xstrndup(const char *s, size_t n) {
+    char *p = xalloc(n + 1);
+    memcpy(p, s, n);
+    return p;
+}
+
+char *xstrdup(const char *s) { return xstrndup(s, strlen(s)); }
+
+char *xfmt(const char *fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    char *p = xalloc((size_t)n + 1);
+    vsnprintf(p, (size_t)n + 1, fmt, ap2);
+    va_end(ap2);
+    return p;
+}
+
+static void buf_reserve(Buf *b, size_t extra) {
+    if (b->n + extra + 1 > b->cap) {
+        size_t cap = b->cap ? b->cap * 2 : 256;
+        while (cap < b->n + extra + 1) cap *= 2;
+        b->p = realloc(b->p, cap);
+        b->cap = cap;
+    }
+}
+
+void buf_puts(Buf *b, const char *s) {
+    size_t n = strlen(s);
+    buf_reserve(b, n);
+    memcpy(b->p + b->n, s, n);
+    b->n += n;
+    b->p[b->n] = 0;
+}
+
+void buf_printf(Buf *b, const char *fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    buf_reserve(b, (size_t)n);
+    vsnprintf(b->p + b->n, (size_t)n + 1, fmt, ap2);
+    va_end(ap2);
+    b->n += (size_t)n;
+}
+
+char *read_file(const char *path, size_t *len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *p = xalloc((size_t)n + 1);
+    if (n > 0 && fread(p, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(p); return NULL; }
+    fclose(f);
+    if (len) *len = (size_t)n;
+    return p;
+}
+
+int write_file(const char *path, const char *data, size_t len) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    size_t w = fwrite(data, 1, len, f);
+    fclose(f);
+    return w == len ? 0 : -1;
+}
+
+int file_exists(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+
+uint64_t fnv1a(const void *data, size_t n, uint64_t h) {
+    const unsigned char *p = data;
+    for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ULL; }
+    return h;
+}
+
+/* the identity of a file's content: used for assets, and to recognise a shader's text */
+void cb_content_hash(const void *data, size_t n, char out[33]) {
+    hash_hex(fnv1a(data, n, FNV_SEED), out);
+    hash_hex(fnv1a(data, n, 0x9E3779B97F4A7C15ULL ^ (uint64_t)n), out + 16);
+}
+
+void hash_hex(uint64_t h, char out[17]) {
+    snprintf(out, 17, "%016llx", (unsigned long long)h);
+}
+
+int cb_nerrors;
+Buf cb_diag;
+
+void diag_reset(void) {
+    cb_nerrors = 0;
+    cb_diag.n = 0;
+    if (cb_diag.p) cb_diag.p[0] = 0;
+}
+
+void diag(Loc loc, const char *fmt, ...) {
+    cb_nerrors++;
+    if (cb_nerrors > 40) return;
+    if (cb_nerrors == 40) { buf_puts(&cb_diag, "too many errors, stopping here\n"); return; }
+    va_list ap;
+    va_start(ap, fmt);
+    char msg[1024];
+    vsnprintf(msg, sizeof msg, fmt, ap);
+    va_end(ap);
+    if (loc.file) buf_printf(&cb_diag, "%s:%d:%d: error: %s\n", loc.file, loc.line, loc.col, msg);
+    else buf_printf(&cb_diag, "error: %s\n", msg);
+}

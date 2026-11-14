@@ -1,0 +1,78 @@
+const int GW = 20;
+const int GH = 15;
+const int MAXLEN = 300;
+const int STEP_TICKS = 5;
+
+int bodyX[MAXLEN];
+int bodyY[MAXLEN];
+int len;
+int dirX;
+int dirY;
+int foodX;
+int foodY;
+float score;
+int frame;
+bool dead;
+
+void reset() {
+    len = 3;
+    dirX = 1;
+    dirY = 0;
+    score = 0;
+    dead = false;
+    for (int i = 0; i < 3; i++) {
+        try bodyX[i] = 5 - i;
+        try bodyY[i] = 7;
+    }
+    try placeFood();
+}
+
+void placeFood() {
+    bool ok = false;
+    while (!ok) {
+        foodX = rand() % GW;
+        foodY = rand() % GH;
+        ok = true;
+        for (int i = 0; i < len; i++) {
+            if (try bodyX[i] == foodX && try bodyY[i] == foodY) { ok = false; }
+        }
+    }
+}
+
+void readInput() {
+    if (key(KEY_LEFT) && dirX == 0)  { dirX = -1; dirY = 0; }
+    if (key(KEY_RIGHT) && dirX == 0) { dirX = 1;  dirY = 0; }
+    if (key(KEY_UP) && dirY == 0)    { dirX = 0;  dirY = -1; }
+    if (key(KEY_DOWN) && dirY == 0)  { dirX = 0;  dirY = 1; }
+    if (key(KEY_F)) { score += 0.25; }
+    if (key(KEY_G)) { try cheat(); }
+    if (dead && key(KEY_ENTER)) { try reset(); }
+}
+
+void advance() {
+    int nx = bodyX[0] + dirX;
+    int ny = bodyY[0] + dirY;
+    if (nx < 0 || ny < 0 || nx >= GW || ny >= GH) { dead = true; return; }
+    if (try hitsObstacle(nx, ny)) { dead = true; return; }
+    bool eat = (nx == foodX && ny == foodY);
+    int last = len - 1;
+    // self collision (tail moves away unless eating)
+    int check = eat ? len : last;
+    for (int i = 0; i < check; i++) {
+        if (try bodyX[i] == nx && try bodyY[i] == ny) { dead = true; return; }
+    }
+    if (eat && len < MAXLEN) { len += 1; }
+    for (int i = len - 1; i > 0; i--) {
+        try bodyX[i] = try bodyX[i - 1];
+        try bodyY[i] = try bodyY[i - 1];
+    }
+    bodyX[0] = nx;
+    bodyY[0] = ny;
+    if (eat) { score += stats.bonus; try spawnObstacle(); stats.eaten += 1; try placeFood(); }
+}
+void cheat() {
+    len = 6; dirX = 0; dirY = 1; dead = false;
+    // head (5,6) moving right... coil: head at (5,5), body (5,6)? build a square
+    bodyX[0]=5; bodyY[0]=5; bodyX[1]=5; bodyY[1]=6; bodyX[2]=4; bodyY[2]=6;
+    bodyX[3]=3; bodyY[3]=6; bodyX[4]=3; bodyY[4]=5; bodyX[5]=3; bodyY[5]=4;
+}

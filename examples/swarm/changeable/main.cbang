@@ -1,0 +1,107 @@
+// Swarm: 40,000 motes chase the pointer. Every mote is updated on all cores
+// at once and drawn by the GPU as a point.
+//
+// `parallel for` is safe here because each job writes only its own Mote; the
+// compiler checks that and refuses the program otherwise. Try adding
+// `pulls += 1;` inside the loop to see it say why.
+
+const int COUNT = 40000;
+
+struct Mote {
+    float x;
+    float y;
+    float vx;
+    float vy;
+    float heat;         // 0 slow .. 1 fast, used for colour
+}
+
+float targetX;
+float targetY;
+int frame;
+int pulls;
+int skipped;
+
+int shader;
+int pipe;
+int vertices;
+int attrs[3];
+float verts[COUNT * 3];     // x, y, heat for each mote
+byte msg[400];
+
+void init() {
+    for (int i = 0; i < COUNT; i++) {
+        Mote@ m = try new Mote;
+        try m.x = (float)(rand() % 2000) / 1000.0 - 1.0;
+        try m.y = (float)(rand() % 2000) / 1000.0 - 1.0;
+    }
+    setupGpu() catch (e) {
+        gpu_message(msg);
+        print("no GPU drawing:", e, msg);
+    }
+}
+
+void setupGpu() {
+    shader = try gpu_shader("struct V { @builtin(position) pos: vec4f, @location(0) heat: f32 }; @vertex fn vs_main(@location(0) p: vec2f, @location(1) heat: f32) -> V { var o: V; o.pos = vec4f(p, 0.0, 1.0); o.heat = heat; return o; } @fragment fn fs_main(v: V) -> @location(0) vec4f { let cold = vec3f(0.15, 0.35, 0.9); let hot = vec3f(1.0, 0.75, 0.3); return vec4f(mix(cold, hot, v.heat), 0.55); }");
+    attrs[0] = 2;
+    attrs[1] = 1;
+    pipe = try gpu_pipeline(shader, attrs, GPU_BLEND_ADD + GPU_POINTS);
+    vertices = try gpu_buffer(COUNT * 12, GPU_VERTEX);
+}
+
+void tick() {
+    frame += 1;
+    // the pointer, or a slow circle when it is not held down
+    if (mouse_down()) {
+        targetX = (float)mouse_x() / (float)width() * 2.0 - 1.0;
+        targetY = 1.0 - (float)mouse_y() / (float)height() * 2.0;
+        pulls += 1;
+    } else {
+        targetX = 0.6 * cos((float)frame * 0.013);
+        targetY = 0.6 * sin((float)frame * 0.021);
+    }
+    try simulate();
+    try draw();
+}
+
+void simulate() {
+    float tx = targetX;
+    float ty = targetY;
+    parallel for (Mote@ m in Mote) {
+        float dx = tx - try m.x;
+        float dy = ty - try m.y;
+        float dist = sqrt(dx * dx + dy * dy) + 0.05;
+        // pulled toward the target, with a sideways push so they orbit
+        float pull = 0.0011 / dist;
+        try m.vx = (m.vx + dx * pull - dy * pull * 0.8) * 0.985;
+        try m.vy = (m.vy + dy * pull + dx * pull * 0.8) * 0.985;
+        try m.x += m.vx;
+        try m.y += m.vy;
+        if (try fabs(m.x) > 1.3 || fabs(m.y) > 1.3) {     // wandered off: come back in from the centre
+            try m.x = 0.0;
+            try m.y = 0.0;
+        }
+        float speed = sqrt(try m.vx * m.vx + m.vy * m.vy) * 60.0;
+        try m.heat = speed > 1.0 ? 1.0 : speed;
+    }
+}
+
+void draw() {
+    if (pipe == 0) {
+        clear(0x100818);
+        return;
+    }
+    int at = 0;
+    for (Mote@ m in Mote) {
+        try verts[at] = m.x;
+        try verts[at + 1] = m.y;
+        try verts[at + 2] = m.heat;
+        at += 3;
+    }
+    try gpu_write_floats(vertices, 0, verts);
+    gpu_begin(0, 0x05060C) catch (e) {
+        if (e == Busy) { skipped += 1; return; }
+        fail e;
+    }
+    try gpu_draw(pipe, 0, vertices, 0, COUNT);
+    try gpu_end();
+}

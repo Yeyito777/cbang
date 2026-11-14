@@ -1,0 +1,6 @@
+struct Stats {
+    int eaten;
+    float bonus = 2.5;
+}
+Stats stats;
+int speed = 4;

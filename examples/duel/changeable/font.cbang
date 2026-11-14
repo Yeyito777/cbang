@@ -1,0 +1,369 @@
+// A 3x5 pixel font. The language has no strings, so each word on screen is
+// a function that draws its letters.
+
+enum Glyph { G_0, G_1, G_2, G_3, G_4, G_5, G_6, G_7, G_8, G_9, G_A, G_B, G_C, G_D, G_E, G_F, G_G, G_H, G_I, G_J, G_K, G_L, G_M, G_N, G_O, G_P, G_R, G_S, G_T, G_U, G_V, G_W, G_X, G_Y, G_Z, G_BANG }
+
+int glyphBits(Glyph g) {
+    switch (g) {
+        case G_0: return 31599;
+        case G_1: return 11415;
+        case G_2: return 25255;
+        case G_3: return 25230;
+        case G_4: return 23497;
+        case G_5: return 31118;
+        case G_6: return 14831;
+        case G_7: return 29330;
+        case G_8: return 31727;
+        case G_9: return 31694;
+        case G_A: return 11245;
+        case G_B: return 27566;
+        case G_C: return 14627;
+        case G_D: return 27502;
+        case G_E: return 31143;
+        case G_F: return 31140;
+        case G_G: return 14699;
+        case G_H: return 23533;
+        case G_I: return 29847;
+        case G_J: return 4714;
+        case G_K: return 23469;
+        case G_L: return 18727;
+        case G_M: return 24429;
+        case G_N: return 27501;
+        case G_O: return 11114;
+        case G_P: return 27556;
+        case G_R: return 27565;
+        case G_S: return 14478;
+        case G_T: return 29842;
+        case G_U: return 23407;
+        case G_V: return 23402;
+        case G_W: return 23549;
+        case G_X: return 23213;
+        case G_Y: return 23186;
+        case G_Z: return 29351;
+        case G_BANG: return 9346;
+    }
+    return 0;
+}
+
+// draws one glyph with its top-left at (x, y), each font pixel s by s screen pixels
+void glyph(Glyph g, int x, int y, int s, int color) {
+    int b = try glyphBits(g);
+    for (int row = 0; row < 5; row++) {
+        for (int col = 0; col < 3; col++) {
+            int bit = 14 - (row * 3 + col);
+            if (((b >> bit) & 1) == 1) {
+                try box(x + col * s, y + row * s, s, s, color);
+            }
+        }
+    }
+}
+
+Glyph digitGlyph(int d) {
+    switch (d) {
+        case 0: return G_0;
+        case 1: return G_1;
+        case 2: return G_2;
+        case 3: return G_3;
+        case 4: return G_4;
+        case 5: return G_5;
+        case 6: return G_6;
+        case 7: return G_7;
+        case 8: return G_8;
+    }
+    return G_9;
+}
+
+// a non-negative number centred on x
+void number(int v, int x, int y, int s, int color) {
+    if (v < 0) { v = 0; }
+    int digits = 1;
+    int t = v;
+    while (t >= 10) { t = t / 10; digits += 1; }
+    int left = x - (digits * 4 * s - s) / 2;
+    for (int i = digits - 1; i >= 0; i--) {
+        try glyph(try digitGlyph(v % 10), left + i * 4 * s, y, s, color);
+        v = v / 10;
+    }
+}
+
+// width in pixels of n glyphs at scale s
+int textWidth(int n, int s) {
+    return n * 4 * s - s;
+}
+
+// "ROUND" centred on x
+void say_ROUND(int x, int y, int s, int color) {
+    int left = x - 19 * s / 2;
+    try glyph(G_R, left + 0 * s, y, s, color);
+    try glyph(G_O, left + 4 * s, y, s, color);
+    try glyph(G_U, left + 8 * s, y, s, color);
+    try glyph(G_N, left + 12 * s, y, s, color);
+    try glyph(G_D, left + 16 * s, y, s, color);
+}
+
+// "FIGHT!" centred on x
+void say_FIGHT(int x, int y, int s, int color) {
+    int left = x - 23 * s / 2;
+    try glyph(G_F, left + 0 * s, y, s, color);
+    try glyph(G_I, left + 4 * s, y, s, color);
+    try glyph(G_G, left + 8 * s, y, s, color);
+    try glyph(G_H, left + 12 * s, y, s, color);
+    try glyph(G_T, left + 16 * s, y, s, color);
+    try glyph(G_BANG, left + 20 * s, y, s, color);
+}
+
+// "KO" centred on x
+void say_KO(int x, int y, int s, int color) {
+    int left = x - 7 * s / 2;
+    try glyph(G_K, left + 0 * s, y, s, color);
+    try glyph(G_O, left + 4 * s, y, s, color);
+}
+
+// "YOU" centred on x
+void say_YOU(int x, int y, int s, int color) {
+    int left = x - 11 * s / 2;
+    try glyph(G_Y, left + 0 * s, y, s, color);
+    try glyph(G_O, left + 4 * s, y, s, color);
+    try glyph(G_U, left + 8 * s, y, s, color);
+}
+
+// "WIN" centred on x
+void say_WIN(int x, int y, int s, int color) {
+    int left = x - 11 * s / 2;
+    try glyph(G_W, left + 0 * s, y, s, color);
+    try glyph(G_I, left + 4 * s, y, s, color);
+    try glyph(G_N, left + 8 * s, y, s, color);
+}
+
+// "LOSE" centred on x
+void say_LOSE(int x, int y, int s, int color) {
+    int left = x - 15 * s / 2;
+    try glyph(G_L, left + 0 * s, y, s, color);
+    try glyph(G_O, left + 4 * s, y, s, color);
+    try glyph(G_S, left + 8 * s, y, s, color);
+    try glyph(G_E, left + 12 * s, y, s, color);
+}
+
+// "PRESS ENTER" centred on x
+void say_PRESS_ENTER(int x, int y, int s, int color) {
+    int left = x - 43 * s / 2;
+    try glyph(G_P, left + 0 * s, y, s, color);
+    try glyph(G_R, left + 4 * s, y, s, color);
+    try glyph(G_E, left + 8 * s, y, s, color);
+    try glyph(G_S, left + 12 * s, y, s, color);
+    try glyph(G_S, left + 16 * s, y, s, color);
+    try glyph(G_E, left + 24 * s, y, s, color);
+    try glyph(G_N, left + 28 * s, y, s, color);
+    try glyph(G_T, left + 32 * s, y, s, color);
+    try glyph(G_E, left + 36 * s, y, s, color);
+    try glyph(G_R, left + 40 * s, y, s, color);
+}
+
+// "MALACHAR" centred on x
+void say_MALACHAR(int x, int y, int s, int color) {
+    int left = x - 31 * s / 2;
+    try glyph(G_M, left + 0 * s, y, s, color);
+    try glyph(G_A, left + 4 * s, y, s, color);
+    try glyph(G_L, left + 8 * s, y, s, color);
+    try glyph(G_A, left + 12 * s, y, s, color);
+    try glyph(G_C, left + 16 * s, y, s, color);
+    try glyph(G_H, left + 20 * s, y, s, color);
+    try glyph(G_A, left + 24 * s, y, s, color);
+    try glyph(G_R, left + 28 * s, y, s, color);
+}
+
+// "LV" centred on x
+void say_LV(int x, int y, int s, int color) {
+    int left = x - 7 * s / 2;
+    try glyph(G_L, left + 0 * s, y, s, color);
+    try glyph(G_V, left + 4 * s, y, s, color);
+}
+
+// "PAUSED" centred on x
+void say_PAUSED(int x, int y, int s, int color) {
+    int left = x - 23 * s / 2;
+    try glyph(G_P, left + 0 * s, y, s, color);
+    try glyph(G_A, left + 4 * s, y, s, color);
+    try glyph(G_U, left + 8 * s, y, s, color);
+    try glyph(G_S, left + 12 * s, y, s, color);
+    try glyph(G_E, left + 16 * s, y, s, color);
+    try glyph(G_D, left + 20 * s, y, s, color);
+}
+
+// "LAST STAND" centred on x
+void say_LAST_STAND(int x, int y, int s, int color) {
+    int left = x - 39 * s / 2;
+    try glyph(G_L, left + 0 * s, y, s, color);
+    try glyph(G_A, left + 4 * s, y, s, color);
+    try glyph(G_S, left + 8 * s, y, s, color);
+    try glyph(G_T, left + 12 * s, y, s, color);
+    try glyph(G_S, left + 20 * s, y, s, color);
+    try glyph(G_T, left + 24 * s, y, s, color);
+    try glyph(G_A, left + 28 * s, y, s, color);
+    try glyph(G_N, left + 32 * s, y, s, color);
+    try glyph(G_D, left + 36 * s, y, s, color);
+}
+
+// "SHATTER" centred on x
+void say_SHATTER(int x, int y, int s, int color) {
+    int left = x - 27 * s / 2;
+    try glyph(G_S, left + 0 * s, y, s, color);
+    try glyph(G_H, left + 4 * s, y, s, color);
+    try glyph(G_A, left + 8 * s, y, s, color);
+    try glyph(G_T, left + 12 * s, y, s, color);
+    try glyph(G_T, left + 16 * s, y, s, color);
+    try glyph(G_E, left + 20 * s, y, s, color);
+    try glyph(G_R, left + 24 * s, y, s, color);
+}
+
+// "HA!" centred on x
+void say_HA(int x, int y, int s, int color) {
+    int left = x - 11 * s / 2;
+    try glyph(G_H, left + 0 * s, y, s, color);
+    try glyph(G_A, left + 4 * s, y, s, color);
+    try glyph(G_BANG, left + 8 * s, y, s, color);
+}
+
+// "DRAW" centred on x
+void say_DRAW(int x, int y, int s, int color) {
+    int left = x - 15 * s / 2;
+    try glyph(G_D, left + 0 * s, y, s, color);
+    try glyph(G_R, left + 4 * s, y, s, color);
+    try glyph(G_A, left + 8 * s, y, s, color);
+    try glyph(G_W, left + 12 * s, y, s, color);
+}
+
+// "MATCH" centred on x
+void say_MATCH(int x, int y, int s, int color) {
+    int left = x - 19 * s / 2;
+    try glyph(G_M, left + 0 * s, y, s, color);
+    try glyph(G_A, left + 4 * s, y, s, color);
+    try glyph(G_T, left + 8 * s, y, s, color);
+    try glyph(G_C, left + 12 * s, y, s, color);
+    try glyph(G_H, left + 16 * s, y, s, color);
+}
+
+// "WINS" centred on x
+void say_WINS(int x, int y, int s, int color) {
+    int left = x - 15 * s / 2;
+    try glyph(G_W, left + 0 * s, y, s, color);
+    try glyph(G_I, left + 4 * s, y, s, color);
+    try glyph(G_N, left + 8 * s, y, s, color);
+    try glyph(G_S, left + 12 * s, y, s, color);
+}
+
+// "HE LEARNS" centred on x
+void say_HE_LEARNS(int x, int y, int s, int color) {
+    int left = x - 35 * s / 2;
+    try glyph(G_H, left + 0 * s, y, s, color);
+    try glyph(G_E, left + 4 * s, y, s, color);
+    try glyph(G_L, left + 12 * s, y, s, color);
+    try glyph(G_E, left + 16 * s, y, s, color);
+    try glyph(G_A, left + 20 * s, y, s, color);
+    try glyph(G_R, left + 24 * s, y, s, color);
+    try glyph(G_N, left + 28 * s, y, s, color);
+    try glyph(G_S, left + 32 * s, y, s, color);
+}
+
+// "HE IS FURIOUS" centred on x
+void say_HE_IS_FURIOUS(int x, int y, int s, int color) {
+    int left = x - 51 * s / 2;
+    try glyph(G_H, left + 0 * s, y, s, color);
+    try glyph(G_E, left + 4 * s, y, s, color);
+    try glyph(G_I, left + 12 * s, y, s, color);
+    try glyph(G_S, left + 16 * s, y, s, color);
+    try glyph(G_F, left + 24 * s, y, s, color);
+    try glyph(G_U, left + 28 * s, y, s, color);
+    try glyph(G_R, left + 32 * s, y, s, color);
+    try glyph(G_I, left + 36 * s, y, s, color);
+    try glyph(G_O, left + 40 * s, y, s, color);
+    try glyph(G_U, left + 44 * s, y, s, color);
+    try glyph(G_S, left + 48 * s, y, s, color);
+}
+
+// "FINAL ROUND" centred on x
+void say_FINAL_ROUND(int x, int y, int s, int color) {
+    int left = x - 43 * s / 2;
+    try glyph(G_F, left + 0 * s, y, s, color);
+    try glyph(G_I, left + 4 * s, y, s, color);
+    try glyph(G_N, left + 8 * s, y, s, color);
+    try glyph(G_A, left + 12 * s, y, s, color);
+    try glyph(G_L, left + 16 * s, y, s, color);
+    try glyph(G_R, left + 24 * s, y, s, color);
+    try glyph(G_O, left + 28 * s, y, s, color);
+    try glyph(G_U, left + 32 * s, y, s, color);
+    try glyph(G_N, left + 36 * s, y, s, color);
+    try glyph(G_D, left + 40 * s, y, s, color);
+}
+
+// "LOW GRAVITY" centred on x
+void say_LOW_GRAVITY(int x, int y, int s, int color) {
+    int left = x - 43 * s / 2;
+    try glyph(G_L, left + 0 * s, y, s, color);
+    try glyph(G_O, left + 4 * s, y, s, color);
+    try glyph(G_W, left + 8 * s, y, s, color);
+    try glyph(G_G, left + 16 * s, y, s, color);
+    try glyph(G_R, left + 20 * s, y, s, color);
+    try glyph(G_A, left + 24 * s, y, s, color);
+    try glyph(G_V, left + 28 * s, y, s, color);
+    try glyph(G_I, left + 32 * s, y, s, color);
+    try glyph(G_T, left + 36 * s, y, s, color);
+    try glyph(G_Y, left + 40 * s, y, s, color);
+}
+
+// "WIND" centred on x
+void say_WIND(int x, int y, int s, int color) {
+    int left = x - 15 * s / 2;
+    try glyph(G_W, left + 0 * s, y, s, color);
+    try glyph(G_I, left + 4 * s, y, s, color);
+    try glyph(G_N, left + 8 * s, y, s, color);
+    try glyph(G_D, left + 12 * s, y, s, color);
+}
+
+// "MANA SURGE" centred on x
+void say_MANA_SURGE(int x, int y, int s, int color) {
+    int left = x - 39 * s / 2;
+    try glyph(G_M, left + 0 * s, y, s, color);
+    try glyph(G_A, left + 4 * s, y, s, color);
+    try glyph(G_N, left + 8 * s, y, s, color);
+    try glyph(G_A, left + 12 * s, y, s, color);
+    try glyph(G_S, left + 20 * s, y, s, color);
+    try glyph(G_U, left + 24 * s, y, s, color);
+    try glyph(G_R, left + 28 * s, y, s, color);
+    try glyph(G_G, left + 32 * s, y, s, color);
+    try glyph(G_E, left + 36 * s, y, s, color);
+}
+
+// "METEORS" centred on x
+void say_METEORS(int x, int y, int s, int color) {
+    int left = x - 27 * s / 2;
+    try glyph(G_M, left + 0 * s, y, s, color);
+    try glyph(G_E, left + 4 * s, y, s, color);
+    try glyph(G_T, left + 8 * s, y, s, color);
+    try glyph(G_E, left + 12 * s, y, s, color);
+    try glyph(G_O, left + 16 * s, y, s, color);
+    try glyph(G_R, left + 20 * s, y, s, color);
+    try glyph(G_S, left + 24 * s, y, s, color);
+}
+
+// "HITS" centred on x
+void say_HITS(int x, int y, int s, int color) {
+    int left = x - 15 * s / 2;
+    try glyph(G_H, left + 0 * s, y, s, color);
+    try glyph(G_I, left + 4 * s, y, s, color);
+    try glyph(G_T, left + 8 * s, y, s, color);
+    try glyph(G_S, left + 12 * s, y, s, color);
+}
+
+// "STARFALL" centred on x
+void say_STARFALL(int x, int y, int s, int color) {
+    int left = x - 31 * s / 2;
+    try glyph(G_S, left + 0 * s, y, s, color);
+    try glyph(G_T, left + 4 * s, y, s, color);
+    try glyph(G_A, left + 8 * s, y, s, color);
+    try glyph(G_R, left + 12 * s, y, s, color);
+    try glyph(G_F, left + 16 * s, y, s, color);
+    try glyph(G_A, left + 20 * s, y, s, color);
+    try glyph(G_L, left + 24 * s, y, s, color);
+    try glyph(G_L, left + 28 * s, y, s, color);
+}

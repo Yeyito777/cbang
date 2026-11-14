@@ -1,0 +1,91 @@
+// Rock and soil change slowly too, on the world clock:
+//
+//   buried dirt        -> compacts into packed earth (the dense subsoil)
+//   buried packed earth-> cements into sandstone, given time and weight
+//   buried mud         -> under water or sediment, becomes shale
+//   bare rock, frost   -> in winter, wet rock at the surface cracks to rubble
+//   rubble, sandstone  -> weather at the surface into young, poor soil
+//   sedimentary rock   -> baked by lava into hard stone
+//
+// "Buried" is the weight above: how many particles sit in the column over it
+// (water counts; steam does not).
+//
+// Rock is hard: the hammer needs several blows for the toughest (hardness),
+// and the laser takes longer to melt it.
+
+const int SANDSTONE = 21;
+const int SHALE = 22;
+const int ROCK = 23;                // hotbar 5: plain grey stone, the hardest thing here
+
+bool rockKind(int k) {
+    return k == STONE || k == BRICK || k == ROCK || k == SANDSTONE || k == SHALE || k == PACKED;
+}
+
+int hardness(int k) {
+    switch (k) {
+        case ROCK: return 6;
+        case STONE: return 4;
+        case BRICK: return 3;
+        case SANDSTONE: return 2;
+        case SHALE: return 2;
+        default: return 1;
+    }
+}
+
+// How much lies on top of particle i, counted up to `most`.
+int burden(int i, int most) {
+    float xi = try px[i];
+    float yi = try py[i];
+    int cx = try clampi((int)xi, 0, GW - 1);
+    int cy = try clampi((int)yi, 0, gh - 1);
+    int count = 0;
+    for (int gy = cy; gy >= 0; gy--) {
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j != i && j < n && try kind[j] != STEAM) {
+                    float dx = try px[j] - xi;
+                    float dy = try py[j] - yi;
+                    if (dy < -0.2 && fabs(dx) < 0.45) {
+                        count += 1;
+                        if (count >= most) { return count; }
+                    }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    return count;
+}
+
+void geology(int i, int k) {
+    float a = try age[i];
+    if (k == DIRT) {
+        if (a > 90.0 && try chance(1.0 / 400.0) && try burden(i, 5) >= 5) {
+            float f = try food[i];
+            try become(i, PACKED, 0.0);
+            try food[i] = f * 0.5;
+        }
+    } else if (k == PACKED) {
+        if (a > 150.0 && try chance(1.0 / 600.0) && try burden(i, 8) >= 8) { try become(i, SANDSTONE, 0.0); }
+    } else if (k == MUD) {
+        if (a > 60.0 && try chance(1.0 / 500.0) && try burden(i, 4) >= 4) { try become(i, SHALE, 0.0); }
+    } else if (k == RUBBLE) {
+        if (try chance(1.0 / 1500.0) && !(try covered(i)) && try nearestMode(i, M_WET, 1.6) >= 0) {
+            try become(i, DIRT, 0.0);               // weathered into young soil
+            try food[i] = 0.15;
+        } else if (a > 150.0 && try chance(1.0 / 800.0) && try burden(i, 8) >= 8) {
+            try become(i, SANDSTONE, 0.0);          // cemented back together
+        }
+    } else if (k == SANDSTONE) {
+        if (try chance(1.0 / 3000.0) && !(try covered(i)) && try nearestMode(i, M_WET, 1.6) >= 0) {
+            try become(i, DIRT, 0.0);               // crumbles to sand
+            try food[i] = 0.1;
+        }
+    }
+    if ((k == ROCK || k == STONE || k == SANDSTONE || k == SHALE) && phase >= 0.75 &&
+        try chance(1.0 / 4000.0) && !(try covered(i)) && try nearestMode(i, M_WET, 1.2) >= 0) {
+        try become(i, RUBBLE, 0.0);                 // frost: water in the cracks freezes
+    }
+}

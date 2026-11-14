@@ -1,0 +1,182 @@
+// Wizard Duel: you (blue) against Malachar (crimson), an AI wizard who plays by
+// exactly the same rules and spells you do. First to two rounds takes the match;
+// every match you win makes him sharper.
+//
+//   LEFT/RIGHT  move          UP jump          DOWN drop through a platform
+//   Z  fireball    12 mana   fast; shatters a frozen target for bonus damage
+//   X  frost bolt  22 mana   slows the target, so the next spell lands
+//   C  shield      hold      drains mana; reflects bolts back at their caster
+//   V  lightning   40 mana   a storm cloud hunts the target, locks, then strikes;
+//                            a platform overhead takes the hit; it hurts anyone
+//   SPACE blink    18 mana   short teleport, untouchable for a moment
+//   below 30 health a wizard makes a Last Stand: faster mana, triple fireballs
+//   P pause        ENTER start the next match
+
+const int W = 320;
+const int H = 240;
+const int GROUND = 212;
+const int WINS_NEEDED = 2;
+const int NPLAT = 3;
+
+enum Phase { INTRO, FIGHT, KO, MATCH_OVER }
+
+Wizard@ hero;
+Wizard@ foe;
+Phase phase;
+int phaseTimer;
+int round;
+int heroWins;
+int foeWins;
+int aiLevel = 1;
+int frame;
+int orbTimer;
+bool paused;
+bool prevP;
+bool doubleKO;
+
+int platX[NPLAT];
+int platY[NPLAT];
+int platW[NPLAT];
+
+void init() {
+    platX[0] = 28;  platY[0] = 158; platW[0] = 74;
+    platX[1] = 218; platY[1] = 158; platW[1] = 74;
+    platX[2] = 123; platY[2] = 112; platW[2] = 74;
+    hero = try new Wizard;
+    foe = try new Wizard;
+    try hero.robe = 0x3060D0;
+    try hero.trim = 0xF0D060;
+    try foe.robe = 0xA02838;
+    try foe.trim = 0x202020;
+    try foe.ai = true;
+    try startMatch();
+}
+
+void tick() {
+    frame += 1;
+    try meta();
+    if (!paused) {
+        // a knockout plays in slow motion
+        bool step = phase != KO || phaseTimer < 90 || frame % 3 == 0;
+        if (step) { try world(); }
+        try phases();
+    }
+    try draw();
+}
+
+void meta() {
+    bool p = key(KEY_P);
+    if (p && !prevP) { paused = !paused; }
+    prevP = p;
+    if (phase == MATCH_OVER && phaseTimer <= 0 && key(KEY_ENTER)) { try startMatch(); }
+}
+
+void startMatch() {
+    heroWins = 0;
+    foeWins = 0;
+    round = 0;
+    try startRound();
+}
+
+void startRound() {
+    round += 1;
+    try clearArena();
+    try resetWizard(hero, 60.0, 1);
+    try resetWizard(foe, 260.0, -1);
+    Brain fresh;
+    brain = fresh;
+    phase = INTRO;
+    phaseTimer = 100;
+    orbTimer = 300;
+    doubleKO = false;
+    ravenCalled = false;
+}
+
+void world() {
+    Intent hi;
+    Intent fi;
+    if (phase == FIGHT) {
+        hi = try playerIntent();
+        fi = try aiThink(foe, hero);
+    }
+    try stepLift();
+    try stepWizard(hero, foe, hi);
+    try stepWizard(foe, hero, fi);
+    try stepBolts();
+    try stepStrikes();
+    try stepOrbs();
+    try stepStorm();
+    try stepRaven();
+    try stepIce();
+    try stepWalls();
+    try stepEvents();
+    try stepDecoys();
+    try stepVortices();
+    try stepStars();
+    try stepFx();
+}
+
+void phases() {
+    switch (phase) {
+        case INTRO:
+            phaseTimer -= 1;
+            if (phaseTimer <= 0) { phase = FIGHT; }
+        case FIGHT:
+            bool hd = try hero.hp <= 0.0;
+            bool fd = try foe.hp <= 0.0;
+            if (hd || fd) {
+                phase = KO;
+                phaseTimer = 170;
+                shake = 14;
+                flash = 6;
+                doubleKO = hd && fd;
+                if (!doubleKO) {
+                    if (fd) { heroWins += 1; } else { foeWins += 1; }
+                }
+            }
+        case KO:
+            phaseTimer -= 1;
+            if (phaseTimer <= 0) {
+                if (heroWins >= WINS_NEEDED || foeWins >= WINS_NEEDED) {
+                    phase = MATCH_OVER;
+                    phaseTimer = 60;
+                    if (heroWins >= WINS_NEEDED && aiLevel < 9) { aiLevel += 1; }
+                } else {
+                    try startRound();
+                }
+            }
+        case MATCH_OVER:
+            if (phaseTimer > 0) { phaseTimer -= 1; }
+    }
+}
+
+Intent playerIntent() {
+    Intent act;
+    if (key(KEY_LEFT)) { act.move -= 1; }
+    if (key(KEY_RIGHT)) { act.move += 1; }
+    act.jump = key(KEY_UP);
+    act.drop = key(KEY_DOWN);
+    act.fire = key(KEY_Z);
+    act.frost = key(KEY_X);
+    act.shield = key(KEY_C);
+    act.bolt = key(KEY_V);
+    act.blink = key(KEY_SPACE);
+    act.vortex = key(KEY_A);
+    act.ult = key(KEY_S);
+    return act;
+}
+
+float randf() {
+    return (float)(rand() % 10000) / 10000.0;
+}
+
+float clampf(float v, float lo, float hi) {
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+
+float signf(float v) {
+    if (v < 0.0) { return -1.0; }
+    return 1.0;
+}

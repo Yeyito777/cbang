@@ -1,0 +1,551 @@
+// Save / load and the timelapse replay.
+//
+//   F1-F4   choose a save slot (1-4)
+//   F5      save the world to the slot (or Ctrl+S)      -> data/slotN.sav
+//   F9      load the slot (or Ctrl+O)
+//   P       replay the last minutes fast; P again (or the end) goes back live
+//
+// A save is a header ("WSAV", version, n) and a list of tagged sections, one
+// per array or value, written by svFields(). Loading finds each section by its
+// tag, so an array missing from an old file (added since) is zeroed for the
+// loaded particles, and a section nobody asks for any more is skipped. A file
+// that is missing, short or not a save is refused with a toast; the world is
+// only touched once the whole file has checked out.
+//
+// To add your own per-particle array to saves, add ONE line to svFields():
+//   try svF("tag", arr);   float[MAX]   (first n elements)
+//   try svI("tag", arr);   int[MAX]
+//   try svB("tag", arr);   bool[MAX]
+// and for a world value:  x = try svSF("tag", x);  (svSI int, svSB bool).
+// Whole fixed arrays that are not per particle: svFA / svIA / svBA.
+// Tags are unique, at most 31 characters, and must never be renamed.
+//
+// The timelapse records, every TL_EVERY ticks, what the renderer drew: one
+// packed int per particle (clip-space x and y, 11 bits each, render code to a
+// tenth, 10 bits), read straight out of verts[] after build(), so any render
+// code anyone adds is recorded too. Replay feeds those back into verts[] while
+// the simulation is paused.
+
+const int SV_BYTES = 6000000;
+const int SV_VERSION = 1;
+const int TL_RING = 4000000;        // packed particles: 16 MB, minutes of history
+const int TL_SNAPS = 2048;
+const int TL_EVERY = 20;            // ticks between snapshots: replay runs 20x
+const int TST_W = 72;
+const int TST_H = 13;
+
+byte svBuf[SV_BYTES];
+int svAt;
+int svSize;
+bool svLoading;
+int svSlot = 1;
+int svFoundType;
+int svFoundCount;
+int svFoundK;
+float svOne[1];
+int svOneI[1];
+bool svOneB[1];
+
+int tlRing[TL_RING];
+int tlStart[TL_SNAPS];
+int tlCount[TL_SNAPS];
+float tlPhaseAt[TL_SNAPS];
+int tlFirst;                        // oldest snapshot
+int tlSnaps;                        // snapshots held
+int tlWrite;                        // next free place in the ring
+bool tlPlaying;
+int tlPos;                          // snapshot shown, counted from the oldest
+float tlPhase;
+int tlTicks;
+
+byte svText[24];
+int svToastT;
+int svSaid;                         // counts toasts, so each one is repainted
+int svTex;
+int svVerts;
+int svBind;
+int svShown;
+int svPix[TST_W * TST_H];
+
+// ---------------------------------------------------------------- the list
+
+// Every array and value a save holds. Others: append your line here.
+void svFields() {
+    try svF("px", px);
+    try svF("py", py);
+    try svF("ox", ox);
+    try svF("oy", oy);
+    try svF("vx", vx);
+    try svF("vy", vy);
+    try svF("speed", speed);
+    try svI("kind", kind);
+    try svF("heat", heat);
+    try svB("dead", dead);
+    try svF("dens", dens);
+    try svF("jolt", jolt);
+    try svI("air", air);
+    try svI("gene", gene);
+    try svF("age", age);
+    try svF("food", food);
+    try svF("life", life);
+    try svB("loose", loose);
+    try svI("spec", spec);
+    worldTime = try svSF("worldTime", worldTime);
+    phase = try svSF("phase", phase);
+    growth = try svSF("growth", growth);
+    fed = try svSB("fed", fed);
+    sprouted = try svSI("sprouted", sprouted);
+    burnt = try svSI("burnt", burnt);
+    timePos = try svSF("timePos", timePos);
+    tool = try svSI("tool", tool);
+    brush = try svSF("brush", brush);
+    muted = try svSB("muted", muted);
+    track = try svSI("track", track);
+}
+
+// ---------------------------------------------------------------- bytes
+
+void svPutByte(int v) {
+    try svBuf[svAt] = (byte)v;
+    svAt += 1;
+}
+
+void svPutInt(int v) {
+    try svBuf[svAt] = (byte)(v & 255);
+    try svBuf[svAt + 1] = (byte)((v >> 8) & 255);
+    try svBuf[svAt + 2] = (byte)((v >> 16) & 255);
+    try svBuf[svAt + 3] = (byte)((v >> 24) & 255);
+    svAt += 4;
+}
+
+int svGetInt(int at) {
+    int b0 = try svBuf[at];
+    int b1 = try svBuf[at + 1];
+    int b2 = try svBuf[at + 2];
+    int b3 = try svBuf[at + 3];
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+float svPow2(int e) {
+    float s = 1.0;
+    if (e > 0) { for (int i = 0; i < e; i++) { s *= 2.0; } }
+    if (e < 0) { for (int i = 0; i < -e; i++) { s *= 0.5; } }
+    return s;
+}
+
+// The power of two that brings the largest value just under 2^30.
+int svExp(const float[] a, int cnt) {
+    float m = 0.0;
+    for (int i = 0; i < cnt; i++) {
+        float v = fabs(try a[i]);
+        if (v > m) { m = v; }
+    }
+    if (m == 0.0) { return 0; }
+    int e = 0;
+    float sc = 1.0;
+    while (m * sc >= 1073741824.0 && e > -110) { sc *= 0.5; e -= 1; }
+    while (m * sc * 2.0 < 1073741824.0 && e < 110) { sc *= 2.0; e += 1; }
+    return e;
+}
+
+void svHeader(const byte[] tag, int type, int cnt, int e) {
+    int l = len(tag);
+    while (l > 0 && try tag[l - 1] == 0) { l -= 1; }
+    if (l > 31) { l = 31; }
+    try svPutByte(l);
+    for (int i = 0; i < l; i++) { try svPutByte(try tag[i]); }
+    try svPutByte(type);
+    try svPutInt(cnt);
+    try svPutInt(e);
+}
+
+int svBodyBytes(int type, int cnt) {
+    if (type == 3) { return cnt; }
+    return cnt * 4;
+}
+
+// Finds a section by tag: its data offset, or -1. Sets svFound*.
+int svFind(const byte[] tag) {
+    int l = len(tag);
+    while (l > 0 && try tag[l - 1] == 0) { l -= 1; }
+    if (l > 31) { l = 31; }
+    int at = 12;
+    while (at < svSize) {
+        int tl = try svBuf[at];
+        int type = try svBuf[at + 1 + tl];
+        int cnt = try svGetInt(at + 2 + tl);
+        int e = try svGetInt(at + 6 + tl);
+        int data = at + 10 + tl;
+        bool same = tl == l;
+        for (int i = 0; i < tl && same; i++) {
+            if (try svBuf[at + 1 + i] != try tag[i]) { same = false; }
+        }
+        if (same) {
+            svFoundType = type;
+            svFoundCount = cnt;
+            svFoundK = e;
+            return data;
+        }
+        at = data + try svBodyBytes(type, cnt);
+    }
+    return -1;
+}
+
+// The whole file's structure, before anything is touched.
+bool svValid() {
+    if (svSize < 12) { return false; }
+    if (svBuf[0] != 'W' || svBuf[1] != 'S' || svBuf[2] != 'A' || svBuf[3] != 'V') { return false; }
+    if (try svGetInt(4) != SV_VERSION) { return false; }
+    int cnt0 = try svGetInt(8);
+    if (cnt0 < 0 || cnt0 > MAX) { return false; }
+    int at = 12;
+    int sections = 0;
+    while (at < svSize) {
+        if (at + 10 > svSize) { return false; }
+        int tl = try svBuf[at];
+        if (tl > 31 || at + 10 + tl > svSize) { return false; }
+        int type = try svBuf[at + 1 + tl];
+        int cnt = try svGetInt(at + 2 + tl);
+        if (type < 1 || type > 3 || cnt < 0 || cnt > 16777216) { return false; }
+        at = at + 10 + tl + try svBodyBytes(type, cnt);
+        if (at > svSize) { return false; }
+        sections += 1;
+        if (sections > 4096) { return false; }
+    }
+    if (try svFind("px") < 0 || svFoundCount != cnt0 || svFoundType != 1) { return false; }
+    if (try svFind("py") < 0 || svFoundCount != cnt0 || svFoundType != 1) { return false; }
+    if (try svFind("kind") < 0 || svFoundCount != cnt0 || svFoundType != 2) { return false; }
+    return true;
+}
+
+// ---------------------------------------------------------------- sections
+
+void svFloats(const byte[] tag, float[] a, int cnt0) {
+    int cnt = cnt0 < len(a) ? cnt0 : len(a);
+    if (!svLoading) {
+        int e = try svExp(a, cnt);
+        float sc = try svPow2(e);
+        try svHeader(tag, 1, cnt, e);
+        for (int i = 0; i < cnt; i++) {
+            try svPutInt((int)floor(try a[i] * sc + 0.5));
+        }
+        return;
+    }
+    int at = try svFind(tag);
+    int got = 0;
+    if (at >= 0 && svFoundType == 1) {
+        got = svFoundCount < cnt ? svFoundCount : cnt;
+        float inv = try svPow2(-svFoundK);
+        for (int i = 0; i < got; i++) {
+            try a[i] = (float)(try svGetInt(at + i * 4)) * inv;
+        }
+    }
+    for (int i = got; i < cnt; i++) { try a[i] = 0.0; }
+}
+
+void svInts(const byte[] tag, int[] a, int cnt0) {
+    int cnt = cnt0 < len(a) ? cnt0 : len(a);
+    if (!svLoading) {
+        try svHeader(tag, 2, cnt, 0);
+        for (int i = 0; i < cnt; i++) { try svPutInt(try a[i]); }
+        return;
+    }
+    int at = try svFind(tag);
+    int got = 0;
+    if (at >= 0 && svFoundType == 2) {
+        got = svFoundCount < cnt ? svFoundCount : cnt;
+        for (int i = 0; i < got; i++) { try a[i] = try svGetInt(at + i * 4); }
+    }
+    for (int i = got; i < cnt; i++) { try a[i] = 0; }
+}
+
+void svBools(const byte[] tag, bool[] a, int cnt0) {
+    int cnt = cnt0 < len(a) ? cnt0 : len(a);
+    if (!svLoading) {
+        try svHeader(tag, 3, cnt, 0);
+        for (int i = 0; i < cnt; i++) {
+            bool b = try a[i];
+            try svPutByte(b ? 1 : 0);
+        }
+        return;
+    }
+    int at = try svFind(tag);
+    int got = 0;
+    if (at >= 0 && svFoundType == 3) {
+        got = svFoundCount < cnt ? svFoundCount : cnt;
+        for (int i = 0; i < got; i++) { try a[i] = try svBuf[at + i] != 0; }
+    }
+    for (int i = got; i < cnt; i++) { try a[i] = false; }
+}
+
+void svF(const byte[] tag, float[] a) { try svFloats(tag, a, n); }
+void svI(const byte[] tag, int[] a) { try svInts(tag, a, n); }
+void svB(const byte[] tag, bool[] a) { try svBools(tag, a, n); }
+void svFA(const byte[] tag, float[] a) { try svFloats(tag, a, len(a)); }
+void svIA(const byte[] tag, int[] a) { try svInts(tag, a, len(a)); }
+void svBA(const byte[] tag, bool[] a) { try svBools(tag, a, len(a)); }
+
+// A value: saving writes it and hands it back; loading hands back the saved
+// one, or the current one if the file has none.
+float svSF(const byte[] tag, float v) {
+    if (svLoading && try svFind(tag) < 0) { return v; }
+    svOne[0] = v;
+    try svFloats(tag, svOne, 1);
+    return svOne[0];
+}
+
+int svSI(const byte[] tag, int v) {
+    if (svLoading && try svFind(tag) < 0) { return v; }
+    svOneI[0] = v;
+    try svInts(tag, svOneI, 1);
+    return svOneI[0];
+}
+
+bool svSB(const byte[] tag, bool v) {
+    if (svLoading && try svFind(tag) < 0) { return v; }
+    svOneB[0] = v;
+    try svBools(tag, svOneB, 1);
+    return svOneB[0];
+}
+
+// ---------------------------------------------------------------- save, load
+
+void svName(byte[] nm) {
+    fill(nm, 0);
+    copy(nm, "slot1.sav");
+    try nm[4] = (byte)('0' + svSlot);
+}
+
+void svSave() {
+    byte nm[16];
+    try svName(nm);
+    svLoading = false;
+    svAt = 0;
+    copy(svBuf, "WSAV");
+    svAt = 4;
+    try svPutInt(SV_VERSION);
+    try svPutInt(n);
+    svFields() catch {
+        try svSay("SAVE TOO BIG", 0);
+        return;
+    }
+    file_write(nm, svBuf, svAt) catch {
+        try svSay("SAVE FAILED", svSlot);
+        return;
+    }
+    try svSay("SAVED", svSlot);
+}
+
+void svLoad() {
+    byte nm[16];
+    try svName(nm);
+    svSize = file_read(nm, svBuf) catch (e) {
+        if (e == NotFound) { try svSay("NO SAVE", svSlot); }
+        else { try svSay("BAD SAVE", svSlot); }
+        return;
+    }
+    bool ok = svValid() catch false;
+    if (!ok) {
+        try svSay("BAD SAVE", svSlot);
+        return;
+    }
+    n = try svGetInt(8);
+    svLoading = true;
+    svFields() catch {
+        svLoading = false;
+        try grid();
+        try svSay("BAD SAVE", svSlot);
+        return;
+    }
+    svLoading = false;
+    try grid();
+    try svSay("LOADED", svSlot);
+}
+
+// ---------------------------------------------------------------- keys
+
+// Called from tick() after ui(). True while a replay is showing: the
+// simulation is paused for it.
+bool svTick() {
+    if (key_pressed(KEY_F1)) { svSlot = 1; try svSay("SLOT", 1); }
+    if (key_pressed(KEY_F2)) { svSlot = 2; try svSay("SLOT", 2); }
+    if (key_pressed(KEY_F3)) { svSlot = 3; try svSay("SLOT", 3); }
+    if (key_pressed(KEY_F4)) { svSlot = 4; try svSay("SLOT", 4); }
+    bool ctrl = key(KEY_CTRL);
+    if (key_pressed(KEY_F5) || (ctrl && key_pressed(KEY_S))) { try svSave(); }
+    if (key_pressed(KEY_F9) || (ctrl && key_pressed(KEY_O))) {
+        tlPlaying = false;
+        try svLoad();
+    }
+    if (key_pressed(KEY_P) && !ctrl) {
+        if (tlPlaying) {
+            tlPlaying = false;
+            try svSay("LIVE", 0);
+        } else if (tlSnaps < 2) {
+            try svSay("NO REPLAY YET", 0);
+        } else {
+            tlPlaying = true;
+            tlPos = 0;
+            tlTicks = 0;
+        }
+    }
+    if (tlPlaying) {
+        tlTicks += 1;
+        if (tlTicks > 1) { tlPos += 1; }
+        if (tlPos >= tlSnaps) {
+            tlPlaying = false;
+            try svSay("LIVE", 0);
+        }
+    }
+    if (svToastT > 0) { svToastT -= 1; }
+    return tlPlaying;
+}
+
+// ---------------------------------------------------------------- timelapse
+
+// Called from render() after build(): records, or while replaying, puts the
+// snapshot into verts[] in place of the live particles.
+void tlFrame() {
+    if (tlPlaying) {
+        try tlShow();
+        return;
+    }
+    if (frame % TL_EVERY == 0) { try tlRecord(); }
+}
+
+void tlRecord() {
+    int c = nverts / 6;
+    if (c <= 0 || c > TL_RING) { return; }
+    if (tlWrite + c > TL_RING) { tlWrite = 0; }
+    // drop the oldest snapshots this one would overwrite, and keep a free entry
+    while (tlSnaps > 0) {
+        int o = try tlStart[tlFirst];
+        int oc = try tlCount[tlFirst];
+        bool over = o < tlWrite + c && o + oc > tlWrite;
+        if (!over && tlSnaps < TL_SNAPS) { break; }
+        tlFirst = (tlFirst + 1) % TL_SNAPS;
+        tlSnaps -= 1;
+    }
+    int slot = (tlFirst + tlSnaps) % TL_SNAPS;
+    try tlStart[slot] = tlWrite;
+    try tlCount[slot] = c;
+    try tlPhaseAt[slot] = phase;
+    for (int j = 0; j < c; j++) {
+        int at = j * FLOATS;
+        float x = (try verts[at] + try verts[at + 6]) * 0.5 - shakeX;
+        float y = (try verts[at + 1] + try verts[at + 7]) * 0.5 - shakeY;
+        float s = try verts[at + 2];
+        int qx = try clampi((int)((x + 1.0) * 1023.5 + 0.5), 0, 2047);
+        int qy = try clampi((int)((y + 1.0) * 1023.5 + 0.5), 0, 2047);
+        int qs = try clampi((int)(s * 10.0 + 0.5), 0, 1023);
+        try tlRing[tlWrite + j] = (qx << 21) | (qy << 10) | qs;
+    }
+    tlWrite += c;
+    tlSnaps += 1;
+}
+
+void tlShow() {
+    int slot = (tlFirst + tlPos) % TL_SNAPS;
+    int o = try tlStart[slot];
+    int c = try tlCount[slot];
+    if (c > MAX) { c = MAX; }
+    tlPhase = try tlPhaseAt[slot];
+    float sx = 2.0 / (float)GW;
+    float sy = 2.0 / tankH;
+    for (int j = 0; j < c; j++) {
+        int v = try tlRing[o + j];
+        float x = (float)((v >> 21) & 2047) / 1023.5 - 1.0;
+        float y = (float)((v >> 10) & 2047) / 1023.5 - 1.0;
+        float s = (float)(v & 1023) * 0.1;
+        int at = j * FLOATS;
+        try corner(at, x - sx, y - sy, s);
+        try corner(at + 3, x + sx, y - sy, s);
+        try corner(at + 6, x + sx, y + sy, s);
+        try corner(at + 9, x - sx, y - sy, s);
+        try corner(at + 12, x + sx, y + sy, s);
+        try corner(at + 15, x - sx, y + sy, s);
+    }
+    nverts = c * 6;
+}
+
+// ---------------------------------------------------------------- the toast
+
+void svSay(const byte[] s, int num) {
+    fill(svText, 0);
+    int l = copy(svText, s);
+    while (l > 0 && try svText[l - 1] == 0) { l -= 1; }
+    if (num > 0 && l + 2 < len(svText)) {
+        try svText[l] = ' ';
+        try svText[l + 1] = (byte)('0' + num % 10);
+    }
+    svToastT = 100;
+    svSaid += 1;
+}
+
+void svPaint() {
+    fill(svPix, 0);
+    int l = 0;
+    while (l < len(svText) && try svText[l] != 0) { l += 1; }
+    if (tlPlaying) {
+        l = 6;
+    }
+    int w = l * 4 + 3;
+    if (tlPlaying && w < 40) { w = 40; }
+    if (w > TST_W) { w = TST_W; }
+    int x0 = (TST_W - w) / 2;
+    int h = tlPlaying ? TST_H : 9;
+    for (int y = 0; y < h; y++) {
+        for (int x = x0; x < x0 + w; x++) {
+            bool edge = x == x0 || x == x0 + w - 1 || y == 0 || y == h - 1;
+            try svPix[y * TST_W + x] = edge ? 0xF0050608 : 0xE6151821;
+        }
+    }
+    int tx = x0 + (w - (l * 4 - 1)) / 2;
+    for (int i = 0; i < l; i++) {
+        int c = tlPlaying ? try charAt("REPLAY", i) : try svText[i];
+        int g = try glyphOf(c);
+        if (g < 0) { continue; }
+        for (int gy = 0; gy < 5; gy++) {
+            for (int gx = 0; gx < 3; gx++) {
+                int px0 = tx + i * 4 + gx;
+                if (px0 < x0 + w - 1 && try hudGlyph(g, gx, gy)) {
+                    try svPix[(2 + gy) * TST_W + px0] = tlPlaying ? 0xFFFFD45A : 0xFFE8ECF4;
+                }
+            }
+        }
+    }
+    if (tlPlaying) {                                // how far through the replay
+        int bw = w - 6;
+        int done = tlSnaps > 1 ? try (tlPos * bw / (tlSnaps - 1)) : bw;
+        for (int x = 0; x < bw; x++) {
+            try svPix[9 * TST_W + x0 + 3 + x] = x <= done ? 0xFFFFD45A : 0xFF2A2F3C;
+            try svPix[10 * TST_W + x0 + 3 + x] = x <= done ? 0xFFC9952E : 0xFF0A0C11;
+        }
+    }
+}
+
+// Called from render() after drawHud(), inside the screen pass.
+void svDrawToast() {
+    if (svToastT <= 0 && !tlPlaying) { return; }
+    if (iconPipe == 0) { return; }
+    if (svTex == 0) {
+        svTex = try gpu_texture(TST_W, TST_H, GPU_NEAREST);
+        svVerts = try gpu_buffer(120, GPU_VERTEX);
+        svShown = -1;
+    }
+    if (svBind == 0) {
+        int r[2];
+        r[0] = svTex;
+        svBind = try gpu_bind(iconPipe, r);
+    }
+    int want = tlPlaying ? -1 - tlPos : svSaid;
+    if (want != svShown) {
+        try svPaint();
+        try gpu_texture_write(svTex, svPix);
+        svShown = want;
+    }
+    float sc = hudS;
+    float top = (float)HUD_TOP + (float)(HUD_H + TIP_H) * sc + 12.0;
+    float pw = (float)TST_W * sc;
+    try drawPanel(svVerts, svBind, ((float)gpu_width() - pw) / 2.0, top, pw, (float)TST_H * sc);
+}

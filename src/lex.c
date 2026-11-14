@@ -1,0 +1,150 @@
+#include "cbang.h"
+#include <ctype.h>
+
+static const char *keywords[] = {
+    "struct", "enum", "error", "const", "migrate", "depth", "if", "else", "while", "for", "in",
+    "switch", "case", "default", "break", "continue", "return", "fail", "free", "try", "catch", "parallel",
+    "new", "true", "false", "null", "int", "float", "bool", "byte", "void", "Error", NULL
+};
+
+/* longest first */
+static const char *puncts[] = {
+    "<<=", ">>=",
+    "==", "!=", "<=", ">=", "&&", "||", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=",
+    "^=", "++", "--",
+    "+", "-", "*", "/", "%", "&", "|", "^", "~", "!", "<", ">", "=", "?", ":", ".", ",", ";",
+    "(", ")", "{", "}", "[", "]", "@", NULL
+};
+
+Token *cb_lex(const char *file, const char *src, int *ntok) {
+    Token *toks = NULL;
+    int n = 0;
+    int line = 1;
+    const char *p = src, *line_start = src;
+    for (;;) {
+        while (*p) {
+            if (*p == '\n') { line++; p++; line_start = p; }
+            else if (isspace((unsigned char)*p)) p++;
+            else if (p[0] == '/' && p[1] == '/') { while (*p && *p != '\n') p++; }
+            else if (p[0] == '/' && p[1] == '*') {
+                Loc l = { file, line, (int)(p - line_start) + 1 };
+                p += 2;
+                while (*p && !(p[0] == '*' && p[1] == '/')) {
+                    if (*p == '\n') { line++; line_start = p + 1; }
+                    p++;
+                }
+                if (!*p) { diag(l, "unterminated comment"); break; }
+                p += 2;
+            } else break;
+        }
+        Token t = { 0 };
+        t.loc.file = file;
+        t.loc.line = line;
+        t.loc.col = (int)(p - line_start) + 1;
+        if (!*p) { t.kind = T_EOF; t.text = "end of file"; PUSH(toks, n, t); break; }
+
+        if (isalpha((unsigned char)*p) || *p == '_') {
+            const char *s = p;
+            while (isalnum((unsigned char)*p) || *p == '_') p++;
+            t.text = xstrndup(s, (size_t)(p - s));
+            t.kind = T_IDENT;
+            for (int i = 0; keywords[i]; i++)
+                if (!strcmp(keywords[i], t.text)) { t.kind = T_KW; break; }
+            PUSH(toks, n, t);
+            continue;
+        }
+        if (isdigit((unsigned char)*p) || (*p == '.' && isdigit((unsigned char)p[1]))) {
+            const char *s = p;
+            if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+                p += 2;
+                uint64_t v = 0;
+                int digits = 0;
+                while (isxdigit((unsigned char)*p)) {
+                    int d = isdigit((unsigned char)*p) ? *p - '0' : (tolower((unsigned char)*p) - 'a' + 10);
+                    v = v * 16 + (uint64_t)d;
+                    digits++;
+                    p++;
+                }
+                if (digits == 0 || digits > 8) diag(t.loc, "hex literal must have 1 to 8 digits");
+                t.kind = T_INT;
+                t.ival = (int32_t)(uint32_t)v;   /* 0xFFFFFFFF wraps to -1 */
+            } else {
+                int is_float = 0;
+                while (isdigit((unsigned char)*p)) p++;
+                if (*p == '.' && isdigit((unsigned char)p[1])) { is_float = 1; p++; while (isdigit((unsigned char)*p)) p++; }
+                else if (*p == '.' && !isalpha((unsigned char)p[1]) && p[1] != '.') { is_float = 1; p++; }
+                if (*p == 'e' || *p == 'E') {
+                    const char *q = p + 1;
+                    if (*q == '+' || *q == '-') q++;
+                    if (isdigit((unsigned char)*q)) { is_float = 1; p = q; while (isdigit((unsigned char)*p)) p++; }
+                }
+                char *txt = xstrndup(s, (size_t)(p - s));
+                if (*p == 'f' && is_float) p++;
+                if (is_float) { t.kind = T_FLOAT; t.fval = strtod(txt, NULL); }
+                else {
+                    t.kind = T_INT;
+                    unsigned long long v = strtoull(txt, NULL, 10);
+                    if (v > 2147483648ULL) { diag(t.loc, "integer literal %s does not fit in int", txt); v = 0; }
+                    t.ival = (int64_t)v;
+                }
+            }
+            if (isalnum((unsigned char)*p) || *p == '_') diag(t.loc, "malformed number");
+            t.text = xstrndup(s, (size_t)(p - s));
+            PUSH(toks, n, t);
+            continue;
+        }
+        if (*p == '"' || *p == '\'') {
+            char q = *p++;
+            Buf b = { 0 };
+            buf_puts(&b, "");
+            while (*p && *p != q && *p != '\n') {
+                char ch = *p++;
+                if (ch == '\\') {
+                    char e = *p++;
+                    switch (e) {
+                    case 'n': ch = '\n'; break;
+                    case 't': ch = '\t'; break;
+                    case '0': ch = 0; break;
+                    case '\\': ch = '\\'; break;
+                    case '"': ch = '"'; break;
+                    case '\'': ch = '\''; break;
+                    default: diag(t.loc, "unknown escape \\%c", e); ch = e;
+                    }
+                }
+                char tmp[2] = { ch, 0 };
+                if (ch) buf_puts(&b, tmp);
+                else if (q == '\'') { b.n = 0; b.p[0] = 0; t.ival = 0; }
+            }
+            if (*p != q) diag(t.loc, "unterminated %s literal", q == '"' ? "string" : "character");
+            else p++;
+            if (q == '"') { t.kind = T_STR; t.text = b.p; }
+            else {
+                t.kind = T_INT;
+                if (b.n > 1) diag(t.loc, "character literal must be one character");
+                t.ival = b.n ? (unsigned char)b.p[0] : 0;
+                t.text = "char";
+            }
+            PUSH(toks, n, t);
+            continue;
+        }
+        int matched = 0;
+        for (int i = 0; puncts[i]; i++) {
+            size_t len = strlen(puncts[i]);
+            if (!strncmp(p, puncts[i], len)) {
+                t.kind = T_PUNCT;
+                t.text = puncts[i];
+                p += len;
+                matched = 1;
+                break;
+            }
+        }
+        if (!matched) {
+            diag(t.loc, "unexpected character '%c'", *p);
+            p++;
+            continue;
+        }
+        PUSH(toks, n, t);
+    }
+    if (ntok) *ntok = n;
+    return toks;
+}

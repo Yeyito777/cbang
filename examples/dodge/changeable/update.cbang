@@ -1,0 +1,63 @@
+error TooManyBlocks;
+
+void spawn() {
+    if (count(Block) >= 40) {
+        fail TooManyBlocks;
+    }
+    Block@ b = try new Block;
+    try b.x = (float)(rand() % (W - BLOCK));
+    try b.y = (float)(0 - BLOCK);
+    try b.speed = 1.5 + (float)(rand() % 100) / 60.0;
+}
+
+bool hits(Block@ b) {
+    float bx = try b.x;
+    float by = try b.y;
+    return bx < player.x + player.size && bx + BLOCK > player.x &&
+           by < player.y + player.size && by + BLOCK > player.y;
+}
+
+void restart() {
+    for (Block@ b in Block) {
+        try free b;
+    }
+    if (score > best) {
+        best = score;
+    }
+    score = 0;
+    game_over = false;
+    Player fresh;
+    player = fresh;
+}
+
+void update() {
+    if (game_over) {
+        if (key(KEY_SPACE)) {
+            try restart();
+        }
+        return;
+    }
+    if (key(KEY_LEFT)) { player.x -= 3.0; }
+    if (key(KEY_RIGHT)) { player.x += 3.0; }
+    if (player.x < 0.0) { player.x = 0.0; }
+    if (player.x > W - player.size) { player.x = W - player.size; }
+
+    spawn_timer -= 1;
+    if (spawn_timer <= 0) {
+        spawn() catch (e) {
+            // the screen is full; skip this spawn
+        }
+        spawn_timer = 20;
+    }
+    for (Block@ b in Block) {
+        try b.y += b.speed;
+        if (try b.y > H) {
+            try free b;
+            score += 1;
+            continue;
+        }
+        if (try hits(b)) {
+            game_over = true;
+        }
+    }
+}

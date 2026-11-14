@@ -1,0 +1,51 @@
+// The final round cannot be stalled: after a few seconds walls of fire close
+// in from both edges, burning and pushing back anyone who touches them.
+// The moon turns red to warn you.
+
+int roundTicks;
+float wallIn;
+
+void stepWalls() {
+    if (phase == INTRO) { roundTicks = 0; wallIn = 0.0; return; }
+    if (phase != FIGHT) { return; }
+    roundTicks += 1;
+    if (try !finalRound() || roundTicks < 300) { return; }
+    if (wallIn < 105.0) { wallIn += 0.06; }
+    try burnWall(hero);
+    try burnWall(foe);
+    if (rand() % 2 == 0) {
+        float h = (float)(rand() % (GROUND - 40) + 40);
+        try spark(wallIn, h, 0.3, -0.6, 20, 0xFF8020, -0.02);
+        try spark((float)W - wallIn, h, -0.3, -0.6, 20, 0xFF8020, -0.02);
+    }
+}
+
+void burnWall(Wizard@ w) {
+    if (try w.hp <= 0.0) { return; }
+    bool left = try w.x < wallIn + 6.0;
+    bool right = try w.x > (float)W - wallIn - 6.0;
+    if (!left && !right) { return; }
+    try w.hp -= 0.25;
+    if (try w.hp < 0.0) { try w.hp = 0.0; }
+    try w.hurt = 4;
+    try w.vx = left ? 2.5 : -2.5;
+    if (frame % 6 == 0) { try burst(w.x, w.y - 10.0, 4, 0xFF6020, 1.2); }
+}
+
+void drawWalls() {
+    int edge = (int)wallIn;
+    if (edge <= 0) { return; }
+    for (int y = 30; y < GROUND; y += 3) {
+        int lick = (int)(sin((float)(y + frame * 3) * 0.15) * 4.0) + rand() % 3;
+        int c = (y / 3 + frame / 2) % 3 == 0 ? 0xFFC040 : 0xE04010;
+        try box(0, y, edge + lick, 3, 0x601008);
+        try box(edge + lick - 4, y, 4, 3, c);
+        try box(W - edge - lick, y, edge + lick, 3, 0x601008);
+        try box(W - edge - lick, y, 4, 3, c);
+    }
+}
+
+int moonColor() {
+    if (try finalRound()) { return 0xD84030; }
+    return 0xE8E2C4;
+}

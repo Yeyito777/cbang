@@ -1,0 +1,830 @@
+/* emit.c: lowers a checked C! program to C with every check written out.
+ * The generated C must never rely on undefined behaviour. */
+#include "cbang.h"
+#include "rt.h"
+#include <math.h>
+
+static Buf *out;
+static Program *P;
+static Func *F;
+static int label;
+static int tgt[256];        /* where a failure jumps: 0 = leave the function, n = catch n */
+static int ntgt;
+static int loops[256];
+static int nloops;
+
+#define O(...) buf_printf(out, __VA_ARGS__)
+
+static const char *sname(StructDecl *sd) {
+    return xfmt("struct %s_%s", sd->is_old ? "O" : "S", sd->name);
+}
+
+/* the C type of a non-array C! type */
+static const char *ctype(Type *t) {
+    switch (t->kind) {
+    case TY_INT: case TY_ERR: case TY_ENUM: return "int32_t";
+    case TY_FLOAT: return "float";
+    case TY_BOOL: case TY_BYTE: return "uint8_t";
+    case TY_SLICE: return "CbSlice";
+    case TY_HANDLE: case TY_NULL: return "CbHandle";
+    case TY_STRUCT: return sname(t->sd);
+    case TY_VOID: return "void";
+    default: return "int32_t";
+    }
+}
+
+static const char *cdecl(Type *t, const char *name) {
+    if (t->kind == TY_ARRAY) return xfmt("%s %s[%d]", ctype(t->elem), name, t->count);
+    return xfmt("%s %s", ctype(t), name);
+}
+
+static const char *vname(Var *v) {
+    if (v->is_ref) return xfmt("(*l_%s_%d)", v->name, v->id);
+    return xfmt("l_%s_%d", v->name, v->id);
+}
+
+static const char *fname(void) { return F->name; }
+
+static void jump(const char *code) {
+    int t = tgt[ntgt - 1];
+    if (t == 0) O("{ __e = %s; goto __out; }", code);
+    else O("{ __e%d = %s; goto __catch%d; }", t, code, t);
+}
+
+static void raise(const char *code, int line) {
+    O("{ cb_raise(c, %s, \"%s\", %d); ", code, fname(), line);
+    jump(code);
+    O(" }");
+}
+
+static void emit_float(double f) {
+    if (isnan(f)) { O("((float)NAN)"); return; }
+    if (isinf(f)) { O(f > 0 ? "((float)INFINITY)" : "(-(float)INFINITY)"); return; }
+    char tmp[64];
+    snprintf(tmp, sizeof tmp, "%.9g", f);
+    if (!strpbrk(tmp, ".e")) strcat(tmp, ".0");
+    O("(%sf)", tmp);
+}
+
+static void emit_int(int64_t v) {
+    if ((int32_t)v == INT32_MIN) O("(-2147483647 - 1)");
+    else O("(%d)", (int32_t)v);
+}
+
+static void emit_cstring(const char *s) {
+    O("\"");
+    for (; *s; s++) {
+        unsigned char ch = (unsigned char)*s;
+        if (ch == '"' || ch == '\\') O("\\%c", ch);
+        else if (ch == '\n') O("\\n");
+        else if (ch == '\t') O("\\t");
+        else if (ch < 32 || ch > 126) O("\\%03o", ch);
+        else O("%c", ch);
+    }
+    O("\"");
+}
+
+static void ee(Expr *e);
+
+static void emit_call(Expr *e) {
+    int id = ++label;
+    if (e->is_print) {
+        O("({ ");
+        Buf fmt = { 0 };
+        buf_puts(&fmt, "");
+        Buf *save = out;
+        int k = 0;
+        Buf args = { 0 };
+        buf_puts(&args, "");
+        for (int i = 0; i < e->nargs; i++) {
+            Expr *a = e->args[i];
+            if (i) buf_puts(&fmt, " ");
+            if (a->kind == EX_STR) {
+                out = &fmt;
+                const char *s = a->name;
+                for (; *s; s++) {
+                    unsigned char ch = (unsigned char)*s;
+                    if (ch == '"' || ch == '\\') O("\\%c", ch);
+                    else if (ch == '\n') O("\\n");
+                    else if (ch == '\t') O("\\t");
+                    else if (ch == '%') O("%%%%");
+                    else if (ch < 32 || ch > 126) O("\\%03o", ch);
+                    else O("%c", ch);
+                }
+                out = save;
+                continue;
+            }
+            O("%s __a%d_%d = ", ctype(a->type), id, k);
+            ee(a);
+            O("; ");
+            switch (a->type->kind) {
+            case TY_SLICE:
+                buf_puts(&fmt, "%.*s");
+                buf_printf(&args, ", cb_textlen(__a%d_%d), (const char *)__a%d_%d.p", id, k, id, k);
+                break;
+            case TY_FLOAT: buf_puts(&fmt, "%g"); buf_printf(&args, ", (double)__a%d_%d", id, k); break;
+            case TY_BOOL: buf_puts(&fmt, "%s"); buf_printf(&args, ", __a%d_%d ? \"true\" : \"false\"", id, k); break;
+            case TY_ERR: buf_puts(&fmt, "%s"); buf_printf(&args, ", c->host->errname(c, __a%d_%d)", id, k); break;
+            case TY_HANDLE:
+                buf_printf(&fmt, "%s#%%u", a->type->sd->name);
+                buf_printf(&args, ", __a%d_%d.idx", id, k);
+                break;
+            case TY_ENUM: {
+                /* print the member name */
+                buf_puts(&fmt, "%s");
+                buf_printf(&args, ", ((uint32_t)__a%d_%d < %du ? cb_enums[%d].members[__a%d_%d] : \"?\")", id, k,
+                           a->type->ed->n, a->type->ed->index, id, k);
+                break;
+            }
+            default: buf_puts(&fmt, "%d"); buf_printf(&args, ", (int)__a%d_%d", id, k); break;
+            }
+            k++;
+        }
+        O("c->host->print(c, \"%s\\n\"%s); })", fmt.p, args.p);
+        return;
+    }
+    if (e->is_alive) {
+        O("(cb_alive(c, %d, ", e->args[0]->type->sd->index);
+        ee(e->args[0]);
+        O(") != 0)");
+        return;
+    }
+    if (e->sd && !e->fn && !e->bi) {    /* count(Type) */
+        O("((int32_t)c->pools[%d].live)", e->sd->index);
+        return;
+    }
+    if (e->special == SP_LEN) {
+        O("((int32_t)(");
+        ee(e->args[0]);
+        O(").n)");
+        return;
+    }
+    if (e->special == SP_COPY) {
+        O("({ CbSlice __d%d = ", id);
+        ee(e->args[0]);
+        O("; CbSlice __s%d = ", id);
+        ee(e->args[1]);
+        O("; cb_copy(c, __d%d, __s%d, sizeof(%s)); })", id, id, ctype(e->args[0]->type->elem));
+        return;
+    }
+    if (e->special == SP_FILL) {
+        const char *et = ctype(e->args[0]->type->elem);
+        O("({ CbSlice __d%d = ", id);
+        ee(e->args[0]);
+        O("; %s __v%d = ", et, id);
+        ee(e->args[1]);
+        O("; c->budget -= __d%d.n / 16 + 1; for (uint32_t __k = 0; __k < __d%d.n; __k++) ((%s *)__d%d.p)[__k] = __v%d; (void)0; })", id, id, et, id, id);
+        return;
+    }
+    O("({ ");
+    Buf args = { 0 };
+    buf_puts(&args, "");
+    for (int i = 0; i < e->nargs; i++) {
+        O("%s __a%d_%d = ", ctype(e->args[i]->type), id, i);
+        ee(e->args[i]);
+        O("; ");
+        buf_printf(&args, "%s__a%d_%d", (i || e->fn) ? ", " : "", id, i);
+    }
+    if (e->bi && e->bi->cfmt) {
+        char call[512];
+        if (strstr(e->bi->cfmt, "%s")) snprintf(call, sizeof call, e->bi->cfmt, args.p);
+        else snprintf(call, sizeof call, "%s", e->bi->cfmt);
+        O("%s; })", call);
+        return;
+    }
+    if (e->bi) {
+        /* a floor call; the fallible ones return an Error code */
+        const Builtin *b = e->bi;
+        int has_ret = b->sig[0] != 'v';
+        const char *comma = e->nargs ? ", " : "";
+        if (!b->fallible) {
+            O("c->host->%s(c%s%s); })", b->host, comma, args.p);
+            return;
+        }
+        if (has_ret) O("int32_t __r%d = 0; ", id);
+        O("int __c%d = c->host->%s(c%s%s%s); if (__c%d) { cb_raise(c, __c%d, \"%s\", %d); ", id, b->host, comma, args.p,
+          has_ret ? xfmt(", &__r%d", id) : "", id, id, fname(), e->loc.line);
+        jump(xfmt("__c%d", id));
+        O(" } %s; })", has_ret ? xfmt("__r%d", id) : "(void)0");
+        return;
+    }
+    Func *fn = e->fn;
+    if (fn->ret->kind != TY_VOID) O("%s __r%d; ", ctype(fn->ret), id);
+    O("int __c%d = fn_%s(c%s%s); ", id, fn->name, args.p, fn->ret->kind != TY_VOID ? xfmt(", &__r%d", id) : "");
+    O("if (__c%d) ", id);
+    jump(xfmt("__c%d", id));
+    if (fn->ret->kind != TY_VOID) O(" __r%d; })", id);
+    else O(" (void)0; })");
+}
+
+static void emit_binary(Expr *e) {
+    const char *op = e->op;
+    Type *ta = e->a->type, *tb = e->b->type;
+    if (!strcmp(op, "&&") || !strcmp(op, "||")) {
+        O("((");
+        ee(e->a);
+        O(") %s (", op);
+        ee(e->b);
+        O("))");
+        return;
+    }
+    int id = ++label;
+    O("({ %s __x%d = ", ctype(ta), id);
+    ee(e->a);
+    O("; %s __y%d = ", ctype(tb), id);
+    ee(e->b);
+    O("; ");
+    char x[32], y[32];
+    snprintf(x, sizeof x, "__x%d", id);
+    snprintf(y, sizeof y, "__y%d", id);
+    int is_int = ta->kind == TY_INT && tb->kind == TY_INT;
+    if (!strcmp(op, "==") || !strcmp(op, "!=")) {
+        if (ta->kind == TY_HANDLE || ta->kind == TY_NULL) O("(%scb_heq(%s, %s))", op[0] == '!' ? "!" : "", x, y);
+        else O("(%s %s %s)", x, op, y);
+    } else if (!strcmp(op, "<") || !strcmp(op, "<=") || !strcmp(op, ">") || !strcmp(op, ">=")) {
+        O("(%s %s %s)", x, op, y);
+    } else if (!is_int) {
+        O("(%s %s %s)", x, op, y);     /* float + - * / */
+    } else if (!strcmp(op, "+")) O("cb_add(%s, %s)", x, y);
+    else if (!strcmp(op, "-")) O("cb_sub(%s, %s)", x, y);
+    else if (!strcmp(op, "*")) O("cb_mul(%s, %s)", x, y);
+    else if (!strcmp(op, "/") || !strcmp(op, "%")) {
+        if (!e->static_ok) {
+            O("if (%s == 0) ", y);
+            raise("CB_E_DIVZERO", e->loc.line);
+            O(" ");
+        }
+        O("%s(%s, %s)", op[0] == '/' ? "cb_div" : "cb_mod", x, y);
+    }
+    else if (!strcmp(op, "<<")) O("cb_shl(%s, %s)", x, y);
+    else if (!strcmp(op, ">>")) O("cb_shr(%s, %s)", x, y);
+    else O("(%s %s %s)", x, op, y);
+    O("; })");
+}
+
+static void ee(Expr *e) {
+    switch (e->kind) {
+    case EX_INT: emit_int(e->ival); break;
+    case EX_FLOAT: emit_float(e->fval); break;
+    case EX_BOOL: O("(%d)", e->ival ? 1 : 0); break;
+    case EX_NULL: O("((CbHandle){ 0, 0 })"); break;
+    case EX_STR: {
+        O("((CbSlice){ (void *)");
+        emit_cstring(e->name);
+        O(", %uu })", (unsigned)strlen(e->name));
+        break;
+    }
+    case EX_VIEW:
+        O("((CbSlice){ (void *)(");
+        ee(e->a);
+        O("), %uu })", (unsigned)e->a->type->count);
+        break;
+    case EX_IDENT:
+        switch (e->ident_kind) {
+        case ID_VAR: O("%s", vname(e->var)); break;
+        case ID_GLOBAL: O("st->f_%s", e->field->name); break;
+        default: emit_int(e->ival); break;
+        }
+        break;
+    case EX_FIELD:
+        if (!e->via_handle) {
+            O("(");
+            ee(e->a);
+            O(").f_%s", e->name);
+        } else {
+            int id = ++label;
+            O("(*({ CbHandle __h%d = ", id);
+            ee(e->a);
+            O("; %s *__p%d = (%s *)cb_deref(c, %d, __h%d); if (!__p%d) ", sname(e->sd), id, sname(e->sd), e->sd->index, id, id);
+            raise("CB_E_STALE", e->loc.line);
+            O(" __p%d; })).f_%s", id, e->name);
+        }
+        break;
+    case EX_INDEX:
+        if (e->a->type->kind == TY_SLICE) {
+            /* the view is a parameter, so naming it twice evaluates nothing twice */
+            int id = ++label;
+            O("((%s *)(", ctype(e->type));
+            ee(e->a);
+            O(").p)[({ int32_t __i%d = ", id);
+            ee(e->b);
+            O("; if ((uint32_t)__i%d >= (", id);
+            ee(e->a);
+            O(").n) ");
+            raise("CB_E_BOUNDS", e->loc.line);
+            O(" __i%d; })]", id);
+            break;
+        }
+        O("(");
+        ee(e->a);
+        O(")[");
+        if (e->static_ok) ee(e->b);
+        else {
+            int id = ++label;
+            O("({ int32_t __i%d = ", id);
+            ee(e->b);
+            O("; if ((uint32_t)__i%d >= %uu) ", id, (unsigned)e->a->type->count);
+            raise("CB_E_BOUNDS", e->loc.line);
+            O(" __i%d; })", id);
+        }
+        O("]");
+        break;
+    case EX_CALL: emit_call(e); break;
+    case EX_UNARY:
+        if (e->op[0] == '-' && e->type->kind == TY_INT) { O("cb_neg("); ee(e->a); O(")"); }
+        else if (e->op[0] == '!') { O("(!("); ee(e->a); O("))"); }
+        else { O("(%s(", e->op); ee(e->a); O("))"); }
+        break;
+    case EX_BINARY: emit_binary(e); break;
+    case EX_CAST:
+        if (e->cast_to->kind == TY_INT && e->a->type->kind == TY_FLOAT) { O("cb_f2i("); ee(e->a); O(")"); }
+        else if (e->cast_to->kind == TY_BOOL) { O("(("); ee(e->a); O(") != 0)"); }
+        else { O("((%s)(", ctype(e->cast_to)); ee(e->a); O("))"); }
+        break;
+    case EX_NEW: {
+        int id = ++label;
+        O("({ CbHandle __h%d; int __c%d = c->host->alloc(c, %d, &__h%d); if (__c%d) { cb_raise(c, __c%d, \"%s\", %d); ",
+          id, id, e->sd->index, id, id, id, fname(), e->loc.line);
+        jump(xfmt("__c%d", id));
+        O(" } __h%d; })", id);
+        break;
+    }
+    case EX_TRY:
+        tgt[ntgt++] = 0;
+        ee(e->a);
+        ntgt--;
+        break;
+    case EX_CATCH: {
+        int id = ++label;
+        O("({ %s __v%d; int __e%d = 0; (void)__e%d; __v%d = ", ctype(e->type), id, id, id, id);
+        tgt[ntgt++] = id;
+        ee(e->a);
+        ntgt--;
+        O("; goto __done%d; __catch%d: __v%d = ", id, id, id);
+        ee(e->b);
+        O("; __done%d: ; __v%d; })", id, id);
+        break;
+    }
+    case EX_COND:
+        O("((");
+        ee(e->a);
+        O(") ? (");
+        ee(e->b);
+        O(") : (");
+        ee(e->c);
+        O("))");
+        break;
+    }
+}
+
+/* ---------- statements ---------- */
+static void es(Stmt *s);
+
+static int has_init(Type *t) {
+    if (t->kind == TY_ARRAY) t = t->elem;
+    return t->kind == TY_STRUCT;
+}
+
+static void emit_default_init(Type *t, const char *lv) {
+    if (t->kind == TY_ARRAY) {
+        if (t->elem->kind == TY_STRUCT)
+            O("for (int __k = 0; __k < %d; __k++) init_%s_%s(&%s[__k]); ", t->count, t->elem->sd->is_old ? "O" : "S", t->elem->sd->name, lv);
+    } else if (t->kind == TY_STRUCT) {
+        O("init_%s_%s(&%s); ", t->sd->is_old ? "O" : "S", t->sd->name, lv);
+    }
+}
+
+static void budget_check(int line) {
+    O("if (--c->budget < 0) { cb_raise(c, CB_E_BUDGET, \"%s\", %d); __e = CB_E_BUDGET; goto __out; }\n", fname(), line);
+}
+
+static void emit_core(Stmt *s) {
+    switch (s->kind) {
+    case ST_DECL:
+        if (s->e) {
+            O("%s = ", vname(s->var));
+            ee(s->e);
+            O(";");
+        }
+        break;
+    case ST_ASSIGN: {
+        int id = ++label;
+        Type *tl = s->lhs->type;
+        O("{ %s __t%d = ", ctype(s->e->type), id);
+        ee(s->e);
+        O("; ");
+        if (!strcmp(s->op, "=")) {
+            ee(s->lhs);
+            O(" = __t%d; }", id);
+            break;
+        }
+        O("%s *__q%d = &(", ctype(tl), id);
+        ee(s->lhs);
+        O("); ");
+        char op = s->op[0];
+        char cur[32], rhs[32];
+        snprintf(cur, sizeof cur, "(*__q%d)", id);
+        snprintf(rhs, sizeof rhs, "__t%d", id);
+        if (tl->kind == TY_FLOAT) O("%s = %s %c %s; }", cur, cur, op, rhs);
+        else if (op == '+') O("%s = cb_add(%s, %s); }", cur, cur, rhs);
+        else if (op == '-') O("%s = cb_sub(%s, %s); }", cur, cur, rhs);
+        else if (op == '*') O("%s = cb_mul(%s, %s); }", cur, cur, rhs);
+        else if (op == '/' || op == '%') {
+            O("if (%s == 0) ", rhs);
+            raise("CB_E_DIVZERO", s->loc.line);
+            O(" %s = %s(%s, %s); }", cur, op == '/' ? "cb_div" : "cb_mod", cur, rhs);
+        }
+        else if (op == '<') O("%s = cb_shl(%s, %s); }", cur, cur, rhs);
+        else if (op == '>') O("%s = cb_shr(%s, %s); }", cur, cur, rhs);
+        else O("%s = %s %c %s; }", cur, cur, op, rhs);
+        break;
+    }
+    case ST_EXPR:
+        O("(void)(");
+        ee(s->e);
+        O(");");
+        break;
+    case ST_RETURN:
+        if (s->e && F->ret->kind != TY_VOID) {
+            O("{ *__ret = ");
+            ee(s->e);
+            O("; goto __out; }");
+        } else O("goto __out;");
+        break;
+    case ST_FAIL: {
+        int id = ++label;
+        O("{ int32_t __f%d = ", id);
+        ee(s->e);
+        O("; if (__f%d == 0) __f%d = CB_E_USER; cb_raise(c, __f%d, \"%s\", %d); __e = __f%d; goto __out; }", id, id, id, fname(), s->loc.line, id);
+        break;
+    }
+    case ST_FREE: {
+        int id = ++label;
+        O("{ CbHandle __h%d = ", id);
+        ee(s->e);
+        O("; int __c%d = c->host->free_(c, %d, __h%d); if (__c%d) { cb_raise(c, __c%d, \"%s\", %d); ", id,
+          s->e->type->sd->index, id, id, id, fname(), s->loc.line);
+        jump(xfmt("__c%d", id));
+        O(" } }");
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+static Buf outlined;        /* bodies of parallel statements, emitted ahead of the function that runs them */
+
+/* A parallel statement becomes a function that runs a range of its jobs, and a
+ * call that hands that function to the host. The body reads the enclosing
+ * function's locals from a copy, under the same names. */
+static void emit_parallel(Stmt *s) {
+    int id = ++label;
+    Buf fn = { 0 };
+    Buf *save_out = out;
+    int save_tgt[256], save_ntgt = ntgt, save_loops[256], save_nloops = nloops;
+    memcpy(save_tgt, tgt, sizeof tgt);
+    memcpy(save_loops, loops, sizeof loops);
+
+    out = &fn;
+    ntgt = 0;
+    tgt[ntgt++] = 0;
+    nloops = 0;
+    O("struct Env%d {\n", id);
+    for (int i = 0; i < s->ncaps; i++) O("    %s;\n", cdecl(s->caps[i]->type, xfmt("l_%s_%d", s->caps[i]->name, s->caps[i]->id)));
+    if (!s->ncaps) O("    char _empty;\n");
+    O("};\nstatic int par%d(CbCtx *c, void *__envp, int64_t __b, int64_t __n) {\n", id);
+    O("    int __e = 0;\n    struct S_state *st = (struct S_state *)c->state; (void)st;\n");
+    O("    struct Env%d *__env = (struct Env%d *)__envp; (void)__env;\n", id, id);
+    for (int i = 0; i < s->ncaps; i++) {
+        const char *n = xfmt("l_%s_%d", s->caps[i]->name, s->caps[i]->id);
+        O("    %s = __env->%s; (void)%s;\n", cdecl(s->caps[i]->type, n), n, n);
+    }
+    O("    for (int64_t __s = __b; __s < __n; __s++) {\n");
+    if (s->kind == ST_FOREACH) {
+        O("        CbPool *__pool = &c->pools[%d];\n", s->pool_sd->index);
+        O("        if (!(__pool->gens[__s] & 1u)) continue;\n");
+        O("        CbHandle %s = { (uint32_t)__s, __pool->gens[__s] };\n", vname(s->var));
+    } else if (s->kind == ST_FOR) {
+        O("        int32_t %s = (int32_t)__s;\n", vname(s->init->var));
+    }
+    if (s->kind == ST_BLOCK) {
+        O("        switch (__s) {\n");
+        for (int i = 0; i < s->nbody; i++) {
+            O("        case %d: {\n", i);
+            es(s->body[i]);
+            O("        } break;\n");
+        }
+        O("        default: break;\n        }\n");
+    } else {
+        loops[nloops++] = id;
+        O("        {\n");
+        es(s->then);
+        O("        }\n");
+        nloops--;
+        O("        __cont%d: ;\n        ", id);
+        budget_check(s->loc.line);
+    }
+    O("    }\n__out: ;\n    return __e;\n}\n\n");
+    buf_puts(&outlined, fn.p);
+    free(fn.p);
+
+    out = save_out;
+    ntgt = save_ntgt;
+    nloops = save_nloops;
+    memcpy(tgt, save_tgt, sizeof tgt);
+    memcpy(loops, save_loops, sizeof loops);
+
+    O("{\nstruct Env%d __env%d;\n", id, id);
+    for (int i = 0; i < s->ncaps; i++) O("__env%d.l_%s_%d = %s;\n", id, s->caps[i]->name, s->caps[i]->id, vname(s->caps[i]));
+    if (s->kind == ST_FOREACH) {
+        O("int __c%d = c->host->par_run(c, 0, (int64_t)c->pools[%d].hi, 0, par%d, &__env%d);\n", id, s->pool_sd->index, id, id);
+    } else if (s->kind == ST_FOR) {
+        O("int64_t __lo%d = ", id);
+        ee(s->init->e);
+        O(";\nint64_t __hi%d = ", id);
+        ee(s->range_end);
+        O(";\nint __c%d = c->host->par_run(c, __lo%d, __hi%d, 0, par%d, &__env%d);\n", id, id, id, id, id);
+    } else {
+        O("int __c%d = c->host->par_run(c, 0, %d, 1, par%d, &__env%d);\n", id, s->nbody, id, id);
+    }
+    O("if (__c%d) { __e = __c%d; goto __out; }\n}\n", id, id);
+}
+
+static void es(Stmt *s) {
+    if (s->is_parallel) { emit_parallel(s); return; }
+    switch (s->kind) {
+    case ST_BLOCK:
+        O("{\n");
+        for (int i = 0; i < s->nbody; i++) es(s->body[i]);
+        O("}\n");
+        return;
+    case ST_IF:
+        O("if (");
+        ee(s->e);
+        O(") {\n");
+        es(s->then);
+        O("}");
+        if (s->els) { O(" else {\n"); es(s->els); O("}"); }
+        O("\n");
+        return;
+    case ST_WHILE:
+    case ST_FOR: {
+        int id = ++label;
+        O("{\n");
+        if (s->kind == ST_FOR && s->init) es(s->init);
+        O("for (;;) {\n");
+        if (s->e) { O("if (!("); ee(s->e); O(")) goto __brk%d;\n", id); }
+        loops[nloops++] = id;
+        O("{\n");
+        es(s->then);
+        O("}\n");
+        nloops--;
+        O("__cont%d: ;\n", id);
+        if (s->kind == ST_FOR && s->step) es(s->step);
+        budget_check(s->loc.line);
+        O("}\n__brk%d: ;\n}\n", id);
+        return;
+    }
+    case ST_FOREACH: {
+        int id = ++label;
+        O("{\nCbPool *__pool%d = &c->pools[%d];\n", id, s->pool_sd->index);
+        O("for (uint32_t __n%d = 0; __n%d < __pool%d->hi; __n%d++) {\n", id, id, id, id);
+        O("if (!(__pool%d->gens[__n%d] & 1u)) continue;\n", id, id);
+        O("CbHandle %s = { __n%d, __pool%d->gens[__n%d] };\n", vname(s->var), id, id, id);
+        loops[nloops++] = id;
+        O("{\n");
+        es(s->then);
+        O("}\n");
+        nloops--;
+        O("__cont%d: ;\n", id);
+        budget_check(s->loc.line);
+        O("}\n__brk%d: ;\n}\n", id);
+        return;
+    }
+    case ST_BREAK: O("goto __brk%d;\n", loops[nloops - 1]); return;
+    case ST_CONTINUE: O("goto __cont%d;\n", loops[nloops - 1]); return;
+    case ST_SWITCH:
+        O("switch ((int32_t)(");
+        ee(s->e);
+        O(")) {\n");
+        {
+            int has_default = 0;
+            for (int i = 0; i < s->ncases; i++) {
+                Case *c = s->cases[i];
+                if (c->is_default) { O("default:"); has_default = 1; }
+                for (int k = 0; k < c->nlabels; k++) { O("case "); emit_int(c->labels[k]->ival); O(": "); }
+                O(" {\n");
+                for (int k = 0; k < c->nbody; k++) es(c->body[k]);
+                O("} break;\n");
+            }
+            if (!has_default) O("default: break;\n");
+            O("}\n");
+        }
+        return;
+    default:
+        break;
+    }
+    /* simple statements, which may carry a handler */
+    if (s->kind == ST_DECL) {
+        Type *t = s->var->type;
+        const char *n = vname(s->var);
+        if (t->kind == TY_ARRAY || t->kind == TY_STRUCT || t->kind == TY_HANDLE) O("%s = { 0 }; ", cdecl(t, n));
+        else O("%s = 0; ", cdecl(t, n));
+        if (!s->e && has_init(t)) emit_default_init(t, n);
+    }
+    if (!s->catch_block) {
+        emit_core(s);
+        O("\n");
+        return;
+    }
+    int id = ++label;
+    O("{ int __e%d = 0; (void)__e%d; ", id, id);
+    tgt[ntgt++] = id;
+    emit_core(s);
+    ntgt--;
+    O(" goto __done%d; __catch%d: ;\n{\n", id, id);
+    if (s->catch_var) O("int32_t %s = __e%d; (void)%s;\n", vname(s->catch_var), id, vname(s->catch_var));
+    es(s->catch_block);
+    O("}\n__done%d: ; }\n", id);
+}
+
+/* ---------- declarations ---------- */
+static void emit_struct(StructDecl *sd) {
+    if (sd->emitted) return;
+    sd->emitted = 1;
+    for (int i = 0; i < sd->nfields; i++) {
+        Type *t = sd->fields[i]->type;
+        if (t->kind == TY_ARRAY) t = t->elem;
+        if (t->kind == TY_STRUCT) emit_struct(t->sd);
+    }
+    O("%s {\n", sname(sd));
+    for (int i = 0; i < sd->nfields; i++)
+        O("    %s;\n", cdecl(sd->fields[i]->type, xfmt("f_%s", sd->fields[i]->name)));
+    if (!sd->nfields) O("    char _empty;\n");
+    O("};\n");
+    const char *pre = sd->is_old ? "O" : "S";
+    O("static void init_%s_%s(%s *p) {\n    memset(p, 0, sizeof *p);\n", pre, sd->name, sname(sd));
+    for (int i = 0; i < sd->nfields; i++) {
+        Field *f = sd->fields[i];
+        if (f->has_default) {
+            O("    p->f_%s = ", f->name);
+            if (f->type->kind == TY_FLOAT) emit_float(f->def_f);
+            else emit_int(f->def_i);
+            O(";\n");
+        } else if (has_init(f->type)) {
+            O("    ");
+            emit_default_init(f->type, xfmt("p->f_%s", f->name));
+            O("\n");
+        }
+    }
+    O("}\n");
+}
+
+static void field_kind(Type *t, const char **kind, int *ref) {
+    *ref = -1;
+    switch (t->kind) {
+    case TY_INT: *kind = "CB_K_INT"; break;
+    case TY_FLOAT: *kind = "CB_K_FLOAT"; break;
+    case TY_BOOL: *kind = "CB_K_BOOL"; break;
+    case TY_ERR: *kind = "CB_K_ERR"; break;
+    case TY_ENUM: *kind = "CB_K_ENUM"; *ref = t->ed->index; break;
+    case TY_STRUCT: *kind = "CB_K_STRUCT"; *ref = t->sd->index; break;
+    case TY_HANDLE: *kind = "CB_K_HANDLE"; *ref = t->sd->index; break;
+    case TY_BYTE: *kind = "CB_K_BYTE"; break;
+    default: *kind = "CB_K_INT"; break;
+    }
+}
+
+static void emit_schema(void) {
+    for (int i = 0; i < P->nenums; i++) {
+        EnumDecl *ed = P->enums[i];
+        O("static const char *const cb_enum_%d[] = {", i);
+        for (int k = 0; k < ed->n; k++) O(" \"%s\",", ed->members[k]);
+        O(" 0 };\n");
+    }
+    O("static const CbEnum cb_enums[] = {\n");
+    for (int i = 0; i < P->nenums; i++) O("    { \"%s\", %d, cb_enum_%d },\n", P->enums[i]->name, P->enums[i]->n, i);
+    O("    { 0, 0, 0 }\n};\n");
+}
+
+static void emit_tables(void) {
+    for (int i = 0; i <= P->nstructs; i++) {
+        StructDecl *sd = i < P->nstructs ? P->structs[i] : P->state;
+        O("static const CbField cb_fields_%d[] = {\n", i);
+        for (int k = 0; k < sd->nfields; k++) {
+            Field *f = sd->fields[k];
+            Type *t = f->type, *base = t->kind == TY_ARRAY ? t->elem : t;
+            const char *kind;
+            int ref;
+            field_kind(base, &kind, &ref);
+            O("    { \"%s\", %s, %d, offsetof(%s, f_%s), %d, sizeof(%s), %d, ", f->name, kind, ref, sname(sd), f->name,
+              t->kind == TY_ARRAY ? t->count : 0, ctype(base), f->has_default);
+            if (f->has_default && f->type->kind == TY_FLOAT) { O("{ .f = "); emit_float(f->def_f); O(" } },\n"); }
+            else O("{ .i = %d } },\n", f->has_default ? f->def_i : 0);
+        }
+        O("    { 0 }\n};\n");
+    }
+    O("static const CbType cb_types[] = {\n");
+    for (int i = 0; i <= P->nstructs; i++) {
+        StructDecl *sd = i < P->nstructs ? P->structs[i] : P->state;
+        O("    { \"%s\", sizeof(%s), %d, cb_fields_%d },\n", sd->name, sname(sd), sd->nfields, i);
+    }
+    O("};\n");
+}
+
+static void emit_func(Func *f) {
+    F = f;
+    ntgt = 0;
+    tgt[ntgt++] = 0;
+    nloops = 0;
+    if (f->is_migrate) {
+        O("static int mig_%s(CbCtx *c, const void *__old, void *__new) {\n    int __e = 0; (void)c;\n", f->mig_type);
+        Var *vo = f->params[0], *vn = f->params[1];
+        O("    const %s *l_%s_%d = __old; %s *l_%s_%d = __new;\n", sname(f->mig_old_sd), vo->name, vo->id, sname(f->mig_sd), vn->name, vn->id);
+        O("    (void)l_%s_%d; (void)l_%s_%d;\n", vo->name, vo->id, vn->name, vn->id);
+    } else {
+        O("static int fn_%s(CbCtx *c", f->name);
+        for (int i = 0; i < f->nparams; i++) O(", %s", cdecl(f->params[i]->type, vname(f->params[i])));
+        if (f->ret->kind != TY_VOID) O(", %s *__ret", ctype(f->ret));
+        O(") {\n    int __e = 0;\n    struct S_state *st = (struct S_state *)c->state; (void)st;\n");
+        if (f->recursive) {
+            O("    if (c->depth[%d] >= %du) { cb_raise(c, CB_E_DEPTH, \"%s\", %d); return CB_E_DEPTH; }\n", f->depth_slot,
+              (unsigned)f->depth_limit, f->name, f->loc.line);
+            O("    c->depth[%d]++;\n    ", f->depth_slot);
+            budget_check(f->loc.line);
+        }
+    }
+    es(f->body);
+    O("__out: ;\n");
+    if (f->recursive && !f->is_migrate) O("    c->depth[%d]--;\n", f->depth_slot);
+    O("    return __e;\n}\n\n");
+    F = NULL;
+}
+
+char *cb_emit(Program *p, const char *code_hash, const char *source_hash, const char *schema_hash, const char *from_hash) {
+    Buf b = { 0 };
+    out = &b;
+    P = p;
+    label = 0;
+    O("/* generated by %s: do not edit */\n#include \"rt.h\"\n\n", CB_VERSION);
+    for (int i = 0; i < p->nstructs; i++) emit_struct(p->structs[i]);
+    emit_struct(p->state);
+    if (p->old && p->nmigrates) {
+        for (int i = 0; i < p->old->nstructs; i++) emit_struct(p->old->structs[i]);
+        emit_struct(p->old->state);
+    }
+    O("\n");
+    emit_schema();
+    O("\n");
+    for (int i = 0; i < p->nfuncs; i++) {
+        Func *f = p->funcs[i];
+        O("static int fn_%s(CbCtx *c", f->name);
+        for (int k = 0; k < f->nparams; k++) O(", %s", cdecl(f->params[k]->type, vname(f->params[k])));
+        if (f->ret->kind != TY_VOID) O(", %s *__ret", ctype(f->ret));
+        O(");\n");
+    }
+    O("\n");
+    for (int i = 0; i < p->nfuncs + p->nmigrates; i++) {
+        /* parallel bodies found inside a function must come before it */
+        Buf body = { 0 };
+        buf_puts(&body, "");
+        outlined.n = 0;
+        if (outlined.p) outlined.p[0] = 0;
+        out = &body;
+        emit_func(i < p->nfuncs ? p->funcs[i] : p->migrates[i - p->nfuncs]);
+        out = &b;
+        if (outlined.n) buf_puts(&b, outlined.p);
+        buf_puts(&b, body.p);
+        free(body.p);
+    }
+
+    emit_tables();
+    O("static const CbErrName cb_errors[] = {\n");
+    O("    { CB_E_BOUNDS, \"OutOfBounds\" }, { CB_E_DIVZERO, \"DivByZero\" }, { CB_E_STALE, \"StaleHandle\" },\n");
+    O("    { CB_E_NOMEM, \"OutOfMemory\" }, { CB_E_DEPTH, \"DepthExceeded\" }, { CB_E_BUDGET, \"OutOfBudget\" },\n");
+    O("    { CB_E_NOTFOUND, \"NotFound\" }, { CB_E_TOOBIG, \"TooBig\" }, { CB_E_BADNAME, \"BadName\" }, { CB_E_IO, \"IoError\" },\n");
+    O("    { CB_E_NOGPU, \"NoGpu\" }, { CB_E_GPU, \"GpuError\" }, { CB_E_BADHANDLE, \"BadHandle\" }, { CB_E_BUSY, \"Busy\" }, { CB_E_TOOMANY, \"TooMany\" },\n");
+    for (int i = 0; i < p->nerrors; i++) O("    { %d, \"%s\" },\n", p->errors[i]->code, p->errors[i]->name);
+    O("};\n");
+    O("static const CbMigrate cb_migrates[] = {\n");
+    for (int i = 0; i < p->nmigrates; i++) O("    { \"%s\", mig_%s },\n", p->migrates[i]->mig_type, p->migrates[i]->mig_type);
+    O("    { 0, 0 }\n};\n");
+    O("static const CbOldSize cb_old_sizes[] = {\n");
+    for (int i = 0; i < p->nmigrates; i++)
+        O("    { \"%s\", sizeof(%s) },\n", p->migrates[i]->mig_type, sname(p->migrates[i]->mig_old_sd));
+    O("    { 0, 0 }\n};\n");
+    O("static int cb_init_entry(CbCtx *c) { return fn_init(c); }\n");
+    O("static int cb_tick_entry(CbCtx *c) { return fn_tick(c); }\n");
+    O("static const CbModule cb_module = {\n");
+    O("    CB_ABI, \"%s\", \"%s\", \"%s\", \"%s\",\n", code_hash, source_hash, schema_hash, from_hash ? from_hash : "");
+    O("    %d, cb_types, %d,\n", p->nstructs + 1, p->nstructs);
+    O("    %d, cb_enums,\n", p->nenums);
+    O("    %d,\n", p->ndepth);
+    O("    %d, cb_errors,\n", 15 + p->nerrors);
+    O("    cb_init_entry, cb_tick_entry,\n");
+    O("    %d, cb_migrates,\n", p->nmigrates);
+    O("    %d, cb_old_sizes\n};\n", p->nmigrates);
+    O("const CbModule *cbang_module(void) { return &cb_module; }\n");
+    return b.p;
+}

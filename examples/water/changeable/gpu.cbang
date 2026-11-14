@@ -1,0 +1,351 @@
+// Everything that talks to the GPU. Each frame has two passes:
+//   1. every particle is splatted as a soft blob into `field`, a half-size
+//      texture: red is how much water covers a pixel, green how fast it moves;
+//   2. on screen, the background, then water.wgsl turns the field into a
+//      surface: water wherever red passes a threshold, foam where green is high.
+
+const int FLOATS = 18;              // per particle: 6 vertices of x, y, speed
+
+int uniforms;                       // time and canvas size
+int vertices;
+int field;
+int fieldW;
+int fieldH;
+int backPipe;
+int backBind;
+int backSeen;
+int splatPipe;
+int splatSeen;
+int waterPipe;
+int waterBind;
+int waterSeen;
+int field2;                         // lava: red lava, green stone, blue heat
+int lavaSplatPipe;
+int lavaSplatSeen;
+int lavaPipe;
+int lavaBind;
+int lavaSeen;
+int dirtPipe;
+int dirtSeen;
+int shaders[3];
+int nverts;
+int vertsCap;                       // particles the vertex buffer was made for
+float shakeX;
+float shakeY;
+int fxBuf;                          // the old, smaller effects buffer, freed once
+int fxCount;
+const int FX_QUADS = 32;
+int fxBuf2;                         // the laser beam, meteors and blasts, drawn on top
+float fx2[18 * FX_QUADS];
+int skipped;
+
+float verts[MAX * FLOATS];
+float u[4];
+byte src[16384];
+byte msg[600];
+int noAttrs[1];
+int splatAttrs[3];                  // position (2 floats), speed (1 float)
+
+void setupGpu() {
+    if (!gpu_ok()) { return; }
+    splatAttrs[0] = 2;
+    splatAttrs[1] = 1;
+    uniforms = try gpu_buffer(16, GPU_UNIFORM);
+    vertices = try gpu_buffer(MAX * FLOATS * 4, GPU_VERTEX);
+}
+
+// Compiles an asset as a shader. Returns 0, having said why, if it cannot.
+int compile(const byte[] name) {
+    fill(src, 0);
+    int size = asset_read(name, src) catch (e) {
+        print(name, "could not be read:", e);
+        return 0;
+    }
+    int s = gpu_shader(src) catch (e) {
+        gpu_message(msg);
+        print(name, "did not compile, keeping the old shader.", msg);
+        return 0;
+    }
+    return s;
+}
+
+// Builds a pipeline from an asset; 0 if it cannot, and the old one stays.
+int pipeline(const byte[] name, const int[] attrs, int flags) {
+    int s = try compile(name);
+    if (s == 0) { return 0; }
+    int p = gpu_pipeline(s, attrs, flags) catch (e) {
+        gpu_message(msg);
+        print(name, "cannot be used, keeping the old shader.", msg);
+        gpu_free(s) catch { }
+        return 0;
+    }
+    gpu_free(s) catch { }
+    return p;
+}
+
+void reload() {
+    try setupIcon();
+    if (asset_version("back.wgsl") != backSeen) {
+        backSeen = asset_version("back.wgsl");
+        int p = try pipeline("back.wgsl", noAttrs, GPU_BLEND_NONE);
+        if (p != 0) {
+            int r[2];
+            r[0] = uniforms;
+            int b = gpu_bind(p, r) catch (e) { gpu_free(p) catch { } return; }
+            if (backPipe != 0) { gpu_free(backBind) catch { } gpu_free(backPipe) catch { } }
+            backPipe = p;
+            backBind = b;
+        }
+    }
+    if (asset_version("splat.wgsl") != splatSeen) {
+        splatSeen = asset_version("splat.wgsl");
+        int p = try pipeline("splat.wgsl", splatAttrs, GPU_BLEND_ADD);
+        if (p != 0) {
+            if (splatPipe != 0) { gpu_free(splatPipe) catch { } }
+            splatPipe = p;
+        }
+    }
+    // the field follows the canvas; water.wgsl's binding is made for it
+    int w = gpu_width() / 2;
+    int h = gpu_height() / 2;
+    if (w != fieldW || h != fieldH || field2 == 0) {
+        if (field != 0) { gpu_free(field) catch { } }
+        if (field2 != 0) { gpu_free(field2) catch { } }
+        field = try gpu_texture(w, h, GPU_LINEAR);
+        field2 = try gpu_texture(w, h, GPU_LINEAR);
+        lavaSeen = -1;
+        fieldW = w;
+        fieldH = h;
+        waterSeen = -1;
+    }
+    if (asset_version("splat_lava.wgsl") != lavaSplatSeen) {
+        lavaSplatSeen = asset_version("splat_lava.wgsl");
+        int p = try pipeline("splat_lava.wgsl", splatAttrs, GPU_BLEND_ADD);
+        if (p != 0) {
+            if (lavaSplatPipe != 0) { gpu_free(lavaSplatPipe) catch { } }
+            lavaSplatPipe = p;
+        }
+    }
+    if (asset_version("dirt.wgsl") != dirtSeen) {
+        dirtSeen = asset_version("dirt.wgsl");
+        int p = try pipeline("dirt.wgsl", splatAttrs, GPU_BLEND_ALPHA);
+        if (p != 0) {
+            if (dirtPipe != 0) { gpu_free(dirtPipe) catch { } }
+            dirtPipe = p;
+        }
+    }
+    if (asset_version("lava.wgsl") != lavaSeen) {
+        lavaSeen = asset_version("lava.wgsl");
+        int p = try pipeline("lava.wgsl", noAttrs, GPU_BLEND_ALPHA);
+        if (p != 0) {
+            int r[3];
+            r[0] = uniforms;
+            r[1] = field2;
+            int b = gpu_bind(p, r) catch (e) { gpu_free(p) catch { } return; }
+            if (lavaPipe != 0) { gpu_free(lavaBind) catch { } gpu_free(lavaPipe) catch { } }
+            lavaPipe = p;
+            lavaBind = b;
+        }
+    }
+    if (asset_version("water.wgsl") != waterSeen) {
+        waterSeen = asset_version("water.wgsl");
+        int p = try pipeline("water.wgsl", noAttrs, GPU_BLEND_ALPHA);
+        if (p != 0) {
+            int r[3];
+            r[0] = uniforms;
+            r[1] = field;
+            int b = gpu_bind(p, r) catch (e) { gpu_free(p) catch { } return; }
+            if (waterPipe != 0) { gpu_free(waterBind) catch { } gpu_free(waterPipe) catch { } }
+            waterPipe = p;
+            waterBind = b;
+        }
+    }
+}
+
+void corner(int at, float x, float y, float s) {
+    try verts[at] = x;
+    try verts[at + 1] = y;
+    try verts[at + 2] = s;
+}
+
+// Two triangles per particle, one radius across each way, in clip space.
+// Two triangles per particle, one radius across each way, in clip space.
+// Ground cover (grass, moss, small plants) goes in last, so it is drawn in
+// front of the soil it grows out of.
+void build() {
+    shakeX = (float)(rand() % 200 - 100) / 100.0 * shake * 6.0 / (float)gpu_width();
+    shakeY = (float)(rand() % 200 - 100) / 100.0 * shake * 6.0 / (float)gpu_height();
+    int at = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < n; i++) {
+            int k = try kind[i];
+            bool cover = k == GRASS || k == MOSS || k == PLANT || k == FLOWER;
+            if (cover == (pass == 0)) { continue; }
+            try quad(i, at);
+            at += FLOATS;
+        }
+    }
+    nverts = at / 3;
+}
+
+void quad(int i, int at) {
+    float sx = 2.0 / (float)GW;
+    float sy = 2.0 / tankH;
+    float x = try px[i] * sx - 1.0 + shakeX;
+    float y = 1.0 - try py[i] * sy + shakeY;
+    int k = try kind[i];
+    float rich = try clampf(food[i], 0.0, 1.0) * 0.45;    // soil: nitrogen
+    float s = try speed[i];             // water: 0..1 speed; lava: 2 + heat; stone: 4
+    if (k == LAVA) { s = 2.0 + try heat[i]; }
+    if (k == STONE) { s = 4.0; }
+    if (k == DIRT) { s = 6.0 + rich; }
+    if (k == PACKED) { s = 7.0 + rich; }
+    if (k == SEED) { s = 15.5; }
+    if (k == GRASS) { s = 16.0 + 0.95 * phase; }
+    if (k == MOSS) { s = 17.0; }
+    if (k == SHRUB) { s = 18.0 + 0.95 * phase; }
+    if (k == WOOD) { s = 35.0 + (float)(try spec[i]) + (try gene[i] == 3 ? 0.5 : 0.0); }   // kind of tree; branch
+    if (k == LEAF) { s = 40.0 + (float)(try spec[i]) + 0.95 * phase; }
+    if (k == ALGAE) { s = 21.0; }
+    if (k == LITTER) { s = 22.0; }
+    if (k == ASH) { s = 23.0; }
+    if (k == RUBBLE) { s = 24.0; }
+    if (k == SANDSTONE) { s = 25.0; }
+    if (k == SHALE) { s = 26.0; }
+    if (k == ROCK) { s = 27.0; }
+    if (k == SPARK) { s = 28.0 + try clampf(heat[i], 0.0, 1.0) * 0.9; }
+    if (k == MUD) { s = 8.0 + rich; }
+    if (k == BRICK) { s = 9.0; }
+    if (k == PLANT) { s = 10.0; }
+    if (k == FLOWER) { s = 11.0 + try heat[i] * 0.3; }   // 11, 11.3, 11.6: three colours
+    if (k == EMBER) { s = 12.0 + try clampf(heat[i], 0.0, 1.0) * 0.9; }
+    if (k == STEAM) { s = 13.0 + try clampf(heat[i], 0.0, 1.0) * 0.9 + (try speed[i] > 0.5 ? 0.0 : 1.0); }   // 14+ is smoke
+    try corner(at, x - sx, y - sy, s);
+    try corner(at + 3, x + sx, y - sy, s);
+    try corner(at + 6, x + sx, y + sy, s);
+    try corner(at + 9, x - sx, y - sy, s);
+    try corner(at + 12, x + sx, y + sy, s);
+    try corner(at + 15, x - sx, y + sy, s);
+}
+
+void render() {
+    try reload();
+    if (!tlPlaying) { try build(); }
+    try tlFrame();                      // saves.cbang: timelapse record / replay
+    u[0] = (float)frame / 60.0;
+    u[1] = (float)gpu_width();
+    u[2] = (float)gpu_height();
+    u[3] = tlPlaying ? tlPhase : phase;                       // the season, for the background
+    try gpu_write_floats(uniforms, 0, u);
+    if (vertsCap != MAX) {                          // the particle limit grew: a bigger buffer
+        gpu_free(vertices) catch { }
+        vertices = try gpu_buffer(MAX * FLOATS * 4, GPU_VERTEX);
+        vertsCap = MAX;
+    }
+    if (nverts > 0) { try gpu_write_floats(vertices, 0, verts); }
+    try gpu_begin(field, 0x00000000);
+    if (splatPipe != 0 && nverts > 0) { try gpu_draw(splatPipe, 0, vertices, 0, nverts); }
+    try gpu_end();
+    try gpu_begin(field2, 0x00000000);
+    if (lavaSplatPipe != 0 && nverts > 0) { try gpu_draw(lavaSplatPipe, 0, vertices, 0, nverts); }
+    try gpu_end();
+    gpu_begin(0, 0x000000) catch (e) {
+        if (e == Busy) { skipped += 1; return; }    // the last frame is still on its way: keep it up
+        fail e;
+    }
+    if (backPipe != 0) { try gpu_draw(backPipe, backBind, 0, 0, 3); }
+    if (dirtPipe != 0 && nverts > 0) { try gpu_draw(dirtPipe, 0, vertices, 0, nverts); }
+    if (lavaPipe != 0) { try gpu_draw(lavaPipe, lavaBind, 0, 0, 3); }
+    if (waterPipe != 0) { try gpu_draw(waterPipe, waterBind, 0, 0, 3); }
+    if (dirtPipe != 0) { try drawFx(); }
+    try drawHud();
+    try svDrawToast();
+    try gpu_end();
+}
+
+void fxCorner(int at, float x, float y, float s) {
+    try fx2[at] = x;
+    try fx2[at + 1] = y;
+    try fx2[at + 2] = s;
+}
+
+// Quad q from four corners, in the order of uv (-1,-1) (1,-1) (1,1) (-1,1).
+void fxQuadPts(int q, float ax, float ay, float bx, float by, float cx, float cy, float dx, float dy, float s) {
+    int at = q * 18;
+    try fxCorner(at, ax, ay, s);
+    try fxCorner(at + 3, bx, by, s);
+    try fxCorner(at + 6, cx, cy, s);
+    try fxCorner(at + 9, ax, ay, s);
+    try fxCorner(at + 12, cx, cy, s);
+    try fxCorner(at + 15, dx, dy, s);
+}
+
+void fxQuad(int q, float x0, float y0, float x1, float y1, float s) {
+    try fxQuadPts(q, x0, y0, x1, y0, x1, y1, x0, y1, s);
+}
+
+float ndcX(float wx) { return wx * 2.0 / (float)GW - 1.0 + shakeX; }
+float ndcY(float wy) { return 1.0 - wy * 2.0 / tankH + shakeY; }
+
+// The beam, the meteors with their tails, and each blast's flash and shock
+// wave, as quads for dirt.wgsl: 30 beam, 31 meteor, 45 tail, 46 flash, 47 ring.
+void drawFx() {
+    if (fxBuf != 0) {
+        gpu_free(fxBuf) catch { }
+        fxBuf = 0;
+    }
+    if (fxBuf2 == 0) { fxBuf2 = try gpu_buffer(18 * FX_QUADS * 4, GPU_VERTEX); }
+    float flick = (float)(frame % 7) * 0.12;
+    int q = 0;
+    for (int b = 0; b < BOOMS; b++) {
+        int t = try boomAge[b];
+        if (t >= 0 && t <= 40) {
+            float r = (1.5 + (float)t * 0.75) * (try boomS[b] > 0.0 ? try boomS[b] : 1.0);   // the shock wave spreads
+            float bx = try boomX[b];
+            float by = try boomY[b];
+            float fade = 1.0 - (float)t / 41.0;
+            try fxQuad(q, try ndcX(bx - r), try ndcY(by + r), try ndcX(bx + r), try ndcY(by - r), 47.0 + fade * 0.9);
+            q += 1;
+            if (t < 8) {                                // the flash
+                try fxQuad(q, -1.0, -1.0, 1.0, 1.0, 46.0 + (1.0 - (float)t / 8.0) * 0.9);
+                q += 1;
+            }
+        }
+    }
+    if (beamOn) {
+        float x = beamX;
+        float bw = try beamWidth();
+        try fxQuad(q, try ndcX(x - bw), 1.0, try ndcX(x + bw), try ndcY(beamHit), 30.0 + flick);
+        q += 1;
+    }
+    for (int m = 0; m < METEORS; m++) {
+        if (try metOn[m] && q < FX_QUADS - 2) {
+            float x = try metX[m];
+            float y = try metY[m];
+            float vxm = try metVX[m];
+            float vym = try metVY[m];
+            float d = sqrt(vxm * vxm + vym * vym) + 0.0001;
+            float ux = vxm / d;
+            float uy = vym / d;
+            float wx = -uy * 1.5;                       // across the tail
+            float wy = ux * 1.5;
+            float ex = x - ux * 10.0;                   // the tail's far end
+            float ey = y - uy * 10.0;
+            try fxQuadPts(q, try ndcX(ex - wx), try ndcY(ey - wy), try ndcX(ex + wx), try ndcY(ey + wy),
+                          try ndcX(x + wx), try ndcY(y + wy), try ndcX(x - wx), try ndcY(y - wy), 45.0 + flick);
+            q += 1;
+            try fxQuad(q, try ndcX(x - 2.0), try ndcY(y + 2.0), try ndcX(x + 2.0), try ndcY(y - 2.0), 31.0 + (float)(frame % 5) * 0.15);
+            q += 1;
+        }
+    }
+    if (ringTimer > 0) { ringTimer -= 1; }
+    if ((ringTimer > 0 || erasing) && mouse_inside() && q < FX_QUADS) {   // the brush's reach: after the wheel turns, and while erasing
+        float r = curR;
+        float fade = erasing ? 1.0 : try clampf((float)ringTimer / 20.0, 0.0, 1.0);
+        try fxQuad(q, try ndcX(curX - r), try ndcY(curY + r), try ndcX(curX + r), try ndcY(curY - r), (erasing ? 48.5 : 48.0) + fade * 0.45);
+        q += 1;
+    }
+    if (q == 0) { return; }
+    try gpu_write_floats(fxBuf2, 0, fx2);
+    try gpu_draw(dirtPipe, 0, fxBuf2, 0, q * 6);
+}

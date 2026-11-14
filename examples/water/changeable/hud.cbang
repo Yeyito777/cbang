@@ -1,0 +1,354 @@
+// The HUD: one row of bevelled pixel panels across the top, centred:
+//   [season | time slider | speed]  [twelve slots, with their keys]  [music]
+// and a name tag under whatever is hovered or was just chosen.
+// It is painted into one texture, repainted only when something on it changes.
+
+const int HUD_H = 22;
+const int TIME_W = 72;
+const int SLOTS_X = 75;             // where the slot panel starts
+const int SLOT_STEP = 21;
+const int HUD_SLOTS = 12;           // 0-7 taken; 8-11 free for new items (see slotUsed)
+const int SLOTS_W = 2 + HUD_SLOTS * SLOT_STEP + 1;
+const int MUSIC_X = SLOTS_X + SLOTS_W + 3;
+const int HUD_W = MUSIC_X + 22;
+const int HUD_TOP = 12;
+const int TRACK_A = 17;             // the time slider's track, in HUD pixels
+const int TRACK_B = 45;
+const int TIP_W = 40;
+const int TIP_H = 9;
+
+int hudTex;
+int hudVerts;
+int hudBind;
+int hudShown;
+int hudPix[HUD_W * HUD_H];
+int tipTex;
+int tipVerts;
+int tipBind;
+int tipShown;
+int tipPix[TIP_W * TIP_H];
+int tipText;                        // what the tag says: a slot 0-11, 100 music, 101 time, -1 nothing
+float hudS = 3.0;                   // canvas pixels per HUD pixel: 3, or 2 if the row would not fit
+int hudTexW;                        // the width hudTex was made at
+int tipLen;
+int tipTimer;                       // ticks the tag stays after choosing with a key
+int hoverSlot;
+bool hoverMusic;
+bool hoverTime;
+int lastTool;
+int ringTimer;                      // ticks the brush ring stays after the wheel turns
+
+// A 3 x 5 font: 0-9, x, A-Z, then '.'.
+bool hudGlyph(int g, int x, int y) {
+    return try charAt("####.##.##.####.#.##..#..#.######..#####..######..####..#####.##.####..#..#####..###..########..####.#######..#..#.#..#.####.#####.########.####..####...#.#.#.#.#....#.#.#####.##.###.#.###.#.###..###..#..#...####.#.##.##.###.####..##.#..#######..##.#..#...###..#.##.#.###.##.#####.##.####.#..#..#.###..#..#..##.#.#.#.##.###.#.##.##..#..#..#..####.########.##.###.#.##.##.##.#.#.#.##.##.#.#.##.#.###.#..#...#.#.##.###..####.#.###.#.##.#.###...#...###.###.#..#..#..#.#.##.##.##.#####.##.##.##.#.#.#.##.########.##.##.#.#.#.##.##.##.#.#..#..#.###..#.#.#..###.............#.", g * 15 + y * 3 + x) == '#';
+}
+
+int glyphOf(int c) {
+    if (c >= '0' && c <= '9') { return c - '0'; }
+    if (c == 'x') { return 10; }
+    if (c >= 'A' && c <= 'Z') { return 11 + c - 'A'; }
+    if (c == '.') { return 37; }
+    return -1;
+}
+
+void hudPut(int x, int y, int p) {
+    if (x >= 0 && y >= 0 && x < HUD_W && y < HUD_H) { try hudPix[y * HUD_W + x] = p; }
+}
+
+// A bevelled panel: dark outline, a lit top-left edge, a shadowed bottom-right.
+void hudPanel(int x0, int w) {
+    for (int y = 0; y < HUD_H; y++) {
+        for (int x = x0; x < x0 + w; x++) {
+            int p = 0xE6151821;
+            if (x == x0 || x == x0 + w - 1 || y == 0 || y == HUD_H - 1) { p = 0xF0050608; }
+            else if (y == 1 || x == x0 + 1) { p = 0xFF353B4B; }
+            else if (y == HUD_H - 2 || x == x0 + w - 2) { p = 0xFF0C0E14; }
+            try hudPut(x, y, p);
+        }
+    }
+}
+
+void hudText(const byte[] s, int x, int y, int col) {
+    for (int i = 0; i < len(s); i++) {
+        int g = try glyphOf(try s[i]);
+        if (g < 0) { continue; }
+        for (int gy = 0; gy < 5; gy++) {
+            for (int gx = 0; gx < 3; gx++) {
+                if (try hudGlyph(g, gx, gy)) {
+                    try hudPut(x + i * 4 + gx + 1, y + gy + 1, 0xFF05060A);   // a drop shadow
+                    try hudPut(x + i * 4 + gx, y + gy, col);
+                }
+            }
+        }
+    }
+}
+
+int seasonPixel(int si, int x, int y) {
+    float dx = (float)x - 4.5;
+    float dy = (float)y - 4.5;
+    float d = sqrt(dx * dx + dy * dy);
+    if (si == 0) {                                  // spring: a blossom
+        if (d < 1.3) { return 0xFFFFE070; }
+        for (int p = 0; p < 5; p++) {
+            float a = (float)p * 1.2566 - 1.5708;
+            float qx = dx - cos(a) * 2.6;
+            float qy = dy - sin(a) * 2.6;
+            if (qx * qx + qy * qy < 2.6) { return p % 2 == 0 ? 0xFFF7A8C8 : 0xFFFBC4DA; }
+        }
+        return 0;
+    }
+    if (si == 1) {                                  // summer: the sun
+        if (d < 1.5) { return 0xFFFFF0A0; }
+        if (d < 2.6) { return 0xFFFFD040; }
+        bool ray = fabs(dx) < 0.6 || fabs(dy) < 0.6 || fabs(dx - dy) < 0.7 || fabs(dx + dy) < 0.7;
+        if (ray && d > 3.3 && d < 4.8) { return 0xFFFFB020; }
+        return 0;
+    }
+    if (si == 2) {                                  // autumn: a leaf
+        float along = (dx + dy) * 0.7071;
+        float across = (dx - dy) * 0.7071;
+        if ((along / 4.4) * (along / 4.4) + (across / 2.3) * (across / 2.3) < 1.0) { return fabs(across) < 0.5 ? 0xFF9A3A10 : (along < 0.0 ? 0xFFE8701C : 0xFFD4541A); }
+        return 0;
+    }
+    bool arm = fabs(dx) < 0.6 || fabs(dy) < 0.6 || fabs(dx - dy) < 0.7 || fabs(dx + dy) < 0.7;   // winter: a snowflake
+    if (d < 1.0) { return 0xFFFFFFFF; }
+    if (arm && d < 4.6) { return 0xFFCFE8FF; }
+    return 0;
+}
+
+int season() {
+    if (phase < 0.25) { return 0; }
+    if (phase < 0.5) { return 1; }
+    if (phase < 0.75) { return 2; }
+    return 3;
+}
+
+void paintHud() {
+    fill(hudPix, 0);
+    // the time panel
+    try hudPanel(0, TIME_W);
+    for (int y = 0; y < 10; y++) {
+        for (int x = 0; x < 10; x++) {
+            int p = try seasonPixel(try season(), x, y);
+            if (p != 0) { try hudPut(4 + x, 6 + y, p); }
+        }
+    }
+    int knob = TRACK_A + (int)(timePos * (float)(TRACK_B - TRACK_A) + 0.5);
+    for (int x = TRACK_A; x <= TRACK_B; x++) {
+        try hudPut(x, 10, x <= knob ? 0xFFFFD45A : 0xFF0A0C11);
+        try hudPut(x, 11, x <= knob ? 0xFFC9952E : 0xFF2A2F3C);
+    }
+    for (int t = 0; t < 4; t++) { try hudPut(TRACK_A + t * (TRACK_B - TRACK_A) / 3, 13, 0xFF4E5568); }
+    for (int y = 7; y <= 14; y++) {
+        for (int x = knob - 1; x <= knob + 1; x++) {
+            bool edge = x != knob || y == 7 || y == 14;
+            try hudPut(x, y, edge ? 0xFF05060A : (dragSlider || hoverTime ? 0xFFFFE9A0 : 0xFFE8ECF4));
+        }
+    }
+    int v = try multiplier();
+    byte num[5];
+    int nd = 0;
+    int t2 = v;
+    while (t2 > 0 && nd < 4) {
+        try num[3 - nd] = (byte)('0' + t2 % 10);
+        t2 = t2 / 10;
+        nd += 1;
+    }
+    byte shown[5];
+    for (int i = 0; i < 5; i++) {
+        int c = 0;
+        if (i < nd) { c = try num[4 - nd + i]; }
+        if (i == nd) { c = 'x'; }
+        try shown[i] = (byte)c;
+    }
+    try hudText(shown, TIME_W - 4 - (nd + 1) * 4 + 1, 8, 0xFFE8ECF4);
+
+    // the slots
+    try hudPanel(SLOTS_X, SLOTS_W);
+    for (int s = 0; s < HUD_SLOTS; s++) {
+        int sx = SLOTS_X + 2 + s * SLOT_STEP;
+        bool on = s == tool;
+        bool over = s == hoverSlot;
+        for (int y = 2; y < 20; y++) {
+            for (int x = sx; x < sx + 20; x++) {
+                int lx = x - sx;
+                int ly = y - 2;
+                int p = on ? 0xFF2A3142 : (over ? 0xFF222837 : 0xFF0F1219);
+                if (lx == 0 || ly == 0) { p = 0xFF07080C; }                 // sunk in
+                else if (lx == 19 || ly == 17) { p = 0xFF2C3242; }
+                if (on && (lx == 0 || lx == 19 || ly == 0 || ly == 17)) { p = 0xFFFFD45A; }
+                else if (over && (lx == 0 || lx == 19 || ly == 0 || ly == 17)) { p = 0xFF8A93A8; }
+                int art = lx >= 2 && lx < 18 && ly >= 1 && ly < 17 ? try itemPixel(s, lx - 2, ly - 1) : 0;
+                if (art != 0) { p = on || over ? art : (art & 0x00FFFFFF) | 0xFF000000; }
+                try hudPut(x, y, p);
+            }
+        }
+        if (s <= 9 && try slotUsed(s)) {
+            byte k[1];
+            k[0] = (byte)(s == 9 ? '0' : '1' + s);
+            try hudText(k, sx + 15, 13, on ? 0xFFFFD45A : 0xFF9AA2B4);
+        }
+    }
+
+    // the music button
+    try hudPanel(MUSIC_X, 22);
+    for (int y = 0; y < ART_H; y++) {
+        for (int x = 0; x < ART_W; x++) {
+            int c = try artAt(x, y, muted);
+            int p = 0;
+            if (c == '#') { p = hoverMusic ? 0xFFFFFFFF : 0xFFC9CED9; }
+            if (c == 'x') { p = 0xFFFF5A5A; }
+            if (p != 0) { try hudPut(MUSIC_X + 4 + x, 5 + y, p); }
+        }
+    }
+}
+
+void paintTip() {
+    for (int i = 0; i < TIP_W * TIP_H; i++) { try tipPix[i] = 0; }
+    switch (tipText) {
+        case 0: try tipWord("DIRT");
+        case 1: try tipWord("LAVA");
+        case 2: try tipWord("WATER");
+        case 3: try tipWord("SEEDS");
+        case 4: try tipWord("STONE");
+        case 5: try tipWord("HAMMER");
+        case 6: try tipWord("LASER");
+        case 7: try tipWord("METEOR");
+        case 100: try tipWord(muted ? "MUSIC OFF" : "MUSIC");
+        case 101: try tipWord("TIME");
+        default: try slotName(tipText);
+    }
+}
+
+void tipWord(const byte[] s) {
+    int w = len(s) * 4 + 3;
+    tipLen = w;
+    int x0 = (TIP_W - w) / 2;
+    for (int y = 0; y < TIP_H; y++) {
+        for (int x = x0; x < x0 + w; x++) {
+            bool edge = x == x0 || x == x0 + w - 1 || y == 0 || y == TIP_H - 1;
+            try tipPix[y * TIP_W + x] = edge ? 0xF0050608 : 0xE6151821;
+        }
+    }
+    for (int i = 0; i < len(s); i++) {
+        int g = try glyphOf(try s[i]);
+        if (g < 0) { continue; }
+        for (int gy = 0; gy < 5; gy++) {
+            for (int gx = 0; gx < 3; gx++) {
+                if (try hudGlyph(g, gx, gy)) { try tipPix[(2 + gy) * TIP_W + x0 + 2 + i * 4 + gx] = 0xFFE8ECF4; }
+            }
+        }
+    }
+}
+
+// Where the HUD is on the canvas, and which part of it (x, y) is over.
+float hudLeft() { return ((float)gpu_width() - ((float)HUD_W * hudS)) / 2.0; }
+
+// Slots past 7 are free for new items: an item claims its slot by answering
+// true here, drawing itself in itemPixel and naming itself in slotName.
+bool slotUsed(int s) {
+    return s < 8;
+}
+
+// The name tag of slots 8 and up (0-7 are named in paintTip).
+void slotName(int s) {
+    switch (s) {
+        default: { }
+    }
+}
+
+void hud(float mx, float my, bool down, bool pressed) {
+    float hx = (mx - try hudLeft()) / hudS;
+    float hy = (my - (float)HUD_TOP) / hudS;
+    bool inRow = hy >= 0.0 && hy < (float)HUD_H;
+    hoverSlot = -1;
+    hudS = (float)HUD_W * 3.0 <= (float)gpu_width() - 20.0 ? 3.0 : 2.0;
+    hx = (mx - try hudLeft()) / hudS;
+    hy = (my - (float)HUD_TOP) / hudS;
+    inRow = hy >= 0.0 && hy < (float)HUD_H;
+    if (inRow && hx >= (float)(SLOTS_X + 2) && hx < (float)(SLOTS_X + 2 + HUD_SLOTS * SLOT_STEP)) {
+        hoverSlot = (int)((hx - (float)(SLOTS_X + 2)) / (float)SLOT_STEP);
+        if (hoverSlot > HUD_SLOTS - 1) { hoverSlot = HUD_SLOTS - 1; }
+        if (!(try slotUsed(hoverSlot))) { hoverSlot = -1; }
+    }
+    hoverMusic = inRow && hx >= (float)MUSIC_X && hx < (float)(MUSIC_X + 22);
+    hoverTime = inRow && hx >= 0.0 && hx < (float)TIME_W;
+    overHud = inRow && hx >= 0.0 && hx < (float)HUD_W;
+    if (pressed) {
+        if (hoverSlot >= 0) { tool = hoverSlot; }
+        if (hoverMusic) { muted = !muted; }
+        dragSlider = hoverTime;
+    }
+    if (down && dragSlider) {
+        timePos = try clampf((hx - (float)TRACK_A) / (float)(TRACK_B - TRACK_A), 0.0, 1.0);
+    }
+    if (tool != lastTool) {
+        tipTimer = 75;
+        lastTool = tool;
+    }
+    if (tipTimer > 0) { tipTimer -= 1; }
+    tipText = -1;
+    if (tipTimer > 0) { tipText = tool; }
+    if (hoverSlot >= 0) { tipText = hoverSlot; }
+    if (hoverMusic) { tipText = 100; }
+    if (hoverTime) { tipText = 101; }
+}
+
+void setupHud() {
+    if (iconPipe == 0) { return; }
+    if (hudTex != 0 && hudTexW != HUD_W) {          // the row grew: a new texture
+        gpu_free(hudBind) catch { }
+        gpu_free(hudTex) catch { }
+        hudBind = 0;
+        hudTex = try gpu_texture(HUD_W, HUD_H, GPU_NEAREST);
+        hudTexW = HUD_W;
+        hudShown = -1;
+    }
+    if (hudTex == 0) {
+        hudTex = try gpu_texture(HUD_W, HUD_H, GPU_NEAREST);
+        hudTexW = HUD_W;
+        hudVerts = try gpu_buffer(120, GPU_VERTEX);
+        tipTex = try gpu_texture(TIP_W, TIP_H, GPU_NEAREST);
+        tipVerts = try gpu_buffer(120, GPU_VERTEX);
+        hudShown = -1;
+        tipShown = -2;
+    }
+    int r[2];
+    if (hudBind == 0) {
+        r[0] = hudTex;
+        hudBind = try gpu_bind(iconPipe, r);
+    }
+    if (tipBind == 0) {
+        r[0] = tipTex;
+        tipBind = try gpu_bind(iconPipe, r);
+    }
+    int knob = (int)(timePos * (float)(TRACK_B - TRACK_A) + 0.5);
+    int want = tool + 16 * (hoverSlot + 1) + 300 * (muted ? 1 : 0) + 600 * (hoverMusic ? 1 : 0) + 1200 * (dragSlider || hoverTime ? 1 : 0)
+             + 2400 * try season() + 10000 * knob + 400000 * (try multiplier() % 1000) + (int)hudS;
+    if (hudShown != want) {
+        try paintHud();
+        try gpu_texture_write(hudTex, hudPix);
+        hudShown = want;
+    }
+    int tipWant = tipText * 2 + (muted ? 1 : 0);
+    if (tipShown != tipWant) {
+        try paintTip();
+        try gpu_texture_write(tipTex, tipPix);
+        tipShown = tipWant;
+    }
+}
+
+void drawHud() {
+    try setupHud();
+    if (hudBind == 0 || tipBind == 0) { return; }
+    float left = try hudLeft();
+    try drawPanel(hudVerts, hudBind, left, (float)HUD_TOP, ((float)HUD_W * hudS), ((float)HUD_H * hudS));
+    if (tipText >= 0) {
+        float cx = left + ((float)HUD_W * hudS) / 2.0;
+        if (tipText < 100) { cx = left + ((float)(SLOTS_X + 2 + tipText * SLOT_STEP) + 10.0) * hudS; }
+        if (tipText == 100) { cx = left + ((float)MUSIC_X + 11.0) * hudS; }
+        if (tipText == 101) { cx = left + (float)TIME_W * 0.5 * hudS; }
+        try drawPanel(tipVerts, tipBind, cx - ((float)TIP_W * hudS) / 2.0, ((float)HUD_TOP + (float)HUD_H * hudS + 3.0),
+                      ((float)TIP_W * hudS), ((float)TIP_H * hudS));
+    }
+}

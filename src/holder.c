@@ -1,0 +1,1355 @@
+/* holder.c: the process that owns a running program's memory. It loads the
+ * compiled code, calls tick, and swaps code between ticks. */
+#include "cbang.h"
+#include "rt.h"
+#include "floor.h"
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <pthread.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef struct { void *dl; const CbModule *m; } Lib;
+
+static Lib cur;
+static CbCtx ctx;
+static CbHost host;
+static const char *prog_dir;
+static long tick_no;
+static int64_t tick_budget = 20000000;
+static size_t mem_used, mem_limit = (size_t)1 << 30;
+static int want_quit;         /* set by a signal, a command, the window closing or the game ending; read by both threads */
+#define quitting() __atomic_load_n(&want_quit, __ATOMIC_RELAXED)
+#define set_quit() __atomic_store_n(&want_quit, 1, __ATOMIC_RELAXED)
+static int paused;
+static long pending_steps;
+static int stepped;             /* ticks were run by hand since the last frame was handed over */
+
+/* ---------- timing ---------- */
+typedef struct { uint64_t n, over; double sum, max; float recent[1024]; } Stat;
+typedef struct { long tick; double load_ms, migrate_ms, total_ms; int migrated; } SwapRec;
+static Stat st_tick, st_interval, st_command, st_oversleep;
+static SwapRec swaps[8];
+static int nswaps;
+static double frame_ms = 1000.0 / 60;
+static uint64_t par_runs, par_chunks, par_chunks_elsewhere;
+static int par_threads = -1;
+static double display_ms;          /* display refresh period while presenting waits for it, else 0 */
+static uint64_t ticks_per_frame[4];
+
+static double now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+}
+
+static void stat_add(Stat *s, double ms, double limit) {
+    s->recent[s->n % 1024] = (float)ms;
+    s->n++;
+    s->sum += ms;
+    if (ms > s->max) s->max = ms;
+    if (ms > limit) s->over++;
+}
+
+static int cmp_float(const void *a, const void *b) {
+    float x = *(const float *)a, y = *(const float *)b;
+    return x < y ? -1 : x > y;
+}
+
+static double stat_pct(const Stat *s, double p) {
+    float tmp[1024];
+    int n = s->n < 1024 ? (int)s->n : 1024;
+    if (!n) return 0;
+    memcpy(tmp, s->recent, sizeof(float) * (size_t)n);
+    qsort(tmp, (size_t)n, sizeof(float), cmp_float);
+    return tmp[(int)((n - 1) * p)];
+}
+
+static void do_perf(Buf *b, const char *arg) {
+    if (arg && !strcmp(arg, "reset")) {
+        memset(&st_tick, 0, sizeof st_tick);
+        memset(&st_interval, 0, sizeof st_interval);
+        memset(&st_command, 0, sizeof st_command);
+        floor_window_stats_reset();
+        memset(&st_oversleep, 0, sizeof st_oversleep);
+        memset(ticks_per_frame, 0, sizeof ticks_per_frame);
+        nswaps = 0;
+        buf_puts(b, "ok: timing reset\n");
+        return;
+    }
+    const struct { const char *name; Stat *s; const char *over; } rows[] = {
+        { "tick()  ", &st_tick, "longer than one frame" },
+        { "frame   ", &st_interval, "late by more than half a frame" },
+        { "commands", &st_command, "longer than 2 ms" },
+        { "overslept", &st_oversleep, "by more than 2 ms" },
+    };
+    buf_printf(b, "one tick is %.2f ms; all times in ms; ", frame_ms);
+    if (display_ms > 0) buf_printf(b, "frames follow the display at %.0f Hz\n", 1000.0 / display_ms);
+    else buf_puts(b, "frames follow a timer\n");
+    buf_printf(b, "ticks per frame: none %llu, one %llu, two %llu, more %llu\n", (unsigned long long)ticks_per_frame[0],
+               (unsigned long long)ticks_per_frame[1], (unsigned long long)ticks_per_frame[2], (unsigned long long)ticks_per_frame[3]);
+    for (int i = 0; i < 4; i++) {
+        Stat *s = rows[i].s;
+        if (!s->n) continue;
+        buf_printf(b, "%s  n %-8llu avg %-7.3f median %-7.3f p99 %-7.3f max %-8.3f %llu %s\n", rows[i].name, (unsigned long long)s->n,
+                   s->sum / (double)s->n, stat_pct(s, 0.5), stat_pct(s, 0.99), s->max, (unsigned long long)s->over, rows[i].over);
+    }
+    floor_window_stats(b, frame_ms);
+    if (par_runs)
+        buf_printf(b, "parallel: %llu runs on %d threads, %llu chunks, %llu of them on other cores\n", (unsigned long long)par_runs, par_threads,
+                   (unsigned long long)par_chunks, (unsigned long long)par_chunks_elsewhere);
+    int n = nswaps < 8 ? nswaps : 8;
+    for (int i = 0; i < n; i++) {
+        SwapRec *r = &swaps[(nswaps - n + i) % 8];
+        buf_printf(b, "swap at tick %-7ld paused the game %.3f (%s %.3f); loading took %.1f in the background\n", r->tick, r->total_ms,
+                   r->migrated ? "migration" : "no migration", r->migrate_ms, r->load_ms);
+    }
+}
+
+/* ---------- uncaught Errors ---------- */
+typedef struct { int code; char name[48]; char fn[64]; int line; long count, first_tick, last_tick; char where[8]; } ErrEntry;
+#define ERR_CAP 64
+static ErrEntry errlog[ERR_CAP];
+static int nerrlog;
+static long err_total;
+
+static const char *err_name(const CbModule *m, int code) {
+    for (int i = 0; i < m->nerrors; i++)
+        if (m->errors[i].code == code) return m->errors[i].name;
+    return "Error";
+}
+
+static void log_error(int code, const char *where) {
+    err_total++;
+    const char *fn = ctx.err_fn ? ctx.err_fn : "?";
+    int line = ctx.err_code == code ? ctx.err_line : 0;
+    for (int i = 0; i < nerrlog; i++) {
+        ErrEntry *e = &errlog[i];
+        if (e->code == code && e->line == line && !strcmp(e->fn, fn) && !strcmp(e->where, where)) {
+            e->count++;
+            e->last_tick = tick_no;
+            return;
+        }
+    }
+    if (nerrlog == ERR_CAP) {
+        memmove(errlog, errlog + 1, sizeof(ErrEntry) * (ERR_CAP - 1));
+        nerrlog--;
+    }
+    ErrEntry *e = &errlog[nerrlog++];
+    memset(e, 0, sizeof *e);
+    e->code = code;
+    e->line = line;
+    e->count = 1;
+    e->first_tick = e->last_tick = tick_no;
+    snprintf(e->name, sizeof e->name, "%s", err_name(cur.m, code));
+    snprintf(e->fn, sizeof e->fn, "%s", fn);
+    snprintf(e->where, sizeof e->where, "%s", where);
+    fprintf(stderr, "cbang: %s returned Error %s, raised in %s at line %d (tick %ld)\n", where, e->name, e->fn, e->line, tick_no);
+}
+
+/* a path built for one call; the main thread only */
+static const char *xfmt_tmp(const char *fmt, ...) {
+    static char buf[2400];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    return buf;
+}
+
+/* ---------- memory ---------- */
+static uint32_t pool_shift(uint32_t slot_size) {
+    uint32_t shift = 10;
+    while (shift > 0 && ((uint64_t)slot_size << shift) > (1u << 20)) shift--;
+    return shift;
+}
+
+static void pool_setup(CbPool *p, uint32_t slot_size) {
+    memset(p, 0, sizeof *p);
+    p->slot_size = slot_size ? slot_size : 1;
+    p->shift = pool_shift(p->slot_size);
+}
+
+/* make room for at least n slots; 0 on failure */
+static int pool_reserve(CbPool *p, uint32_t n, int enforce_limit) {
+    uint32_t per = 1u << p->shift;
+    while (p->cap < n) {
+        size_t bytes = (size_t)per * p->slot_size;
+        if (enforce_limit && mem_used + bytes > mem_limit) return 0;
+        if (p->cap > UINT32_MAX - per) return 0;
+        uint32_t nchunks = p->cap >> p->shift;
+        uint8_t **chunks = realloc(p->chunks, sizeof *chunks * (nchunks + 1));
+        if (!chunks) return 0;
+        p->chunks = chunks;
+        uint32_t *gens = realloc(p->gens, sizeof *gens * ((size_t)p->cap + per));
+        if (!gens) return 0;
+        p->gens = gens;
+        uint8_t *chunk = calloc(per, p->slot_size);
+        if (!chunk) return 0;
+        memset(p->gens + p->cap, 0, sizeof *gens * per);
+        p->chunks[nchunks] = chunk;
+        p->cap += per;
+        mem_used += bytes;
+    }
+    return 1;
+}
+
+static void pool_destroy(CbPool *p) {
+    uint32_t nchunks = p->cap >> p->shift;
+    for (uint32_t i = 0; i < nchunks; i++) free(p->chunks[i]);
+    mem_used -= (size_t)p->cap * p->slot_size <= mem_used ? (size_t)p->cap * p->slot_size : mem_used;
+    free(p->chunks);
+    free(p->gens);
+    free(p->free_list);
+    memset(p, 0, sizeof *p);
+}
+
+static uint8_t *pool_slot(CbPool *p, uint32_t idx) {
+    return p->chunks[idx >> p->shift] + (size_t)(idx & ((1u << p->shift) - 1u)) * p->slot_size;
+}
+
+/* zero a value and apply the defaults its schema declares */
+static void init_value(const CbModule *m, const CbType *t, uint8_t *p) {
+    memset(p, 0, t->size);
+    for (int i = 0; i < t->nfields; i++) {
+        const CbField *f = &t->fields[i];
+        uint32_t n = f->count ? f->count : 1;
+        if (f->kind == CB_K_STRUCT) {
+            for (uint32_t k = 0; k < n; k++) init_value(m, &m->types[f->ref], p + f->offset + (size_t)k * f->elem_size);
+        } else if (f->has_default) {
+            for (uint32_t k = 0; k < n; k++) {
+                uint8_t *q = p + f->offset + (size_t)k * f->elem_size;
+                if (f->kind == CB_K_BOOL) *q = f->def.i ? 1 : 0;
+                else if (f->kind == CB_K_BYTE) *q = (uint8_t)f->def.i;
+                else memcpy(q, &f->def, 4);
+            }
+        }
+    }
+}
+
+static int h_alloc(CbCtx *c, int pool, CbHandle *out) {
+    CbPool *p = &c->pools[pool];
+    uint32_t idx;
+    if (p->nfree) idx = p->free_list[--p->nfree];
+    else {
+        if (p->hi == p->cap && !pool_reserve(p, p->cap + 1, 1)) return CB_E_NOMEM;
+        idx = p->hi++;
+    }
+    p->gens[idx]++;
+    p->live++;
+    c->budget -= p->slot_size / 64 + 1;
+    init_value(cur.m, &cur.m->types[pool], pool_slot(p, idx));
+    out->idx = idx;
+    out->gen = p->gens[idx];
+    return 0;
+}
+
+static int h_free(CbCtx *c, int pool, CbHandle h) {
+    CbPool *p = &c->pools[pool];
+    if (h.idx >= p->hi || !(h.gen & 1u) || p->gens[h.idx] != h.gen) return CB_E_STALE;
+    p->gens[h.idx]++;
+    p->live--;
+    if (p->gens[h.idx] >= 0xFFFFFFF0u) return 0;    /* retire the slot before its generation can wrap */
+    if (p->nfree == p->free_cap) {
+        uint32_t cap = p->free_cap ? p->free_cap * 2 : 64;
+        uint32_t *fl = realloc(p->free_list, sizeof *fl * cap);
+        if (!fl) return 0;                          /* the slot is simply not reused */
+        p->free_list = fl;
+        p->free_cap = cap;
+    }
+    p->free_list[p->nfree++] = h.idx;
+    return 0;
+}
+
+static void h_print(CbCtx *c, const char *fmt, ...) {
+    c->budget -= 64;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stdout, fmt, ap);
+    va_end(ap);
+    fflush(stdout);
+}
+
+static const char *h_errname(CbCtx *c, int32_t code) {
+    (void)c;
+    return code ? err_name(cur.m, code) : "none";
+}
+
+/* ---------- cores ----------
+ * A parallel statement hands its jobs here as a range of indexes. The range is
+ * cut into chunks that the calling thread and the workers claim until none are
+ * left. Each thread runs with a private context (its own budget, recursion
+ * counters and Error record); memory is shared, and the compiler has already
+ * proved that no two jobs touch the same memory with one of them writing. */
+typedef int (*ParBody)(CbCtx *, void *, int64_t, int64_t);
+typedef struct {
+    ParBody body;
+    void *env;
+    int64_t end, grain;
+    int64_t next;               /* next unclaimed index */
+    int stop;                   /* a job returned an Error */
+    int tickets;                /* workers still welcome to join */
+    CbCtx *parent;
+    int64_t err_at, min_budget;
+    int err_code, err_line;
+    const char *err_fn;
+} ParJob;
+
+#define PAR_MAX 32
+static pthread_mutex_t par_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t par_wake = PTHREAD_COND_INITIALIZER, par_idle = PTHREAD_COND_INITIALIZER;
+static ParJob *par_job;
+static int par_started, par_active;
+static uint32_t *par_depth[PAR_MAX];
+static int par_depth_n[PAR_MAX];
+
+static void par_work(ParJob *j, int who) {
+    CbCtx w = *j->parent;
+    w.in_parallel = 1;
+    if (who) {
+        /* a worker counts recursion from zero, on its own stack */
+        int n = cur.m->ndepth ? cur.m->ndepth : 1;
+        if (par_depth_n[who] < n) {
+            uint32_t *d = realloc(par_depth[who], sizeof(uint32_t) * (size_t)n);
+            if (!d) return;
+            par_depth[who] = d;
+            par_depth_n[who] = n;
+        }
+        memset(par_depth[who], 0, sizeof(uint32_t) * (size_t)n);
+        w.depth = par_depth[who];
+    }
+    uint64_t done = 0;
+    for (;;) {
+        if (__atomic_load_n(&j->stop, __ATOMIC_ACQUIRE)) break;
+        int64_t b = __atomic_fetch_add(&j->next, j->grain, __ATOMIC_ACQ_REL);
+        if (b >= j->end) break;
+        int64_t e = b + j->grain > j->end ? j->end : b + j->grain;
+        int code = j->body(&w, j->env, b, e);
+        done++;
+        if (code) {
+            pthread_mutex_lock(&par_mu);
+            if (!j->err_code || b < j->err_at) {
+                j->err_code = code;
+                j->err_at = b;
+                j->err_line = w.err_code == code ? w.err_line : 0;
+                j->err_fn = w.err_fn;
+            }
+            pthread_mutex_unlock(&par_mu);
+            __atomic_store_n(&j->stop, 1, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+    pthread_mutex_lock(&par_mu);
+    if (w.budget < j->min_budget) j->min_budget = w.budget;
+    par_chunks += done;
+    if (who) par_chunks_elsewhere += done;
+    pthread_mutex_unlock(&par_mu);
+}
+
+static void *par_worker(void *arg) {
+    int who = (int)(intptr_t)arg;
+#ifdef __APPLE__
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+    pthread_mutex_lock(&par_mu);
+    for (;;) {
+        while (!par_job || par_job->tickets <= 0) pthread_cond_wait(&par_wake, &par_mu);
+        ParJob *j = par_job;
+        j->tickets--;
+        par_active++;
+        pthread_mutex_unlock(&par_mu);
+        par_work(j, who);
+        pthread_mutex_lock(&par_mu);
+        if (--par_active == 0) pthread_cond_broadcast(&par_idle);
+    }
+    return NULL;
+}
+
+static void par_start(void) {
+    if (par_threads < 0) {
+        long n = sysconf(_SC_NPROCESSORS_ONLN);
+        const char *env = getenv("CBANG_THREADS");
+        if (env && atoi(env) > 0) n = atoi(env);
+        par_threads = n < 1 ? 1 : n > PAR_MAX ? PAR_MAX : (int)n;
+    }
+    if (par_started || par_threads <= 1) return;
+    par_started = 1;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 8u * 1024 * 1024);     /* the compiler bounds a program's stack well below this */
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int made = 1;
+    for (int i = 1; i < par_threads; i++) {
+        pthread_t t;
+        if (pthread_create(&t, &attr, par_worker, (void *)(intptr_t)made) == 0) made++;
+    }
+    par_threads = made;
+}
+
+static int h_par_run(CbCtx *c, int64_t begin, int64_t end, int64_t grain, ParBody body, void *env) {
+    if (end <= begin) return 0;
+    int64_t n = end - begin;
+    par_start();
+    if (c->in_parallel || par_threads <= 1) return body(c, env, begin, end);    /* already on a worker: run it here */
+    if (grain <= 0) {
+        grain = n / ((int64_t)par_threads * 8);
+        if (grain < 16) grain = 16;
+    }
+    if (n <= grain) return body(c, env, begin, end);
+    ParJob j;
+    memset(&j, 0, sizeof j);
+    j.body = body;
+    j.env = env;
+    j.end = end;
+    j.grain = grain;
+    j.next = begin;
+    j.parent = c;
+    j.min_budget = c->budget;
+    int64_t chunks = (n + grain - 1) / grain;
+    j.tickets = chunks - 1 < par_threads - 1 ? (int)(chunks - 1) : par_threads - 1;
+    pthread_mutex_lock(&par_mu);
+    par_job = &j;
+    par_runs++;
+    pthread_cond_broadcast(&par_wake);
+    pthread_mutex_unlock(&par_mu);
+    par_work(&j, 0);
+    pthread_mutex_lock(&par_mu);
+    j.tickets = 0;              /* nobody else may join */
+    par_job = NULL;
+    while (par_active) pthread_cond_wait(&par_idle, &par_mu);
+    pthread_mutex_unlock(&par_mu);
+    c->budget = j.min_budget;
+    if (j.err_code) {
+        c->err_code = j.err_code;
+        c->err_line = j.err_line;
+        c->err_fn = j.err_fn;
+    }
+    return j.err_code;
+}
+
+/* ---------- files and assets ---------- */
+static Manifest *assets;
+
+/* a name from the program becomes a path only if it cannot leave its directory */
+static int take_name(CbSlice name, char out[256]) {
+    int n = cb_textlen(name);
+    if (n <= 0 || n > 200) return 0;
+    memcpy(out, name.p, (size_t)n);
+    out[n] = 0;
+    return cb_name_ok(out);
+}
+
+static int size_of_file(const char *path, int32_t *out) {
+    struct stat st;
+    if (stat(path, &st)) return errno == ENOENT ? CB_E_NOTFOUND : CB_E_IO;
+    if (!S_ISREG(st.st_mode)) return CB_E_NOTFOUND;
+    if (st.st_size > INT32_MAX) return CB_E_TOOBIG;
+    *out = (int32_t)st.st_size;
+    return 0;
+}
+
+static int read_into(CbCtx *c, const char *path, CbSlice dst, int32_t *out) {
+    int32_t size;
+    int e = size_of_file(path, &size);
+    if (e) return e;
+    if ((uint32_t)size > dst.n) return CB_E_TOOBIG;
+    FILE *f = fopen(path, "rb");
+    if (!f) return CB_E_IO;
+    size_t got = fread(dst.p, 1, (size_t)size, f);
+    fclose(f);
+    if (got != (size_t)size) return CB_E_IO;
+    c->budget -= size / 64 + 16;
+    *out = size;
+    return 0;
+}
+
+static int h_file_read(CbCtx *c, CbSlice name, CbSlice dst, int32_t *out) {
+    char rel[256];
+    if (!take_name(name, rel)) return CB_E_BADNAME;
+    return read_into(c, xfmt_tmp("%s/data/%s", prog_dir, rel), dst, out);
+}
+
+static int h_file_size(CbCtx *c, CbSlice name, int32_t *out) {
+    (void)c;
+    char rel[256];
+    if (!take_name(name, rel)) return CB_E_BADNAME;
+    return size_of_file(xfmt_tmp("%s/data/%s", prog_dir, rel), out);
+}
+
+static int h_file_write(CbCtx *c, CbSlice name, CbSlice src, int32_t n) {
+    char rel[256];
+    if (!take_name(name, rel)) return CB_E_BADNAME;
+    if (n < 0 || (uint32_t)n > src.n) return CB_E_BOUNDS;
+    if (n > 64 * 1024 * 1024) return CB_E_TOOBIG;
+    char path[2048], tmp[2100];
+    snprintf(path, sizeof path, "%s/data/%s", prog_dir, rel);
+    for (char *p = path + strlen(prog_dir) + 1; *p; p++) {      /* make the directories on the way */
+        if (*p != '/') continue;
+        *p = 0;
+        mkdir(path, 0755);
+        *p = '/';
+    }
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return CB_E_IO;
+    size_t put = fwrite(src.p, 1, (size_t)n, f);
+    if (fclose(f) || put != (size_t)n || rename(tmp, path)) { unlink(tmp); return CB_E_IO; }
+    c->budget -= n / 64 + 16;
+    return 0;
+}
+
+static int h_asset_read(CbCtx *c, CbSlice name, CbSlice dst, int32_t *out) {
+    char rel[256];
+    if (!take_name(name, rel)) return CB_E_BADNAME;
+    const Asset *a = cb_manifest_find(assets, rel);
+    if (!a) return CB_E_NOTFOUND;
+    return read_into(c, xfmt_tmp("%s/binary/assets/%s", prog_dir, a->hash), dst, out);
+}
+
+static int h_asset_size(CbCtx *c, CbSlice name, int32_t *out) {
+    (void)c;
+    char rel[256];
+    if (!take_name(name, rel)) return CB_E_BADNAME;
+    const Asset *a = cb_manifest_find(assets, rel);
+    if (!a) return CB_E_NOTFOUND;
+    *out = (int32_t)a->size;
+    return 0;
+}
+
+/* a number that changes whenever the asset's content does; 0 if there is no such asset */
+static int32_t h_asset_version(CbCtx *c, CbSlice name) {
+    (void)c;
+    char rel[256];
+    if (!take_name(name, rel)) return 0;
+    const Asset *a = cb_manifest_find(assets, rel);
+    return a ? a->version : 0;
+}
+
+static int32_t h_assets_version(CbCtx *c) { (void)c; return assets ? assets->version : 0; }
+
+/* ---------- loading ---------- */
+static int lib_open(const char *path, Lib *l, Buf *why) {
+    l->dl = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!l->dl) { buf_printf(why, "cannot load %s: %s", path, dlerror()); return -1; }
+    const CbModule *(*get)(void) = (const CbModule *(*)(void))dlsym(l->dl, "cbang_module");
+    if (!get) { buf_printf(why, "%s is not a cbang binary", path); dlclose(l->dl); return -1; }
+    l->m = get();
+    if (l->m->abi != CB_ABI) { buf_printf(why, "%s was built for a different cbang", path); dlclose(l->dl); return -1; }
+    return 0;
+}
+
+static void run_entry(int (*fn)(CbCtx *), const char *where) {
+    ctx.budget = tick_budget;
+    ctx.err_code = 0;
+    ctx.err_fn = NULL;
+    if (cur.m->ndepth) memset(ctx.depth, 0, sizeof(uint32_t) * (size_t)cur.m->ndepth);
+    int e = fn(&ctx);
+    if (e) log_error(e, where);
+}
+
+/* ---------- migration ---------- */
+typedef struct {
+    const CbModule *om, *nm;
+    CbCtx mctx;
+    Buf *why;
+} Mig;
+
+static const CbType *type_named(const CbModule *m, const char *name) {
+    for (int i = 0; i < m->ntypes; i++)
+        if (!strcmp(m->types[i].name, name)) return &m->types[i];
+    return NULL;
+}
+
+static const CbField *field_named(const CbType *t, const char *name) {
+    for (int i = 0; i < t->nfields; i++)
+        if (!strcmp(t->fields[i].name, name)) return &t->fields[i];
+    return NULL;
+}
+
+static const CbMigrate *migrate_for(const CbModule *m, const char *type) {
+    for (int i = 0; i < m->nmigrate; i++)
+        if (!strcmp(m->migrate[i].type, type)) return &m->migrate[i];
+    return NULL;
+}
+
+static int field_compat(Mig *g, const CbField *of, const CbField *nf) {
+    if ((of->count == 0) != (nf->count == 0) || of->kind != nf->kind) return 0;
+    if (of->kind == CB_K_STRUCT || of->kind == CB_K_HANDLE) return !strcmp(g->om->types[of->ref].name, g->nm->types[nf->ref].name);
+    if (of->kind == CB_K_ENUM) return !strcmp(g->om->enums[of->ref].name, g->nm->enums[nf->ref].name);
+    return 1;
+}
+
+static int conv_struct(Mig *g, const CbType *ot, const uint8_t *op, const CbType *nt, uint8_t *np) {
+    for (int i = 0; i < nt->nfields; i++) {
+        const CbField *nf = &nt->fields[i];
+        const CbField *of = field_named(ot, nf->name);
+        if (!of || !field_compat(g, of, nf)) continue;     /* keeps its default; a migrate function may set it */
+        uint32_t on = of->count ? of->count : 1, nn = nf->count ? nf->count : 1;
+        uint32_t n = on < nn ? on : nn;
+        for (uint32_t k = 0; k < n; k++) {
+            const uint8_t *oq = op + of->offset + (size_t)k * of->elem_size;
+            uint8_t *nq = np + nf->offset + (size_t)k * nf->elem_size;
+            switch (nf->kind) {
+            case CB_K_BOOL: *nq = *oq ? 1 : 0; break;
+            case CB_K_BYTE: *nq = *oq; break;
+            case CB_K_INT: case CB_K_FLOAT: case CB_K_ERR: memcpy(nq, oq, 4); break;
+            case CB_K_HANDLE: memcpy(nq, oq, sizeof(CbHandle)); break;
+            case CB_K_ENUM: {
+                /* enum values are matched by member name */
+                int32_t v;
+                memcpy(&v, oq, 4);
+                const CbEnum *oe = &g->om->enums[of->ref], *ne = &g->nm->enums[nf->ref];
+                if (v >= 0 && v < oe->n) {
+                    for (int32_t j = 0; j < ne->n; j++)
+                        if (!strcmp(ne->members[j], oe->members[v])) { memcpy(nq, &j, 4); break; }
+                }
+                break;
+            }
+            case CB_K_STRUCT: {
+                int e = conv_struct(g, &g->om->types[of->ref], oq, &g->nm->types[nf->ref], nq);
+                if (e) return e;
+                break;
+            }
+            default: break;
+            }
+        }
+    }
+    const CbMigrate *mf = migrate_for(g->nm, nt->name);
+    if (mf) {
+        int e = mf->fn(&g->mctx, op, np);
+        if (e) {
+            buf_printf(g->why, "migrate %s returned Error %s at line %d", nt->name, err_name(g->nm, e), g->mctx.err_line);
+            return e;
+        }
+    }
+    return 0;
+}
+
+static int mig_validate(Mig *g) {
+    for (int i = 0; i < g->nm->nold; i++) {
+        const CbType *ot = type_named(g->om, g->nm->old_sizes[i].type);
+        if (!ot || ot->size != g->nm->old_sizes[i].size) {
+            buf_printf(g->why, "the new code's idea of the old %s does not match the running program", g->nm->old_sizes[i].type);
+            return -1;
+        }
+    }
+    for (int i = 0; i < g->nm->ntypes; i++) {
+        const CbType *nt = &g->nm->types[i];
+        const CbType *ot = type_named(g->om, nt->name);
+        if (!ot || migrate_for(g->nm, nt->name)) continue;
+        for (int k = 0; k < nt->nfields; k++) {
+            const CbField *of = field_named(ot, nt->fields[k].name);
+            if (of && !field_compat(g, of, &nt->fields[k])) {
+                buf_printf(g->why, "%s.%s changed type and there is no migrate %s", nt->name, nt->fields[k].name, nt->name);
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Builds the new memory beside the old one. The old memory is untouched until
+ * everything has succeeded, so a failed migration changes nothing. */
+static int migrate_memory(const CbModule *nm, void **out_state, CbPool **out_pools, Buf *why) {
+    Mig g;
+    memset(&g, 0, sizeof g);
+    g.om = cur.m;
+    g.nm = nm;
+    g.why = why;
+    g.mctx.budget = tick_budget * 50;
+    g.mctx.host = &host;
+    if (mig_validate(&g)) return -1;
+
+    const CbType *nst = &nm->types[nm->state_type], *ost = &cur.m->types[cur.m->state_type];
+    uint8_t *state = malloc(nst->size ? nst->size : 1);
+    CbPool *pools = calloc((size_t)nm->ntypes, sizeof *pools);
+    int ok = state && pools;
+    if (!ok) buf_puts(why, "out of memory while migrating");
+    for (int i = 0; ok && i < nm->ntypes; i++) pool_setup(&pools[i], nm->types[i].size);
+    if (ok) {
+        init_value(nm, nst, state);
+        if (conv_struct(&g, ost, ctx.state, nst, state)) ok = 0;
+    }
+    for (int i = 0; ok && i < nm->ntypes; i++) {
+        if (i == nm->state_type) continue;
+        const CbType *nt = &nm->types[i];
+        const CbType *ot = type_named(cur.m, nt->name);
+        if (!ot || ot == ost) continue;
+        CbPool *op = &ctx.pools[ot - cur.m->types], *np = &pools[i];
+        if (!pool_reserve(np, op->hi, 0)) { buf_puts(why, "out of memory while migrating"); ok = 0; break; }
+        np->hi = op->hi;
+        np->live = op->live;
+        memcpy(np->gens, op->gens, sizeof(uint32_t) * op->hi);
+        if (op->nfree) {
+            np->free_list = malloc(sizeof(uint32_t) * op->nfree);
+            if (!np->free_list) { buf_puts(why, "out of memory while migrating"); ok = 0; break; }
+            memcpy(np->free_list, op->free_list, sizeof(uint32_t) * op->nfree);
+            np->nfree = np->free_cap = op->nfree;
+        }
+        for (uint32_t s = 0; s < op->hi; s++) {
+            if (!(op->gens[s] & 1u)) continue;
+            uint8_t *nq = pool_slot(np, s);
+            init_value(nm, nt, nq);
+            if (conv_struct(&g, ot, pool_slot(op, s), nt, nq)) { ok = 0; break; }
+        }
+    }
+    if (!ok) {
+        if (pools) for (int i = 0; i < nm->ntypes; i++) pool_destroy(&pools[i]);
+        free(pools);
+        free(state);
+        return -1;
+    }
+    *out_state = state;
+    *out_pools = pools;
+    return 0;
+}
+
+/* A swap has two halves. Loading the new library can take the operating system
+ * over 100 ms, so it happens on a thread while the game keeps ticking. The
+ * switch itself runs between two ticks and costs only the migration. */
+typedef struct {
+    int active;         /* requested and not yet finished */
+    int done;           /* the loader has finished; written by the loader thread */
+    int threaded;
+    int failed;
+    int fd;             /* the client waiting for the outcome */
+    char path[1200];
+    int has_lib;        /* the code changed */
+    Lib lib;
+    char assets_id[17];
+    Manifest *man;      /* the assets changed */
+    Buf why;
+    pthread_t thread;
+    double t0, load_ms;
+} Pending;
+static Pending pend;
+
+static void *loader_main(void *arg) {
+    (void)arg;
+    if (pend.assets_id[0]) {
+        pend.man = cb_manifest_load(prog_dir, pend.assets_id);
+        if (!pend.man) { buf_printf(&pend.why, "cannot read the asset snapshot %s", pend.assets_id); pend.failed = 1; }
+        /* a new or changed shader file: get the driver's slow work done here, not in a tick */
+        for (int i = 0; pend.man && assets && i < pend.man->n; i++) {
+            const Asset *now = &pend.man->items[i], *was = cb_manifest_find(assets, now->name);
+            if ((was && !strcmp(was->hash, now->hash)) || now->size <= 0 || now->size > 1024 * 1024) continue;
+            size_t len;
+            char path[2400];
+            snprintf(path, sizeof path, "%s/binary/assets/%s", prog_dir, now->hash);
+            char *text = read_file(path, &len);
+            if (!text) continue;
+            gpu_warm(was ? was->hash : NULL, now->hash, text, len);     /* a new file is read for how it wants to be built */
+            free(text);
+        }
+    }
+    if (!pend.failed && pend.has_lib) pend.failed = lib_open(pend.path, &pend.lib, &pend.why);
+    if (pend.failed && pend.man) { cb_manifest_free(pend.man); pend.man = NULL; }
+    pend.load_ms = now_ms() - pend.t0;
+    __atomic_store_n(&pend.done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/* returns 1 if the answer will come later, from swap_poll */
+static int swap_begin(char *arg, Buf *reply) {
+    char *hash = arg, *aid = strchr(arg, ' ');
+    if (aid) *aid++ = 0;
+    if (strlen(hash) != 16 || strspn(hash, "0123456789abcdef") != 16 || (aid && (strlen(aid) != 16 || strspn(aid, "0123456789abcdef") != 16))) {
+        buf_puts(reply, "refused: bad version id\n");
+        return 0;
+    }
+    int code_changed = strcmp(hash, "0000000000000000") && strcmp(hash, cur.m->code_hash);     /* all zeros: keep the code */
+    int assets_changed = aid && (!assets || strcmp(aid, assets->id));
+    if (!code_changed && !assets_changed) { buf_puts(reply, "ok: already running this version\n"); return 0; }
+    if (pend.active) { buf_puts(reply, "refused: another change is still being applied; run cbang apply again\n"); return 0; }
+    memset(&pend, 0, sizeof pend);
+    pend.has_lib = code_changed;
+    if (assets_changed) snprintf(pend.assets_id, sizeof pend.assets_id, "%s", aid);
+    snprintf(pend.path, sizeof pend.path, "%s/binary/%s.so", prog_dir, hash);
+    buf_puts(&pend.why, "");
+    pend.t0 = now_ms();
+    pend.fd = -1;
+    pend.active = 1;
+    if (pthread_create(&pend.thread, NULL, loader_main, NULL) == 0) pend.threaded = 1;
+    else loader_main(NULL);
+    return 1;
+}
+
+static void swap_finish(Lib nl, double load_ms, Buf *reply) {
+    Buf why = { 0 };
+    buf_puts(&why, "");
+    double t0 = now_ms(), migrate_ms = 0;
+    int migrated = 0;
+    uint32_t *depth = calloc((size_t)(nl.m->ndepth ? nl.m->ndepth : 1), sizeof *depth);
+    if (!depth) { dlclose(nl.dl); buf_puts(reply, "refused: out of memory\n"); return; }
+
+    if (!strcmp(nl.m->schema_hash, cur.m->schema_hash)) {
+        buf_printf(reply, "ok: code swapped at tick %ld, memory untouched\n", tick_no);
+    } else {
+        if (strcmp(nl.m->from_schema_hash, cur.m->schema_hash)) {
+            dlclose(nl.dl);
+            free(depth);
+            buf_puts(reply, "refused: this build was made against a different running version; run cbang apply again\n");
+            return;
+        }
+        void *state;
+        CbPool *pools;
+        if (migrate_memory(nl.m, &state, &pools, &why)) {
+            dlclose(nl.dl);
+            free(depth);
+            buf_printf(reply, "refused: %s; nothing was changed\n", why.p);
+            return;
+        }
+        for (int i = 0; i < cur.m->ntypes; i++) pool_destroy(&ctx.pools[i]);
+        free(ctx.pools);
+        free(ctx.state);
+        ctx.state = state;
+        ctx.pools = pools;
+        migrated = 1;
+        migrate_ms = now_ms() - t0;
+        buf_printf(reply, "ok: code swapped at tick %ld, memory migrated to the new layout\n", tick_no);
+    }
+    free(ctx.depth);
+    ctx.depth = depth;
+    dlclose(cur.dl);
+    cur = nl;
+    nerrlog = 0;
+    err_total = 0;
+    SwapRec *r = &swaps[nswaps++ % 8];
+    r->tick = tick_no;
+    r->load_ms = load_ms;
+    r->migrate_ms = migrate_ms;
+    r->total_ms = now_ms() - t0;
+    r->migrated = migrated;
+}
+
+static void send_reply(int fd, Buf *reply) {
+    size_t off = 0;
+    while (fd >= 0 && off < reply->n) {
+        ssize_t w = write(fd, reply->p + off, reply->n - off);
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+    if (fd >= 0) close(fd);
+    free(reply->p);
+    reply->p = NULL;
+}
+
+/* called between ticks: completes a swap whose library has finished loading */
+static void swap_poll(int wait) {
+    if (!pend.active) return;
+    if (!wait && !__atomic_load_n(&pend.done, __ATOMIC_ACQUIRE)) return;
+    if (pend.threaded) pthread_join(pend.thread, NULL);
+    Buf reply = { 0 };
+    buf_puts(&reply, "");
+    if (pend.failed) buf_printf(&reply, "refused: %s\n", pend.why.p);
+    else {
+        if (pend.has_lib) swap_finish(pend.lib, pend.load_ms, &reply);
+        /* code and assets are one change: a refused swap leaves both as they were */
+        if (pend.man && (!pend.has_lib || !strncmp(reply.p, "ok", 2))) {
+            cb_manifest_free(assets);
+            assets = pend.man;
+            pend.man = NULL;
+            if (pend.has_lib) { reply.p[--reply.n] = 0; buf_puts(&reply, "; assets updated\n"); }
+            else buf_printf(&reply, "ok: assets updated at tick %ld, code and memory untouched\n", tick_no);
+        }
+        cb_manifest_free(pend.man);
+    }
+    send_reply(pend.fd, &reply);
+    free(pend.why.p);
+    pend.active = 0;
+}
+
+/* ---------- dump ---------- */
+/* a byte array holding printable text is shown as that text */
+static int dump_text(Buf *b, const CbField *f, const uint8_t *q) {
+    if (f->kind != CB_K_BYTE) return 0;
+    uint32_t n = 0;
+    while (n < f->count && q[n]) {
+        if (q[n] < 32 || q[n] > 126 || q[n] == '"') return 0;
+        n++;
+    }
+    if (!n) return 0;
+    for (uint32_t k = n; k < f->count; k++)
+        if (q[k]) return 0;
+    buf_printf(b, "\"%.*s\"", (int)n, (const char *)q);
+    return 1;
+}
+
+static void dump_value(Buf *b, const CbModule *m, const CbField *f, const uint8_t *q) {
+    switch (f->kind) {
+    case CB_K_INT: { int32_t v; memcpy(&v, q, 4); buf_printf(b, "%d", v); break; }
+    case CB_K_FLOAT: {
+        float v;
+        char tmp[48];
+        memcpy(&v, q, 4);
+        snprintf(tmp, sizeof tmp, "%g", (double)v);
+        if (!strpbrk(tmp, ".einf")) strcat(tmp, ".0");
+        buf_puts(b, tmp);
+        break;
+    }
+    case CB_K_BOOL: buf_puts(b, *q ? "true" : "false"); break;
+    case CB_K_BYTE: buf_printf(b, "%u", *q); break;
+    case CB_K_ERR: { int32_t v; memcpy(&v, q, 4); buf_puts(b, v ? err_name(m, v) : "none"); break; }
+    case CB_K_ENUM: {
+        int32_t v;
+        memcpy(&v, q, 4);
+        const CbEnum *e = &m->enums[f->ref];
+        if (v >= 0 && v < e->n) buf_puts(b, e->members[v]);
+        else buf_printf(b, "%d", v);
+        break;
+    }
+    case CB_K_HANDLE: {
+        CbHandle h;
+        memcpy(&h, q, sizeof h);
+        if (!h.gen && !h.idx) buf_puts(b, "null");
+        else buf_printf(b, "%s#%u%s", m->types[f->ref].name, h.idx, cb_deref(&ctx, f->ref, h) ? "" : "(stale)");
+        break;
+    }
+    case CB_K_STRUCT: {
+        const CbType *t = &m->types[f->ref];
+        buf_puts(b, "{ ");
+        for (int i = 0; i < t->nfields; i++) {
+            const CbField *sf = &t->fields[i];
+            buf_printf(b, "%s%s = ", i ? ", " : "", sf->name);
+            if (sf->count && dump_text(b, sf, q + sf->offset)) {
+            } else if (sf->count) {
+                buf_puts(b, "[");
+                for (uint32_t k = 0; k < sf->count && k < 16; k++) {
+                    if (k) buf_puts(b, ", ");
+                    dump_value(b, m, sf, q + sf->offset + (size_t)k * sf->elem_size);
+                }
+                if (sf->count > 16) buf_printf(b, ", ... (%u total)", sf->count);
+                buf_puts(b, "]");
+            } else dump_value(b, m, sf, q + sf->offset);
+        }
+        buf_puts(b, " }");
+        break;
+    }
+    default: buf_puts(b, "?"); break;
+    }
+}
+
+static void dump_fields(Buf *b, const CbModule *m, const CbType *t, const uint8_t *p, const char *sep, const char *indent) {
+    for (int i = 0; i < t->nfields; i++) {
+        const CbField *f = &t->fields[i];
+        buf_printf(b, "%s%s = ", i ? sep : indent, f->name);
+        if (f->count && dump_text(b, f, p + f->offset)) {
+        } else if (f->count) {
+            buf_puts(b, "[");
+            for (uint32_t k = 0; k < f->count && k < 16; k++) {
+                if (k) buf_puts(b, ", ");
+                dump_value(b, m, f, p + f->offset + (size_t)k * f->elem_size);
+            }
+            if (f->count > 16) buf_printf(b, ", ... (%u total)", f->count);
+            buf_puts(b, "]");
+        } else dump_value(b, m, f, p + f->offset);
+    }
+}
+
+static void do_dump(Buf *b) {
+    const CbModule *m = cur.m;
+    buf_printf(b, "tick %ld, code %s, memory %zu KB in pools\n", tick_no, m->code_hash, mem_used / 1024);
+    buf_puts(b, "globals:\n");
+    dump_fields(b, m, &m->types[m->state_type], ctx.state, "\n  ", "  ");
+    if (m->types[m->state_type].nfields) buf_puts(b, "\n");
+    for (int i = 0; i < m->ntypes; i++) {
+        if (i == m->state_type) continue;
+        CbPool *p = &ctx.pools[i];
+        buf_printf(b, "%s: %u alive\n", m->types[i].name, p->live);
+        uint32_t shown = 0;
+        for (uint32_t s = 0; s < p->hi; s++) {
+            if (!(p->gens[s] & 1u)) continue;
+            if (shown++ == 100) { buf_printf(b, "  ... and %u more\n", p->live - 100); break; }
+            buf_printf(b, "  #%u: ", s);
+            dump_fields(b, m, &m->types[i], pool_slot(p, s), ", ", "");
+            buf_puts(b, "\n");
+        }
+    }
+}
+
+static const char *kind_name(const CbModule *m, const CbField *f) {
+    switch (f->kind) {
+    case CB_K_INT: return "int";
+    case CB_K_FLOAT: return "float";
+    case CB_K_BOOL: return "bool";
+    case CB_K_BYTE: return "byte";
+    case CB_K_ERR: return "Error";
+    case CB_K_ENUM: return m->enums[f->ref].name;
+    case CB_K_STRUCT: return m->types[f->ref].name;
+    case CB_K_HANDLE: return xfmt("%s@", m->types[f->ref].name);
+    default: return "int";
+    }
+}
+
+/* the running layout as C! declarations, in the form the compiler writes */
+static void do_schema(Buf *b) {
+    const CbModule *m = cur.m;
+    for (int i = 0; i < m->nenums; i++) {
+        buf_printf(b, "enum %s {", m->enums[i].name);
+        for (int k = 0; k < m->enums[i].n; k++) buf_printf(b, "%s %s", k ? "," : "", m->enums[i].members[k]);
+        buf_puts(b, " }\n");
+    }
+    for (int i = 0; i < m->ntypes; i++) {
+        const CbType *t = &m->types[i];
+        int is_state = i == m->state_type;
+        if (!is_state) buf_printf(b, "struct %s {", t->name);
+        for (int k = 0; k < t->nfields; k++) {
+            const CbField *f = &t->fields[k];
+            const char *sep = is_state ? "" : " ";
+            if (f->count) buf_printf(b, "%s%s %s[%u];", sep, kind_name(m, f), f->name, f->count);
+            else buf_printf(b, "%s%s %s;", sep, kind_name(m, f), f->name);
+            if (is_state) buf_puts(b, "\n");
+        }
+        if (!is_state) buf_puts(b, " }\n");
+    }
+}
+
+static void do_errors(Buf *b) {
+    if (!nerrlog) { buf_puts(b, "no uncaught Errors since the last swap\n"); return; }
+    buf_printf(b, "%ld uncaught Errors since the last swap:\n", err_total);
+    for (int i = 0; i < nerrlog; i++) {
+        ErrEntry *e = &errlog[i];
+        buf_printf(b, "  %s raised in %s at line %d, returned from %s: %ld times (ticks %ld to %ld)\n", e->name, e->fn, e->line, e->where,
+                   e->count, e->first_tick, e->last_tick);
+    }
+}
+
+/* ---------- control socket ---------- */
+static int srv = -1;
+static char sock_path[108];
+
+void cb_sock_path(const char *dir, char *out, size_t n) {
+    char real[4096];
+    if (!realpath(dir, real)) snprintf(real, sizeof real, "%s", dir);
+    char hex[17];
+    hash_hex(fnv1a(real, strlen(real), FNV_SEED), hex);
+    snprintf(out, n, "/tmp/cbang-%s.sock", hex);
+}
+
+static int server_start(void) {
+    cb_sock_path(prog_dir, sock_path, sizeof sock_path);
+    if (cb_client(prog_dir, "status", 1, NULL) == 0) {
+        fprintf(stderr, "cbang: %s is already running; use `cbang apply %s` to change it\n", prog_dir, prog_dir);
+        return -1;
+    }
+    unlink(sock_path);
+    srv = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof addr.sun_path, "%s", sock_path);
+    if (srv < 0 || bind(srv, (struct sockaddr *)&addr, sizeof addr) || listen(srv, 8)) {
+        fprintf(stderr, "cbang: cannot open control socket %s: %s\n", sock_path, strerror(errno));
+        return -1;
+    }
+    chmod(sock_path, 0600);
+    fcntl(srv, F_SETFL, fcntl(srv, F_GETFL) | O_NONBLOCK);
+    return 0;
+}
+
+/* returns 1 if the answer is deferred and the connection must stay open */
+static int handle_command(char *line, Buf *reply) {
+    char *arg = strchr(line, ' ');
+    if (arg) *arg++ = 0;
+    if (!strcmp(line, "status")) {
+        buf_printf(reply, "running code=%s source=%s schema=%s assets=%s tick=%ld errors=%ld\n", cur.m->code_hash, cur.m->source_hash,
+                   cur.m->schema_hash, assets ? assets->id : "none", tick_no, err_total);
+    } else if (!strcmp(line, "swap") && arg) {
+        return swap_begin(arg, reply);
+    } else if (!strcmp(line, "dump")) {
+        do_dump(reply);
+    } else if (!strcmp(line, "schema")) {
+        do_schema(reply);
+    } else if (!strcmp(line, "perf")) {
+        do_perf(reply, arg);
+    } else if (!strcmp(line, "audio")) {
+        floor_audio_stats(reply);
+    } else if (!strcmp(line, "gpu")) {
+        gpu_stats(reply);
+    } else if (!strcmp(line, "wav") && arg) {
+        if (floor_audio_wav(arg)) buf_printf(reply, "failed: cannot write %s\n", arg);
+        else buf_printf(reply, "ok: wrote %s\n", arg);
+    } else if (!strcmp(line, "errors")) {
+        do_errors(reply);
+    } else if (!strcmp(line, "shot") && arg) {
+        if (floor_shot(arg)) buf_printf(reply, "failed: cannot write %s\n", arg);
+        else buf_printf(reply, "ok: wrote %s\n", arg);
+    } else if (!strcmp(line, "key") && arg) {
+        int code = 0, down = 0;
+        if (sscanf(arg, "%d %d", &code, &down) == 2) { floor_set_key(code, down); buf_puts(reply, "ok\n"); }
+        else buf_puts(reply, "failed: usage: key CODE 0|1\n");
+    } else if (!strcmp(line, "mouse") && arg) {
+        float x = 0, y = 0;
+        if (sscanf(arg, "%f %f", &x, &y) == 2) { floor_set_mouse(x, y); buf_puts(reply, "ok\n"); }
+        else buf_puts(reply, "failed: usage: mouse X Y\n");
+    } else if (!strcmp(line, "button") && arg) {
+        int b = 0, down = 0;
+        if (sscanf(arg, "%d %d", &b, &down) == 2 && b >= 1 && b <= 5) { floor_set_button(b, down); buf_puts(reply, "ok\n"); }
+        else buf_puts(reply, "failed: usage: button MOUSE_LEFT|MOUSE_MIDDLE|MOUSE_RIGHT|MOUSE_BACK|MOUSE_FORWARD 0|1\n");
+    } else if (!strcmp(line, "wheel") && arg) {
+        float x = 0, y = 0;
+        if (sscanf(arg, "%f %f", &x, &y) == 2) { floor_add_wheel(x, y); buf_puts(reply, "ok\n"); }
+        else buf_puts(reply, "failed: usage: wheel DX DY\n");
+    } else if (!strcmp(line, "type") && arg) {
+        floor_add_text(arg);
+        buf_puts(reply, "ok\n");
+    } else if (!strcmp(line, "step") && arg) {
+        long n = atol(arg);
+        if (n < 1 || n > 100000000) buf_puts(reply, "failed: step takes a tick count\n");
+        else { pending_steps += n; buf_printf(reply, "ok: running %ld ticks\n", n); }
+    } else if (!strcmp(line, "quit")) {
+        set_quit();
+        buf_puts(reply, "ok: quitting\n");
+    } else {
+        buf_puts(reply, "failed: unknown command\n");
+    }
+    return 0;
+}
+
+static void server_poll(void) {
+    for (;;) {
+        int fd = accept(srv, NULL, NULL);
+        if (fd < 0) return;
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
+        struct timeval tv = { 2, 0 };
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+        char line[2048];
+        size_t n = 0;
+        while (n < sizeof line - 1) {
+            ssize_t r = read(fd, line + n, 1);
+            if (r <= 0 || line[n] == '\n') break;
+            n++;
+        }
+        line[n] = 0;
+        Buf reply = { 0 };
+        buf_puts(&reply, "");
+        int stepping = !strncmp(line, "step ", 5);
+        double c0 = now_ms();
+        int deferred = handle_command(line, &reply);
+        if (!stepping) stat_add(&st_command, now_ms() - c0, 2.0);
+        if (deferred) {
+            pend.fd = fd;
+            free(reply.p);
+            continue;
+        }
+        if (stepping && pending_steps > 0) {
+            /* run the requested ticks before answering, so the caller sees their effect */
+            stepped = 1;
+            while (pending_steps > 0 && !quitting()) {
+                swap_poll(0);
+                floor_set_virtual_ms(tick_no * 1000 / 60);
+                floor_input_tick();
+                run_entry(cur.m->tick, "tick");
+                floor_after_tick(1);
+                tick_no++;
+                pending_steps--;
+            }
+        }
+        send_reply(fd, &reply);
+    }
+}
+
+int cb_client(const char *dir, const char *cmd, int quiet, char **reply) {
+    char path[108];
+    cb_sock_path(dir, path, sizeof path);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof addr.sun_path, "%s", path);
+    if (fd < 0 || connect(fd, (struct sockaddr *)&addr, sizeof addr)) {
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    char *msg = xfmt("%s\n", cmd);
+    if (write(fd, msg, strlen(msg)) < 0) { close(fd); return -1; }
+    Buf b = { 0 };
+    buf_puts(&b, "");
+    char tmp[4096];
+    ssize_t r;
+    while ((r = read(fd, tmp, sizeof tmp - 1)) > 0) {
+        tmp[r] = 0;
+        buf_puts(&b, tmp);
+    }
+    close(fd);
+    if (!quiet) fputs(b.p, stdout);
+    if (reply) *reply = b.p;
+    else free(b.p);
+    return 0;
+}
+
+/* ---------- main loop ---------- */
+static void on_signal(int sig) { (void)sig; set_quit(); }
+
+static RunOpts *run_opts;
+
+/* The game: ticks, commands and swaps. Game time advances in fixed ticks of T
+ * ms. The display paces the loop when there is one, and a timer on an absolute
+ * grid does otherwise. Measured time is snapped to whole periods so jitter
+ * cannot turn 1,1,1,1 ticks into 0,2,0,2. */
+static void *game_main(void *arg) {
+    (void)arg;
+    RunOpts *o = run_opts;
+#ifdef __APPLE__
+    if (!o->headless) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+    run_entry(cur.m->init, "init");
+    floor_after_tick(0);
+    floor_publish();
+
+    double T = o->fps > 0 ? 1000.0 / o->fps : 0;
+    if (T > 0) frame_ms = T;
+    double acc = 0, last = now_ms(), grid = last, timer_until = 0;
+    int misses = 0;
+    while (!quitting() && (!o->ticks || tick_no < o->ticks)) {
+        /* wait for the display's next refresh, if a display is pacing us */
+        int by_display = 0;
+        display_ms = o->headless ? 0 : floor_refresh_ms();
+        if (display_ms > 0 && now_ms() >= timer_until) {
+            if (floor_wait_vblank(display_ms + 4.0)) { by_display = 1; misses = 0; }
+            else if (++misses >= 3) { timer_until = now_ms() + 2000; misses = 0; }      /* no signal: use the timer for a while */
+        }
+        double loop0 = now_ms();
+        double G = T;                       /* the period one pass should take */
+        if (by_display && (G <= 0 || display_ms < G)) G = display_ms;
+
+        server_poll();
+        swap_poll(0);                       /* swaps happen here, between ticks, with an empty stack */
+
+        int due = 0;
+        if (paused) {
+            last = loop0;
+        } else if (T <= 0) {
+            due = 1;
+        } else {
+            double dt = loop0 - last;
+            last = loop0;
+            stat_add(&st_interval, dt, G * 1.5);
+            double k = floor(dt / G + 0.5);
+            if (k >= 1 && fabs(dt - k * G) < 0.25 * G) dt = k * G;
+            if (dt > 250.0) dt = T;         /* after a long stall, carry on from here */
+            acc += dt;
+            due = (int)floor(acc / T + 1e-6);
+            if (due > 8) { due = 8; acc = 0; } else acc -= due * T;
+        }
+        if (!paused) ticks_per_frame[due < 3 ? due : 3]++;
+        for (int i = 0; i < due && !quitting(); i++) {
+            if (o->headless) floor_set_virtual_ms(tick_no * 1000 / 60);
+            double t0 = now_ms();
+            floor_input_tick();
+            run_entry(cur.m->tick, "tick");
+            stat_add(&st_tick, now_ms() - t0, frame_ms);
+            floor_after_tick(0);
+            tick_no++;
+            if (o->ticks && tick_no >= o->ticks) break;
+        }
+        if (due > 0 || stepped) {
+            stepped = 0;
+            floor_publish();
+        }
+
+        double n = now_ms();
+        if (by_display) { grid = n; continue; }
+        if (paused) G = 2.0;                /* stay responsive to commands */
+        if (G <= 0) continue;
+        grid += G;
+        if (grid < n - G || grid > n + 2 * G) grid = n + G;     /* lost the grid: restart it from here */
+        if (grid > n) {
+            double want = grid - n;
+            struct timespec d = { (time_t)(want / 1000.0), (long)(fmod(want, 1000.0) * 1e6) };
+            nanosleep(&d, NULL);
+            stat_add(&st_oversleep, now_ms() - n - want, 2.0);
+        }
+    }
+    set_quit();
+    floor_wake();
+    return NULL;
+}
+
+int cb_run(const char *dir, RunOpts *o) {
+    prog_dir = dir;
+    CompileResult res;
+    if (cb_compile(dir, NULL, NULL, &res)) {
+        fputs(cb_diag.p ? cb_diag.p : "", stderr);
+        fprintf(stderr, "cbang: %s does not compile\n", dir);
+        return 1;
+    }
+    char assets_id[17];
+    if (cb_snapshot_assets(dir, assets_id) || !(assets = cb_manifest_load(dir, assets_id))) {
+        fputs(cb_diag.p ? cb_diag.p : "", stderr);
+        fprintf(stderr, "cbang: cannot snapshot %s/changeable/assets\n", dir);
+        return 1;
+    }
+    Buf why = { 0 };
+    buf_puts(&why, "");
+    if (lib_open(res.lib_path, &cur, &why)) { fprintf(stderr, "cbang: %s\n", why.p); return 1; }
+    const char *env;
+    if ((env = getenv("CBANG_BUDGET")) && atoll(env) > 0) tick_budget = atoll(env);
+    if ((env = getenv("CBANG_MEM_MB")) && atoll(env) > 0) mem_limit = (size_t)atoll(env) << 20;
+
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+    if (server_start()) return 1;
+    if (floor_init(o, dir)) { unlink(sock_path); return 1; }
+
+    memset(&host, 0, sizeof host);
+    host.alloc = h_alloc;
+    host.free_ = h_free;
+    host.print = h_print;
+    host.errname = h_errname;
+    floor_fill_host(&host);
+    host.file_read = h_file_read;
+    host.file_write = h_file_write;
+    host.file_size = h_file_size;
+    host.asset_read = h_asset_read;
+    host.asset_size = h_asset_size;
+    host.asset_version = h_asset_version;
+    host.assets_version = h_assets_version;
+    host.par_run = h_par_run;
+
+    const CbModule *m = cur.m;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.host = &host;
+    ctx.state = malloc(m->types[m->state_type].size ? m->types[m->state_type].size : 1);
+    ctx.pools = calloc((size_t)m->ntypes, sizeof *ctx.pools);
+    ctx.depth = calloc((size_t)(m->ndepth ? m->ndepth : 1), sizeof *ctx.depth);
+    if (!ctx.state || !ctx.pools || !ctx.depth) { fprintf(stderr, "cbang: out of memory\n"); return 1; }
+    init_value(m, &m->types[m->state_type], ctx.state);
+    for (int i = 0; i < m->ntypes; i++) pool_setup(&ctx.pools[i], m->types[i].size);
+
+    paused = o->paused;
+    if (o->headless) floor_set_virtual_ms(0);
+    fprintf(stderr, "cbang: running %s (code %s)%s\n", dir, m->code_hash, paused ? ", paused: advance with `cbang step`" : "");
+    run_opts = o;
+    if (o->headless) {
+        game_main(NULL);
+    } else {
+        /* the game gets its own thread; this one stays with the window system */
+        pthread_t game;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 8u * 1024 * 1024);     /* as much as a main thread has: the stack bound assumes it */
+        if (pthread_create(&game, &attr, game_main, NULL)) { fprintf(stderr, "cbang: cannot start the game thread\n"); return 1; }
+        floor_window_loop(&want_quit);
+        set_quit();
+        pthread_join(game, NULL);
+    }
+    swap_poll(1);
+    close(srv);
+    unlink(sock_path);
+    floor_shutdown();
+    fprintf(stderr, "cbang: stopped at tick %ld\n", tick_no);
+    return 0;
+}

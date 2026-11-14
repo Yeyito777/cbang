@@ -1,0 +1,102 @@
+// Once Malachar is below half health he calls his raven. It circles him and
+// every few seconds dives at you. Any of your bolts knocks it out of the sky.
+
+struct Raven {
+    float x;
+    float y;
+    float vx;
+    float vy;
+    int t;
+    int diving;         // ticks left in the current dive
+    float aimX;
+    float aimY;
+    bool hitThisDive;
+}
+
+bool ravenCalled;
+
+void stepRaven() {
+    if (phase != FIGHT) {
+        for (Raven@ r in Raven) { try free r; }
+        return;
+    }
+    if (try !ravenCalled && count(Raven) == 0 && foe.hp < 50.0 && foe.hp > 0.0) {
+        ravenCalled = true;
+        Raven@ r = try new Raven;
+        try r.x = foe.x;
+        try r.y = foe.y - 40.0;
+        try r.t = 0;
+        try burst(r.x, r.y, 30, 0x401050, 2.5);
+        try popWord(foe.x, foe.y - 58.0, WORD_HA, 0xFF6070);
+    }
+    for (Raven@ r in Raven) {
+        try r.t += 1;
+        int t = try r.t;
+        float gx = 0.0;
+        float gy = 0.0;
+        if (try r.diving > 0) {
+            try r.diving -= 1;
+            gx = try r.aimX;
+            gy = try r.aimY;
+            try r.vx += (gx - r.x) * 0.012;
+            try r.vy += (gy - r.y) * 0.012;
+            if (try !r.hitThisDive && hero.hp > 0.0 && hero.invuln == 0 && fabs(r.x - hero.x) < 9.0 && r.y > hero.y - 32.0 && r.y < hero.y) {
+                if (try hero.shielding) {
+                    try hero.shieldFlash = 8;
+                    try r.vx = 0.0 - r.vx * 1.5;
+                    try r.vy = -3.0;
+                    try r.diving = 0;
+                } else {
+                    try hurt(hero, 5.0, signf(r.vx) * 1.5, 0xB040C0);
+                }
+                try r.hitThisDive = true;
+            }
+        } else {
+            // circle above its master
+            float a = (float)t * 0.05;
+            gx = try foe.x + cos(a) * 26.0;
+            gy = try foe.y - 52.0 + sin(a * 2.0) * 8.0;
+            try r.vx += (gx - r.x) * 0.02;
+            try r.vy += (gy - r.y) * 0.02;
+            if (t % 230 == 0) {
+                try r.diving = 70;
+                try r.hitThisDive = false;
+                try r.aimX = hero.x;
+                try r.aimY = hero.y - 16.0;
+            }
+        }
+        try r.vx *= 0.93;
+        try r.vy *= 0.93;
+        try r.x += r.vx;
+        try r.y += r.vy;
+        // your bolts swat it down
+        for (Bolt@ b in Bolt) {
+            if (try b.owner == hero && fabs(b.x - r.x) < 8.0 && fabs(b.y - r.y) < 7.0) {
+                try burst(r.x, r.y, 30, 0x302040, 2.5);
+                try burst(r.x, r.y, 10, 0xFFFFFF, 1.5);
+                try free b;
+                try free r;
+                break;
+            }
+        }
+    }
+}
+
+void drawRaven() {
+    for (Raven@ r in Raven) {
+        int x = try (int)r.x;
+        int y = try (int)r.y;
+        int t = try r.t;
+        int f = try r.vx < 0.0 ? -1 : 1;
+        int flap = (t / 5) % 2 == 0 ? -3 : 1;
+        try box(x - 3, y - 1, 7, 3, 0x14101C);
+        try box(x + f * 3 - 1, y - 2, 3, 3, 0x14101C);
+        try dot(x + f * 4, y - 1, 0xFF3030);
+        try dot(x + f * 6, y, 0xE0B040);
+        try box(x - 8, y + flap, 6, 1, 0x231A30);
+        try box(x + 3, y + flap, 6, 1, 0x231A30);
+        try box(x - 5, y + flap / 2, 3, 1, 0x231A30);
+        try box(x + 3, y + flap / 2, 3, 1, 0x231A30);
+        if (try r.diving > 0 && frame % 4 < 2) { try dot(x - f * 5, y, 0xB040C0); }
+    }
+}

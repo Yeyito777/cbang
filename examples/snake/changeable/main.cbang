@@ -1,0 +1,12 @@
+void init() {
+    try reset();
+}
+
+void tick() {
+    try readInput();
+    frame += 1;
+    if (!dead && (frame % speed catch 1) == 0) {
+        try advance();
+    }
+    try draw();
+}

@@ -1,0 +1,209 @@
+/* compile.c: source directory -> checked C -> shared library in binary/. */
+#include "cbang.h"
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+extern const unsigned char cb_rt_h[];
+extern const unsigned int cb_rt_h_len;
+
+#define STACK_LIMIT (6L * 1024 * 1024)   /* of the 8 MB main-thread stack */
+
+static char **files;
+static int nfiles;
+
+static int cmp_str(const void *a, const void *b) { return strcmp(*(char **)a, *(char **)b); }
+
+static void scan_dir(const char *dir, int depth) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (de->d_name[0] == '.') continue;
+        char *path = xfmt("%s/%s", dir, de->d_name);
+        struct stat st;
+        if (stat(path, &st)) continue;
+        if (S_ISDIR(st.st_mode)) { if (strcmp(de->d_name, "assets") || depth) scan_dir(path, depth + 1); }
+        else {
+            size_t n = strlen(path);
+            if (n > 6 && !strcmp(path + n - 6, ".cbang")) PUSH(files, nfiles, path);
+        }
+    }
+    closedir(d);
+}
+
+static int run_cc(const char *cmd, const char *errfile) {
+    char *full = xfmt("%s 2> '%s'", cmd, errfile);
+    int rc = system(full);
+    if (rc != 0) {
+        char *err = read_file(errfile, NULL);
+        Loc none = { 0 };
+        diag(none, "the C compiler rejected the generated code (this is a cbang bug):\n%s\n%.2000s", cmd, err ? err : "");
+        return -1;
+    }
+    return 0;
+}
+
+static const char *meta_get(const char *meta, const char *key, char *out, size_t n) {
+    out[0] = 0;
+    const char *p = meta;
+    size_t klen = strlen(key);
+    while (p && *p) {
+        if (!strncmp(p, key, klen) && p[klen] == '=') {
+            const char *v = p + klen + 1;
+            size_t len = strcspn(v, "\n");
+            if (len >= n) len = n - 1;
+            memcpy(out, v, len);
+            out[len] = 0;
+            return out;
+        }
+        p = strchr(p, '\n');
+        if (p) p++;
+    }
+    return NULL;
+}
+
+static Program *load_program(const char *dir, const char *from_text, char **main_path, char **migrate_src, uint64_t *src_hash) {
+    char *changeable = xfmt("%s/changeable", dir);
+    Loc none = { 0 };
+    files = NULL;
+    nfiles = 0;
+    scan_dir(changeable, 0);
+    qsort(files, (size_t)nfiles, sizeof *files, cmp_str);
+    *main_path = xfmt("%s/main.cbang", changeable);
+    char *migrate_path = xfmt("%s/migrate.cbang", changeable);
+    if (!file_exists(*main_path)) {
+        diag(none, "%s is missing: every program needs a main.cbang that defines `void init()` and `void tick()`", *main_path);
+        return NULL;
+    }
+    Program *p = xalloc(sizeof *p);
+    uint64_t h = fnv1a(CB_VERSION, strlen(CB_VERSION), FNV_SEED);
+    h = fnv1a(cb_rt_h, cb_rt_h_len, h);
+    *migrate_src = NULL;
+    for (int i = 0; i < nfiles; i++) {
+        size_t len;
+        char *src = read_file(files[i], &len);
+        if (!src) { diag(none, "cannot read %s", files[i]); continue; }
+        if (!strcmp(files[i], migrate_path)) { *migrate_src = src; continue; }
+        const char *name = !strcmp(files[i], *main_path) ? *main_path : files[i];
+        h = fnv1a(files[i] + strlen(changeable), strlen(files[i]) - strlen(changeable), h);
+        h = fnv1a(src, len + 1, h);
+        cb_parse(p, name, src);
+    }
+    *src_hash = h;
+    if (cb_nerrors) return NULL;
+
+    if (from_text) {
+        Program *old = xalloc(sizeof *old);
+        old->is_old = 1;
+        cb_parse(old, "(running program)", xstrdup(from_text));
+        if (cb_nerrors) return NULL;
+        p->old = old;
+    }
+    return p;
+}
+
+int cb_compile(const char *dir, const char *from_schema, const char *from_text, CompileResult *res) {
+    memset(res, 0, sizeof *res);
+    diag_reset();
+    Loc none = { 0 };
+    char *main_path, *migrate_src;
+    uint64_t h;
+    if (!from_schema || !from_text) from_schema = from_text = NULL;
+    Program *p = load_program(dir, from_text, &main_path, &migrate_src, &h);
+    if (!p) return -1;
+
+    /* The schema is needed before the migrate file can be judged, so check once
+     * without it; if the layout changed, parse it and check again. */
+    int with_migrate = 0;
+    cb_check(p, main_path);
+    char *schema = cb_nerrors && !p->state ? NULL : cb_schema_text(p);
+    char schema_hash[17] = "";
+    if (schema) hash_hex(fnv1a(schema, strlen(schema), FNV_SEED), schema_hash);
+    int changed = from_schema && schema && strcmp(schema_hash, from_schema);
+    if (changed && migrate_src) {
+        diag_reset();
+        p = load_program(dir, from_text, &main_path, &migrate_src, &h);
+        if (!p) return -1;
+        cb_parse(p, xfmt("%s/changeable/migrate.cbang", dir), migrate_src);
+        if (cb_nerrors) return -1;
+        cb_check(p, main_path);
+        with_migrate = 1;
+        if (!cb_nerrors) {
+            schema = cb_schema_text(p);
+            hash_hex(fnv1a(schema, strlen(schema), FNV_SEED), schema_hash);
+        }
+    }
+    if (cb_nerrors) return -1;
+    if (!changed) p->old = NULL;    /* same layout: nothing to migrate */
+
+    hash_hex(h, res->source_hash);
+    if (changed) {
+        h = fnv1a(from_schema, strlen(from_schema), h);
+        if (with_migrate) h = fnv1a(migrate_src, strlen(migrate_src) + 1, h);
+    }
+    hash_hex(h, res->code_hash);
+    strcpy(res->schema_hash, schema_hash);
+    res->schema_changed = changed;
+    res->used_migrate = with_migrate && p->nmigrates > 0;
+
+    char *bin = xfmt("%s/binary", dir);
+    mkdir(bin, 0755);
+    snprintf(res->lib_path, sizeof res->lib_path, "%s/%s.so", bin, res->code_hash);
+    char *meta_path = xfmt("%s/%s.meta", bin, res->code_hash);
+    char *schema_path = xfmt("%s/schema-%s.cbang", bin, schema_hash);
+    if (!file_exists(schema_path)) write_file(schema_path, schema, strlen(schema));
+
+    if (file_exists(res->lib_path) && file_exists(meta_path)) {
+        char *meta = read_file(meta_path, NULL);
+        char tmp[64];
+        if (meta && meta_get(meta, "stack", tmp, sizeof tmp)) res->stack_bound = atol(tmp);
+        res->cached = 1;
+        res->ok = 1;
+        return 0;
+    }
+
+    char *c_src = cb_emit(p, res->code_hash, res->source_hash, schema_hash, changed ? from_schema : "");
+    char *c_path = xfmt("%s/%s.c", bin, res->code_hash);
+    char *o_path = xfmt("%s/%s.o", bin, res->code_hash);
+    char *su_path = xfmt("%s/%s.su", bin, res->code_hash);
+    char *err_path = xfmt("%s/%s.err", bin, res->code_hash);
+    char *tmp_lib = xfmt("%s/%s.so.tmp", bin, res->code_hash);
+    char *rt_path = xfmt("%s/rt.h", bin);
+    if (write_file(c_path, c_src, strlen(c_src)) || write_file(rt_path, (const char *)cb_rt_h, cb_rt_h_len)) {
+        diag(none, "cannot write into %s", bin);
+        return -1;
+    }
+    const char *cc = getenv("CBANG_CC");
+    if (!cc) cc = "cc";
+    if (run_cc(xfmt("%s -std=gnu11 -O2 -fPIC -fwrapv -fno-strict-aliasing -fno-math-errno -w -fstack-usage -c '%s' -o '%s'", cc, c_path, o_path), err_path)) return -1;
+    if (run_cc(xfmt("%s -shared -o '%s' '%s' -lm", cc, tmp_lib, o_path), err_path)) return -1;
+
+    char *su = read_file(su_path, NULL);
+    res->stack_bound = su ? cb_stack_bound(p, su) : -1;
+    if (res->stack_bound > STACK_LIMIT) {
+        diag(none, "this program can need up to %ld KB of stack, more than the %ld KB available: lower a `depth(...)` limit or move large locals into globals or pooled structs",
+             res->stack_bound / 1024, STACK_LIMIT / 1024);
+        unlink(tmp_lib);
+        return -1;
+    }
+    if (rename(tmp_lib, res->lib_path)) { diag(none, "cannot write %s", res->lib_path); return -1; }
+    char *meta = xfmt("schema=%s\nfrom=%s\nstack=%ld\n", schema_hash, changed ? from_schema : "", res->stack_bound);
+    write_file(meta_path, meta, strlen(meta));
+    unlink(o_path);
+    unlink(su_path);
+    unlink(err_path);
+    res->ok = 1;
+    return 0;
+}
+
+char *cb_emit_only(const char *dir) {
+    diag_reset();
+    char *main_path, *migrate_src;
+    uint64_t h;
+    Program *p = load_program(dir, NULL, &main_path, &migrate_src, &h);
+    if (!p) return NULL;
+    cb_check(p, main_path);
+    if (cb_nerrors) return NULL;
+    return cb_emit(p, "debug", "debug", "debug", "");
+}

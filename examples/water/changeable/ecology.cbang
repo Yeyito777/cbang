@@ -1,0 +1,433 @@
+// Life, and succession: what grows where, and what it turns into.
+//
+//   bare rock + moisture  -> moss, which weathers the rock below into dirt and
+//                            then becomes grass
+//   bare soil             -> grass spreads over it, and now and then flowers
+//   an old meadow         -> shrubs, which grow, fruit and drop seeds
+//   an old shrub in sun   -> a tree: a trunk, then a crown of leaves that
+//                            drops litter and seeds and shades out the grass
+//   still water + mud     -> algae blooms near the surface, in the light
+//   litter and ash        -> rot back into dirt (or mud, when wet), and the
+//                            ammonia they give off feeds the soil round them
+//
+// Soil carries nitrogen (food, 0..1; rich soil is dark, spent soil pale).
+// Grass, shrubs and trees feed on the soil at their roots; when it runs out
+// they starve. Shrubs and trees also grow old and die. Whatever dies falls as
+// litter, rots, and feeds whatever grows next.
+//   fire                  -> burns all of it to ash, and it grows back
+//
+// Everything here runs on world time, which the slider speeds up, and slows
+// through autumn and winter. A year is four minutes at 1x.
+
+const int GRASS = 12;
+const int MOSS = 13;
+const int SHRUB = 14;
+const int WOOD = 15;
+const int LEAF = 16;
+const int ALGAE = 17;               // moves as water
+const int LITTER = 18;              // dead leaves and plants: a grain
+const int ASH = 19;                 // what fire leaves: a grain
+
+const float YEAR = 240.0;           // world seconds
+const int M_BURN = 0;
+const int M_SOIL = 1;
+const int M_WET = 2;
+const int M_ROCK = 3;
+const int M_NUTRIENT = 4;
+const int M_TREE = 5;
+
+float worldTime;
+float phase;                        // 0 spring, 0.25 summer, 0.5 autumn, 0.75 winter
+float growth = 1.0;                 // how fast things grow this season
+int sprouted;
+int burnt;
+
+bool fed;                           // soil got its starting nitrogen
+
+void seasons() {
+    if (!fed) {                                     // soil from before nitrogen existed
+        for (int i = 0; i < n; i++) {
+            int k = try kind[i];
+            if (k == DIRT || k == MUD || k == PACKED) { try food[i] = 0.4; }
+        }
+        fed = true;
+    }
+    worldTime += timeScale / 60.0;
+    float y = worldTime / YEAR;
+    phase = y - floor(y);
+    growth = 1.0;
+    if (phase >= 0.5) { growth = 0.55; }
+    if (phase >= 0.75) { growth = 0.15; }
+}
+
+bool grainKind(int k) {
+    return k == DIRT || k == SEED || k == LITTER || k == ASH || k == RUBBLE;
+}
+
+bool matches(int k, int mode) {
+    switch (mode) {
+        case M_BURN: return k == PLANT || k == FLOWER || k == SEED || k == GRASS || k == MOSS || k == SHRUB || k == WOOD || k == LEAF || k == LITTER;
+        case M_SOIL: return k == DIRT || k == MUD || k == PACKED || k == ASH || k == LITTER;
+        case M_WET: return k == WATER || k == ALGAE || k == MUD || k == STEAM;
+        case M_ROCK: return k == STONE || k == BRICK || k == PACKED || k == RUBBLE || k == ROCK || k == SANDSTONE || k == SHALE;
+        case M_NUTRIENT: return k == MUD || k == DIRT || k == LITTER || k == ASH;
+        default: return k == WOOD || k == LEAF;
+    }
+}
+
+// The first particle within rad of i whose kind matches mode, or -1.
+int nearestMode(int i, int mode, float rad) {
+    float xi = try px[i];
+    float yi = try py[i];
+    int cx = try clampi((int)xi, 0, GW - 1);
+    int cy = try clampi((int)yi, 0, gh - 1);
+    int reach = (int)rad + 1;
+    for (int gy = cy - reach; gy <= cy + reach; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - reach; gx <= cx + reach; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j != i && j < n && !(try dead[j]) && try matches(kind[j], mode)) {
+                    float dx = try px[j] - xi;
+                    float dy = try py[j] - yi;
+                    if (dx * dx + dy * dy < rad * rad) { return j; }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    return -1;
+}
+
+// A random particle within rad of i that matches mode and has open sky
+// right above it (somewhere for something to grow), or -1.
+int randomSurface(int i, int mode, float rad) {
+    float xi = try px[i];
+    float yi = try py[i];
+    int cx = try clampi((int)xi, 0, GW - 1);
+    int cy = try clampi((int)yi, 0, gh - 1);
+    int reach = (int)rad + 1;
+    int found = 0;
+    int pick = -1;
+    for (int gy = cy - reach; gy <= cy + reach; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - reach; gx <= cx + reach; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j != i && j < n && !(try dead[j]) && try matches(kind[j], mode)) {
+                    float dx = try px[j] - xi;
+                    float dy = try py[j] - yi;
+                    if (dx * dx + dy * dy < rad * rad) {
+                        found += 1;
+                        if (try rand() % found == 0) { pick = j; }
+                    }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    if (pick >= 0 && try covered(pick)) { return -1; }
+    return pick;
+}
+
+// Whether daylight reaches particle i: nothing opaque anywhere above it.
+// Water, steam and thin stems let the light through.
+bool lit(int i) {
+    float xi = try px[i];
+    float yi = try py[i];
+    int cx = try clampi((int)xi, 0, GW - 1);
+    int cy = try clampi((int)yi, 0, gh - 1);
+    for (int gy = cy; gy >= 0; gy--) {
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j != i && j < n) {
+                    int kj = try kind[j];
+                    if (kj != WATER && kj != ALGAE && kj != STEAM && kj != PLANT && kj != FLOWER) {
+                        float dx = try px[j] - xi;
+                        float dy = try py[j] - yi;
+                        if (dy < -0.3 && fabs(dx) < 0.45) { return false; }
+                    }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    return true;
+}
+
+// The particle sitting at (x, y), or -1: grid, plus those made since `first`.
+int occupant(float x, float y, int first) {
+    int cx = try clampi((int)x, 0, GW - 1);
+    int cy = try clampi((int)y, 0, gh - 1);
+    for (int gy = cy - 1; gy <= cy + 1; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j < n && !(try dead[j])) {
+                    float dx = try px[j] - x;
+                    float dy = try py[j] - y;
+                    if (dx * dx + dy * dy < 0.16) { return j; }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    for (int j = first; j < n; j++) {
+        float dx = try px[j] - x;
+        float dy = try py[j] - y;
+        if (dx * dx + dy * dy < 0.16) { return j; }
+    }
+    return -1;
+}
+
+// Something new grows at (x, y) if there is room; its index, or -1.
+int sprout(float x, float y, int k, float h, int first) {
+    if (y < 1.5 || x < 0.3 || x > (float)GW - 0.3) { return -1; }
+    if (try occupant(x, y, first) >= 0) { return -1; }
+    int s = try spawn(x, y, k, h);
+    if (s >= 0) { sprouted += 1; }
+    return s;
+}
+
+void ignite(int p) {
+    float burn = try kind[p] == WOOD ? 3.0 : 1.0;   // trunks burn longest
+    try become(p, EMBER, burn);
+    burnt += 1;
+}
+
+// A seed that has soaked long enough on soil becomes what it carries:
+// 1 grass, 2 shrub, 3 tree; 0 (from the hotbar) is a mix.
+void germinate(int i) {
+    int g = try gene[i];
+    if (g == 0) {
+        int roll = rand() % 100;
+        g = roll < 50 ? 1 : (roll < 80 ? 2 : 3);
+    }
+    if (g == 1) { try become(i, GRASS, 0.0); }
+    if (g == 2) { try become(i, SHRUB, (float)(1 + rand() % 3)); }
+    if (g == 3) {
+        int sp = try spec[i] > 0 ? try spec[i] - 1 : try pickSpecies(i);   // a dropped seed keeps its parent's kind
+        try plantTree(i, sp);
+    }
+}
+
+int dropSeed(float x, float y, int g, int first) {
+    int s = try sprout(x, y, SEED, 0.0, first);
+    if (s >= 0) {
+        try gene[s] = g;
+        try loose[s] = false;
+    }
+    return s;
+}
+
+void ecology(int i, int k, int first) {
+    try age[i] += timeScale / 60.0;
+    float x = try px[i];
+    float y = try py[i];
+    float a = try age[i];
+    if (k == DIRT || k == MUD || k == PACKED || k == RUBBLE || k == SANDSTONE || k == SHALE || k == STONE || k == ROCK) {
+        try geology(i, k);
+        if (try kind[i] != k) { return; }
+    }
+
+    if (k == WATER) {
+        // algae: still water at the surface, with something to feed on
+        if (try chance(growth / 4000.0) && !(try covered(i)) && try nearestMode(i, M_NUTRIENT, 1.4) >= 0) {
+            try become(i, ALGAE, 0.0);
+        }
+    } else if (try rockKind(k)) {
+        // moss: bare rock, kept damp
+        if (try chance(growth / 1200.0) && !(try covered(i)) && try nearestMode(i, M_WET, 1.6) >= 0) {
+            int s = try sprout(x, y - 0.45, MOSS, 0.0, first);
+        }
+    } else if (k == MOSS) {
+        if (try chance(growth / 500.0)) {
+            int s = try randomSurface(i, M_ROCK, 2.0);
+            if (s >= 0) { int m2 = try sprout(try px[s], try py[s] - 0.45, MOSS, 0.0, first); }
+        }
+        if (a > 50.0 && try chance(1.0 / 600.0)) {          // the rock under it crumbles to soil
+            int rock = try nearestMode(i, M_ROCK, 0.7);
+            if (rock >= 0) {
+                try become(rock, DIRT, 0.0);
+                try food[rock] = 0.2;                       // young soil is poor
+                try become(i, GRASS, 0.0);
+            }
+        }
+    } else if (k == GRASS) {
+        if (try chance(1.0 / 240.0) && !(try lit(i))) {      // shaded out
+            try become(i, LITTER, 0.0);
+            return;
+        }
+        if (try chance(growth / 200.0)) {                  // feeds; four lean meals in a row and it dies
+            if (try eat(i, 0.015)) {
+                try heat[i] = 0.0;
+            } else {
+                try heat[i] += 1.0;
+                if (try heat[i] >= 4.0) {
+                    try wither(i);
+                    return;
+                }
+            }
+        }
+        if (try chance(growth / 420.0)) {                  // spreads over bare soil with some goodness in it
+            int s = try randomSurface(i, M_SOIL, 2.2);
+            if (s >= 0 && try food[s] > 0.15) {
+                int g = try sprout(try px[s] + (float)(rand() % 20 - 10) * 0.01, try py[s] - 0.5, GRASS, 0.0, first);
+            }
+        }
+        if (try chance(growth / 7000.0)) {                 // a wildflower
+            int f = try sprout(x, y - 0.45, PLANT, (float)(1 + rand() % 2), first);
+        }
+        if (a > 40.0 && try chance(growth / 2500.0) && try nearest(i, GRASS, GRASS, 1.6) >= 0 && try lit(i) && try eat(i, 0.1)) {
+            try become(i, SHRUB, (float)(1 + rand() % 3));  // the meadow turns to scrub
+        }
+    } else if (k == SHRUB) {
+        if (try life[i] == 0.0) { try life[i] = (float)(100 + rand() % 80); }
+        if (a > try life[i]) {
+            try wither(i);
+            return;
+        }
+        if (try chance(growth / 150.0) && try nearestMode(i, M_SOIL, 0.8) >= 0 && !(try eat(i, 0.03))) {
+            try age[i] += 12.0;                         // hungry: it ages faster
+        }
+        if (try heat[i] >= 1.0 && try chance(growth / 90.0)) {
+            int s = try sprout(x + (float)(rand() % 60 - 30) * 0.01, y - 0.45, SHRUB, try heat[i] - 1.0, first);
+            try heat[i] = 0.0;
+        }
+        if (try chance(growth / 5000.0)) {
+            int sd = try dropSeed(x + (rand() % 2 == 0 ? 0.6 : -0.6), y, 1 + rand() % 2, first);
+        }
+        if (a > 70.0 && try chance(growth / 4000.0) && try nearestMode(i, M_SOIL, 0.75) >= 0 && try lit(i)) {
+            try plantTree(i, try pickSpecies(i));            // a sapling takes over
+        }
+    } else if (k == WOOD) {
+        try woodLife(i, first);
+    } else if (k == LEAF) {
+        try leafLife(i, first);
+    } else if (k == ALGAE) {
+        if (try nearest(i, WATER, ALGAE, 0.9) < 0) {
+            try become(i, LITTER, 0.0);                     // stranded: dries out
+            return;
+        }
+        if (try chance(1.0 / 150.0) && !(try lit(i))) {
+            try become(i, WATER, 0.0);                      // too dark down here
+            return;
+        }
+        if (a > 45.0 && try chance(1.0 / 900.0)) {
+            try become(i, WATER, 0.0);
+            return;
+        }
+        if (try chance(growth / 260.0)) {                  // blooms into the water beside it
+            int t = try nearest(i, WATER, WATER, 0.9);
+            if (t >= 0) { try become(t, ALGAE, 0.0); }
+        }
+    } else if (k == LITTER) {
+        if (a > 20.0 && try chance(1.0 / 300.0)) {
+            if (try nearestMode(i, M_WET, 0.8) >= 0) { try rot(i, true); }
+            else if (try nearestMode(i, M_SOIL, 0.75) >= 0) { try rot(i, false); }
+        }
+    } else if (k == ASH) {
+        if (a > 12.0 && try chance(1.0 / 240.0)) {
+            try rot(i, false);
+            try food[i] = 0.8;
+        }
+    }
+}
+
+// Plant i feeds from the soil at its roots; false if there is not enough.
+bool eat(int i, float amount) {
+    int s = try nearestMode(i, M_SOIL, 0.8);
+    if (s < 0) { return false; }
+    if (try food[s] < amount) {
+        int s2 = try randomSurfaceAny(i, 1.1);      // try another grain nearby
+        if (s2 < 0 || try food[s2] < amount) { return false; }
+        s = s2;
+    }
+    try food[s] -= amount;
+    return true;
+}
+
+// Any soil grain within rad of i, chosen at random, or -1.
+int randomSurfaceAny(int i, float rad) {
+    float xi = try px[i];
+    float yi = try py[i];
+    int cx = try clampi((int)xi, 0, GW - 1);
+    int cy = try clampi((int)yi, 0, gh - 1);
+    int found = 0;
+    int pick = -1;
+    for (int gy = cy - 1; gy <= cy + 2; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j != i && j < n && try matches(kind[j], M_SOIL)) {
+                    float dx = try px[j] - xi;
+                    float dy = try py[j] - yi;
+                    if (dx * dx + dy * dy < rad * rad) {
+                        found += 1;
+                        if (try rand() % found == 0) { pick = j; }
+                    }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    return pick;
+}
+
+// Ammonia from rot: the soil round particle i gets richer.
+void enrich(int i, float amount) {
+    for (int t = 0; t < 3; t++) {
+        int s = try randomSurfaceAny(i, 1.4);
+        if (s >= 0) { try food[s] = clampf(food[s] + amount, 0.0, 1.0); }
+    }
+}
+
+// Rotted into soil: rich, and it feeds the soil beside it.
+void rot(int i, bool wet) {
+    try enrich(i, 0.25);
+    try become(i, wet ? MUD : DIRT, 0.0);
+    try food[i] = 1.0;
+}
+
+// Dies of old age or hunger: falls as litter.
+void wither(int i) {
+    try become(i, LITTER, 0.0);
+}
+
+// Links from leaf i back to wood: 1 if wood touches it, else one more than
+// its best-connected neighbouring leaf; 99 if nothing is near.
+int leafHops(int i) {
+    float xi = try px[i];
+    float yi = try py[i];
+    int cx = try clampi((int)xi, 0, GW - 1);
+    int cy = try clampi((int)yi, 0, gh - 1);
+    int best = 99;
+    for (int gy = cy - 1; gy <= cy + 1; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j != i && j < n && !(try dead[j])) {
+                    float dx = try px[j] - xi;
+                    float dy = try py[j] - yi;
+                    if (dx * dx + dy * dy < 0.64) {
+                        int kj = try kind[j];
+                        if (kj == WOOD) { return 1; }
+                        if (kj == LEAF && try gene[j] + 1 < best) { best = try gene[j] + 1; }   // 0: not counted yet
+                    }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    return best;
+}

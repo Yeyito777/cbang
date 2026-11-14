@@ -1,0 +1,86 @@
+// Particles, floating numbers and words, screen shake and flash.
+
+struct Spark {
+    float x;
+    float y;
+    float vx;
+    float vy;
+    float grav;
+    int life;
+    int max = 1;
+    int color;
+}
+
+enum Word { WORD_NONE, WORD_HA, WORD_SHATTER, WORD_LAST_STAND, WORD_STARFALL }
+
+struct Pop {
+    float x;
+    float y;
+    int life = 50;
+    int value;
+    Word word;
+    int color;
+}
+
+int shake;
+int flash;
+
+void spark(float x, float y, float vx, float vy, int life, int color, float grav) {
+    if (count(Spark) >= 600) { return; }
+    Spark@ p = new Spark catch null;
+    if (!alive(p)) { return; }
+    try p.x = x;
+    try p.y = y;
+    try p.vx = vx;
+    try p.vy = vy;
+    try p.life = life;
+    try p.max = life;
+    try p.color = color;
+    try p.grav = grav;
+}
+
+void burst(float x, float y, int n, int color, float speed) {
+    for (int i = 0; i < n; i++) {
+        float a = try randf() * 6.2832;
+        float v = (0.3 + try randf()) * speed;
+        int c = try randf() < 0.3 ? 0xFFFFFF : color;
+        try spark(x, y, cos(a) * v, sin(a) * v, 18 + rand() % 20, c, 0.06);
+    }
+}
+
+void popNumber(float x, float y, int value, int color) {
+    Pop@ p = new Pop catch null;
+    if (!alive(p)) { return; }
+    try p.x = x;
+    try p.y = y;
+    try p.value = value;
+    try p.color = color;
+}
+
+void popWord(float x, float y, Word word, int color) {
+    Pop@ p = new Pop catch null;
+    if (!alive(p)) { return; }
+    try p.x = x;
+    try p.y = y;
+    try p.word = word;
+    try p.color = color;
+    try p.life = 70;
+}
+
+void stepFx() {
+    for (Spark@ p in Spark) {
+        try p.x += p.vx;
+        try p.y += p.vy;
+        try p.vy += p.grav;
+        try p.vx *= 0.97;
+        try p.life -= 1;
+        if (try p.life <= 0) { try free p; }
+    }
+    for (Pop@ p in Pop) {
+        try p.y -= 0.4;
+        try p.life -= 1;
+        if (try p.life <= 0) { try free p; }
+    }
+    if (shake > 0) { shake -= 1; }
+    if (flash > 0) { flash -= 1; }
+}

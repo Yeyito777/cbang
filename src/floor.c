@@ -1,0 +1,951 @@
+/* floor.c: the fixed layer's devices. It exposes a pixel buffer, input and
+ * time, never game concepts. Every call validates its arguments. */
+#include "cbang.h"
+#include "rt.h"
+#include "floor.h"
+#include <math.h>
+#include <time.h>
+#include <pthread.h>
+#include <signal.h>
+#ifdef CB_SDL
+#include <SDL.h>
+#include <SDL_syswm.h>
+#endif
+#if defined(CB_SDL) && defined(__APPLE__)
+#include <CoreVideo/CoreVideo.h>
+#define CB_DISPLAYLINK 1       /* the display tells us when it refreshes; presenting never waits */
+#endif
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <pthread/qos.h>
+#include <sys/resource.h>
+#endif
+
+static uint32_t *fb;
+static int fbw, fbh, fbscale;
+static int headless;
+static uint32_t rng = 0x9E3779B9u;
+static int64_t virtual_ms = -1;
+static struct timespec t0;
+
+#ifdef CB_SDL
+static SDL_Window *win;
+static SDL_Renderer *ren;
+static SDL_Texture *tex, *tex_gpu, *cur_tex;
+static int tex_gpu_w, tex_gpu_h;
+static Uint32 wake_event;
+#ifdef __APPLE__
+static void *nswindow;
+#endif
+static void update_display_period(void);
+#ifdef __APPLE__
+static void start_display_link(void);
+static void stop_display_link(void);
+#endif
+#endif
+
+static int vsync_on;
+
+/* macOS slows the timers of a process whose window is not visible ("App Nap"),
+ * which would make a hidden game stutter. Declare the loop latency-critical. */
+static void keep_awake(void) {
+#ifdef __APPLE__
+    /* a game started from a background job would inherit coarse timers */
+    setpriority(PRIO_DARWIN_PROCESS, 0, 0);
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    Class cls = objc_getClass("NSProcessInfo");
+    if (!cls) return;
+    id info = ((id (*)(Class, SEL))objc_msgSend)(cls, sel_registerName("processInfo"));
+    if (!info) return;
+    uint64_t user_initiated_allowing_sleep = 0x00FFFFFFULL & ~(1ULL << 20), latency_critical = 0xFF00000000ULL;
+    id token = ((id (*)(id, SEL, uint64_t, CFStringRef))objc_msgSend)(info, sel_registerName("beginActivityWithOptions:reason:"),
+                                                                      user_initiated_allowing_sleep | latency_critical,
+                                                                      CFSTR("running a game loop"));
+    if (token) ((id (*)(id, SEL))objc_msgSend)(token, sel_registerName("retain"));
+#endif
+}
+
+/* ---- two threads ----
+ * With a window, the game (ticks, sound, GPU work, commands) runs on its own
+ * thread. The main thread belongs to the window system: it sits in the event
+ * loop, where it can answer the OS at once, and shows the frames the game
+ * hands over. Nothing the window system does, from a slow redraw to a window
+ * manager rearranging windows, can then stall the game or its sound. */
+static pthread_mutex_t shown_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t *shown_fb;              /* the frame handed over: pixel buffer ... */
+static uint8_t *shown_gpu;              /* ... or GPU canvas */
+static int shown_gw, shown_gh, shown_is_gpu, shown_dirty;
+static size_t shown_gpu_cap;
+static uint32_t display_us;             /* refresh period of the display that paces us in microseconds, or 0 */
+static pthread_mutex_t stats_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t presents, slow_presents, skipped_presents;
+static double present_sum, present_max, window_busy_max;
+
+/* the display's refreshes, as a signal the game thread can wait for */
+static pthread_mutex_t vb_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t vb_cv = PTHREAD_COND_INITIALIZER;
+static uint64_t vb_count;
+
+static void vblank_signal(void) {
+    pthread_mutex_lock(&vb_mu);
+    vb_count++;
+    pthread_cond_broadcast(&vb_cv);
+    pthread_mutex_unlock(&vb_mu);
+}
+
+/* waits for the next refresh; 0 if none came within timeout_ms */
+int floor_wait_vblank(double timeout_ms) {
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    long ns = until.tv_nsec + (long)(timeout_ms * 1e6);
+    until.tv_sec += ns / 1000000000L;
+    until.tv_nsec = ns % 1000000000L;
+    pthread_mutex_lock(&vb_mu);
+    uint64_t seen = vb_count;
+    int rc = 0;
+    while (vb_count == seen && rc == 0) rc = pthread_cond_timedwait(&vb_cv, &vb_mu, &until);
+    int got = vb_count != seen;
+    pthread_mutex_unlock(&vb_mu);
+    return got;
+}
+
+/* the refresh period of the display pacing the game, or 0 when a timer must */
+double floor_refresh_ms(void) { return headless ? 0 : __atomic_load_n(&display_us, __ATOMIC_RELAXED) / 1000.0; }
+
+void floor_window_stats(Buf *b, double frame) {
+    pthread_mutex_lock(&stats_mu);
+    if (!presents) { pthread_mutex_unlock(&stats_mu); return; }
+    buf_printf(b, "present   n %-8llu avg %-7.3f max %-8.3f %llu longer than one frame, %llu skipped while hidden or stalled\n", (unsigned long long)presents,
+               present_sum / (double)presents, present_max, (unsigned long long)slow_presents, (unsigned long long)skipped_presents);
+    buf_printf(b, "window    the longest the window thread was away from the OS event loop: %.3f\n", window_busy_max);
+    pthread_mutex_unlock(&stats_mu);
+    (void)frame;
+}
+
+void floor_window_stats_reset(void) {
+    pthread_mutex_lock(&stats_mu);
+    presents = slow_presents = skipped_presents = 0;
+    present_sum = present_max = window_busy_max = 0;
+    pthread_mutex_unlock(&stats_mu);
+}
+
+/* which picture the next frame shows: the pixel buffer, or the GPU canvas */
+static int show_gpu;
+void floor_show_gpu(int on) { show_gpu = on; }
+
+static int32_t f_width(CbCtx *c) { (void)c; return fbw; }
+static int32_t f_height(CbCtx *c) { (void)c; return fbh; }
+
+static void f_clear(CbCtx *c, int32_t color) {
+    show_gpu = 0;
+    c->budget -= (int64_t)fbw * fbh / 32 + 1;
+    uint32_t px = 0xFF000000u | ((uint32_t)color & 0xFFFFFFu);
+    for (int i = 0; i < fbw * fbh; i++) fb[i] = px;
+}
+
+static void f_pixel(CbCtx *c, int32_t x, int32_t y, int32_t color) {
+    show_gpu = 0;
+    (void)c;
+    if (x < 0 || y < 0 || x >= fbw || y >= fbh) return;
+    fb[y * fbw + x] = 0xFF000000u | ((uint32_t)color & 0xFFFFFFu);
+}
+
+static void f_rect(CbCtx *c, int32_t x, int32_t y, int32_t w, int32_t h, int32_t color) {
+    show_gpu = 0;
+    int64_t x0 = x, y0 = y, x1 = (int64_t)x + w, y1 = (int64_t)y + h;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > fbw) x1 = fbw;
+    if (y1 > fbh) y1 = fbh;
+    if (x1 > x0 && y1 > y0) c->budget -= (x1 - x0) * (y1 - y0) / 32 + 1;
+    uint32_t px = 0xFF000000u | ((uint32_t)color & 0xFFFFFFu);
+    for (int64_t yy = y0; yy < y1; yy++)
+        for (int64_t xx = x0; xx < x1; xx++) fb[yy * fbw + xx] = px;
+}
+
+/* copies a w x h block of 0xRRGGBB pixels to (x, y), clipped to the buffer */
+static int f_blit(CbCtx *c, CbSlice px, int32_t w, int32_t h, int32_t x, int32_t y) {
+    if (w < 0 || h < 0 || (int64_t)w * h > (int64_t)px.n) return CB_E_BOUNDS;
+    show_gpu = 0;
+    c->budget -= (int64_t)w * h / 32 + 1;
+    const int32_t *src = px.p;
+    int64_t x0 = x < 0 ? -(int64_t)x : 0, x1 = (int64_t)x + w > fbw ? (int64_t)fbw - x : w;
+    for (int64_t row = 0; row < h; row++) {
+        int64_t yy = (int64_t)y + row;
+        if (yy < 0 || yy >= fbh) continue;
+        for (int64_t col = x0; col < x1; col++) fb[yy * fbw + x + col] = 0xFF000000u | ((uint32_t)src[row * w + col] & 0xFFFFFFu);
+    }
+    return 0;
+}
+
+/* ---- audio: the program pushes stereo float samples; the device drains them ---- */
+#define AU_RATE 48000
+#define AU_CAP (1u << 16)               /* frames the queue can hold, about 1.4 s */
+#define AU_KEEP (AU_RATE * 4)           /* frames remembered for `cbang wav` */
+static float au_ring[AU_CAP * 2];
+static uint32_t au_w, au_r;             /* frames written and read; they only grow */
+static float *au_keep;
+static uint64_t au_pushed, au_underruns;
+static float au_peak;
+static double au_sumsq;
+static int au_state;                    /* 0 not opened, 1 open, -1 unavailable */
+#ifdef CB_SDL
+static SDL_AudioDeviceID au_dev;
+
+static void au_callback(void *user, Uint8 *stream, int len) {
+    (void)user;
+    float *out = (float *)stream;
+    uint32_t frames = (uint32_t)len / (2 * sizeof(float));
+    uint32_t r = __atomic_load_n(&au_r, __ATOMIC_RELAXED), w = __atomic_load_n(&au_w, __ATOMIC_ACQUIRE);
+    uint32_t n = w - r < frames ? w - r : frames;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t at = (r + i) & (AU_CAP - 1);
+        out[i * 2] = au_ring[at * 2];
+        out[i * 2 + 1] = au_ring[at * 2 + 1];
+    }
+    memset(out + n * 2, 0, (frames - n) * 2 * sizeof(float));
+    if (n < frames && w) __atomic_add_fetch(&au_underruns, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&au_r, r + n, __ATOMIC_RELEASE);
+}
+#endif
+
+static void au_open(void) {
+    au_state = -1;
+#ifdef CB_SDL
+    if (headless) return;
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO)) return;
+    SDL_AudioSpec want, have;
+    SDL_zero(want);
+    want.freq = AU_RATE;
+    want.format = AUDIO_F32SYS;
+    want.channels = 2;
+    want.samples = 512;
+    want.callback = au_callback;
+    au_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    if (!au_dev) return;
+    SDL_PauseAudioDevice(au_dev, 0);
+    au_state = 1;
+#endif
+}
+
+static int32_t f_audio_rate(CbCtx *c) { (void)c; return AU_RATE; }
+
+static int32_t f_audio_queued(CbCtx *c) {
+    (void)c;
+    return (int32_t)(au_w - __atomic_load_n(&au_r, __ATOMIC_ACQUIRE));
+}
+
+/* queues interleaved left/right samples; returns the frames accepted */
+static int32_t f_audio_push(CbCtx *c, CbSlice samples) {
+    if (!au_state) au_open();
+    const float *src = samples.p;
+    uint32_t frames = samples.n / 2;
+    uint32_t r = __atomic_load_n(&au_r, __ATOMIC_ACQUIRE), w = au_w;
+    uint32_t space = AU_CAP - (w - r);
+    if (frames > space) frames = space;
+    c->budget -= frames / 8 + 1;
+    for (uint32_t i = 0; i < frames * 2; i++) {
+        float v = src[i];
+        if (!(v == v)) v = 0;
+        if (v > 1) v = 1;
+        if (v < -1) v = -1;
+        uint32_t at = ((w + i / 2) & (AU_CAP - 1)) * 2 + (i & 1);
+        au_ring[at] = v;
+        if (au_keep) au_keep[((au_pushed + i / 2) % AU_KEEP) * 2 + (i & 1)] = v;
+        float a = v < 0 ? -v : v;
+        if (a > au_peak) au_peak = a;
+        au_sumsq += (double)v * v;
+    }
+    au_pushed += frames;
+    __atomic_store_n(&au_w, w + frames, __ATOMIC_RELEASE);
+    return (int32_t)frames;
+}
+
+/* without a sound device the queue drains at the real rate, one tick at a time */
+void floor_audio_tick(void) {
+    if (au_state == 1) return;
+    uint32_t r = au_r, avail = au_w - r, take = AU_RATE / 60;
+    if (take > avail) { if (au_w) au_underruns++; take = avail; }
+    au_r = r + take;
+}
+
+void floor_audio_stats(Buf *b) {
+    double secs = (double)au_pushed / AU_RATE;
+    buf_printf(b, "%llu frames pushed (%.2f s at %d Hz), %d queued, peak %.3f, rms %.3f, %llu underruns, %s\n", (unsigned long long)au_pushed, secs,
+               AU_RATE, (int)(au_w - __atomic_load_n(&au_r, __ATOMIC_ACQUIRE)), (double)au_peak, au_pushed ? sqrt(au_sumsq / (double)(au_pushed * 2)) : 0.0,
+               (unsigned long long)__atomic_load_n(&au_underruns, __ATOMIC_RELAXED),
+               au_state == 1 ? "playing on the sound device" : au_state ? "no sound device, draining virtually" : "nothing pushed yet");
+}
+
+/* writes the last few seconds that were pushed as a 16-bit WAV */
+int floor_audio_wav(const char *path) {
+    FILE *f = fopen(path, "wb");
+    if (!f || !au_keep) { if (f) fclose(f); return -1; }
+    uint64_t n = au_pushed < AU_KEEP ? au_pushed : AU_KEEP, first = au_pushed - n;
+    uint32_t bytes = (uint32_t)n * 4, u32;
+    uint16_t u16;
+    fwrite("RIFF", 1, 4, f); u32 = 36 + bytes; fwrite(&u32, 4, 1, f);
+    fwrite("WAVEfmt ", 1, 8, f); u32 = 16; fwrite(&u32, 4, 1, f);
+    u16 = 1; fwrite(&u16, 2, 1, f); u16 = 2; fwrite(&u16, 2, 1, f);
+    u32 = AU_RATE; fwrite(&u32, 4, 1, f); u32 = AU_RATE * 4; fwrite(&u32, 4, 1, f);
+    u16 = 4; fwrite(&u16, 2, 1, f); u16 = 16; fwrite(&u16, 2, 1, f);
+    fwrite("data", 1, 4, f); fwrite(&bytes, 4, 1, f);
+    for (uint64_t i = 0; i < n * 2; i++) {
+        int16_t s = (int16_t)(au_keep[((first + i / 2) % AU_KEEP) * 2 + (i & 1)] * 32767.0f);
+        fwrite(&s, 2, 1, f);
+    }
+    fclose(f);
+    return 0;
+}
+
+/* ---- keyboard and mouse ----
+ * The window thread records what happens as it happens. Just before each tick
+ * the game thread takes a snapshot, so a tick sees one consistent state and
+ * nothing that happened between two ticks is lost: a key tapped and released
+ * within one tick still reads as pressed, and as held for that tick.
+ *
+ * Every key is known twice: by the symbol it produces in the user's layout
+ * (which[0], for "press I for the inventory") and by where it sits on a US
+ * keyboard (which[1], for WASD-style movement on any layout). */
+#define NBUTTONS 8
+typedef struct {
+    uint8_t held[2][CBK_COUNT], pressed[2][CBK_COUNT], released[2][CBK_COUNT], typed[2][CBK_COUNT];
+    uint8_t btn[NBUTTONS], btn_pressed[NBUTTONS], btn_released[NBUTTONS];
+    float x, y;                 /* the pointer, in buffer pixels */
+    float dx, dy;               /* how far it moved */
+    float wheel_x, wheel_y;
+    int inside, focused;
+    char text[256];             /* what was typed, as UTF-8 */
+    int ntext;
+} Input;
+static Input pending = { .focused = 1 }, in = { .focused = 1 };
+static pthread_mutex_t in_mu = PTHREAD_MUTEX_INITIALIZER;
+static int want_capture, want_cursor = 1;       /* asked for by the game, applied by the window thread */
+
+static void bump(uint8_t *n) { if (*n < 255) (*n)++; }
+
+/* callers hold in_mu */
+static void in_key(int which, int code, int down, int repeat) {
+    if (code < 0 || code >= CBK_COUNT) return;
+    if (down) {
+        if (!repeat) {
+            pending.held[which][code] = 1;
+            bump(&pending.pressed[which][code]);
+        }
+        bump(&pending.typed[which][code]);
+    } else {
+        if (pending.held[which][code]) bump(&pending.released[which][code]);
+        pending.held[which][code] = 0;
+    }
+}
+
+static void in_button(int b, int down) {
+    if (b < 1 || b >= NBUTTONS) return;
+    if (down && !pending.btn[b]) bump(&pending.btn_pressed[b]);
+    if (!down && pending.btn[b]) bump(&pending.btn_released[b]);
+    pending.btn[b] = (uint8_t)(down != 0);
+}
+
+static void in_move(float x, float y, float dx, float dy) {
+    pending.x = x;
+    pending.y = y;
+    pending.dx += dx;
+    pending.dy += dy;
+}
+
+/* the game thread, just before a tick */
+void floor_input_tick(void) {
+    pthread_mutex_lock(&in_mu);
+    in = pending;
+    memset(pending.pressed, 0, sizeof pending.pressed);
+    memset(pending.released, 0, sizeof pending.released);
+    memset(pending.typed, 0, sizeof pending.typed);
+    memset(pending.btn_pressed, 0, sizeof pending.btn_pressed);
+    memset(pending.btn_released, 0, sizeof pending.btn_released);
+    pending.dx = pending.dy = pending.wheel_x = pending.wheel_y = 0;
+    pending.ntext = 0;
+    pthread_mutex_unlock(&in_mu);
+    for (int w = 0; w < 2; w++)
+        for (int k = 0; k < CBK_COUNT; k++)
+            if (in.pressed[w][k]) in.held[w][k] = 1;
+    for (int b = 0; b < NBUTTONS; b++)
+        if (in.btn_pressed[b]) in.btn[b] = 1;
+}
+
+/* KEY_SHIFT and its kind mean "either side" */
+static int key_query(uint8_t table[2][CBK_COUNT], int which, int32_t code) {
+    if (code >= CBK_SHIFT && code <= CBK_CMD) {
+        int left = CBK_LSHIFT + (code - CBK_SHIFT) * 2;
+        return table[which][left] || table[which][left + 1];
+    }
+    return code >= 0 && code < CBK_COUNT ? table[which][code] != 0 : 0;
+}
+
+static int32_t f_key(CbCtx *c, int32_t code) { (void)c; return key_query(in.held, 0, code); }
+static int32_t f_key_pressed(CbCtx *c, int32_t code) { (void)c; return key_query(in.pressed, 0, code); }
+static int32_t f_key_released(CbCtx *c, int32_t code) { (void)c; return key_query(in.released, 0, code); }
+static int32_t f_key_typed(CbCtx *c, int32_t code) { (void)c; return key_query(in.typed, 0, code); }
+static int32_t f_key_pos(CbCtx *c, int32_t code) { (void)c; return key_query(in.held, 1, code); }
+static int32_t f_key_pos_pressed(CbCtx *c, int32_t code) { (void)c; return key_query(in.pressed, 1, code); }
+static int32_t f_key_pos_released(CbCtx *c, int32_t code) { (void)c; return key_query(in.released, 1, code); }
+
+static int32_t f_text_input(CbCtx *c, CbSlice dst) {
+    (void)c;
+    uint32_t n = (uint32_t)in.ntext < dst.n ? (uint32_t)in.ntext : dst.n;
+    memcpy(dst.p, in.text, n);
+    if (n < dst.n) memset((uint8_t *)dst.p + n, 0, dst.n - n);
+    return (int32_t)n;
+}
+
+static int32_t f_mouse_x(CbCtx *c) { (void)c; return (int32_t)floorf(in.x); }
+static int32_t f_mouse_y(CbCtx *c) { (void)c; return (int32_t)floorf(in.y); }
+static int32_t f_mouse_down(CbCtx *c) { (void)c; return in.btn[1]; }
+static int32_t f_mouse_button(CbCtx *c, int32_t b) { (void)c; return b >= 1 && b < NBUTTONS ? in.btn[b] : 0; }
+static int32_t f_mouse_pressed(CbCtx *c, int32_t b) { (void)c; return b >= 1 && b < NBUTTONS ? in.btn_pressed[b] != 0 : 0; }
+static int32_t f_mouse_released(CbCtx *c, int32_t b) { (void)c; return b >= 1 && b < NBUTTONS ? in.btn_released[b] != 0 : 0; }
+static float f_mouse_u(CbCtx *c) { (void)c; return in.x / (float)fbw; }
+static float f_mouse_v(CbCtx *c) { (void)c; return in.y / (float)fbh; }
+static int32_t f_mouse_inside(CbCtx *c) { (void)c; return in.inside; }
+static float f_mouse_dx(CbCtx *c) { (void)c; return in.dx; }
+static float f_mouse_dy(CbCtx *c) { (void)c; return in.dy; }
+static float f_wheel_x(CbCtx *c) { (void)c; return in.wheel_x; }
+static float f_wheel_y(CbCtx *c) { (void)c; return in.wheel_y; }
+static int32_t f_window_focused(CbCtx *c) { (void)c; return in.focused; }
+
+static void f_mouse_capture(CbCtx *c, int32_t on) {
+    (void)c;
+    __atomic_store_n(&want_capture, on != 0, __ATOMIC_RELAXED);
+    floor_wake();
+}
+
+static void f_mouse_show(CbCtx *c, int32_t on) {
+    (void)c;
+    __atomic_store_n(&want_cursor, on != 0, __ATOMIC_RELAXED);
+    floor_wake();
+}
+
+/* input from outside the window: `cbang key`, `cbang mouse`, ... */
+void floor_set_key(int code, int down) {
+    pthread_mutex_lock(&in_mu);
+    in_key(0, code, down, 0);
+    in_key(1, code, down, 0);
+    pthread_mutex_unlock(&in_mu);
+}
+
+void floor_set_mouse(float x, float y) {
+    pthread_mutex_lock(&in_mu);
+    in_move(x, y, x - pending.x, y - pending.y);
+    pending.inside = x >= 0 && y >= 0 && x < (float)fbw && y < (float)fbh;
+    pthread_mutex_unlock(&in_mu);
+}
+
+void floor_set_button(int button, int down) {
+    pthread_mutex_lock(&in_mu);
+    in_button(button, down);
+    pthread_mutex_unlock(&in_mu);
+}
+
+void floor_add_wheel(float dx, float dy) {
+    pthread_mutex_lock(&in_mu);
+    pending.wheel_x += dx;
+    pending.wheel_y += dy;
+    pthread_mutex_unlock(&in_mu);
+}
+
+void floor_add_text(const char *text) {
+    pthread_mutex_lock(&in_mu);
+    size_t n = strlen(text), room = sizeof pending.text - (size_t)pending.ntext;
+    if (n > room) n = room;
+    memcpy(pending.text + pending.ntext, text, n);
+    pending.ntext += (int)n;
+    pthread_mutex_unlock(&in_mu);
+}
+
+static int32_t f_time_ms(CbCtx *c) {
+    (void)c;
+    if (virtual_ms >= 0) return (int32_t)virtual_ms;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int32_t)((now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000);
+}
+
+static int32_t f_rand(CbCtx *c) {
+    (void)c;
+    rng ^= rng << 13;
+    rng ^= rng >> 17;
+    rng ^= rng << 5;
+    return (int32_t)(rng & 0x7FFFFFFFu);
+}
+
+void floor_fill_host(CbHost *h) {
+    h->width = f_width;
+    h->height = f_height;
+    h->clear = f_clear;
+    h->pixel = f_pixel;
+    h->rect = f_rect;
+    h->key = f_key;
+    h->mouse_x = f_mouse_x;
+    h->mouse_y = f_mouse_y;
+    h->mouse_down = f_mouse_down;
+    h->key_pressed = f_key_pressed;
+    h->key_released = f_key_released;
+    h->key_typed = f_key_typed;
+    h->key_pos = f_key_pos;
+    h->key_pos_pressed = f_key_pos_pressed;
+    h->key_pos_released = f_key_pos_released;
+    h->text_input = f_text_input;
+    h->mouse_button = f_mouse_button;
+    h->mouse_pressed = f_mouse_pressed;
+    h->mouse_released = f_mouse_released;
+    h->mouse_u = f_mouse_u;
+    h->mouse_v = f_mouse_v;
+    h->mouse_inside = f_mouse_inside;
+    h->mouse_dx = f_mouse_dx;
+    h->mouse_dy = f_mouse_dy;
+    h->wheel_x = f_wheel_x;
+    h->wheel_y = f_wheel_y;
+    h->mouse_capture = f_mouse_capture;
+    h->mouse_show = f_mouse_show;
+    h->window_focused = f_window_focused;
+    h->time_ms = f_time_ms;
+    h->rand = f_rand;
+    h->blit = f_blit;
+    h->audio_rate = f_audio_rate;
+    h->audio_queued = f_audio_queued;
+    h->audio_push = f_audio_push;
+    gpu_fill_host(h);
+}
+
+int floor_init(RunOpts *o, const char *title) {
+    fbw = o->width;
+    fbh = o->height;
+    fbscale = o->scale;
+    headless = o->headless;
+    fb = calloc((size_t)fbw * (size_t)fbh, sizeof *fb);
+    au_keep = calloc((size_t)AU_KEEP * 2, sizeof *au_keep);
+    if (!fb) return -1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    gpu_set_default_size(fbw * fbscale, fbh * fbscale);
+    keep_awake();
+    if (headless) return 0;
+    rng ^= (uint32_t)t0.tv_nsec;
+    if (!rng) rng = 1;
+#ifdef CB_SDL
+    SDL_SetMainReady();
+    if (SDL_Init(SDL_INIT_VIDEO)) { fprintf(stderr, "cbang: SDL: %s\n", SDL_GetError()); return -1; }
+    win = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, fbw * fbscale, fbh * fbscale, SDL_WINDOW_RESIZABLE);
+    if (!win) { fprintf(stderr, "cbang: SDL: %s\n", SDL_GetError()); return -1; }
+    const char *novsync = getenv("CBANG_VSYNC");
+    int want_pacing = !(novsync && !strcmp(novsync, "0"));
+#ifdef CB_DISPLAYLINK
+    /* presenting must return at once, so the main thread stays in the event loop */
+    ren = SDL_CreateRenderer(win, -1, 0);
+#else
+    if (want_pacing) ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_PRESENTVSYNC);
+    SDL_RendererInfo info;
+    if (ren && SDL_GetRendererInfo(ren, &info) == 0) vsync_on = (info.flags & SDL_RENDERER_PRESENTVSYNC) != 0;
+    if (!ren) ren = SDL_CreateRenderer(win, -1, 0);
+#endif
+    if (!ren) { fprintf(stderr, "cbang: SDL: %s\n", SDL_GetError()); return -1; }
+    SDL_RenderSetLogicalSize(ren, fbw, fbh);
+    tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, fbw, fbh);
+    shown_fb = calloc((size_t)fbw * (size_t)fbh, sizeof *shown_fb);
+    if (!tex || !shown_fb) { fprintf(stderr, "cbang: SDL: %s\n", SDL_GetError()); return -1; }
+    cur_tex = tex;
+    wake_event = SDL_RegisterEvents(1);
+    SDL_SysWMinfo wm;
+    SDL_VERSION(&wm.version);
+#ifdef __APPLE__
+    if (SDL_GetWindowWMInfo(win, &wm) && wm.subsystem == SDL_SYSWM_COCOA) nswindow = (void *)wm.info.cocoa.window;
+#endif
+#ifdef CB_DISPLAYLINK
+    if (want_pacing) start_display_link();
+#endif
+    update_display_period();
+    return 0;
+#else
+    (void)title;
+    fprintf(stderr, "cbang: built without SDL2, so there is no window; run with --headless\n");
+    return -1;
+#endif
+}
+
+#ifdef CB_SDL
+/* named keys are the same key whichever way they are looked up */
+static int map_named(SDL_Scancode sc) {
+    if (sc >= SDL_SCANCODE_F1 && sc <= SDL_SCANCODE_F12) return CBK_F1 + (int)(sc - SDL_SCANCODE_F1);
+    if (sc >= SDL_SCANCODE_F13 && sc <= SDL_SCANCODE_F24) return CBK_F1 + 12 + (int)(sc - SDL_SCANCODE_F13);
+    if (sc >= SDL_SCANCODE_KP_1 && sc <= SDL_SCANCODE_KP_9) return CBK_KP_0 + 1 + (int)(sc - SDL_SCANCODE_KP_1);
+    switch (sc) {
+    case SDL_SCANCODE_SPACE: return ' ';
+    case SDL_SCANCODE_RETURN: return 13;
+    case SDL_SCANCODE_ESCAPE: return 27;
+    case SDL_SCANCODE_TAB: return 9;
+    case SDL_SCANCODE_BACKSPACE: return 8;
+    case SDL_SCANCODE_DELETE: return 127;
+    case SDL_SCANCODE_LEFT: return CBK_LEFT;
+    case SDL_SCANCODE_RIGHT: return CBK_RIGHT;
+    case SDL_SCANCODE_UP: return CBK_UP;
+    case SDL_SCANCODE_DOWN: return CBK_DOWN;
+    case SDL_SCANCODE_INSERT: return CBK_INSERT;
+    case SDL_SCANCODE_HOME: return CBK_HOME;
+    case SDL_SCANCODE_END: return CBK_END;
+    case SDL_SCANCODE_PAGEUP: return CBK_PAGEUP;
+    case SDL_SCANCODE_PAGEDOWN: return CBK_PAGEDOWN;
+    case SDL_SCANCODE_CAPSLOCK: return CBK_CAPSLOCK;
+    case SDL_SCANCODE_LSHIFT: return CBK_LSHIFT;
+    case SDL_SCANCODE_RSHIFT: return CBK_RSHIFT;
+    case SDL_SCANCODE_LCTRL: return CBK_LCTRL;
+    case SDL_SCANCODE_RCTRL: return CBK_RCTRL;
+    case SDL_SCANCODE_LALT: return CBK_LALT;
+    case SDL_SCANCODE_RALT: return CBK_RALT;
+    case SDL_SCANCODE_LGUI: return CBK_LCMD;
+    case SDL_SCANCODE_RGUI: return CBK_RCMD;
+    case SDL_SCANCODE_KP_0: return CBK_KP_0;
+    case SDL_SCANCODE_KP_PERIOD: return CBK_KP_PERIOD;
+    case SDL_SCANCODE_KP_ENTER: return CBK_KP_ENTER;
+    case SDL_SCANCODE_KP_PLUS: return CBK_KP_PLUS;
+    case SDL_SCANCODE_KP_MINUS: return CBK_KP_MINUS;
+    case SDL_SCANCODE_KP_MULTIPLY: return CBK_KP_MULTIPLY;
+    case SDL_SCANCODE_KP_DIVIDE: return CBK_KP_DIVIDE;
+    case SDL_SCANCODE_KP_EQUALS: return CBK_KP_EQUALS;
+    case SDL_SCANCODE_PRINTSCREEN: return CBK_PRINTSCREEN;
+    case SDL_SCANCODE_SCROLLLOCK: return CBK_SCROLLLOCK;
+    case SDL_SCANCODE_PAUSE: return CBK_PAUSE;
+    case SDL_SCANCODE_APPLICATION: return CBK_MENU;
+    case SDL_SCANCODE_NUMLOCKCLEAR: return CBK_NUMLOCK;
+    default: return -1;
+    }
+}
+
+/* by the symbol the key produces in the user's layout */
+static int map_symbol(SDL_Keysym key) {
+    int named = map_named(key.scancode);
+    if (named >= 0) return named;
+    SDL_Keycode k = key.sym;
+    if (k >= 'a' && k <= 'z') return k - 'a' + 'A';
+    if (k >= 33 && k <= 126) return (int)k;
+    return -1;
+}
+
+/* by where the key sits on a US keyboard */
+static int map_position(SDL_Scancode sc) {
+    int named = map_named(sc);
+    if (named >= 0) return named;
+    if (sc >= SDL_SCANCODE_A && sc <= SDL_SCANCODE_Z) return 'A' + (int)(sc - SDL_SCANCODE_A);
+    if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_9) return '1' + (int)(sc - SDL_SCANCODE_1);
+    switch (sc) {
+    case SDL_SCANCODE_0: return '0';
+    case SDL_SCANCODE_MINUS: return '-';
+    case SDL_SCANCODE_EQUALS: return '=';
+    case SDL_SCANCODE_LEFTBRACKET: return '[';
+    case SDL_SCANCODE_RIGHTBRACKET: return ']';
+    case SDL_SCANCODE_BACKSLASH: return '\\';
+    case SDL_SCANCODE_SEMICOLON: return ';';
+    case SDL_SCANCODE_APOSTROPHE: return '\'';
+    case SDL_SCANCODE_GRAVE: return '`';
+    case SDL_SCANCODE_COMMA: return ',';
+    case SDL_SCANCODE_PERIOD: return '.';
+    case SDL_SCANCODE_SLASH: return '/';
+    default: return -1;
+    }
+}
+
+#ifdef CB_DISPLAYLINK
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static CVDisplayLinkRef display_link;
+static int display_link_on;
+
+static CVReturn on_refresh(CVDisplayLinkRef link, const CVTimeStamp *now, const CVTimeStamp *out, CVOptionFlags in, CVOptionFlags *flags, void *user) {
+    (void)link; (void)now; (void)out; (void)in; (void)flags; (void)user;
+    vblank_signal();
+    return kCVReturnSuccess;
+}
+
+static void start_display_link(void) {
+    if (CVDisplayLinkCreateWithActiveCGDisplays(&display_link) != kCVReturnSuccess) return;
+    CVDisplayLinkSetOutputCallback(display_link, on_refresh, NULL);
+    display_link_on = CVDisplayLinkStart(display_link) == kCVReturnSuccess;
+}
+
+static void stop_display_link(void) {
+    if (display_link) CVDisplayLinkStop(display_link);
+}
+#pragma clang diagnostic pop
+#endif
+
+static void update_display_period(void) {
+    int paced = vsync_on;
+#ifdef CB_DISPLAYLINK
+    paced = display_link_on;
+#endif
+    SDL_DisplayMode mode;
+    int display = SDL_GetWindowDisplayIndex(win);
+    uint32_t us = 0;
+    if (paced && display >= 0 && SDL_GetCurrentDisplayMode(display, &mode) == 0 && mode.refresh_rate > 0) us = (uint32_t)(1000000 / mode.refresh_rate);
+    __atomic_store_n(&display_us, us, __ATOMIC_RELAXED);
+}
+
+/* whether anything of the window can be seen; drawing into one that cannot is wasted and can stall */
+static int window_visible(void) {
+    if (SDL_GetWindowFlags(win) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) return 0;
+#ifdef __APPLE__
+    if (nswindow) {
+        unsigned long occlusion = ((unsigned long (*)(id, SEL))objc_msgSend)((id)nswindow, sel_registerName("occlusionState"));
+        if (!(occlusion & 2)) return 0;         /* NSWindowOcclusionStateVisible */
+    }
+#endif
+    return 1;
+}
+
+static void handle_event(SDL_Event *ev, int *quit) {
+    if (ev->type == SDL_QUIT) { __atomic_store_n(quit, 1, __ATOMIC_RELAXED); return; }
+    pthread_mutex_lock(&in_mu);
+    switch (ev->type) {
+    case SDL_KEYDOWN:
+    case SDL_KEYUP: {
+        int down = ev->type == SDL_KEYDOWN;
+        in_key(0, map_symbol(ev->key.keysym), down, ev->key.repeat);
+        in_key(1, map_position(ev->key.keysym.scancode), down, ev->key.repeat);
+        break;
+    }
+    case SDL_TEXTINPUT: {
+        size_t n = strlen(ev->text.text), room = sizeof pending.text - (size_t)pending.ntext;
+        if (n > room) n = room;
+        memcpy(pending.text + pending.ntext, ev->text.text, n);
+        pending.ntext += (int)n;
+        break;
+    }
+    case SDL_MOUSEMOTION: {
+        /* the event carries whole buffer pixels; ask for the exact place */
+        int wx, wy;
+        float lx = (float)ev->motion.x, ly = (float)ev->motion.y;
+        SDL_GetMouseState(&wx, &wy);
+        SDL_RenderWindowToLogical(ren, wx, wy, &lx, &ly);
+        in_move(lx, ly, (float)ev->motion.xrel, (float)ev->motion.yrel);
+        pending.inside = lx >= 0 && ly >= 0 && lx < (float)fbw && ly < (float)fbh;
+        break;
+    }
+    case SDL_MOUSEBUTTONDOWN:
+    case SDL_MOUSEBUTTONUP:
+        in_button(ev->button.button, ev->type == SDL_MOUSEBUTTONDOWN);
+        break;
+    case SDL_MOUSEWHEEL: {
+        float flip = ev->wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1.0f : 1.0f;
+        pending.wheel_x += ev->wheel.preciseX * flip;
+        pending.wheel_y += ev->wheel.preciseY * flip;
+        break;
+    }
+    case SDL_WINDOWEVENT:
+        if (ev->window.event == SDL_WINDOWEVENT_FOCUS_GAINED) pending.focused = 1;
+        else if (ev->window.event == SDL_WINDOWEVENT_LEAVE) pending.inside = 0;
+        else if (ev->window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+            /* key-ups that happen elsewhere never reach us: let everything go */
+            pending.focused = 0;
+            for (int w = 0; w < 2; w++)
+                for (int k = 0; k < CBK_COUNT; k++)
+                    if (pending.held[w][k]) in_key(w, k, 0, 0);
+            for (int b = 1; b < NBUTTONS; b++) in_button(b, 0);
+        }
+        break;
+    default: break;
+    }
+    pthread_mutex_unlock(&in_mu);
+}
+
+static double wall_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+}
+#endif
+
+/* The game thread hands over the picture it just finished. */
+void floor_publish(void) {
+    if (headless) return;
+#ifdef CB_SDL
+    int gw = 0, gh = 0;
+    const uint8_t *g = show_gpu ? gpu_frame(&gw, &gh, 6) : NULL;
+    pthread_mutex_lock(&shown_mu);
+    if (g) {
+        size_t need = (size_t)gw * (size_t)gh * 4;
+        if (need > shown_gpu_cap) {
+            uint8_t *p = realloc(shown_gpu, need);
+            if (p) { shown_gpu = p; shown_gpu_cap = need; }
+        }
+        if (need <= shown_gpu_cap) {
+            memcpy(shown_gpu, g, need);
+            shown_gw = gw;
+            shown_gh = gh;
+            shown_is_gpu = 1;
+        }
+    } else {
+        memcpy(shown_fb, fb, (size_t)fbw * (size_t)fbh * sizeof *fb);
+        shown_is_gpu = 0;
+    }
+    int was_dirty = shown_dirty;
+    shown_dirty = 1;
+    pthread_mutex_unlock(&shown_mu);
+    if (!was_dirty) floor_wake();
+#endif
+}
+
+/* wakes the window thread out of its wait */
+void floor_wake(void) {
+#ifdef CB_SDL
+    if (headless || !wake_event) return;
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = wake_event;
+    SDL_PushEvent(&ev);
+#endif
+}
+
+/* The main thread's whole job while a game runs: wait in the OS event loop,
+ * take input, and show each frame the game hands over. */
+void floor_window_loop(int *quit) {
+#ifdef CB_SDL
+    double holdoff = 0, checked = 0, stalled = 0;
+    int have_capture = 0, have_cursor = 1;
+    SDL_StartTextInput();
+    /* test hook: pretend the window system holds this thread for a while every second */
+    const char *env = getenv("CBANG_TEST_WINDOW_STALL_MS");
+    int stall_ms = env ? atoi(env) : 0;
+    while (!__atomic_load_n(quit, __ATOMIC_RELAXED)) {
+        SDL_Event ev;
+        if (stall_ms > 0 && wall_ms() - stalled > 1000) {
+            SDL_Delay((Uint32)stall_ms);
+            stalled = wall_ms();
+        }
+#ifdef CB_DISPLAYLINK
+        int got = SDL_WaitEventTimeout(&ev, 50);
+#else
+        int got = SDL_PollEvent(&ev);
+#endif
+        double busy0 = wall_ms();
+        while (got) {
+            handle_event(&ev, quit);
+            got = SDL_PollEvent(&ev);
+        }
+        if (busy0 - checked > 1000) { update_display_period(); checked = busy0; }
+        int capture = __atomic_load_n(&want_capture, __ATOMIC_RELAXED), cursor = __atomic_load_n(&want_cursor, __ATOMIC_RELAXED);
+        if (capture != have_capture) { SDL_SetRelativeMouseMode(capture ? SDL_TRUE : SDL_FALSE); have_capture = capture; }
+        if (cursor != have_cursor) { SDL_ShowCursor(cursor ? SDL_ENABLE : SDL_DISABLE); have_cursor = cursor; }
+
+        pthread_mutex_lock(&shown_mu);
+        int dirty = shown_dirty;
+        if (dirty) {
+            if (shown_is_gpu) {
+                if (!tex_gpu || shown_gw != tex_gpu_w || shown_gh != tex_gpu_h) {
+                    if (tex_gpu) SDL_DestroyTexture(tex_gpu);
+                    tex_gpu = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, shown_gw, shown_gh);
+                    tex_gpu_w = shown_gw;
+                    tex_gpu_h = shown_gh;
+                }
+                if (tex_gpu) { SDL_UpdateTexture(tex_gpu, NULL, shown_gpu, shown_gw * 4); cur_tex = tex_gpu; }
+            } else {
+                SDL_UpdateTexture(tex, NULL, shown_fb, fbw * (int)sizeof *shown_fb);
+                cur_tex = tex;
+            }
+            shown_dirty = 0;
+        }
+        pthread_mutex_unlock(&shown_mu);
+
+        int presented = 0;
+#ifdef CB_DISPLAYLINK
+        int want = dirty;               /* nothing new, nothing to show */
+#else
+        int want = 1;                   /* presenting is also how we learn the display refreshed */
+#endif
+        if (want) {
+            double p0 = wall_ms();
+            if (p0 < holdoff || !window_visible()) {
+                pthread_mutex_lock(&stats_mu);
+                skipped_presents++;
+                pthread_mutex_unlock(&stats_mu);
+            } else {
+                SDL_RenderClear(ren);
+                SDL_RenderCopy(ren, cur_tex, NULL, NULL);
+                SDL_RenderPresent(ren);
+                double took = wall_ms() - p0;
+                pthread_mutex_lock(&stats_mu);
+                presents++;
+                present_sum += took;
+                if (took > present_max) present_max = took;
+                if (took > 1000.0 / 60) slow_presents++;
+                pthread_mutex_unlock(&stats_mu);
+                if (took > 100) holdoff = p0 + took + 300;     /* the display is not taking frames: stop offering for a moment */
+                presented = 1;
+            }
+        }
+#ifndef CB_DISPLAYLINK
+        if (presented && vsync_on) vblank_signal();
+        if (wall_ms() - busy0 < 2) SDL_Delay(presented ? 2 : 8);    /* presenting did not wait: do not spin */
+#else
+        (void)presented;
+#endif
+        double busy = wall_ms() - busy0;
+        pthread_mutex_lock(&stats_mu);
+        if (busy > window_busy_max) window_busy_max = busy;
+        pthread_mutex_unlock(&stats_mu);
+    }
+#else
+    (void)quit;
+#endif
+}
+
+/* runs after every tick, with or without a window */
+void floor_after_tick(int patient) {
+    gpu_tick_end();
+    floor_audio_tick();
+    if (headless && show_gpu) {
+        /* Nothing is displayed, so collect the frame here. Stepping by hand
+         * waits for it, which keeps tests exact; a running game does not. */
+        int w, h;
+        gpu_frame(&w, &h, patient ? 500 : 2);
+    }
+}
+
+void floor_shutdown(void) {
+    gpu_shutdown();
+#ifdef CB_SDL
+    if (au_dev) SDL_CloseAudioDevice(au_dev);
+#ifdef CB_DISPLAYLINK
+    stop_display_link();
+#endif
+    if (!headless) {
+        if (tex) SDL_DestroyTexture(tex);
+        if (ren) SDL_DestroyRenderer(ren);
+        if (win) SDL_DestroyWindow(win);
+        SDL_Quit();
+    }
+#endif
+    free(fb);
+    fb = NULL;
+}
+
+void floor_set_virtual_ms(int64_t ms) { virtual_ms = ms; }
+
+/* writes the pixel buffer as a binary PPM */
+int floor_shot(const char *path) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    int gw = 0, gh = 0;
+    const uint8_t *g = show_gpu ? gpu_frame(&gw, &gh, 2000) : NULL;
+    if (g) {
+        fprintf(f, "P6\n%d %d\n255\n", gw, gh);
+        for (int i = 0; i < gw * gh; i++) fwrite(g + (size_t)i * 4, 1, 3, f);
+        fclose(f);
+        return 0;
+    }
+    fprintf(f, "P6\n%d %d\n255\n", fbw, fbh);
+    for (int i = 0; i < fbw * fbh; i++) {
+        unsigned char rgb[3] = { (unsigned char)(fb[i] >> 16), (unsigned char)(fb[i] >> 8), (unsigned char)fb[i] };
+        fwrite(rgb, 1, 3, f);
+    }
+    fclose(f);
+    return 0;
+}

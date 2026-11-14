@@ -1,0 +1,35 @@
+// Malachar learns. He counts the spells you cast and, for every round you
+// take from him, reacts faster and leans on the counter to your favourite.
+
+int seenFire;
+int seenFrost;
+int seenBolt;
+int seenShield;
+
+void noteCast(Wizard@ w, BoltKind kind, bool bolt) {
+    if (try w.ai) { return; }
+    if (bolt) { seenBolt += 1; return; }
+    if (kind == FIRE) { seenFire += 1; } else { seenFrost += 1; }
+}
+
+// extra reflex from humiliation: 3 ticks faster per round you have won
+int grudge() {
+    return heroWins * 3;
+}
+
+// how much more he likes shielding: he has learned your bolts come straight at him
+float shieldLean() {
+    int bolts = seenFire + seenFrost;
+    int all = bolts + seenBolt + 1;
+    return (float)heroWins * 0.25 * (float)bolts / (float)all catch 0.0;
+}
+
+// he hides from lightning at any level once you have shown him enough of it
+bool fearsLightning() {
+    return heroWins > 0 && seenBolt >= 2;
+}
+
+// one round each: the storm worsens and Malachar casts in a fury
+bool finalRound() {
+    return heroWins == WINS_NEEDED - 1 && foeWins == WINS_NEEDED - 1;
+}

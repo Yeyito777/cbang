@@ -1,0 +1,376 @@
+/* effects.c: what every function reads and writes, and the rule that makes
+ * `parallel` safe: two jobs may touch the same memory only if both just read.
+ *
+ * Memory is divided into regions: each global, each field of each pooled
+ * struct, each pool's bookkeeping (changed by new and free), and each floor
+ * device. Because C! has no pointers and no function values, the regions a
+ * function can touch are known exactly from its text and its callees.
+ *
+ * A function's effects through a handle or view parameter are kept apart from
+ * the rest, so that a call can be judged by what was passed: move(z) inside
+ * `parallel for (Zombie@ z in Zombie)` writes only the job's own zombie. */
+#include "cbang.h"
+
+enum { DEV_SCREEN, DEV_RNG, DEV_AUDIO, DEV_GPU, DEV_FILES, DEV_WINDOW, NDEV };
+static const char *dev_names[NDEV] = { "the screen", "the random number generator", "the sound queue", "the GPU", "the data files", "the window" };
+
+typedef struct { uint64_t *w; } Set;
+struct Effects { Set r, w; Set *pr, *pw; };
+
+static Program *P;
+static Func *F;
+static int nreg, nwords, reg_view, reg_dev0;
+static int *struct_base;        /* first region of each struct's fields; its pool bookkeeping follows them */
+static int changed, report;
+
+static Set set_new(void) { Set s; s.w = xalloc(sizeof(uint64_t) * (size_t)nwords); return s; }
+static int set_has(Set s, int r) { return (s.w[r >> 6] >> (r & 63)) & 1; }
+static void set_add(Set s, int r) {
+    uint64_t bit = 1ULL << (r & 63);
+    if (!(s.w[r >> 6] & bit)) { s.w[r >> 6] |= bit; changed = 1; }
+}
+
+static int global_region(Field *g) {
+    for (int i = 0; i < P->state->nfields; i++)
+        if (P->state->fields[i] == g) return i;
+    return 0;
+}
+static int field_region(StructDecl *sd, Field *f) {
+    for (int i = 0; i < sd->nfields; i++)
+        if (sd->fields[i] == f) return struct_base[sd->index] + i;
+    return struct_base[sd->index];
+}
+static int pool_region(StructDecl *sd) { return struct_base[sd->index] + sd->nfields; }
+
+static const char *region_name(int r) {
+    if (r < P->state->nfields) return xfmt("the global '%s'", P->state->fields[r]->name);
+    if (r == reg_view) return "an array passed in as a view";
+    if (r >= reg_dev0) return dev_names[r - reg_dev0];
+    for (int i = 0; i < P->nstructs; i++) {
+        StructDecl *sd = P->structs[i];
+        int base = struct_base[i];
+        if (r < base || r > base + sd->nfields) continue;
+        if (r == base + sd->nfields) return xfmt("the set of live %s objects (changed by new and free)", sd->name);
+        return xfmt("%s.%s", sd->name, sd->fields[r - base]->name);
+    }
+    return "shared memory";
+}
+
+/* ---------- parallel bodies being walked ---------- */
+enum { PAR_POOL = 1, PAR_RANGE, PAR_BLOCK };
+enum { O_ABS, O_PARAM, O_OWN };
+typedef struct { int kind; int param; Var *var; } Origin;
+
+typedef struct {
+    int kind;
+    Stmt *s;
+    Var *own;                   /* the loop variable */
+    Set own_r, own_w, foreign_r, foreign_w;
+    Loc *fr_loc, *fw_loc;       /* where each region was first touched from outside the job's own data */
+    int njobs, job;             /* PAR_BLOCK */
+    Set *job_r, *job_w;
+} ParCtx;
+static ParCtx *pars[16];
+static int npars;
+
+static void record(int region, int write, Origin o, Var *range_var, Loc loc) {
+    if (region < 0) return;
+    if (o.kind == O_PARAM) set_add(write ? F->fx->pw[o.param] : F->fx->pr[o.param], region);
+    else set_add(write ? F->fx->w : F->fx->r, region);
+    for (int i = 0; i < npars; i++) {
+        ParCtx *c = pars[i];
+        if (c->kind == PAR_BLOCK) {
+            Set s = write ? c->job_w[c->job] : c->job_r[c->job];
+            s.w[region >> 6] |= 1ULL << (region & 63);
+            continue;
+        }
+        int own = c->kind == PAR_POOL ? (o.kind == O_OWN && o.var == c->own) : (range_var && range_var == c->own);
+        Set s = own ? (write ? c->own_w : c->own_r) : (write ? c->foreign_w : c->foreign_r);
+        if (!own && !set_has(s, region)) (write ? c->fw_loc : c->fr_loc)[region] = loc;
+        s.w[region >> 6] |= 1ULL << (region & 63);
+    }
+}
+
+static const Origin ABS = { O_ABS, 0, NULL };
+
+/* how the object behind a handle expression is known to this function */
+static Origin origin_of(Expr *b) {
+    if (b->kind == EX_IDENT && b->ident_kind == ID_VAR) {
+        Var *v = b->var;
+        for (int i = 0; i < npars; i++)
+            if (pars[i]->kind == PAR_POOL && pars[i]->own == v) return (Origin){ O_OWN, 0, v };
+        if (v->is_param && !v->assigned && v->is_param <= F->nparams && F->params[v->is_param - 1] == v)
+            return (Origin){ O_PARAM, v->is_param - 1, NULL };
+    }
+    return ABS;
+}
+
+typedef struct { int region; Origin o; Var *range_var; int indexed; } Path;
+
+static void fx_expr(Expr *e);
+static void fx_stmt(Stmt *s);
+
+/* Walks an expression that names a place. Evaluating it reads whatever its
+ * indexes and handles read; the result says which region the place is in. */
+static Path fx_path(Expr *e) {
+    Path p = { -1, ABS, NULL, 0 };
+    switch (e->kind) {
+    case EX_IDENT:
+        if (e->ident_kind == ID_GLOBAL) p.region = global_region(e->field);
+        else if (e->ident_kind == ID_VAR && e->type && e->type->kind == TY_SLICE) {
+            Var *v = e->var;
+            p.region = reg_view;
+            if (v->is_param && v->is_param <= F->nparams && F->params[v->is_param - 1] == v) p.o = (Origin){ O_PARAM, v->is_param - 1, NULL };
+        }
+        return p;
+    case EX_FIELD:
+        if (!e->via_handle) return fx_path(e->a);
+        fx_expr(e->a);
+        record(pool_region(e->sd), 0, ABS, NULL, e->loc);      /* the liveness check */
+        p.region = field_region(e->sd, e->field);
+        p.o = origin_of(e->a);
+        return p;
+    case EX_INDEX:
+        p = fx_path(e->a);
+        fx_expr(e->b);
+        if (!p.indexed && p.region >= 0 && p.region < P->state->nfields && e->b->kind == EX_IDENT && e->b->ident_kind == ID_VAR)
+            p.range_var = e->b->var;
+        p.indexed = 1;
+        return p;
+    case EX_VIEW:
+        return fx_path(e->a);
+    default:
+        fx_expr(e);
+        return p;
+    }
+}
+
+static void touch(Expr *e, int write) {
+    Path p = fx_path(e);
+    record(p.region, write, p.o, p.range_var, e->loc);
+}
+
+static int device_of(const char *name, int *write) {
+    *write = 1;
+    if (!strcmp(name, "clear") || !strcmp(name, "pixel") || !strcmp(name, "rect") || !strcmp(name, "blit")) return DEV_SCREEN;
+    if (!strcmp(name, "rand")) return DEV_RNG;
+    if (!strcmp(name, "mouse_capture") || !strcmp(name, "mouse_show")) return DEV_WINDOW;
+    if (!strcmp(name, "audio_push")) return DEV_AUDIO;
+    if (!strcmp(name, "audio_queued")) { *write = 0; return DEV_AUDIO; }
+    if (!strcmp(name, "file_write")) return DEV_FILES;
+    if (!strcmp(name, "file_read") || !strcmp(name, "file_size")) { *write = 0; return DEV_FILES; }
+    if (!strncmp(name, "gpu_", 4) && strcmp(name, "gpu_ok") && strcmp(name, "gpu_width") && strcmp(name, "gpu_height")) return DEV_GPU;
+    return -1;
+}
+
+static void fx_call(Expr *e) {
+    if (e->is_print) {
+        for (int i = 0; i < e->nargs; i++)
+            if (e->args[i]->kind != EX_STR) {
+                if (e->args[i]->type && e->args[i]->type->kind == TY_SLICE) touch(e->args[i], 0);
+                else fx_expr(e->args[i]);
+            }
+        return;
+    }
+    if (e->is_alive) {
+        fx_expr(e->args[0]);
+        if (e->args[0]->type && e->args[0]->type->kind == TY_HANDLE) record(pool_region(e->args[0]->type->sd), 0, ABS, NULL, e->loc);
+        return;
+    }
+    if (e->special == SP_LEN) { fx_path(e->args[0]); return; }
+    if (e->special == SP_COPY) { touch(e->args[1], 0); touch(e->args[0], 1); return; }
+    if (e->special == SP_FILL) { fx_expr(e->args[1]); touch(e->args[0], 1); return; }
+    if (e->sd && !e->fn && !e->bi) { record(pool_region(e->sd), 0, ABS, NULL, e->loc); return; }       /* count(T) */
+    if (e->bi) {
+        const char *sig = e->bi->sig;
+        for (int i = 0; i < e->nargs && sig[i + 1]; i++) {
+            char k = sig[i + 1];
+            if (k == 'S') touch(e->args[i], 1);
+            else if (k == 's' || k == 'F' || k == 'I') touch(e->args[i], 0);
+            else fx_expr(e->args[i]);
+        }
+        int write, dev = device_of(e->bi->name, &write);
+        if (dev >= 0) record(reg_dev0 + dev, write, ABS, NULL, e->loc);
+        return;
+    }
+    Func *g = e->fn;
+    if (!g) {
+        for (int i = 0; i < e->nargs; i++) fx_expr(e->args[i]);
+        return;
+    }
+    for (int i = 0; i < e->nargs && i < g->nparams; i++) {
+        Type *pt = g->params[i]->type;
+        Expr *a = e->args[i];
+        if (pt->kind == TY_SLICE) {
+            Path p = fx_path(a);
+            int reads = 0, writes = 0;
+            for (int r = 0; r < nreg; r++) { reads |= set_has(g->fx->pr[i], r); writes |= set_has(g->fx->pw[i], r); }
+            if (reads) record(p.region, 0, p.o, p.range_var, a->loc);
+            if (writes) record(p.region, 1, p.o, p.range_var, a->loc);
+        } else if (pt->kind == TY_HANDLE) {
+            fx_expr(a);
+            Origin o = origin_of(a);
+            for (int r = 0; r < nreg; r++) {
+                if (set_has(g->fx->pr[i], r)) record(r, 0, o, NULL, a->loc);
+                if (set_has(g->fx->pw[i], r)) record(r, 1, o, NULL, a->loc);
+            }
+        } else fx_expr(a);
+    }
+    for (int r = 0; r < nreg; r++) {
+        if (set_has(g->fx->r, r)) record(r, 0, ABS, NULL, e->loc);
+        if (set_has(g->fx->w, r)) record(r, 1, ABS, NULL, e->loc);
+    }
+}
+
+static void fx_expr(Expr *e) {
+    if (!e) return;
+    switch (e->kind) {
+    case EX_IDENT: case EX_FIELD: case EX_INDEX: touch(e, 0); break;
+    case EX_VIEW: fx_path(e->a); break;
+    case EX_CALL: fx_call(e); break;
+    case EX_UNARY: case EX_CAST: case EX_TRY: fx_expr(e->a); break;
+    case EX_BINARY: case EX_CATCH: fx_expr(e->a); fx_expr(e->b); break;
+    case EX_COND: fx_expr(e->a); fx_expr(e->b); fx_expr(e->c); break;
+    case EX_NEW: record(pool_region(e->sd), 1, ABS, NULL, e->loc); break;
+    default: break;
+    }
+}
+
+static ParCtx *push_par(int kind, Stmt *s, Var *own) {
+    ParCtx *c = xalloc(sizeof *c);
+    c->kind = kind;
+    c->s = s;
+    c->own = own;
+    c->own_r = set_new(); c->own_w = set_new(); c->foreign_r = set_new(); c->foreign_w = set_new();
+    c->fr_loc = xalloc(sizeof(Loc) * (size_t)nreg);
+    c->fw_loc = xalloc(sizeof(Loc) * (size_t)nreg);
+    pars[npars++] = c;
+    return c;
+}
+
+static void finish_loop(ParCtx *c) {
+    npars--;
+    if (!report) return;
+    const char *mine = c->kind == PAR_POOL ? xfmt("its own object (through '%s')", c->own->name)
+                                           : xfmt("element '%s' of a global array", c->own->name);
+    for (int r = 0; r < nreg; r++) {
+        if (set_has(c->foreign_w, r))
+            diag(c->fw_loc[r], "in a parallel for, a job may write only %s and its own locals; this writes %s, which every job shares", mine, region_name(r));
+        else if (set_has(c->foreign_r, r) && set_has(c->own_w, r))
+            diag(c->fr_loc[r], "this reads %s outside the job's own data while the other jobs are writing theirs", region_name(r));
+    }
+}
+
+static void fx_stmt(Stmt *s) {
+    if (!s) return;
+    switch (s->kind) {
+    case ST_BLOCK:
+        if (s->is_parallel && npars < 16) {
+            ParCtx *c = push_par(PAR_BLOCK, s, NULL);
+            c->njobs = s->nbody;
+            c->job_r = xalloc(sizeof(Set) * (size_t)s->nbody);
+            c->job_w = xalloc(sizeof(Set) * (size_t)s->nbody);
+            for (int i = 0; i < s->nbody; i++) {
+                c->job_r[i] = set_new();
+                c->job_w[i] = set_new();
+                c->job = i;
+                fx_stmt(s->body[i]);
+            }
+            npars--;
+            for (int i = 0; report && i < s->nbody; i++)
+                for (int j = i + 1; j < s->nbody; j++)
+                    for (int r = 0; r < nreg; r++) {
+                        int wi = set_has(c->job_w[i], r), wj = set_has(c->job_w[j], r);
+                        if ((wi && (wj || set_has(c->job_r[j], r))) || (wj && set_has(c->job_r[i], r))) {
+                            diag(s->body[j]->loc, "jobs %d and %d of this parallel block both use %s and at least one writes it, so they cannot run at the same time",
+                                 i + 1, j + 1, region_name(r));
+                            break;
+                        }
+                    }
+            break;
+        }
+        for (int i = 0; i < s->nbody; i++) fx_stmt(s->body[i]);
+        break;
+    case ST_DECL: fx_expr(s->e); break;
+    case ST_ASSIGN:
+        fx_expr(s->e);
+        if (strcmp(s->op, "=")) touch(s->lhs, 0);
+        touch(s->lhs, 1);
+        break;
+    case ST_EXPR: case ST_RETURN: case ST_FAIL: fx_expr(s->e); break;
+    case ST_IF: fx_expr(s->e); fx_stmt(s->then); fx_stmt(s->els); break;
+    case ST_WHILE: fx_expr(s->e); fx_stmt(s->then); break;
+    case ST_FOR:
+        fx_stmt(s->init);
+        fx_expr(s->e);
+        if (s->is_parallel && npars < 16 && s->init) {
+            ParCtx *c = push_par(PAR_RANGE, s, s->init->var);
+            fx_stmt(s->then);
+            finish_loop(c);
+        } else {
+            fx_stmt(s->step);
+            fx_stmt(s->then);
+        }
+        break;
+    case ST_FOREACH:
+        if (!s->pool_sd) break;
+        record(pool_region(s->pool_sd), 0, ABS, NULL, s->loc);
+        if (s->is_parallel && npars < 16) {
+            ParCtx *c = push_par(PAR_POOL, s, s->var);
+            fx_stmt(s->then);
+            finish_loop(c);
+        } else fx_stmt(s->then);
+        break;
+    case ST_FREE:
+        fx_expr(s->e);
+        if (s->e->type && s->e->type->kind == TY_HANDLE) record(pool_region(s->e->type->sd), 1, ABS, NULL, s->loc);
+        break;
+    case ST_SWITCH:
+        fx_expr(s->e);
+        for (int i = 0; i < s->ncases; i++)
+            for (int k = 0; k < s->cases[i]->nbody; k++) fx_stmt(s->cases[i]->body[k]);
+        break;
+    default: break;
+    }
+    if (s->catch_block) fx_stmt(s->catch_block);
+}
+
+void cb_effects(Program *p) {
+    P = p;
+    struct_base = xalloc(sizeof(int) * (size_t)(p->nstructs + 1));
+    nreg = p->state->nfields;
+    for (int i = 0; i < p->nstructs; i++) {
+        struct_base[i] = nreg;
+        nreg += p->structs[i]->nfields + 1;
+    }
+    reg_view = nreg++;
+    reg_dev0 = nreg;
+    nreg += NDEV;
+    nwords = (nreg + 63) / 64;
+    for (int i = 0; i < p->nfuncs; i++) {
+        Func *f = p->funcs[i];
+        f->fx = xalloc(sizeof *f->fx);
+        f->fx->r = set_new();
+        f->fx->w = set_new();
+        f->fx->pr = xalloc(sizeof(Set) * (size_t)(f->nparams + 1));
+        f->fx->pw = xalloc(sizeof(Set) * (size_t)(f->nparams + 1));
+        for (int k = 0; k < f->nparams; k++) { f->fx->pr[k] = set_new(); f->fx->pw[k] = set_new(); }
+    }
+    /* effects only grow, so repeat until a whole pass adds nothing (recursion needs this) */
+    report = 0;
+    do {
+        changed = 0;
+        for (int i = 0; i < p->nfuncs; i++) {
+            F = p->funcs[i];
+            npars = 0;
+            fx_stmt(F->body);
+        }
+    } while (changed);
+    report = 1;
+    for (int i = 0; i < p->nfuncs; i++) {
+        F = p->funcs[i];
+        npars = 0;
+        fx_stmt(F->body);
+    }
+    F = NULL;
+}

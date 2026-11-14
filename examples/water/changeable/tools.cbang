@@ -1,0 +1,304 @@
+// The destruction tools, used with the left button like the materials:
+//   hammer  smashes what is under the pointer: rock to rubble (hard rock
+//           takes several blows; each one that does not break it clinks),
+//           wood and plants to litter, and knocks everything near it flying
+//   laser   a beam from the top of the tank down to the first thing in its
+//           way: boils water, sets plants alight, bakes soil to brick and
+//           melts rock to lava
+//   meteor  falls in from the sky toward the pointer, trailing fire, and
+//           blows a crater a quarter of the tank across: molten rock at the
+//           centre, rubble round it, a flash, a shock wave, a shower of
+//           sparks and a smoking meteorite left behind. It passes through
+//           smoke, steam, sparks and ash.
+
+const int RUBBLE = 20;              // broken rock: a grain
+const int METEORS = 8;
+const int BOOMS = 4;
+const int SPARK = 24;               // a flying ember: glows, falls, sets plants alight, fades
+
+bool toolWasDown;
+bool beamOn;
+float beamX;
+float beamHit;
+bool metOn[METEORS];
+float metX[METEORS];
+float metY[METEORS];
+float metVX[METEORS];
+float metVY[METEORS];
+float metS[METEORS];                // brush size when it was called in
+float boomS[BOOMS];
+float shake;                        // how hard the picture shakes; dies away
+int thudHits;
+int boomAge[BOOMS];                 // ticks since each explosion, -1 none; starts at 0 when made
+float boomX[BOOMS];
+float boomY[BOOMS];
+bool boomsReady;
+int clinkHits;
+int boomHits;
+int smashed;
+int craters;
+
+bool plantKind(int k) {
+    return k == GRASS || k == MOSS || k == SHRUB || k == WOOD || k == LEAF || k == PLANT || k == FLOWER || k == LITTER || k == SEED;
+}
+
+// Pushes particle i away from (x, y), harder the closer it is.
+void shove(int i, float x, float y, float rad, float power) {
+    float dx = try px[i] - x;
+    float dy = try py[i] - y;
+    float d = sqrt(dx * dx + dy * dy) + 0.05;
+    float f = (1.0 - d / rad) * power;
+    if (f <= 0.0) { return; }
+    try vx[i] += dx / d * f;
+    try vy[i] += dy / d * f - f * 0.3;              // and a little upward
+}
+
+void hammer(float x, float y) {
+    float rad = try hammerRad();
+    int reach = (int)(rad + 1.0) + 1;
+    int cx = try clampi((int)x, 0, GW - 1);
+    int cy = try clampi((int)y, 0, gh - 1);
+    for (int gy = cy - reach; gy <= cy + reach; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - reach; gx <= cx + reach; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j < n && !(try dead[j])) {
+                    float dx = try px[j] - x;
+                    float dy = try py[j] - y;
+                    if (dx * dx + dy * dy < rad * rad) {
+                        int k = try kind[j];
+                        if (try rockKind(k)) {              // rock takes several blows
+                            try jolt[j] += 3.0;             // each blow does three blows' damage
+                            if (try jolt[j] >= (float)(try hardness(k))) {
+                                try become(j, k == PACKED ? DIRT : RUBBLE, 0.0);
+                                try jolt[j] = 0.0;
+                                smashed += 1;
+                            } else {
+                                clinkHits += 1;
+                            }
+                        }
+                        else if (k == WOOD || k == LEAF || k == GRASS || k == SHRUB || k == PLANT || k == FLOWER || k == MOSS) {
+                            try become(j, LITTER, 0.0);
+                            smashed += 1;
+                        }
+                        if (!(try solid(j))) { try shove(j, x, y, rad + 1.0, 0.5); }
+                    }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    for (int s = 0; s < 14; s++) { try spark(x, y, 0.25, 0.5); }
+    thudHits += 1;
+    shake = shake + 1.5 > 4.0 ? 4.0 : shake + 1.5;
+}
+
+void laser(float x) {
+    beamOn = true;
+    beamX = x;
+    float hit = tankH;
+    for (int i = 0; i < n; i++) {                   // the first thing in the beam's way
+        if (!(try airy(kind[i])) && fabs(try px[i] - x) < try beamWidth() && try py[i] < hit) { hit = try py[i]; }
+    }
+    beamHit = hit;
+    float burn = try beamWidth() * 1.8;
+    int reach = (int)burn + 1;
+    int cx = try clampi((int)x, 0, GW - 1);
+    int cy = try clampi((int)hit, 0, gh - 1);
+    for (int gy = cy - reach; gy <= cy + reach; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - reach; gx <= cx + reach; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j < n && !(try dead[j])) {
+                    float dx = try px[j] - x;
+                    float dy = try py[j] - hit;
+                    if (dx * dx + dy * dy < burn * burn) {  // burns everything in reach, every tick
+                        int k = try kind[j];
+                        if (k == WATER || k == ALGAE) {
+                            try become(j, STEAM, 1.0);
+                            try speed[j] = 1.0;
+                            hissHits += 1;
+                        } else if (try plantKind(k)) {
+                            try ignite(j);
+                            fireHits += 1;
+                        } else if (k == DIRT || k == MUD || k == PACKED || k == ASH) {
+                            try become(j, BRICK, 0.0);
+                        } else if (k == RUBBLE || (try rockKind(k) && k != PACKED)) {
+                            if (try rand() % (try hardness(k) / 2 + 1) == 0) {   // hard rock takes a little longer
+                                try become(j, LAVA, 1.0);   // melts
+                                hissHits += 1;
+                            }
+                        } else if (k == LAVA) {
+                            try heat[j] = 1.0;
+                        }
+                    }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    if (rand() % 2 == 0) {
+        int s = try spawn(x + (float)(rand() % 160 - 80) * 0.01, hit - 0.8, STEAM, 0.6);
+        if (s >= 0) { try speed[s] = 0.0; }         // smoke
+    }
+    for (int s = 0; s < 3; s++) { try spark(x, hit - 0.3, 0.15, 0.35); }
+}
+
+void launch(float tx, float ty) {
+    for (int m = 0; m < METEORS; m++) {
+        if (!(try metOn[m])) {
+            float sx = tx + (float)(rand() % 2 == 0 ? -1 : 1) * (6.0 + (float)(rand() % 60) * 0.1);
+            float sy = -3.0;
+            float dx = tx - sx;
+            float dy = ty - sy;
+            float d = sqrt(dx * dx + dy * dy) + 0.01;
+            try metOn[m] = true;
+            try metX[m] = sx;
+            try metY[m] = sy;
+            try metVX[m] = dx / d * 0.75;
+            try metVY[m] = dy / d * 0.75;
+            try metS[m] = brush;
+            return;
+        }
+    }
+}
+
+void meteors() {
+    for (int m = 0; m < METEORS; m++) {
+        if (!(try metOn[m])) { continue; }
+        try metX[m] += metVX[m];
+        try metY[m] += metVY[m];
+        float x = try metX[m];
+        float y = try metY[m];
+        if (y > 0.5 && n < MAX - 300) {             // smoke and sparks shed behind it
+            for (int s = 0; s < 2; s++) {
+                int sm = try spawn(x - try metVX[m] * (1.5 + (float)s), y - try metVY[m] * (1.5 + (float)s), STEAM, 0.9);
+                if (sm >= 0) { try speed[sm] = 0.0; }
+            }
+            try spark(x - try metVX[m], y - try metVY[m], 0.08, 0.2);
+        }
+        bool hit = y >= tankH - 0.6 || x < 0.5 || x > (float)GW - 0.5;
+        if (!hit && y > 0.0) { hit = try blocked(x, y) || try blocked(x + try metVX[m] * 0.6, y + try metVY[m] * 0.6); }
+        if (hit) {
+            try metOn[m] = false;
+            try explode(try clampf(x, 0.5, (float)GW - 0.5), try clampf(y, 0.5, tankH - 0.3), try metS[m] > 0.0 ? try metS[m] : 1.0);
+        }
+    }
+}
+
+void explode(float x, float y, float size) {
+    float rad = try blastRad(size);
+    float scale = rad / 11.4;
+    int reach = (int)rad + 1;
+    int cx = try clampi((int)x, 0, GW - 1);
+    int cy = try clampi((int)y, 0, gh - 1);
+    for (int gy = cy - reach; gy <= cy + reach; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - reach; gx <= cx + reach; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j < n && !(try dead[j])) {
+                    float dx = try px[j] - x;
+                    float dy = try py[j] - y;
+                    float d = sqrt(dx * dx + dy * dy);
+                    if (d < rad) {
+                        int k = try kind[j];
+                        if (d < 3.5 * scale) {              // the core: molten, or boiled away
+                            if (k == WATER || k == ALGAE) { try become(j, STEAM, 1.0); try speed[j] = 1.0; }
+                            else if (try plantKind(k)) { try ignite(j); }
+                            else if (!(try airy(k)) && k != EMBER) { try become(j, LAVA, 1.0); }
+                        } else if (d < 7.2 * scale) {       // the crater wall: broken up
+                            if (try rockKind(k) && (k != ROCK || rand() % 2 == 0)) { try become(j, RUBBLE, 0.0); }
+                            else if (k == WOOD) { try become(j, LITTER, 0.0); }
+                            else if (try plantKind(k) && rand() % 2 == 0) { try ignite(j); }
+                            else if (k == WATER && rand() % 3 == 0) { try become(j, STEAM, 1.0); try speed[j] = 1.0; }
+                        }
+                        if (!(try solid(j))) { try shove(j, x, y, rad, 0.9); }
+                    }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    for (int t = 0; t < 6; t++) {                   // the meteorite, still hot
+        int s = try spawn(x + (float)(t % 3 - 1) * 0.5, y - 0.3 - (float)(t / 3) * 0.5, STONE, 0.0);
+        if (s >= 0) { try loose[s] = true; }
+    }
+    for (int t = 0; t < 24; t++) {                  // a mushroom of smoke
+        int s = try spawn(x + (float)(rand() % 600 - 300) * 0.01, y - 1.0 - (float)(rand() % 300) * 0.01, STEAM, 1.0);
+        if (s >= 0) { try speed[s] = 0.0; }
+    }
+    for (int t = 0; t < 70; t++) { try spark(x, y - 0.5, 0.15, 0.6); }
+    for (int b = 0; b < BOOMS; b++) {               // the flash and the shock wave, drawn in gpu.cbang
+        if (try boomAge[b] < 0 || try boomAge[b] > 40) {
+            try boomX[b] = x;
+            try boomY[b] = y;
+            try boomS[b] = scale;
+            try boomAge[b] = 0;
+            b = BOOMS;
+        }
+    }
+    boomHits += 1;
+    craters += 1;
+    hissHits += 6;
+    shake = 7.0;
+}
+
+// Light things a meteor or a beam passes straight through.
+bool airy(int k) {
+    return k == STEAM || k == SPARK || k == ASH;
+}
+
+// Whether something solid or liquid is at (x, y).
+bool blocked(float x, float y) {
+    int cx = try clampi((int)x, 0, GW - 1);
+    int cy = try clampi((int)y, 0, gh - 1);
+    for (int gy = cy - 1; gy <= cy + 1; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j < n && !(try dead[j]) && !(try airy(kind[j]))) {
+                    float dx = try px[j] - x;
+                    float dy = try py[j] - y;
+                    if (dx * dx + dy * dy < 0.5) { return true; }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    return false;
+}
+
+// A spark flung from (x, y) at a random angle, between lo and hi fast.
+void spark(float x, float y, float lo, float hi) {
+    if (n >= MAX - 50) { return; }
+    float ang = (float)(rand() % 6283) / 1000.0;
+    float sp = lo + (hi - lo) * (float)(rand() % 1000) / 1000.0;
+    int s = try spawn(x, y, SPARK, 0.6 + (float)(rand() % 40) / 100.0);
+    if (s >= 0) {
+        try vx[s] = cos(ang) * sp;
+        try vy[s] = sin(ang) * sp - sp * 0.4;
+    }
+}
+
+void booms() {
+    if (!boomsReady) {
+        for (int b = 0; b < BOOMS; b++) { try boomAge[b] = -1; }
+        boomsReady = true;
+    }
+    for (int b = 0; b < BOOMS; b++) {
+        if (try boomAge[b] >= 0 && try boomAge[b] <= 40) { try boomAge[b] += 1; }
+    }
+}
+
+// The tools' reach, scaled by the brush (1 is the default) and kept sane.
+float hammerRad() { return try clampf(5.0 * brush, 2.0, 15.0); }
+float beamWidth() { return try clampf(1.2 * brush, 0.6, 6.0); }
+float blastRad(float size) { return try clampf(11.4 * size, 4.0, 30.0); }

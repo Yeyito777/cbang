@@ -1,0 +1,79 @@
+// Vortex (A, 30 mana): a slow violet whirl that drifts forward, drags the
+// opponent and their bolts towards it, then bursts for 14 damage if they are
+// still close. Malachar knows it too.
+
+const float VORTEX_COST = 30.0;
+
+struct Vortex {
+    float x;
+    float y;
+    float vx;
+    Wizard@ owner;
+    int life;
+}
+
+void castVortex(Wizard@ w) {
+    try w.mana -= VORTEX_COST;
+    try w.cd = (int)(35.0 * try spellRate(w));
+    try w.cast = 14;
+    try w.castColor = 0xB060FF;
+    Vortex@ v = try new Vortex;
+    try v.x = w.x + (float)w.facing * 14.0;
+    try v.y = w.y - 18.0;
+    try v.vx = (float)w.facing * 0.9;
+    try v.owner = w;
+    try v.life = 170;
+}
+
+void stepVortices() {
+    for (Vortex@ v in Vortex) {
+        if (phase != FIGHT) { try free v; continue; }
+        try v.x += v.vx;
+        try v.vx *= 0.985;
+        try v.life -= 1;
+        Wizard@ them = try v.owner == hero ? foe : hero;
+        float dx = try v.x - them.x;
+        float dy = try v.y - (them.y - 14.0);
+        float d = sqrt(dx * dx + dy * dy) + 1.0;
+        if (d < 110.0 && try !them.shielding) {
+            float pull = (110.0 - d) / 110.0 * 0.28;
+            try them.vx += dx / d * pull;
+            if (try !them.ground) { try them.vy += dy / d * pull * 0.5; }
+        }
+        for (Bolt@ b in Bolt) {
+            if (try b.owner == them) {
+                float bx = try v.x - b.x;
+                float by = try v.y - b.y;
+                float bd = sqrt(bx * bx + by * by) + 1.0;
+                if (bd < 60.0) { try b.vx += bx / bd * 0.15; try b.vy += by / bd * 0.15; }
+                if (bd < 6.0) { try burst(b.x, b.y, 8, 0xB060FF, 1.0); try free b; }
+            }
+        }
+        if (try rand() % 2 == 0) {
+            float a = try randf() * 6.2832;
+            try spark(v.x + cos(a) * 14.0, v.y + sin(a) * 14.0, 0.0 - cos(a) * 0.8, 0.0 - sin(a) * 0.8, 16, 0xB060FF, 0.0);
+        }
+        if (try v.life <= 0) {
+            try burst(v.x, v.y, 40, 0xC080FF, 3.0);
+            if (d < 30.0) { try hurt(them, 14.0, dx < 0.0 ? 3.0 : -3.0, 0xC080FF); }
+            if (shake < 6) { shake = 6; }
+            try free v;
+        }
+    }
+}
+
+void drawVortices() {
+    for (Vortex@ v in Vortex) {
+        int x = try (int)v.x;
+        int y = try (int)v.y;
+        int life = try v.life;
+        try disc(x, y, 5, 0x301050);
+        try disc(x, y, 2, 0xE0C0FF);
+        for (int k = 0; k < 3; k++) {
+            float a = (float)(frame * 12 + k * 120) * 0.01745;
+            float r = 8.0 + (float)(k * 3);
+            try ring(x, y, r, life < 40 && frame % 4 < 2 ? 0xFFFFFF : 0xA050F0, 10 + k * 4);
+            try dot(x + (int)(cos(a) * r), y + (int)(sin(a) * r), 0xFFFFFF);
+        }
+    }
+}

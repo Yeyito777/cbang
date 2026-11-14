@@ -1,0 +1,228 @@
+#include "cbang.h"
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void usage(void) {
+    fputs(
+        "cbang runs a C! program and lets you change it while it runs.\n"
+        "\n"
+        "  cbang DIR [options]    compile DIR/changeable and run it\n"
+        "      --headless         no window (the pixel buffer still exists)\n"
+        "      --paused           tick only when told to with `cbang step`\n"
+        "      --ticks N          stop after N ticks\n"
+        "      --fps N            ticks per second (default 60; 0 = as fast as possible)\n"
+        "      --size WxH         pixel buffer size (default 320x240)\n"
+        "      --scale N          window pixels per buffer pixel (default 3)\n"
+        "  cbang apply DIR        swap the running program to the current source, then report\n"
+        "                         whether the new code is returning Errors (--quick: do not wait)\n"
+        "  cbang check DIR        compile only, report errors\n"
+        "  cbang status DIR       source and build ids, layout id and tick of the running program\n"
+        "  cbang dump DIR         print the running program's memory\n"
+        "  cbang errors DIR       uncaught Errors since the last swap\n"
+        "  cbang perf DIR [reset] how long ticks, frames and swaps take\n"
+        "  cbang step DIR N       run N ticks (with --paused)\n"
+        "  cbang shot DIR FILE    write the pixel buffer to FILE as PPM\n"
+        "  cbang audio DIR        how much sound was pushed, its peak and rms\n"
+        "  cbang gpu DIR          the GPU canvas, frames, draws and live objects\n"
+        "  cbang wav DIR FILE     write the last 4 seconds of sound to FILE\n"
+        "  cbang key DIR KEY 0|1  press (1) or release (0) a key, e.g. KEY_LEFT, KEY_A, KEY_F5\n"
+        "  cbang mouse DIR X Y    move the pointer, in buffer pixels\n"
+        "  cbang button DIR B 0|1 press or release MOUSE_LEFT, MOUSE_MIDDLE, MOUSE_RIGHT, ...\n"
+        "  cbang wheel DIR DX DY  turn the scroll wheel\n"
+        "  cbang type DIR TEXT    type text, as text_input sees it\n"
+        "  cbang quit DIR         stop the running program\n"
+        "  cbang emit DIR         print the generated C\n",
+        stderr);
+}
+
+/* a key given as a number or as the name used in source (KEY_LEFT, KEY_A, KEY_F5); -1 if neither */
+static int key_code(const char *s) {
+    int k = cb_key_code(s);
+    if (k >= 0) return k;
+    char *end;
+    long v = strtol(s, &end, 10);
+    return *s && !*end && v >= 0 && v < CBK_COUNT ? (int)v : -1;
+}
+
+static int running_version(const char *dir, char source[17], char schema[17], char assets[17]) {
+    char *reply = NULL;
+    if (cb_client(dir, "status", 1, &reply)) return 0;
+    char *c = strstr(reply, "source="), *s = strstr(reply, "schema="), *a = strstr(reply, "assets=");
+    if (!c || !s || !a) return 0;
+    snprintf(source, 17, "%.16s", c + 7);
+    snprintf(schema, 17, "%.16s", s + 7);
+    snprintf(assets, 17, "%.16s", a + 7);
+    return 1;
+}
+
+static long running_tick(const char *dir) {
+    char *reply = NULL;
+    if (cb_client(dir, "status", 1, &reply)) return -1;
+    char *t = strstr(reply, "tick=");
+    return t ? atol(t + 5) : -1;
+}
+
+/* A swap that went in is half the answer. This waits for the new code to run
+ * for half a second and says whether it is returning Errors, so one command
+ * tells the whole story. */
+static void report_after_swap(const char *dir, const char *swap_reply, int quick) {
+    const char *at = strstr(swap_reply, "at tick ");
+    long swapped = at ? atol(at + 8) : -1, now = swapped;
+    if (quick || swapped < 0) return;
+    for (int waited = 0; waited < 1500; waited += 50) {
+        usleep(50000);
+        now = running_tick(dir);
+        if (now < 0) { printf("the program stopped right after the change\n"); return; }
+        if (now - swapped >= 30) break;
+        if (waited >= 150 && now == swapped) break;         /* not ticking: paused, nothing to wait for */
+    }
+    char *errors = NULL;
+    if (cb_client(dir, "errors", 1, &errors)) return;
+    if (!strncmp(errors, "no uncaught", 11)) {
+        if (now > swapped) printf("after %ld ticks of the new code: no Errors\n", now - swapped);
+    } else {
+        printf("after %ld ticks of the new code, tick is returning Errors (the game keeps running; whatever follows the failing call in tick is skipped):\n%s",
+               now - swapped, errors);
+    }
+}
+
+static int cmd_apply(const char *dir, int check_only, int quick) {
+    char code[17], schema[17], assets_now[17], assets_new[17] = "";
+    int running = running_version(dir, code, schema, assets_now);
+    CompileResult res;
+    char *layout = NULL;
+    if (running && cb_client(dir, "schema", 1, &layout)) running = 0;
+    if (cb_compile(dir, running ? schema : NULL, layout, &res)) {
+        fputs(cb_diag.p ? cb_diag.p : "", stderr);
+        fprintf(stderr, running && !check_only ? "cbang: not applied; the running program is unchanged\n" : "cbang: does not compile\n");
+        return 1;
+    }
+    char *migrate_path = xfmt("%s/changeable/migrate.cbang", dir);
+    if (check_only || !running) {
+        printf("ok: compiles (version %s)%s\n", res.code_hash, running ? "" : "; not running, start it with `cbang DIR`");
+        return 0;
+    }
+    /* assets are part of the change: snapshot them now so both switch on one tick */
+    if (cb_snapshot_assets(dir, assets_new)) {
+        fputs(cb_diag.p ? cb_diag.p : "", stderr);
+        fprintf(stderr, "cbang: not applied; the running program is unchanged\n");
+        return 1;
+    }
+    if (!strcmp(res.source_hash, code) && !strcmp(assets_new, assets_now)) {
+        printf("ok: nothing changed\n");
+        return 0;
+    }
+    char *reply = NULL;
+    if (cb_client(dir, xfmt("swap %s %s", !strcmp(res.source_hash, code) ? "0000000000000000" : res.code_hash, assets_new), 1, &reply)) {
+        fprintf(stderr, "cbang: the program stopped before the change could be applied\n");
+        return 1;
+    }
+    fputs(reply, stdout);
+    if (strncmp(reply, "ok", 2)) return 1;
+    report_after_swap(dir, reply, quick);
+    if (res.used_migrate) {
+        /* a migration runs once; keep a copy and clear the way for the next change */
+        char *mdir = xfmt("%s/binary/migrations", dir);
+        mkdir(mdir, 0755);
+        char *dest = xfmt("%s/%s.cbang", mdir, res.code_hash);
+        if (rename(migrate_path, dest) == 0) printf("migrate.cbang was used and moved to %s\n", dest);
+    } else if (file_exists(migrate_path)) {
+        printf("note: migrate.cbang was not needed for this change and was left in place\n");
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) { usage(); return argc < 2; }
+    const char *cmd = argv[1];
+    if (!strcmp(cmd, "perf") && argc == 4 && !strcmp(argv[3], "reset")) {
+        if (cb_client(argv[2], "perf reset", 0, NULL)) { fprintf(stderr, "cbang: %s is not running\n", argv[2]); return 1; }
+        return 0;
+    }
+    static const char *simple[] = { "status", "dump", "errors", "quit", "perf", "audio", "gpu", NULL };
+    for (int i = 0; simple[i]; i++) {
+        if (strcmp(cmd, simple[i])) continue;
+        if (argc != 3) { usage(); return 1; }
+        if (cb_client(argv[2], cmd, 0, NULL)) { fprintf(stderr, "cbang: %s is not running\n", argv[2]); return 1; }
+        return 0;
+    }
+    if (!strcmp(cmd, "apply") || !strcmp(cmd, "check")) {
+        int quick = argc == 4 && !strcmp(argv[3], "--quick");
+        if (argc != 3 && !quick) { usage(); return 1; }
+        return cmd_apply(argv[2], !strcmp(cmd, "check"), quick);
+    }
+    if (!strcmp(cmd, "emit")) {
+        if (argc != 3) { usage(); return 1; }
+        char *c = cb_emit_only(argv[2]);
+        if (!c) { fputs(cb_diag.p ? cb_diag.p : "", stderr); return 1; }
+        fputs(c, stdout);
+        return 0;
+    }
+    if (!strcmp(cmd, "step") || !strcmp(cmd, "shot") || !strcmp(cmd, "wav")) {
+        if (argc != 4) { usage(); return 1; }
+        const char *arg = argv[3];
+        char abs[4096];
+        if (strcmp(cmd, "step") && arg[0] != '/') {
+            char cwd[2048];
+            if (!getcwd(cwd, sizeof cwd)) return 1;
+            snprintf(abs, sizeof abs, "%s/%s", cwd, arg);
+            arg = abs;
+        }
+        char *reply = NULL;
+        if (cb_client(argv[2], xfmt("%s %s", cmd, arg), 0, &reply)) { fprintf(stderr, "cbang: %s is not running\n", argv[2]); return 1; }
+        return strncmp(reply, "ok", 2) != 0;
+    }
+    if (!strcmp(cmd, "key")) {
+        if (argc != 5) { usage(); return 1; }
+        int code = key_code(argv[3]);
+        if (code < 0 || (strcmp(argv[4], "0") && strcmp(argv[4], "1"))) {
+            fprintf(stderr, "cbang: usage: cbang key DIR KEY 0|1, where KEY is a name such as KEY_LEFT or KEY_A\n");
+            return 1;
+        }
+        if (cb_client(argv[2], xfmt("key %d %s", code, argv[4]), 0, NULL)) { fprintf(stderr, "cbang: %s is not running\n", argv[2]); return 1; }
+        return 0;
+    }
+
+    if (!strcmp(cmd, "mouse") || !strcmp(cmd, "wheel") || !strcmp(cmd, "button")) {
+        if (argc != 5) { usage(); return 1; }
+        const char *a = argv[3];
+        if (!strcmp(cmd, "button")) {
+            static const char *names[] = { "", "MOUSE_LEFT", "MOUSE_MIDDLE", "MOUSE_RIGHT", "MOUSE_BACK", "MOUSE_FORWARD" };
+            for (int i = 1; i <= 5; i++)
+                if (!strcmp(a, names[i])) a = xfmt("%d", i);
+        }
+        if (cb_client(argv[2], xfmt("%s %s %s", cmd, a, argv[4]), 0, NULL)) { fprintf(stderr, "cbang: %s is not running\n", argv[2]); return 1; }
+        return 0;
+    }
+    if (!strcmp(cmd, "type")) {
+        if (argc != 4) { usage(); return 1; }
+        if (cb_client(argv[2], xfmt("type %s", argv[3]), 0, NULL)) { fprintf(stderr, "cbang: %s is not running\n", argv[2]); return 1; }
+        return 0;
+    }
+
+    RunOpts o = { 0 };
+    o.fps = 60;
+    o.width = 320;
+    o.height = 240;
+    o.scale = 3;
+    const char *dir = NULL;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "--headless")) o.headless = 1;
+        else if (!strcmp(a, "--paused")) o.paused = 1;
+        else if (!strcmp(a, "--ticks") && i + 1 < argc) o.ticks = atol(argv[++i]);
+        else if (!strcmp(a, "--fps") && i + 1 < argc) o.fps = atoi(argv[++i]);
+        else if (!strcmp(a, "--scale") && i + 1 < argc) o.scale = atoi(argv[++i]);
+        else if (!strcmp(a, "--size") && i + 1 < argc) {
+            if (sscanf(argv[++i], "%dx%d", &o.width, &o.height) != 2) { usage(); return 1; }
+        } else if (a[0] == '-') { fprintf(stderr, "cbang: unknown option %s\n", a); usage(); return 1; }
+        else if (!dir) dir = a;
+        else { usage(); return 1; }
+    }
+    if (!dir) { usage(); return 1; }
+    if (o.width < 1 || o.height < 1 || o.width > 8192 || o.height > 8192 || o.scale < 1 || o.scale > 32 || o.fps < 0) {
+        fprintf(stderr, "cbang: size, scale or fps out of range\n");
+        return 1;
+    }
+    return cb_run(dir, &o);
+}

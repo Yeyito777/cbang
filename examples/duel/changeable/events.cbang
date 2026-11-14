@@ -1,0 +1,111 @@
+// Arena events: every 12 seconds of a fight the arena changes its rules for
+// 8 seconds. Both wizards are subject to them; Malachar does not see them coming.
+
+enum Event { EV_NONE, EV_LOWGRAV, EV_WIND, EV_SURGE, EV_METEORS }
+
+Event event;
+int eventTimer = 720;
+int eventLeft;
+int eventAge;
+float wind;
+
+struct Meteor {
+    float x;
+    float y;
+    float vx;
+    float vy;
+}
+
+void stepEvents() {
+    if (phase != FIGHT) { event = EV_NONE; eventLeft = 0; return; }
+    if (eventLeft > 0) {
+        eventLeft -= 1;
+        eventAge += 1;
+        if (eventLeft == 0) { event = EV_NONE; }
+    } else {
+        eventTimer -= 1;
+        if (eventTimer <= 0) {
+            eventTimer = 720;
+            eventLeft = 480;
+            eventAge = 0;
+            switch (rand() % 4) {
+                case 0: event = EV_LOWGRAV;
+                case 1: event = EV_WIND; wind = rand() % 2 == 0 ? 1.0 : -1.0;
+                case 2: event = EV_SURGE;
+                default: event = EV_METEORS;
+            }
+            flash = 2;
+        }
+    }
+    if (event == EV_WIND) {
+        try hero.vx += wind * 0.06;
+        try foe.vx += wind * 0.06;
+        for (Bolt@ b in Bolt) { try b.vx += wind * 0.03; }
+    }
+    if (event == EV_METEORS && eventAge % 28 == 0 && count(Meteor) < 8) {
+        Meteor@ m = try new Meteor;
+        try m.x = (float)(rand() % (W + 60) - 30);
+        try m.y = -10.0;
+        try m.vx = (float)(rand() % 100 - 50) / 50.0;
+        try m.vy = 2.6;
+    }
+    for (Meteor@ m in Meteor) {
+        try m.x += m.vx;
+        try m.y += m.vy;
+        try spark(m.x, m.y, try randf() - 0.5, -0.5, 16, try randf() < 0.5 ? 0xFF6020 : 0x808080, 0.0);
+        int stop = try strikeStop(m.x);
+        if (try m.y >= (float)stop) {
+            float mx = try m.x;
+            try burst(mx, (float)stop, 26, 0xFF7020, 3.0);
+            try boom(hero, mx, (float)stop);
+            try boom(foe, mx, (float)stop);
+            if (shake < 5) { shake = 5; }
+            try free m;
+        }
+    }
+}
+
+void boom(Wizard@ w, float x, float y) {
+    if (try fabs(w.x - x) > 18.0 || fabs(w.y - y) > 26.0) { return; }
+    if (try w.shielding) { try w.shieldFlash = 8; return; }
+    try hurt(w, 10.0, w.x < x ? -3.0 : 3.0, 0xFF7020);
+}
+
+float gravityNow() {
+    if (event == EV_LOWGRAV) { return GRAVITY * 0.4; }
+    return GRAVITY;
+}
+
+float regenBoost() {
+    if (event == EV_SURGE) { return 3.5; }
+    return 1.0;
+}
+
+void drawEvents() {
+    for (Meteor@ m in Meteor) {
+        int x = try (int)m.x;
+        int y = try (int)m.y;
+        try disc(x, y, 4, 0x803010);
+        try disc(x - 1, y - 1, 2, 0xFFA040);
+        int stop = try strikeStop(m.x);
+        if (frame % 4 < 2) { try box(x - 4, stop - 1, 9, 1, 0xFF4020); }
+    }
+    if (event == EV_NONE || eventAge > 100) { return; }
+    int c = frame % 8 < 4 ? 0xFFFFFF : 0xFFD040;
+    switch (event) {
+        case EV_LOWGRAV:
+            try say_LOW_GRAVITY(W / 2 + 1, 61, 3, 0x000000);
+            try say_LOW_GRAVITY(W / 2, 60, 3, c);
+        case EV_WIND:
+            try say_WIND(W / 2 + 1, 61, 3, 0x000000);
+            try say_WIND(W / 2, 60, 3, c);
+        case EV_SURGE:
+            try say_MANA_SURGE(W / 2 + 1, 61, 3, 0x000000);
+            try say_MANA_SURGE(W / 2, 60, 3, 0x60B0FF);
+        case EV_METEORS:
+            try say_METEORS(W / 2 + 1, 61, 3, 0x000000);
+            try say_METEORS(W / 2, 60, 3, 0xFF7020);
+        default:
+            return;
+    }
+}

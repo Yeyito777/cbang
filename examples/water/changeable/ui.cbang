@@ -1,0 +1,451 @@
+// The music button, top right: a pixel-art speaker. Click it, or press M.
+// It mutes the music only; sound effects keep playing.
+// A press that starts on the button never pours water.
+
+const int ART_W = 13;
+const int ART_H = 11;
+const int TEX_W = ART_W + 2;        // one pixel of outline all round
+const int TEX_H = ART_H + 2;
+const int ICON_SCALE = 4;           // canvas pixels per icon pixel
+const int ICON_MARGIN = 16;
+
+bool overIcon;
+bool pressOnIcon;
+bool uiWasDown;
+bool wasM;
+int iconTex;
+int iconVerts;
+int iconPipe;
+int iconBind;
+int iconSeen;
+int iconShown;                      // 1 sound on, 2 muted, 0 not made yet
+int iconPix[TEX_W * TEX_H];
+float iconQuad[30];
+int iconAttrs[4];                   // position (2), uv (2), brightness (1)
+
+// '#' is the speaker, 'x' the red cross, '.' empty. 13 x 11, row by row.
+int artAt(int x, int y, bool off) {
+    if (x < 0 || y < 0 || x >= ART_W || y >= ART_H) { return '.'; }
+    if (off) {
+        return try charAt(".....#...........##..........###.......######..x...x######...x.x.######....x..######...x.x.######..x...x...###...........##............#.......", y * ART_W + x);
+    }
+    return try charAt(".....#...........##....#.....###..#..#.######...#..#######.#.#..#######.#.#..#######.#.#..#######...#..#...###..#..#.....##....#.......#.......", y * ART_W + x);
+}
+
+void ui() {
+    int cw = gpu_ok() ? gpu_width() : width();
+    int ch = gpu_ok() ? gpu_height() : height();
+    float mx = (float)mouse_x() * (float)cw / (float)width();
+    float my = (float)mouse_y() * (float)ch / (float)height();
+    bool down = mouse_down();
+    bool pressed = down && !uiWasDown;
+    try hud(mx, my, down, pressed);
+    if (pressed) { pressOnIcon = overHud; }        // a press on the HUD never pours
+    timeScale = try expf(timePos * 6.9077553);      // 1000 ^ timePos
+    if (key(KEY_1)) { tool = 0; }
+    if (key(KEY_2)) { tool = 1; }
+    if (key(KEY_3)) { tool = 2; }
+    if (key(KEY_4)) { tool = 3; }
+    if (key(KEY_5)) { tool = 4; }
+    if (key(KEY_6)) { tool = 5; }
+    if (key(KEY_7)) { tool = 6; }
+    if (key(KEY_8)) { tool = 7; }
+    if (key(KEY_9) && try slotUsed(8)) { tool = 8; }
+    if (key(KEY_0) && try slotUsed(9)) { tool = 9; }
+    if (!down) {
+        pressOnIcon = false;
+        dragSlider = false;
+    }
+    uiWasDown = down;
+    bool m = key(KEY_M);
+    if (m && !wasM) { muted = !muted; }
+    wasM = m;
+}
+
+bool overHud;
+
+void paintIcon(bool off) {
+    for (int y = 0; y < TEX_H; y++) {
+        for (int x = 0; x < TEX_W; x++) {
+            int c = try artAt(x - 1, y - 1, off);
+            int p = 0;
+            if (c == '#') {
+                p = 0xFFF2F7FF;
+            } else if (c == 'x') {
+                p = 0xFFFF5A5A;
+            } else {
+                for (int dy = -1; dy <= 1; dy++) {
+                    for (int dx = -1; dx <= 1; dx++) {
+                        if (try artAt(x - 1 + dx, y - 1 + dy, off) != '.') { p = 0xB0080A14; }
+                    }
+                }
+            }
+            try iconPix[y * TEX_W + x] = p;
+        }
+    }
+    try gpu_texture_write(iconTex, iconPix);
+}
+
+void iconCorner(int at, float x, float y, float tu, float tv, float bright) {
+    try iconQuad[at] = x;
+    try iconQuad[at + 1] = y;
+    try iconQuad[at + 2] = tu;
+    try iconQuad[at + 3] = tv;
+    try iconQuad[at + 4] = bright;
+}
+
+// Made here rather than in init, so a running program picks it up on apply.
+void setupIcon() {
+    if (iconTex == 0) {
+        iconTex = try gpu_texture(TEX_W, TEX_H, GPU_NEAREST);
+        iconVerts = try gpu_buffer(120, GPU_VERTEX);
+        iconAttrs[0] = 2;
+        iconAttrs[1] = 2;
+        iconAttrs[2] = 1;
+        iconShown = 0;
+    }
+    if (asset_version("icon.wgsl") != iconSeen) {
+        iconSeen = asset_version("icon.wgsl");
+        int p = try pipeline("icon.wgsl", iconAttrs, GPU_BLEND_ALPHA);
+        if (p != 0) {
+            int r[2];
+            r[0] = iconTex;
+            int b = gpu_bind(p, r) catch (e) { gpu_free(p) catch { } return; }
+            if (slotBind != 0) { gpu_free(slotBind) catch { } slotBind = 0; }
+            if (sliderBind != 0) { gpu_free(sliderBind) catch { } sliderBind = 0; }
+            if (iconPipe != 0) { gpu_free(iconBind) catch { } gpu_free(iconPipe) catch { } }
+            iconPipe = p;
+            iconBind = b;
+        }
+    }
+    try setupBar();
+    int want = muted ? 2 : 1;
+    if (iconShown != want) {
+        try paintIcon(muted);
+        iconShown = want;
+    }
+}
+
+void drawIcon() {
+    if (iconPipe == 0) { return; }
+    float w = (float)gpu_width();
+    float h = (float)gpu_height();
+    float x0 = (w - (float)(ICON_MARGIN + TEX_W * ICON_SCALE)) / w * 2.0 - 1.0;
+    float x1 = (w - (float)ICON_MARGIN) / w * 2.0 - 1.0;
+    float y0 = 1.0 - (float)ICON_MARGIN / h * 2.0;
+    float y1 = 1.0 - (float)(ICON_MARGIN + TEX_H * ICON_SCALE) / h * 2.0;
+    float bright = overIcon ? 1.0 : 0.72;
+    try iconCorner(0, x0, y0, 0.0, 0.0, bright);
+    try iconCorner(5, x1, y0, 1.0, 0.0, bright);
+    try iconCorner(10, x1, y1, 1.0, 1.0, bright);
+    try iconCorner(15, x0, y0, 0.0, 0.0, bright);
+    try iconCorner(20, x1, y1, 1.0, 1.0, bright);
+    try iconCorner(25, x0, y1, 0.0, 1.0, bright);
+    try gpu_write_floats(iconVerts, 0, iconQuad);
+    try gpu_draw(iconPipe, iconBind, iconVerts, 0, 6);
+}
+
+// The hotbar, top centre: dirt, lava, water, seeds, stone, and the destruction
+// tools: hammer, laser, meteor. Click a slot or press 1-8.
+
+const int SLOT = 20;                // texture pixels per slot
+const int TOOL_SLOTS = 8;
+const int MAX_SLOTS = 10;           // room to grow without resizing the pixels
+const int TOOL_W = SLOT * TOOL_SLOTS;
+const int BAR_H = SLOT;
+const int BAR_SCALE = 3;
+const int BAR_TOP = 14;
+const int SL_TOP = BAR_TOP + BAR_H * BAR_SCALE + 6;   // the slider sits under the bar's row, on the left
+
+int tool;                           // 0 dirt, 1 lava, 2 water, 3 seeds, 4 stone, 5 hammer, 6 laser, 7 meteor
+int hotTex;                         // the old four-slot bar, freed once
+int hotBind;
+int hotVerts;
+int barTex;                         // the old three-slot bar, freed once
+int slotTex;
+int slotVerts;
+int slotBind;
+int slotShown;                       // tool + 1 once painted
+int slotPix[SLOT * MAX_SLOTS * BAR_H];
+int toolTex;                        // the old seven-slot bar, freed once
+int toolBind;
+int toolVerts;
+
+int toolKind() {
+    switch (tool) {
+        case 1: return LAVA;
+        case 2: return WATER;
+        case 3: return SEED;
+        case 4: return ROCK;
+        default: return DIRT;
+    }
+}
+
+int hash2(int x, int y) {
+    int h = x * 73856093 ^ y * 19349663;
+    h = h ^ (h >> 13);
+    h = h * 1274126177;
+    return (h >> 16) & 255;
+}
+
+// One pixel of the item drawn in slot s, at (x, y) inside its 16 x 16; 0 is empty.
+int itemPixel(int s, int x, int y) {
+    int h = try hash2(x + s * 31, y);
+    if (s == 0) {                                   // a clod of dirt
+        if (x < 2 || x > 13 || y < 3 || y > 13) { return 0; }
+        if ((x == 2 || x == 13) && (y == 3 || y == 13)) { return 0; }
+        if (h > 225) { return 0xFF8C7458; }
+        if (h > 150) { return 0xFF6B4423; }
+        if (h > 60) { return 0xFF54341A; }
+        return 0xFF3E2712;
+    }
+    float dx = (float)x - 7.5;
+    float dy = (float)y - 8.5;
+    if (s == 1) {                                   // a pool of lava
+        float d = sqrt(dx * dx + dy * dy * 1.6);
+        if (d > 6.6) { return 0; }
+        if (d > 5.4) { return 0xFF7A1A06; }
+        if (h > 200 && d > 2.5) { return 0xFF3A0E05; }
+        if (d < 2.2) { return 0xFFFFE070; }
+        if (d < 4.0) { return 0xFFFFA020; }
+        return 0xFFE85A0C;
+    }
+    if (s == 4) {                                   // a lump of grey stone
+        float sx = (float)x - 7.5;
+        float sy = (float)y - 8.5;
+        if (fabs(sx) + fabs(sy) * 0.8 > 7.0 || y < 3 || y > 14 || x < 1 || x > 14) { return 0; }
+        if (sx + sy > 5.0) { return 0xFF464850; }
+        if (sx + sy < -6.0) { return 0xFFB8BCC6; }
+        if (h > 225) { return 0xFF2E3036; }
+        if (h > 200) { return 0xFFC0BCB6; }
+        return h > 100 ? 0xFF80838C : 0xFF6E717A;
+    }
+    if (s == 5) {                                   // a hammer
+        if (x >= 4 && x <= 13 && y >= 2 && y <= 6) {
+            if (y == 6 || x == 13) { return 0xFF5E646E; }
+            if (y == 2) { return 0xFFC8CDD6; }
+            return 0xFF9AA0AA;
+        }
+        if (x >= 8 && x <= 9 && y >= 7 && y <= 14) { return x == 9 ? 0xFF5E3B1A : 0xFF8A5A2B; }
+        return 0;
+    }
+    if (s == 6) {                                   // a laser and its beam
+        if (x >= 1 && x <= 5 && y >= 8 && y <= 13) {
+            if (x == 5 && y >= 10 && y <= 11) { return 0xFFFF6060; }
+            return (y == 8 || x == 1) ? 0xFFA8B0C0 : 0xFF6A7282;
+        }
+        if (x >= 6 && x <= 15 && y >= 10 && y <= 11) { return y == 10 ? 0xFFFFD0D0 : 0xFFFF3030; }
+        if (x >= 6 && x <= 15 && (y == 9 || y == 12) && h > 90) { return 0xFF902020; }
+        return 0;
+    }
+    if (s == 7) {                                   // a meteor and its fiery trail
+        float mx = (float)x - 10.0;
+        float my = (float)y - 10.0;
+        float md = sqrt(mx * mx + my * my);
+        if (md < 3.0) { return h > 150 ? 0xFF7A5E46 : 0xFF5A4636; }
+        if (md < 4.2) { return 0xFFFF8A1C; }
+        int along = x + y;
+        int across = x - y;
+        if (along >= 3 && along <= 14 && across >= -2 && across <= 2 && x < 9 && y < 9) {
+            if (across == 0 || (across == 1 && along > 8) || (across == -1 && along > 8)) { return h > 120 ? 0xFFFFC040 : 0xFFFFE080; }
+            return h > 100 ? 0xFFE0501A : 0;
+        }
+        return 0;
+    }
+    if (s == 3) {                                   // a seed with a little sprout
+        if (x >= 7 && x <= 8 && y >= 2 && y <= 5) { return 0xFF4FB536; }
+        if ((x == 9 || x == 10) && y == 3) { return 0xFF6FD24A; }
+        if ((x == 5 || x == 6) && y == 4) { return 0xFF6FD24A; }
+        float sx = (float)x - 7.5;
+        float sy = ((float)y - 10.0) * 1.3;
+        float d = sqrt(sx * sx + sy * sy);
+        if (d > 5.0) { return 0; }
+        if (d > 4.0) { return 0xFF6B4A22; }
+        if (sx < -1.0 && sy < 0.0) { return 0xFFE8CF96; }
+        return h > 200 ? 0xFFB08A50 : 0xFFC9A46A;
+    }
+    // a drop of water: round below, pointed on top
+    float d = sqrt(dx * dx + (dy - 2.0) * (dy - 2.0));
+    bool inside = d < 5.2 || (dy < 0.0 && fabs(dx) < (dy + 7.5) * 0.55);
+    if (!inside || y < 1) { return 0; }
+    if (x >= 4 && x <= 5 && y >= 7 && y <= 9) { return 0xFFE8F6FF; }
+    if (d > 4.2 && dy > -1.0) { return 0xFF1C4FA8; }
+    return dy < 1.0 ? 0xFF4FA8F0 : 0xFF2E7FD8;
+}
+
+// The frame every panel uses; 0 inside it.
+int framePixel(int lx, int y, int w, bool lit) {
+    if (lx == 0 || lx == w - 1 || y == 0 || y == BAR_H - 1) { return 0xE008090D; }
+    if (lx == 1 || lx == w - 2 || y == 1 || y == BAR_H - 2) { return lit ? 0xFFFFD45A : 0xFF4E5363; }
+    return 0;
+}
+
+void paintBar() {
+    for (int y = 0; y < BAR_H; y++) {
+        for (int x = 0; x < TOOL_W; x++) {
+            int s = x / SLOT;
+            int lx = x - s * SLOT;
+            int p = try framePixel(lx, y, SLOT, s == tool);
+            if (p == 0) {
+                p = s == tool ? 0xD0303648 : 0xD01A1D26;
+                int item = try itemPixel(s, lx - 2, y - 2);
+                if (item != 0) { p = item; }
+            }
+            try slotPix[y * TOOL_W + x] = p;
+        }
+    }
+    try gpu_texture_write(slotTex, slotPix);
+}
+
+// ---- the time slider, top left: 1x to 1000x, on a log scale ----------------
+// Drag it to speed up the slow clock of the world: seeds and plants growing,
+// mud drying, lava cooling. Falling and flowing stay at their real speed.
+
+const int SL_W = 92;
+const int SL_LEFT = 16;             // canvas pixels from the left
+const int TRACK_X0 = 6;
+const int TRACK_X1 = 60;
+
+float timePos;                      // 0 .. 1 along the slider
+float timeScale = 1.0;
+bool dragSlider;
+int sliderTex;
+int sliderVerts;
+int sliderBind;
+int sliderShown;
+int sliderPix[SL_W * BAR_H];
+
+// e^x for the slider: (1 + x/1024)^1024.
+float expf(float x) {
+    float r = 1.0 + x / 1024.0;
+    for (int i = 0; i < 10; i++) { r = r * r; }
+    return r;
+}
+
+// A 3 x 5 pixel font: the digits, then x.
+bool glyph(int g, int x, int y) {
+    return try charAt("####.##.##.####.#.##..#..#.######..#####..######..####..#####.##.####..#..#####..###..########..####.#######..#..#.#..#.####.#####.########.####..####...#.#.#.#.#...", g * 15 + y * 3 + x) == '#';
+}
+
+int multiplier() {
+    int v = (int)(timeScale + 0.5);
+    if (v < 1) { return 1; }
+    if (v > 1000) { return 1000; }
+    return v;
+}
+
+void paintSlider() {
+    int knob = TRACK_X0 + (int)(timePos * (float)(TRACK_X1 - TRACK_X0) + 0.5);
+    int v = try multiplier();
+    int digits[5];
+    int nd = 0;
+    int t = v;
+    while (t > 0 && nd < 4) {
+        try digits[nd] = t % 10;
+        t = t / 10;
+        nd += 1;
+    }
+    int textX = SL_W - 6 - (nd + 1) * 4 + 1;
+    for (int y = 0; y < BAR_H; y++) {
+        for (int x = 0; x < SL_W; x++) {
+            int p = try framePixel(x, y, SL_W, dragSlider);
+            if (p == 0) {
+                p = 0xD01A1D26;
+                if (x >= TRACK_X0 && x <= TRACK_X1 && y >= 9 && y <= 10) {
+                    p = x <= knob ? 0xFFFFD45A : 0xFF3A3F4C;
+                }
+                if (y == 13 && (x == TRACK_X0 || x == TRACK_X0 + 18 || x == TRACK_X0 + 36 || x == TRACK_X1)) { p = 0xFF6A7080; }
+                if (x >= knob - 1 && x <= knob + 1 && y >= 6 && y <= 13) {
+                    p = (x == knob - 1 || x == knob + 1 || y == 6 || y == 13) ? 0xFF0A0B10 : 0xFFF2F7FF;
+                }
+                int gx = x - textX;
+                if (gx >= 0 && y >= 7 && y <= 11 && gx % 4 != 3) {
+                    int c = gx / 4;
+                    int g = c < nd ? try digits[nd - 1 - c] : (c == nd ? 10 : -1);
+                    if (g >= 0 && try glyph(g, gx % 4, y - 7)) { p = 0xFFF2F7FF; }
+                }
+            }
+            try sliderPix[y * SL_W + x] = p;
+        }
+    }
+    try gpu_texture_write(sliderTex, sliderPix);
+}
+
+void setupBar() {
+    if (barTex != 0) {
+        gpu_free(barTex) catch { }
+        barTex = 0;
+    }
+    if (toolTex != 0) {
+        gpu_free(toolBind) catch { }
+        gpu_free(toolTex) catch { }
+        gpu_free(toolVerts) catch { }
+        toolTex = 0;
+        toolBind = 0;
+        toolVerts = 0;
+    }
+    if (hotTex != 0) {
+        gpu_free(hotBind) catch { }
+        gpu_free(hotTex) catch { }
+        gpu_free(hotVerts) catch { }
+        hotTex = 0;
+        hotBind = 0;
+        hotVerts = 0;
+    }
+    if (slotTex == 0) {
+        slotTex = try gpu_texture(TOOL_W, BAR_H, GPU_NEAREST);
+        slotVerts = try gpu_buffer(120, GPU_VERTEX);
+        slotShown = 0;
+    }
+    if (sliderTex == 0) {
+        sliderTex = try gpu_texture(SL_W, BAR_H, GPU_NEAREST);
+        sliderVerts = try gpu_buffer(120, GPU_VERTEX);
+        sliderShown = 0;
+    }
+    if (iconPipe != 0) {
+        int r[2];
+        if (slotBind == 0) {
+            r[0] = slotTex;
+            slotBind = try gpu_bind(iconPipe, r);
+        }
+        if (sliderBind == 0) {
+            r[0] = sliderTex;
+            sliderBind = try gpu_bind(iconPipe, r);
+        }
+    }
+    if (slotShown != tool + 1) {
+        try paintBar();
+        slotShown = tool + 1;
+    }
+    int knob = (int)(timePos * (float)(TRACK_X1 - TRACK_X0) + 0.5);
+    int want = 1 + knob * 2 + (dragSlider ? 1 : 0) + 1000 * try multiplier();
+    if (sliderShown != want) {
+        try paintSlider();
+        sliderShown = want;
+    }
+}
+
+void drawPanel(int panelVerts, int bind, float left, float top, float pw, float ph) {
+    float w = (float)gpu_width();
+    float h = (float)gpu_height();
+    float x0 = left / w * 2.0 - 1.0;
+    float x1 = (left + pw) / w * 2.0 - 1.0;
+    float y0 = 1.0 - top / h * 2.0;
+    float y1 = 1.0 - (top + ph) / h * 2.0;
+    try iconCorner(0, x0, y0, 0.0, 0.0, 1.0);
+    try iconCorner(5, x1, y0, 1.0, 0.0, 1.0);
+    try iconCorner(10, x1, y1, 1.0, 1.0, 1.0);
+    try iconCorner(15, x0, y0, 0.0, 0.0, 1.0);
+    try iconCorner(20, x1, y1, 1.0, 1.0, 1.0);
+    try iconCorner(25, x0, y1, 0.0, 1.0, 1.0);
+    try gpu_write_floats(panelVerts, 0, iconQuad);
+    try gpu_draw(iconPipe, bind, panelVerts, 0, 6);
+}
+
+void drawBar() {
+    if (iconPipe == 0 || slotBind == 0 || sliderBind == 0) { return; }
+    float pw = (float)(TOOL_W * BAR_SCALE);
+    float ph = (float)(BAR_H * BAR_SCALE);
+    try drawPanel(slotVerts, slotBind, ((float)gpu_width() - pw) / 2.0, (float)BAR_TOP, pw, ph);
+    try drawPanel(sliderVerts, sliderBind, (float)SL_LEFT, (float)SL_TOP, (float)(SL_W * BAR_SCALE), ph);
+}

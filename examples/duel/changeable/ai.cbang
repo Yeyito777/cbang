@@ -1,0 +1,196 @@
+// Malachar's mind. He sees only what you could see on screen, reacts after a
+// delay that shrinks as he levels up, sometimes misjudges, and acts only by
+// filling in an Intent, the same buttons you press.
+//
+// What he knows how to do:
+//   - jump, shield (reflecting your bolt) or blink through a bolt aimed at him
+//   - outrun a storm cloud, and from level 3 hide under a platform from it
+//   - freeze you, then shatter the ice with fire or call lightning on you
+//   - hold fire while you shield instead of feeding you reflections
+//   - keep his distance, vault out of corners, chase orbs when he is low
+//   - climb or drop to get in line with you
+
+struct Brain {
+    int move;           // the direction he keeps running between decisions
+    int think;          // ticks until the next decision
+    int shieldFor;
+    Bolt@ judged;       // the last bolt he made up his mind about
+    int offLine;        // ticks he has not been level with you
+}
+
+Brain brain;
+
+int reaction() {
+    int r = 20 - aiLevel * 2 - try grudge();
+    if (r < 4) { return 4; }
+    return r;
+}
+
+float sloppiness() {
+    float s = 0.34 - 0.04 * (float)aiLevel;
+    if (s < 0.03) { return 0.03; }
+    return s;
+}
+
+// the nearest platform whose shadow he can stand in, or -1
+int coverNear(float x) {
+    int best = -1;
+    float bestD = 70.0;
+    for (int i = 0; i < NPLAT; i++) {
+        float c = (float)(try platX[i]) + (float)(try platW[i]) * 0.5;
+        if (try platY[i] > GROUND - 40) { continue; }
+        float d = fabs(c - x);
+        if (d < bestD) { bestD = d; best = i; }
+    }
+    return best;
+}
+
+Intent aiThink(Wizard@ me, Wizard@ them) {
+    Intent act;
+    int react = try reaction();
+    float sloppy = try sloppiness();
+    float mx = try me.x;
+    float my = try me.y;
+    float tx = try them.x;
+    float ty = try them.y;
+    float mana = try me.mana;
+    bool ground = try me.ground;
+    int toward = tx > mx ? 1 : -1;
+    float reserve = aiLevel >= 4 ? 18.0 : 0.0;
+    act.move = brain.move;
+
+    // 1. a bolt is coming at him
+    Bolt@ threat = null;
+    float soonest = 999.0;
+    for (Bolt@ b in Bolt) {
+        if (try b.owner == me || b.age < react) { continue; }
+        float vx = try b.vx;
+        float dx = try mx - b.x;
+        if (dx * vx <= 0.0) { continue; }
+        float tti = dx / vx;
+        float yAt = try b.y + b.vy * tti;
+        if (yAt < my - 34.0 || yAt > my + 4.0) { continue; }
+        if (tti < soonest) { soonest = tti; threat = b; }
+    }
+    if (alive(threat) && soonest < 34.0 && threat != brain.judged) {
+        brain.judged = threat;
+        if (try randf() >= sloppy) {
+            float roll = try randf();
+            float shieldPref = 0.2 + 0.08 * (float)aiLevel + try shieldLean();
+            if (mana >= 20.0 && roll < shieldPref) {
+                brain.shieldFor = (int)soonest + 6;
+            } else if ((ground || try me.airJumps > 0) && soonest > 6.0) {
+                act.jump = true;
+            } else if (try me.blinkCd == 0 && mana >= BLINK_COST) {
+                act.blink = true;       // straight through it while untouchable
+                act.move = toward;
+            } else if (mana >= 6.0) {
+                brain.shieldFor = (int)soonest + 4;
+            }
+        }
+    }
+    if (brain.shieldFor > 0) {
+        brain.shieldFor -= 1;
+        act.shield = true;
+    }
+
+    // 2. a storm cloud is over him
+    bool evading = false;
+    for (Strike@ s in Strike) {
+        int t = try s.t;
+        if (t < react || t >= HUNT + LOCK) { continue; }
+        float sx = try s.x;
+        if (fabs(sx - mx) > 34.0) { continue; }
+        evading = true;
+        if ((aiLevel >= 3 || try fearsLightning()) && ground) {
+            if (try strikeStop(mx) < GROUND - 40) {
+                act.move = 0;           // already under cover
+                continue;
+            }
+            int c = try coverNear(mx);
+            if (c >= 0) {
+                float cx = (float)(try platX[c]) + (float)(try platW[c]) * 0.5;
+                act.move = cx > mx ? 1 : -1;
+                continue;
+            }
+        }
+        int away = sx < mx ? 1 : -1;
+        if ((mx < 30.0 && away < 0) || (mx > (float)(W - 30) && away > 0)) { away = 0 - away; }
+        act.move = away;
+        if (t > HUNT + 4 && fabs(sx - mx) < 13.0 && try me.blinkCd == 0 && mana >= BLINK_COST) {
+            act.blink = true;
+        }
+    }
+
+    // 3. where to stand, every so often
+    brain.think -= 1;
+    bool aligned = fabs(ty - my) < 20.0;
+    if (aligned) { brain.offLine = 0; } else { brain.offLine += 1; }
+    if (brain.think <= 0 && !evading) {
+        brain.think = react / 2 + rand() % react catch 1;
+        float adist = fabs(tx - mx);
+        float want = 125.0 - (float)aiLevel * 4.0;
+        if (try me.lastStand) { want = 70.0; }
+        bool chasing = false;
+        if (mana < 50.0 || try me.hp < 60.0) {
+            for (Orb@ o in Orb) {
+                float orbX = try o.x;
+                if (fabs(orbX - mx) < fabs(orbX - tx) + 20.0) {
+                    chasing = true;
+                    brain.move = orbX > mx ? 1 : -1;
+                    if (try o.y < my - 25.0 && fabs(orbX - mx) < 50.0 && ground) { act.jump = true; }
+                }
+            }
+        }
+        if (!chasing) {
+            if (adist > want + 30.0) {
+                brain.move = toward;
+            } else if (adist < want - 30.0) {
+                brain.move = 0 - toward;
+                bool cornered = (mx < 40.0 && toward > 0) || (mx > (float)(W - 40) && toward < 0);
+                if (cornered) {
+                    brain.move = toward;
+                    if (mana >= BLINK_COST + 25.0 && try me.blinkCd == 0) { act.blink = true; }
+                    else if (ground) { act.jump = true; }
+                }
+            } else {
+                brain.move = rand() % 3 - 1;
+            }
+            // get level with them so bolts connect
+            if (brain.offLine > 50) {
+                if (ty < my - 30.0 && ground && rand() % 2 == 0) { act.jump = true; }
+                if (ty > my + 30.0 && ground && my < (float)GROUND) { act.drop = true; }
+            }
+            if (rand() % 25 == 0 && ground) { act.jump = true; }   // be hard to read
+        }
+        act.move = brain.move;
+    }
+
+    // 4. attack
+    if (try me.ult >= 100.0 && !them.shielding && me.cd == 0 && randf() < 0.05) { act.ult = true; }
+    if (try me.cd == 0 && !act.shield) {
+        float chance = 0.03 + 0.02 * (float)aiLevel;
+        if (try me.lastStand) { chance = chance * 1.6; }
+        if (try randf() < chance) {
+            bool shielded = try them.shielding;
+            bool frozen = try them.slow > 0;
+            bool stunned = try them.stun > 0;
+            float roll = try randf();
+            if (shielded && aiLevel >= 2) {
+                // wait them out: anything he throws now comes back at him
+            } else if ((frozen || stunned) && aligned && mana >= FIRE_COST) {
+                act.fire = true;
+            } else if (frozen && mana >= BOLT_COST + reserve) {
+                act.bolt = true;
+            } else if (aligned) {
+                if (!frozen && mana >= FROST_COST + reserve && roll < 0.35) { act.frost = true; }
+                else if (mana >= FIRE_COST + reserve) { act.fire = true; }
+            } else if (mana >= BOLT_COST + 15.0 && roll < 0.3) {
+                act.bolt = true;
+            } else if (mana >= VORTEX_COST + 10.0 && roll < 0.5) {
+                act.vortex = true;
+            }
+        }
+    }
+    return act;
+}

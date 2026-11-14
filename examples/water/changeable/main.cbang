@@ -1,0 +1,785 @@
+// Water: hold the left mouse button to pour what the hotbar has selected
+// (dirt, lava or water; click a slot or press 1-3), SPACE for a water spout; they fall, splash and
+// collect into a pool at the bottom. Hold SPACE for a sweeping spout, R to
+// empty the tank, hold L to pour lava at the pointer. The music (audio.cbang) mutes from the button top right, or M.
+//
+// Things react (react(), once a tick): water soaks into dirt and makes mud;
+// wet mud on top sprouts plants that grow and flower; lava turns water to
+// steam and itself to obsidian, bakes dirt and mud into brick, and sets
+// plants alight, and fire spreads plant to plant; steam rises, and some of
+// it rains back down; mud left dry crumbles back into dirt.
+//
+// Each droplet is a few particles of a simple liquid (double density
+// relaxation): particles closer than one radius push apart, and a little
+// further out they pull together, which gives surface tension and lets the
+// pool level out. The GPU turns the particles into one smooth surface: see
+// gpu.cbang and the shaders in changeable/assets.
+
+const int MAX = 12000;
+const int GW = 48;                  // the tank is 48 interaction radii wide
+const int GMAX = 64;                // at most this many radii tall
+const int SUBSTEPS = 2;
+const int WATER = 0;
+const int LAVA = 1;                 // hold L: viscous, cools to stone, boils water
+const int STONE = 2;                // does not move; everything else flows round it
+const int DIRT = 3;                 // left click: grains that pile up and do not flow
+const int PACKED = 4;               // dirt jostled too often settles into packed earth: solid, like stone
+const int MUD = 5;                  // dirt that soaked up water: thick, sticky, and plants grow from it
+const int STEAM = 6;                // rises, gathers at the top, and some of it rains back down
+const int BRICK = 7;                // dirt or mud baked by lava: solid
+const int PLANT = 8;                // grows up out of wet mud, a block at a time; burns
+const int FLOWER = 9;               // the top of a plant that finished growing
+const int EMBER = 10;               // a burning plant: spreads to plants it touches, then smokes away
+const int SEED = 11;                // hotbar 4: a grain that sprouts into a plant on soil, in time
+const float GRAIN = 0.55;           // dirt: grains this far apart touch
+const float COOLING = 0.0004;       // per substep: fresh lava sets in about 20 s
+
+const float GRAVITY = 0.006;        // per substep
+const float REST = 3.0;             // the density the liquid settles at
+const float STIFF = 0.08;           // how hard it resists being squeezed
+const float NEAR = 0.25;            // keeps particles from clumping
+const float MAXV = 0.25;            // fastest a particle moves in one substep
+const float MAXPUSH = 0.12;         // most one neighbour can shove a particle in one substep
+
+float px[MAX];
+float py[MAX];
+float ox[MAX];
+float oy[MAX];
+float vx[MAX];
+float vy[MAX];
+float speed[MAX];                   // 0 calm .. 1 fast, for foam
+int kind[MAX];                      // WATER, LAVA or STONE
+float heat[MAX];                    // lava: 1 fresh .. 0 cold, when it turns to stone
+bool dead[MAX];                     // water boiled off this substep
+float dens[MAX];                    // how crowded each particle is, for dirt's friction
+float jolt[MAX];                    // dirt: recent landings; too many and it packs down
+int air[MAX];                       // dirt: substeps since it last touched anything
+int gene[MAX];                      // plants: species or stage; seeds: what they grow into
+float age[MAX];                     // world seconds since it became what it is
+float food[MAX];                    // soil: nitrogen, 0 spent .. 1 rich
+float life[MAX];                    // living things: the age, in world seconds, they die at
+bool loose[MAX];                    // a solid with nothing under it: falls like a grain until it lands
+int boiled;
+int n;
+
+int head[GW * GMAX];                // first particle in each grid cell, or -1
+int nxt[MAX];                       // next particle in the same cell
+int gh;                             // rows in use
+float tankH;                        // the tank's height in radii
+
+int frame;
+float brush = 1.0;                  // the wheel: how big a dab or a blow is
+bool erasing;
+float curX;
+float curY;
+float curR;                         // the cursor ring's radius
+int poured;
+bool wasR;
+
+void init() {
+    try setupGpu();
+}
+
+void tick() {
+    frame += 1;
+    tankH = (float)GW * (float)gpu_height() / (float)gpu_width();
+    if (!gpu_ok()) {
+        tankH = (float)GW * (float)height() / (float)width();
+    }
+    if (tankH > (float)GMAX - 1.0) { tankH = (float)GMAX - 1.0; }
+    gh = (int)tankH + 1;
+    try ui();
+    if (try svTick()) {             // saves.cbang: a replay is showing; the world is paused
+        try music();
+        if (gpu_ok()) { try render(); }
+        return;
+    }
+    try input();
+    try meteors();
+    try booms();
+    try music();
+    for (int s = 0; s < SUBSTEPS; s++) { try step(); }
+    try react();
+    if (!gpu_ok()) {
+        clear(0x301018);            // no GPU on this machine: say so in red
+        return;
+    }
+    try render();
+}
+
+void input() {
+    beamOn = false;
+    if (brush == 0.0) { brush = 1.0; }
+    float wy = wheel_y();                           // the wheel sizes the brush
+    if (wy != 0.0) {
+        brush = try clampf(brush + wy * 0.4, 0.5, 8.0);
+        ringTimer = 60;
+    }
+    bool down = mouse_down() && !pressOnIcon;
+    float mx = (float)mouse_x() / (float)width() * (float)GW;
+    float my = (float)mouse_y() / (float)height() * tankH;
+    erasing = mouse_button(MOUSE_RIGHT);
+    if (erasing) { try erase(mx, my, 0.5 * brush + 0.4); }
+    curX = mx;
+    curY = my;
+    curR = try toolReach();
+    if (down && tool < 5 && frame % 3 == 0) { try droplet(mx, my, try toolKind()); }
+    if (down && tool == 5 && (!toolWasDown || frame % 12 == 0)) { try hammer(mx, my); }
+    if (down && tool == 6) { try laser(mx); }
+    if (down && tool == 7 && (!toolWasDown || frame % 20 == 0)) { try launch(mx, my); }
+    toolWasDown = down;
+    shake *= 0.85;
+    if (key(KEY_L) && frame % 3 == 0) {
+        float x = (float)mouse_x() / (float)width() * (float)GW;
+        float y = (float)mouse_y() / (float)height() * tankH;
+        try droplet(x, y, LAVA);
+    }
+    if (key(KEY_SPACE) && frame % 3 == 0) {     // a spout that sweeps along the top
+        try droplet((float)GW * (0.5 + 0.35 * sin((float)frame * 0.02)), 3.0, WATER);
+    }
+    bool r = key(KEY_R);
+    if (r && !wasR) { n = 0; }
+    wasR = r;
+}
+
+// A droplet: a little cluster of particles, already falling.
+// A dab of the brush: particles on a half-radius grid filling a disc of the
+// brush's size (brush 1 is a 2 x 2 block), already falling.
+void droplet(float x, float y, int k) {
+    int first = n;
+    float r = 0.5 * brush;
+    int steps = (int)(r / 0.5);
+    int made = 0;
+    for (int gy = -steps; gy <= steps; gy++) {
+        for (int gx = -steps; gx <= steps; gx++) {
+            if (n >= MAX || made >= 160) { return; }
+            float ox0 = (float)gx * 0.5 + (steps == 1 ? 0.25 : 0.0);
+            float oy0 = (float)gy * 0.5 + (steps == 1 ? 0.25 : 0.0);
+            if (steps == 1 && (gx == 1 || gy == 1)) { continue; }    // brush 1: the old 2 x 2
+            if (steps > 1 && ox0 * ox0 + oy0 * oy0 > r * r) { continue; }
+            float jx = (float)(rand() % 1000) / 1000.0 - 0.5;
+            float jy = (float)(rand() % 1000) / 1000.0 - 0.5;
+            float sx = try clampf(x + ox0 + jx * 0.08, 0.3, (float)GW - 0.3);
+            float sy = try clampf(y + oy0 + jy * 0.08, 0.3, tankH - 0.3);
+            try px[n] = sx;
+            try py[n] = sy;
+            try vx[n] = jx * 0.02;
+            try vy[n] = 0.16;                           // leaves the pointer quickly, so the next drop has room
+            try speed[n] = 1.0;
+            try kind[n] = k;
+            try heat[n] = 1.0;
+            try dead[n] = false;
+            try jolt[n] = 0.0;
+            try air[n] = 0;
+            try loose[n] = k == ROCK;                  // poured stone falls, then sets where it lands
+            try gene[n] = 0;
+            try spec[n] = 0;
+            try age[n] = 0.0;
+            try food[n] = 0.4;
+            try life[n] = 0.0;
+            n += 1;
+            poured += 1;
+            made += 1;
+        }
+    }
+}
+
+float clampf(float v, float lo, float hi) {
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+
+int clampi(int v, int lo, int hi) {
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+
+void step() {
+    for (int i = 0; i < n; i++) {
+        try ox[i] = px[i];
+        try oy[i] = py[i];
+        if (try solid(i)) { continue; }
+        if (try kind[i] == SPARK) {
+            try vy[i] += GRAVITY * 0.6;                 // arcs and falls
+        } else if (try kind[i] == STEAM) {
+            try vy[i] = vy[i] * 0.96 - 0.0025;          // rises and drifts
+            try vx[i] = vx[i] * 0.96 + (float)(rand() % 100 - 50) * 0.00008;
+        } else {
+            try vy[i] += GRAVITY;
+        }
+        try vx[i] = clampf(vx[i], -MAXV, MAXV);
+        try vy[i] = clampf(vy[i], -MAXV, MAXV);
+        try ox[i] = px[i];
+        try oy[i] = py[i];
+        try px[i] += vx[i];
+        try py[i] += vy[i];
+    }
+    try grid();
+    for (int i = 0; i < n; i++) { try relax(i); }
+    try compact();
+    for (int i = 0; i < n; i++) {
+        try px[i] = clampf(px[i], 0.25, (float)GW - 0.25);
+        try py[i] = clampf(py[i], try kind[i] == STEAM ? 0.3 : -20.0, tankH - 0.25);
+        float fallSpeed = try vy[i];
+        float nvx = try px[i] - ox[i];
+        float nvy = try py[i] - oy[i];
+        int k = try kind[i];
+        float keep = k == LAVA ? 0.94 : 0.998;   // lava is thick
+        if (k == MUD) { keep = 0.88; }            // mud is thicker
+        if (k == STEAM) { keep = 1.0; }
+        if (k == SPARK) { keep = 0.97; }
+        if (try solid(i)) { keep = 0.0; }
+        bool grain = try grainKind(k) || try loose[i];
+        if (grain && try dens[i] > 0.5) {          // resting on something: grains grip
+            if (fabs(nvx) < 0.02) {                 // static friction: a gentle slope holds
+                try px[i] = ox[i];
+                nvx = 0.0;
+            }
+            try vx[i] = nvx * 0.12;
+            try vy[i] = nvy * 0.85;
+            if (try vy[i] < 0.02 && fallSpeed > 0.05) {
+                if (try air[i] >= 8) { dirtHits += 1; }     // only a real fall makes a sound
+                try jolt[i] += 1.0;
+            }
+            try air[i] = 0;
+            if (try loose[i] && fabs(nvx) < 0.01 && fabs(nvy) < 0.01) {   // landed: solid again
+                try loose[i] = false;
+                try vx[i] = 0.0;
+                try vy[i] = 0.0;
+            }
+        } else if (grain && try air[i] < 1000) {
+            try air[i] += 1;
+        }
+        if (k == DIRT) {
+            try jolt[i] *= 0.997;
+            if (try jolt[i] > 5.0) {                        // rattled about: it packs down
+                try kind[i] = PACKED;
+                try vx[i] = 0.0;
+                try vy[i] = 0.0;
+            }
+        }
+        if (!grain || try dens[i] <= 0.5) {
+            try vx[i] = nvx * keep;
+            try vy[i] = nvy * keep;
+        }
+        if (k == LAVA) {
+            try heat[i] -= COOLING * timeScale;
+            if (try heat[i] <= 0.0) { try kind[i] = STONE; }
+        }
+        float sp = sqrt(nvx * nvx + nvy * nvy) * 4.0 - 0.4;
+        try speed[i] = speed[i] * 0.9 + clampf(sp, 0.0, 1.0) * 0.1;
+    }
+}
+
+int cellOf(int i) {
+    int cx = try clampi((int)px[i], 0, GW - 1);
+    int cy = try clampi((int)py[i], 0, gh - 1);
+    return cy * GW + cx;
+}
+
+void grid() {
+    fill(head, -1);
+    for (int i = 0; i < n; i++) {
+        int c = try cellOf(i);
+        try nxt[i] = head[c];
+        try head[c] = i;
+    }
+}
+
+// Double density relaxation for particle i, pushing its neighbours and
+// itself half each.
+void relax(int i) {
+    int ki = try kind[i];
+    if (ki == STEAM || ki == SPARK) { return; }
+    if (try grainKind(ki) || try loose[i]) {
+        try relaxDirt(i);
+        return;
+    }
+    if (try solidKind(ki)) { return; }
+    float xi = try px[i];
+    float yi = try py[i];
+    int cx = try clampi((int)xi, 0, GW - 1);
+    int cy = try clampi((int)yi, 0, gh - 1);
+    float rho = 0.0;
+    float rhoNear = 0.0;
+    for (int gy = cy - 1; gy <= cy + 1; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j != i && try kind[j] != STEAM && try kind[j] != SPARK) {
+                    float dx = try px[j] - xi;
+                    float dy = try py[j] - yi;
+                    float r2 = dx * dx + dy * dy;
+                    if (r2 < 1.0) {
+                        float q = 1.0 - sqrt(r2);
+                        rho += q * q;
+                        rhoNear += q * q * q;
+                    }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    try dens[i] = rho;
+    float p = STIFF * (rho - REST);
+    float pNear = NEAR * rhoNear;
+    float mx = 0.0;
+    float my = 0.0;
+    for (int gy = cy - 1; gy <= cy + 1; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j != i && try kind[j] != STEAM && try kind[j] != SPARK) {
+                    float dx = try px[j] - xi;
+                    float dy = try py[j] - yi;
+                    float r2 = dx * dx + dy * dy;
+                    if (r2 < 1.0 && r2 > 0.000001) {
+                        float r = sqrt(r2);
+                        float q = 1.0 - r;
+                        float d = (p * q + pNear * q * q) * 0.5;
+                        if (d > MAXPUSH) { d = MAXPUSH; }
+                        if (d < -MAXPUSH) { d = -MAXPUSH; }
+                        d = d / r;
+                        if (try solid(j)) {
+                            mx -= dx * d * 2.0;             // stone does not give way
+                            my -= dy * d * 2.0;
+                        } else {
+                            try px[j] += dx * d;
+                            try py[j] += dy * d;
+                            mx -= dx * d;
+                            my -= dy * d;
+                        }
+                    }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    try px[i] += mx;
+    try py[i] += my;
+}
+
+// Drops the boiled-off water, filling each gap with the last particle.
+void compact() {
+    int i = 0;
+    while (i < n) {
+        if (try dead[i]) {
+            n -= 1;
+            try moveParticle(n, i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+void moveParticle(int from, int to) {
+    try px[to] = px[from];
+    try py[to] = py[from];
+    try ox[to] = ox[from];
+    try oy[to] = oy[from];
+    try vx[to] = vx[from];
+    try vy[to] = vy[from];
+    try speed[to] = speed[from];
+    try kind[to] = kind[from];
+    try heat[to] = heat[from];
+    try dens[to] = dens[from];
+    try jolt[to] = jolt[from];
+    try air[to] = air[from];
+    try loose[to] = loose[from];
+    try gene[to] = gene[from];
+    try spec[to] = spec[from];
+    try age[to] = age[from];
+    try food[to] = food[from];
+    try life[to] = life[from];
+    try dead[to] = dead[from];
+    try dead[from] = false;
+}
+
+// Dirt is hard grains, not liquid: touching grains are pushed apart just
+// enough to stop overlapping, and nothing pulls them together. dens counts
+// what a grain rests on, for its friction in step().
+void relaxDirt(int i) {
+    float xi = try px[i];
+    float yi = try py[i];
+    int cx = try clampi((int)xi, 0, GW - 1);
+    int cy = try clampi((int)yi, 0, gh - 1);
+    float mx = 0.0;
+    float my = 0.0;
+    int contacts = 0;
+    if (yi >= tankH - 0.3) { contacts += 1; }      // on the floor
+    for (int gy = cy - 1; gy <= cy + 1; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j != i && try kind[j] != STEAM && try kind[j] != SPARK) {
+                    float dx = try px[j] - xi;
+                    float dy = try py[j] - yi;
+                    float r2 = dx * dx + dy * dy;
+                    if (r2 < GRAIN * GRAIN && r2 > 0.000001) {
+                        float r = sqrt(r2);
+                        float push = GRAIN - r;
+                        if (push > MAXPUSH) { push = MAXPUSH; }
+                        push = push / r;
+                        int kj = try kind[j];
+                        if (try solid(j)) {
+                            mx -= dx * push;
+                            my -= dy * push;
+                            contacts += 1;
+                        } else {
+                            try px[j] += dx * push * 0.5;
+                            try py[j] += dy * push * 0.5;
+                            mx -= dx * push * 0.5;
+                            my -= dy * push * 0.5;
+                            // a grain below that is itself at rest: falling together is not resting
+                            if ((try grainKind(kj) || kj == MUD) && dy > 0.0 && fabs(try vy[j]) < 0.03) { contacts += 1; }
+                        }
+                    }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    try px[i] += mx;
+    try py[i] += my;
+    try dens[i] = (float)contacts;
+}
+
+// Whether a new particle at (x, y) would sit inside one that is already
+// there: those in the grid, and those made since it was built (from `first`).
+bool occupied(float x, float y, int first) {
+    int cx = try clampi((int)x, 0, GW - 1);
+    int cy = try clampi((int)y, 0, gh - 1);
+    for (int gy = cy - 1; gy <= cy + 1; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j < n) {
+                    float dx = try px[j] - x;
+                    float dy = try py[j] - y;
+                    if (dx * dx + dy * dy < 0.16) { return true; }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    for (int j = first; j < n; j++) {
+        float dx = try px[j] - x;
+        float dy = try py[j] - y;
+        if (dx * dx + dy * dy < 0.16) { return true; }
+    }
+    return false;
+}
+
+// Stone and packed earth never move; everything else flows round them.
+bool solid(int i) {
+    return try solidKind(kind[i]) && !(try loose[i]);
+}
+
+bool solidKind(int k) {
+    return k == STONE || k == PACKED || k == BRICK || k == PLANT || k == FLOWER || k == EMBER ||
+           k == GRASS || k == MOSS || k == SHRUB || k == WOOD || k == LEAF ||
+           k == ROCK || k == SANDSTONE || k == SHALE;
+}
+
+// ---- reactions, once a tick ------------------------------------------------
+
+int hissHits;                       // sound effects to play: steam,
+int blupHits;                       // mud forming,
+int fireHits;                       // and fire (played as crackles)
+
+// The first live particle of kind a or b within rad of particle i, or -1.
+int nearest(int i, int a, int b, float rad) {
+    float xi = try px[i];
+    float yi = try py[i];
+    int cx = try clampi((int)xi, 0, GW - 1);
+    int cy = try clampi((int)yi, 0, gh - 1);
+    for (int gy = cy - 1; gy <= cy + 1; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j != i && j < n && !(try dead[j])) {
+                    int kj = try kind[j];
+                    if (kj == a || kj == b) {
+                        float dx = try px[j] - xi;
+                        float dy = try py[j] - yi;
+                        if (dx * dx + dy * dy < rad * rad) { return j; }
+                    }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    return -1;
+}
+
+// Whether anything but steam sits just above particle i.
+bool covered(int i) {
+    float xi = try px[i];
+    float yi = try py[i];
+    int cx = try clampi((int)xi, 0, GW - 1);
+    int cy = try clampi((int)yi, 0, gh - 1);
+    for (int gy = cy - 1; gy <= cy; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j != i && j < n && try kind[j] != STEAM) {
+                    float dx = try px[j] - xi;
+                    float dy = try py[j] - yi;
+                    if (dy < -0.2 && dy > -1.0 && fabs(dx) < 0.45) { return true; }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    return false;
+}
+
+// A new still particle; -1 if the tank is full.
+int spawn(float x, float y, int k, float h) {
+    if (n >= MAX) { return -1; }
+    try px[n] = x;
+    try py[n] = y;
+    try ox[n] = x;
+    try oy[n] = y;
+    try vx[n] = 0.0;
+    try vy[n] = 0.0;
+    try speed[n] = 0.0;
+    try kind[n] = k;
+    try heat[n] = h;
+    try dead[n] = false;
+    try dens[n] = 0.0;
+    try jolt[n] = 0.0;
+    try air[n] = 0;
+    try loose[n] = false;
+    try gene[n] = 0;
+    try spec[n] = 0;
+    try age[n] = 0.0;
+    try food[n] = 0.0;
+    try life[n] = 0.0;
+    n += 1;
+    return n - 1;
+}
+
+void become(int i, int k, float h) {
+    try kind[i] = k;
+    try loose[i] = false;
+    try age[i] = 0.0;
+    try life[i] = 0.0;
+    try heat[i] = h;
+    try vx[i] = 0.0;
+    try vy[i] = 0.0;
+}
+
+void react() {
+    int count = n;
+    try seasons();
+    for (int i = 0; i < count; i++) {
+        if (try dead[i]) { continue; }
+        int k = try kind[i];
+        if (k >= GRASS || k == WATER || k == STONE || k == BRICK || k == PACKED || k == DIRT || k == MUD) { try ecology(i, k, count); }
+        if (try dead[i]) { continue; }
+        k = try kind[i];
+        bool stands = k == STONE || k == BRICK || k == PACKED || k == PLANT || k == FLOWER ||
+                      k == GRASS || k == MOSS || k == SHRUB || k == WOOD ||
+                      k == ROCK || k == SANDSTONE || k == SHALE;     // leaves hang from branches
+        if (stands && !(try loose[i]) && !(try supported(i))) {
+            try loose[i] = true;                        // nothing under it: it falls
+        }
+        if (k == LAVA) {
+            int w = try nearest(i, WATER, ALGAE, 0.6);
+            if (w >= 0) {                               // water flashes to steam, lava sets
+                try become(w, STEAM, 1.0);
+                try speed[w] = 1.0;                     // real steam: may rain back down
+                try become(i, STONE, 0.0);
+                boiled += 1;
+                hissHits += 2;
+                continue;
+            }
+            int sr = try nearest(i, SANDSTONE, SHALE, 0.6);
+            if (sr >= 0) { try become(sr, STONE, 0.0); }   // baked hard
+            int d = try nearest(i, DIRT, MUD, 0.6);
+            if (d >= 0) {                               // bakes earth into brick
+                if (try kind[d] == MUD) {
+                    hissHits += 1;
+                    int s = try spawn(try px[d], try py[d] - 0.6, STEAM, 0.7);
+                    if (s >= 0) { try speed[s] = 1.0; }
+                }
+                try become(d, BRICK, 0.0);
+                try heat[i] -= 0.2;
+            }
+            int p = try nearestMode(i, M_BURN, 0.8);
+            if (p >= 0) {
+                try ignite(p);
+                fireHits += 3;
+            }
+        } else if (k == DIRT) {
+            int w = try nearest(i, WATER, WATER, 0.6);
+            if (w >= 0) {                               // soaks the water up into mud
+                try dead[w] = true;
+                try become(i, MUD, 0.0);
+                blupHits += 1;
+            }
+        } else if (k == MUD) {
+            if (try nearest(i, WATER, WATER, 0.9) >= 0) {
+                try heat[i] = 0.0;                      // still wet
+            } else {
+                try heat[i] += 0.0007 * timeScale;      // dries out in about 25 s
+                if (try heat[i] >= 1.0) { try become(i, DIRT, 0.0); }
+            }
+            if (try chance(1.0 / 1400.0) && try food[i] > 0.2 && !(try covered(i))) {
+                float sx = try px[i] + (float)(rand() % 20 - 10) * 0.01;
+                if (rand() % 5 == 0) {                  // a wildflower
+                    int s = try sprout(sx, try py[i] - 0.5, PLANT, (float)(2 + rand() % 4), count);
+                } else {
+                    int s = try sprout(sx, try py[i] - 0.5, GRASS, 0.0, count);
+                }
+            }
+        } else if (k == PLANT) {
+            float grow = try heat[i];
+            if (grow >= 1.0 && try chance(1.0 / 70.0)) {
+                float x = try px[i] + (float)(rand() % 30 - 15) * 0.01;
+                float y = try py[i] - 0.45;
+                if (y > 0.5 && !(try occupied(x, y, n))) {
+                    int top = try spawn(x, y, grow < 2.0 ? FLOWER : PLANT, grow - 1.0);
+                    if (top >= 0 && try kind[top] == FLOWER) { try heat[top] = (float)(rand() % 3); }   // its colour
+                }
+                try heat[i] = 0.0;
+            }
+        } else if (k == SEED) {
+            // on soil it sprouts: wet mud in about 6 s, dry dirt in about 20 s
+            float rate = 0.0;
+            if (try nearest(i, MUD, MUD, 0.75) >= 0) { rate = 0.003; }
+            else if (try nearestMode(i, M_SOIL, 0.75) >= 0) { rate = 0.0008; }
+            if (rate > 0.0 && try dens[i] > 0.5) {
+                try heat[i] += rate * timeScale;
+                if (try heat[i] >= 1.0) {
+                    try germinate(i);
+                    blupHits += 1;
+                }
+            }
+        } else if (k == EMBER) {
+            try heat[i] -= 0.025;
+            if (rand() % 6 == 0) {
+                int p = try nearestMode(i, M_BURN, 0.9);
+                if (p >= 0) {
+                    try ignite(p);
+                    fireHits += 2;
+                }
+            }
+            if (rand() % 5 == 0) { fireHits += 1; }
+            if (try heat[i] <= 0.0) {
+                if (rand() % 10 < 4) {
+                    try become(i, ASH, 0.0);            // falls, and soon feeds new soil
+                } else {
+                    try become(i, STEAM, 1.0);          // smoke: never rains
+                    try speed[i] = 0.0;
+                }
+            }
+        } else if (k == SPARK) {
+            try heat[i] -= 0.035;
+            if (try heat[i] <= 0.0) {
+                try dead[i] = true;
+            } else if (rand() % 4 == 0) {
+                int p = try nearestMode(i, M_BURN, 0.7);
+                if (p >= 0) { try ignite(p); }
+            }
+        } else if (k == STEAM) {
+            try heat[i] -= 0.005;
+            if (try heat[i] <= 0.0) {
+                if (try speed[i] > 0.5 && rand() % 3 == 0) {
+                    try become(i, WATER, 1.0);          // condenses: rain
+                } else {
+                    try dead[i] = true;
+                }
+            }
+        }
+    }
+    try compact();
+}
+
+// Something with probability p per tick at 1x, sped up by the time slider.
+bool chance(float p) {
+    float q = p * timeScale;
+    if (q >= 1.0) { return true; }
+    return (float)(rand() % 1000000) < q * 1000000.0;
+}
+
+// Whether something that can bear weight is right under particle i: the
+// floor, a solid, a grain or mud. Water, lava and steam cannot, so rock
+// sinks through them.
+bool supported(int i) {
+    bool woodHere = try kind[i] == WOOD;
+    float xi = try px[i];
+    float yi = try py[i];
+    if (yi >= tankH - 0.35) { return true; }
+    int cx = try clampi((int)xi, 0, GW - 1);
+    int cy = try clampi((int)yi, 0, gh - 1);
+    for (int gy = cy; gy <= cy + 1; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j != i && j < n && !(try dead[j])) {
+                    int kj = try kind[j];
+                    if (kj != WATER && kj != LAVA && kj != STEAM && kj != ALGAE) {
+                        float dx = try px[j] - xi;
+                        float dy = try py[j] - yi;
+                        if (dy > 0.1 && dy < 0.75 && fabs(dx) < 0.55) { return true; }
+                        // a branch hangs from the wood beside and below it
+                        if (kj == WOOD && woodHere && dy > 0.05 && dy < 0.7 && fabs(dx) < 0.7) { return true; }
+                    }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    return false;
+}
+
+// Right button: everything within rad of (x, y) is removed.
+void erase(float x, float y, float rad) {
+    int reach = (int)rad + 1;
+    int cx = try clampi((int)x, 0, GW - 1);
+    int cy = try clampi((int)y, 0, gh - 1);
+    for (int gy = cy - reach; gy <= cy + reach; gy++) {
+        if (gy < 0 || gy >= gh) { continue; }
+        for (int gx = cx - reach; gx <= cx + reach; gx++) {
+            if (gx < 0 || gx >= GW) { continue; }
+            int j = try head[gy * GW + gx];
+            while (j >= 0) {
+                if (j < n) {
+                    float dx = try px[j] - x;
+                    float dy = try py[j] - y;
+                    if (dx * dx + dy * dy < rad * rad) { try dead[j] = true; }
+                }
+                j = try nxt[j];
+            }
+        }
+    }
+    try compact();
+    try grid();
+}
+
+// How far the current tool reaches, for the ring round the pointer.
+float toolReach() {
+    if (erasing) { return 0.5 * brush + 0.4; }
+    if (tool == 5) { return try hammerRad(); }
+    if (tool == 6) { return try beamWidth(); }
+    if (tool == 7) { return try blastRad(brush) * 0.3; }
+    return 0.5 * brush + 0.3;
+}

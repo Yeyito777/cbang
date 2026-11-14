@@ -1,0 +1,34 @@
+// Dodge the falling blocks. Left/right arrows move; space restarts.
+// main.cbang must define init (run once on a fresh start) and tick (run every tick).
+
+const int W = 320;
+const int H = 240;
+const int BLOCK = 12;
+
+struct Block {
+    float x;
+    float y;
+    float speed = 1.5;
+    int color = 0xE05050;
+}
+
+struct Player {
+    float x = 150.0;
+    float y = 215.0;
+    int size = 14;
+}
+
+Player player;
+int score;
+int best;
+int spawn_timer;
+bool game_over;
+
+void init() {
+    spawn_timer = 30;
+}
+
+void tick() {
+    try update();
+    try draw();
+}
