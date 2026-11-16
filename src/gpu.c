@@ -1356,6 +1356,9 @@ static int begin_pass(const int32_t *targets, int ntargets, int32_t depth, int c
         if (targets[i] == 0) {
             if (ntargets != 1) return fail(CB_E_BADHANDLE, "the screen cannot be one of several targets");
             /* asked once per frame: a frame already begun is always allowed to finish */
+            /* a frame the GPU finished since the last tick ended is heard of here, not a tick late: a GPU that needs
+             * most of a tick for a frame was otherwise refused every third frame (80 a second at a 120 Hz display) */
+            if (!tick_drew && frames_in_flight() >= 2) pump();
             if (!tick_drew && frames_in_flight() >= 2) { frames_refused++; return fail(CB_E_BUSY, "the GPU has not finished the last two frames"); }
             views[i] = canvas_aa ? canvas_smooth_view : canvas_view;
             resolves[i] = canvas_aa ? canvas_view : NULL;
