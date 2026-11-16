@@ -64,6 +64,36 @@ for game in dodge swarm galaxy; do
     "$CB" quit "$d" >/dev/null
 done
 
+# With a window, two canvases take turns. A program that never clears must
+# still see everything it painted, plain and antialiased, and the picture must
+# be the one a windowless run gives.
+echo "== paint: frames that keep the picture before them"
+pixel() {
+    dims=$(sed -n 2p "$1"); w=${dims% *}; head=$((3 + ${#dims} + 1 + 4))
+    od -An -tu1 -j $((head + ($3 * w + $2) * 3)) -N3 "$1" | tr -s ' ' | sed 's/^ //'
+}
+for kind in plain smooth bare; do
+    mkdir -p "$T/paint-$kind"
+    cp -R tests/paint/changeable "$T/paint-$kind/"
+done
+$LAUNCH /usr/bin/env SDL_AUDIODRIVER=dummy "$CB" "$T/paint-plain" --paused >"$T/paint-plain.log" 2>&1 &
+$LAUNCH /usr/bin/env SDL_AUDIODRIVER=dummy PAINT_SMOOTH=1 "$CB" "$T/paint-smooth" --paused >"$T/paint-smooth.log" 2>&1 &
+"$CB" "$T/paint-bare" --headless --paused >"$T/paint-bare.log" 2>&1 &
+sleep 4
+for kind in plain smooth bare; do
+    d="$T/paint-$kind"
+    # one tick at a time, so the window is given every frame and the canvases really change places
+    i=0; while [ $i -lt 22 ]; do "$CB" step "$d" 1 >/dev/null; i=$((i + 1)); done
+    "$CB" shot "$d" "$d/s.ppm" >/dev/null
+    [ "$(pixel "$d/s.ppm" 8 8)" = "51 255 0 " ] && [ "$(pixel "$d/s.ppm" 24 8)" = "64 255 255 " ] && [ "$(pixel "$d/s.ppm" 40 56)" = "229 255 0 " ] &&
+        [ "$(pixel "$d/s.ppm" 56 56)" = "242 255 255 " ] && ok || bad "paint ($kind): squares are missing from the picture" "$(pixel "$d/s.ppm" 8 8)/ $(pixel "$d/s.ppm" 24 8)/ $(pixel "$d/s.ppm" 40 56)/ $(pixel "$d/s.ppm" 56 56)"
+    echo "$("$CB" errors "$d")" | grep -q "no uncaught Errors" && ok || bad "paint ($kind): Errors" "$("$CB" errors "$d")"
+done
+a=$(shown "$T/paint-plain")
+[ -n "$a" ] && [ "$a" -gt 10 ] && ok || bad "paint: the window was not given the frames" "$("$CB" gpu "$T/paint-plain")"
+cmp -s "$T/paint-plain/s.ppm" "$T/paint-bare/s.ppm" && ok || bad "paint: the picture with a window differs from the one without"
+for kind in plain smooth bare; do "$CB" quit "$T/paint-$kind" >/dev/null; done
+
 # the presenter keeps offering frames to a window that cannot take them: the
 # game thread must not feel it
 echo "== swarm, offered to a hidden window"

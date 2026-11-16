@@ -7,7 +7,8 @@
  * draw becomes an Error with a message, never a crash.
  *
  * A frame is drawn into the canvas, a texture the size the program chose.
- * With a window, the canvas is shown by drawing it onto the window's surface,
+ * With a window there are two, taking turns: the finished one is shown by
+ * drawing it onto the window's surface while the next is drawn into the other,
  * entirely on the GPU. Without one, or for `cbang shot`, it is copied back on
  * request. A tick never waits for the GPU: if two frames are still unfinished,
  * starting another returns Busy. */
@@ -85,6 +86,7 @@ static int g_read_request(CbCtx *c, int32_t b) { (void)c; (void)b; return no_gpu
 static int32_t g_read(CbCtx *c, int32_t b, int32_t off, CbSlice d) { (void)c; (void)b; (void)off; (void)d; return 0; }
 static int g_free(CbCtx *c, int32_t h) { (void)c; (void)h; return no_gpu(); }
 static int g_antialias(CbCtx *c, int32_t on) { (void)c; (void)on; return no_gpu(); }
+static int32_t g_busy(CbCtx *c) { (void)c; return 0; }
 static int g_draw_from(CbCtx *c, int32_t p, int32_t b, int32_t v, int32_t i, int32_t f, int32_t n, int32_t fi, int32_t k) { (void)c; (void)p; (void)b; (void)v; (void)i; (void)f; (void)n; (void)fi; (void)k; return no_gpu(); }
 static int g_draw_indexed_from(CbCtx *c, int32_t p, int32_t b, int32_t v, int32_t i, int32_t x, int32_t f, int32_t n, int32_t bv, int32_t fi, int32_t k) { (void)c; (void)p; (void)b; (void)v; (void)i; (void)x; (void)f; (void)n; (void)bv; (void)fi; (void)k; return no_gpu(); }
 static int g_draw_list(CbCtx *c, int32_t p, int32_t b, int32_t v, int32_t i, CbSlice l, int32_t n) { (void)c; (void)p; (void)b; (void)v; (void)i; (void)l; (void)n; return no_gpu(); }
@@ -196,6 +198,12 @@ static int lost;
 static pthread_mutex_t canvas_mu = PTHREAD_MUTEX_INITIALIZER;   /* the presenter reads it while the game may replace it */
 static WGPUTexture canvas, canvas_depth, front, canvas_smooth;
 static WGPUTextureView canvas_view, canvas_depth_view, front_view, canvas_smooth_view;
+/* With a window there are two canvases taking turns. `canvas` is the one being
+ * drawn into; `front` is the last finished frame, the one the window shows.
+ * They change places when a tick that drew ends, so the window never shows a
+ * frame the program is halfway through, and nothing is copied. */
+static int front_ready;     /* front holds a finished frame */
+static int carry;           /* the canvas does not hold the last frame's picture: a pass that keeps what is there must fetch it first */
 static int canvas_aa, canvas_made_aa;   /* antialiased: passes on the screen draw four samples a pixel, averaged into the canvas */
 static WGPUSurface surface;             /* the window, when frames are shown straight from the GPU */
 static int surface_ok;
@@ -356,13 +364,12 @@ static int make_canvas(int w, int h) {
     if (front) wgpuTextureRelease(front);
     canvas = canvas_depth = front = NULL;
     canvas_view = canvas_depth_view = front_view = NULL;
-    canvas = make_texture(canvas_w, canvas_h, WGPUTextureFormat_RGBA8Unorm,
-                          WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc | WGPUTextureUsage_TextureBinding, 1);
+    front_ready = carry = 0;
+    WGPUTextureUsage canvas_use = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding;
+    canvas = make_texture(canvas_w, canvas_h, WGPUTextureFormat_RGBA8Unorm, canvas_use, 1);
     if (canvas) canvas_view = wgpuTextureCreateView(canvas, NULL);
     if (surface) {
-        /* The window never shows the canvas itself, which the program may be
-         * halfway through redrawing, but a copy taken when a tick ends. */
-        front = make_texture(canvas_w, canvas_h, WGPUTextureFormat_RGBA8Unorm, WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding, 1);
+        front = make_texture(canvas_w, canvas_h, WGPUTextureFormat_RGBA8Unorm, canvas_use, 1);
         if (front) front_view = wgpuTextureCreateView(front, NULL);
     }
     if (canvas_aa) {
@@ -1387,6 +1394,34 @@ static void on_frame_done(WGPUQueueWorkDoneStatus st, WGPUStringView msg, void *
 
 static uint64_t frames_in_flight(void) { return frames_sent - __atomic_load_n(&frames_finished, __ATOMIC_RELAXED); }
 
+/* A screen pass that does not clear expects last frame's picture under it.
+ * After the canvases changed places that picture is in the other one: copy it
+ * across. A frame that begins by clearing, as most do, never pays for this. */
+static void carry_over(void) {
+    carry = 0;
+    if (!front_ready || !front || !canvas) return;
+    scope_push();
+    WGPUCommandEncoder e = wgpuDeviceCreateCommandEncoder(dev, NULL);
+    WGPUTexelCopyTextureInfo src = { .texture = front, .aspect = WGPUTextureAspect_All }, dst = { .texture = canvas, .aspect = WGPUTextureAspect_All };
+    WGPUExtent3D size = { (uint32_t)canvas_w, (uint32_t)canvas_h, 1 };
+    WGPUCommandBuffer cb = NULL;
+    if (e) {
+        wgpuCommandEncoderCopyTextureToTexture(e, &src, &dst, &size);
+        cb = wgpuCommandEncoderFinish(e, NULL);
+        wgpuCommandEncoderRelease(e);
+    }
+    int bad = quiet_end();
+    if (cb && !bad) hand_over(cb);
+    if (cb) wgpuCommandBufferRelease(cb);
+}
+
+/* whether a frame for the screen would be refused right now */
+static int screen_busy(void) {
+    if (tick_drew) return 0;                    /* a frame already begun is always allowed to finish */
+    if (frames_in_flight() >= 2) pump();        /* a frame finished since the last tick ended is heard of here, not a tick late */
+    return frames_in_flight() >= 2;
+}
+
 /* targets: 0 for the screen (then alone) or textures; none at all for a pass
  * that only fills a depth texture. depth: 0 none, -1 the screen's own, or a GPU_DEPTH texture. */
 static int begin_pass(const int32_t *targets, int ntargets, int32_t depth, int clear, int32_t color) {
@@ -1401,10 +1436,10 @@ static int begin_pass(const int32_t *targets, int ntargets, int32_t depth, int c
         if (targets[i] == 0) {
             if (ntargets != 1) return fail(CB_E_BADHANDLE, "the screen cannot be one of several targets");
             /* asked once per frame: a frame already begun is always allowed to finish */
-            /* a frame the GPU finished since the last tick ended is heard of here, not a tick late: a GPU that needs
-             * most of a tick for a frame was otherwise refused every third frame (80 a second at a 120 Hz display) */
-            if (!tick_drew && frames_in_flight() >= 2) pump();
-            if (!tick_drew && frames_in_flight() >= 2) { frames_refused++; return fail(CB_E_BUSY, "the GPU has not finished the last two frames"); }
+            /* asked once per frame. Without the look inside screen_busy, a GPU that needs most of a tick for a
+             * frame was refused every third frame (80 a second at a 120 Hz display) */
+            if (screen_busy()) { frames_refused++; return fail(CB_E_BUSY, "the GPU has not finished the last two frames"); }
+            if (!clear && carry) carry_over();
             views[i] = canvas_aa ? canvas_smooth_view : canvas_view;
             resolves[i] = canvas_aa ? canvas_view : NULL;
             smooth = canvas_aa;
@@ -1469,6 +1504,14 @@ static int begin_pass(const int32_t *targets, int ntargets, int32_t depth, int c
     pass_w = w;
     pass_h = h;
     return 0;
+}
+
+/* Whether gpu_begin on the screen would return Busy now. A game asks before
+ * the work that leads up to its screen pass (shadow maps, offscreen
+ * pictures), which would otherwise be done for a frame that is then refused. */
+static int32_t g_busy(CbCtx *c) {
+    c->budget -= 20;
+    return state == 1 && !lost && !in_pass && screen_busy();
 }
 
 static int g_begin(CbCtx *c, int32_t target, int32_t color) { c->budget -= 200; return begin_pass(&target, 1, 0, 1, color); }
@@ -1627,6 +1670,7 @@ static int end_pass(int submit) {
         hand_over(cb);
         if (pass_screen) {
             tick_drew = 1;
+            carry = 0;              /* cleared, or fetched before it began: the canvas is this frame's now */
             floor_show_gpu(1);
         }
     }
@@ -1764,19 +1808,16 @@ void gpu_tick_end(int patient) {
     if (tick_drew) {
         tick_drew = 0;
         if (surface_ok && front && canvas) {
-            scope_push();
-            WGPUCommandEncoder e = wgpuDeviceCreateCommandEncoder(dev, NULL);
-            WGPUTexelCopyTextureInfo src = { .texture = canvas, .aspect = WGPUTextureAspect_All }, dst = { .texture = front, .aspect = WGPUTextureAspect_All };
-            WGPUExtent3D size = { (uint32_t)canvas_w, (uint32_t)canvas_h, 1 };
-            WGPUCommandBuffer cb = NULL;
-            if (e) {
-                wgpuCommandEncoderCopyTextureToTexture(e, &src, &dst, &size);
-                cb = wgpuCommandEncoderFinish(e, NULL);
-                wgpuCommandEncoderRelease(e);
-            }
-            int bad = quiet_end();
-            if (cb && !bad) hand_over(cb);
-            if (cb) wgpuCommandBufferRelease(cb);
+            pthread_mutex_lock(&canvas_mu);     /* the presenter is not in the middle of drawing either of them */
+            WGPUTexture t = canvas;
+            WGPUTextureView v = canvas_view;
+            canvas = front;
+            canvas_view = front_view;
+            front = t;
+            front_view = v;
+            front_ready = 1;
+            pthread_mutex_unlock(&canvas_mu);
+            carry = !canvas_aa;     /* antialiased passes write every pixel of the canvas from their own picture */
         }
         frames_sent++;
         WGPUQueueWorkDoneCallbackInfo wi = { .mode = WGPUCallbackMode_AllowSpontaneous, .callback = on_frame_done };
@@ -1820,10 +1861,11 @@ const uint8_t *gpu_capture(int *w, int *h, int wait_ms) {
             readback_w = canvas_w;
             readback_h = canvas_h;
         }
-        if (!canvas) return NULL;
+        WGPUTexture latest = front_ready ? front : canvas;      /* the last finished frame */
+        if (!latest) return NULL;
         scope_push();
         WGPUCommandEncoder e = wgpuDeviceCreateCommandEncoder(dev, NULL);
-        WGPUTexelCopyTextureInfo src = { .texture = canvas, .aspect = WGPUTextureAspect_All };
+        WGPUTexelCopyTextureInfo src = { .texture = latest, .aspect = WGPUTextureAspect_All };
         WGPUTexelCopyBufferInfo dst = { .layout = { .bytesPerRow = row, .rowsPerImage = (uint32_t)canvas_h }, .buffer = readback };
         WGPUExtent3D size = { (uint32_t)canvas_w, (uint32_t)canvas_h, 1 };
         WGPUCommandBuffer cb = NULL;
@@ -1879,9 +1921,8 @@ static WGPUSampler blit_nearest, blit_linear;
 static WGPUTexture fb_tex;
 static WGPUTextureView fb_view;
 static int fb_tex_w, fb_tex_h;
-static WGPUBindGroup blit_front_bind, blit_fb_bind;
-static uint32_t blit_front_serial;
-static int blit_front_smooth;
+static WGPUBindGroup blit_fb_bind;
+static struct { WGPUTextureView view; uint32_t serial; int smooth; WGPUBindGroup bind; } blit_front[2];    /* one for each canvas */
 static uint64_t presents, present_skips;
 static void *metal_layer;
 
@@ -2011,6 +2052,13 @@ int gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
         if (metal_layer) ((void (*)(id, SEL, BOOL))objc_msgSend)((id)metal_layer, sel_registerName("setAllowsNextDrawableTimeout:"), YES);
 #endif
     }
+    if (show_canvas) {
+        /* the canvas was just remade and no frame is finished in it yet: leave the last picture up */
+        pthread_mutex_lock(&canvas_mu);
+        int nothing = !front_ready;
+        pthread_mutex_unlock(&canvas_mu);
+        if (nothing) { __atomic_add_fetch(&present_skips, 1, __ATOMIC_RELAXED); return 0; }
+    }
 #ifdef __APPLE__
     if (metal_layer && !display_ready()) { __atomic_add_fetch(&present_skips, 1, __ATOMIC_RELAXED); return 0; }
 #endif
@@ -2029,7 +2077,8 @@ int gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
     wgpuDevicePushErrorScope(dev, WGPUErrorFilter_Validation);
     WGPUTextureView out = wgpuTextureCreateView(st.texture, NULL);
     pthread_mutex_lock(&canvas_mu);
-    if (show_canvas && front_view) {
+    int from_gpu = show_canvas && front_view && front_ready;
+    if (from_gpu) {
         pw = canvas_w;
         ph = canvas_h;
     } else {
@@ -2039,16 +2088,21 @@ int gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
     /* the largest rectangle of the picture's shape that fits the window */
     float scale = (float)ww / (float)pw < (float)wh / (float)ph ? (float)ww / (float)pw : (float)wh / (float)ph;
     float vw = (float)pw * scale, vh = (float)ph * scale;
-    if (show_canvas && front_view) {
+    if (from_gpu) {
         /* whole multiples keep their hard pixel edges; anything else is smoothed */
-        int smooth = fabsf(scale - roundf(scale)) > 0.001f;
-        if (!blit_front_bind || blit_front_serial != canvas_serial || blit_front_smooth != smooth) {
-            if (blit_front_bind) wgpuBindGroupRelease(blit_front_bind);
-            blit_front_bind = blit_bind(front_view, smooth ? blit_linear : blit_nearest);
-            blit_front_serial = canvas_serial;
-            blit_front_smooth = smooth;
+        int smooth = fabsf(scale - roundf(scale)) > 0.001f, at = -1;
+        for (int k = 0; k < 2; k++)
+            if (blit_front[k].bind && blit_front[k].view == front_view && blit_front[k].serial == canvas_serial && blit_front[k].smooth == smooth) at = k;
+        if (at < 0) {
+            /* take the place of one made for a canvas that is gone, else of the one for this canvas */
+            at = blit_front[0].bind && blit_front[0].serial == canvas_serial && blit_front[0].view != front_view ? 1 : 0;
+            if (blit_front[at].bind) wgpuBindGroupRelease(blit_front[at].bind);
+            blit_front[at].bind = blit_bind(front_view, smooth ? blit_linear : blit_nearest);
+            blit_front[at].view = front_view;
+            blit_front[at].serial = canvas_serial;
+            blit_front[at].smooth = smooth;
         }
-        bind = blit_front_bind;
+        bind = blit_front[at].bind;
     } else {
         if (!fb_tex || fb_tex_w != fbw || fb_tex_h != fbh) {
             if (blit_fb_bind) wgpuBindGroupRelease(blit_fb_bind);
@@ -2131,7 +2185,8 @@ static void gpu_shutdown_objects(void) {
     for (uint32_t i = 1; i < res_top; i++)
         if (res[i].kind != R_FREE) drop(&res[i]);
     if (surface && surface_w) wgpuSurfaceUnconfigure(surface);
-    if (blit_front_bind) wgpuBindGroupRelease(blit_front_bind);
+    for (int k = 0; k < 2; k++) if (blit_front[k].bind) wgpuBindGroupRelease(blit_front[k].bind);
+    memset(blit_front, 0, sizeof blit_front);
     if (blit_fb_bind) wgpuBindGroupRelease(blit_fb_bind);
     if (fb_view) wgpuTextureViewRelease(fb_view);
     if (fb_tex) wgpuTextureRelease(fb_tex);
@@ -2155,7 +2210,7 @@ static void gpu_shutdown_objects(void) {
     if (dev) wgpuDeviceRelease(dev);
     if (adapter) wgpuAdapterRelease(adapter);
     if (inst) wgpuInstanceRelease(inst);
-    blit_front_bind = blit_fb_bind = NULL;
+    blit_fb_bind = NULL;
     fb_view = canvas_view = canvas_depth_view = front_view = NULL;
     fb_tex = canvas = canvas_depth = front = NULL;
     blit_pipe = NULL;
@@ -2231,6 +2286,7 @@ void gpu_fill_host(CbHost *h) {
     h->gpu_draw_indexed_list = g_draw_indexed_list;
     h->gpu_texture_array = g_texture_array;
     h->gpu_texture_3d = g_texture_3d;
+    h->gpu_busy = g_busy;
     h->gpu_texture_write_layer = g_texture_write_layer;
     h->gpu_compute = g_compute;
     h->gpu_run = g_run;

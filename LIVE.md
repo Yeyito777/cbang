@@ -113,7 +113,8 @@ if (asset_version("water.wgsl") != seen) {
   old one is still in use. Whatever frees a GPU object must also free and
   remake every binding set that holds it, in the same place.
 - **The GPU says `Busy`.** The GPU is two frames behind. Skip drawing this
-  tick; it is not an error.
+  tick; it is not an error. Ask `gpu_busy()` at the top of the drawing code,
+  before shadow maps and other pictures drawn on the way to the screen.
 - **`... needs a newer cbang than the one running this game`.** The game was
   started before that floor function existed. Nothing was applied. Do the
   change without it if you can; otherwise it needs a restart, which loses the

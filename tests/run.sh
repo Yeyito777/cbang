@@ -1865,6 +1865,25 @@ start "$d" && {
 }
 unset CBANG_TEST_STALE_SETS
 
+# a program that never clears after its first frame: each frame leans on the one before
+d=$(mkprog paint)
+cp tests/paint/changeable/main.cbang "$d/changeable/"
+start "$d" && {
+    "$CB" step "$d" 22 >/dev/null
+    out=$("$CB" dump "$d")
+    if echo "$out" | grep -q "ready = 1"; then
+        has "stepping by hand, the GPU is never behind" "$out" "busy = 0"
+        has "and was asked every tick" "$out" "asked = 22"
+        "$CB" shot "$d" "$d/s.ppm" >/dev/null
+        has "a frame that does not clear keeps what was painted: the first square" "$(pixel "$d/s.ppm" 8 8)" "51 255 0"
+        has "the second" "$(pixel "$d/s.ppm" 24 8)" "64 255 255"
+        has "the last two" "$(pixel "$d/s.ppm" 40 56) $(pixel "$d/s.ppm" 56 56)" "229 255 0 *242 255 255"
+    else
+        echo "    (no GPU: painting checks skipped)"
+    fi
+    "$CB" quit "$d" >/dev/null
+}
+
 d=$(mkprog shaderswap)
 mkdir -p "$d/changeable/assets"
 SH='struct V { @builtin(position) pos: vec4f, @location(0) tint: f32 };

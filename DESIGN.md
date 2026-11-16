@@ -145,11 +145,15 @@ below exists to keep the two cleanly separable.
   swap's background thread builds them first on a scratch device (the driver
   remembers the result), reading a new file's vertex layout from the shader
   itself. The program's own calls and their Errors are unchanged.
-- A program draws into the canvas, a texture of the size it chose. When a tick
-  ends, the canvas is copied (on the GPU) to a second texture, and the
-  presenter draws that onto the window. The window therefore never shows a
-  frame the program is halfway through, and nothing comes back to the CPU. The
-  pixel buffer reaches the window the same way. Frames are copied back only
+- A program draws into the canvas, a texture of the size it chose. With a
+  window there are two, taking turns: when a tick that drew ends, the finished
+  one goes to the presenter, which draws it onto the window, and the next
+  frame is drawn into the other. The window therefore never shows a frame the
+  program is halfway through, nothing is copied, and nothing comes back to the
+  CPU. A program cannot tell: a frame that starts by keeping what is on the
+  screen (`gpu_resume`) first has last frame's picture fetched across, and
+  only such a frame pays for it. The pixel buffer reaches the window through
+  the same presenter. Frames are copied back only
   for `cbang shot` and where the window cannot be drawn to directly, so output
   is the same with and without a window.
 - The device is whole, not a 2D subset: instancing, depth, several targets,

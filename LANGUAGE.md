@@ -413,7 +413,7 @@ plays silence.
 
 Shaders are WGSL text; everything else is a number. A GPU object is an `int`
 handle: keep it in a global, and it stays valid across swaps. Every call below
-*can fail* except `gpu_ok`, `gpu_width`, `gpu_height`, `gpu_message`,
+*can fail* except `gpu_ok`, `gpu_busy`, `gpu_width`, `gpu_height`, `gpu_message`,
 `gpu_read_floats`, `gpu_read_ints`, `window_width` and `window_height`.
 
 A frame is drawn into the *canvas* and goes from there to the window without
@@ -424,6 +424,7 @@ leaving the GPU.
 | `gpu_ok()` | whether this machine has a usable GPU |
 | `gpu_width()`, `gpu_height()` | the canvas size; `gpu_resize(w, h)` changes it |
 | `window_width()`, `window_height()` | the window in real pixels (on a high-density display, more than its size in points). `gpu_resize(window_width(), window_height())` draws at full sharpness; check each tick, the window can be resized. Without a window, the canvas size |
+| `gpu_busy()` | whether a frame for the screen would be refused as `Busy` right now. Never fails |
 | `gpu_antialias(on)` | smooth the edges of everything drawn on the screen from now on (four samples per pixel). Costs GPU memory, about five times the canvas, and some speed |
 | `gpu_message(dst)` | copy the text of the last GPU error into a `byte[]`, including the shader compiler's line and reason |
 | `gpu_free(handle)` | release any GPU object |
@@ -572,7 +573,21 @@ The Errors: `NoGpu`, `GpuError` (the GPU refused it; `gpu_message` says why),
 `BadHandle` (not a live object of the right kind), `Busy`, `TooMany`,
 `OutOfBounds`, `OutOfMemory`. A tick never waits for the GPU. If two frames
 are still unfinished, the first pass on the screen in a tick returns `Busy`:
-skip drawing, the previous picture stays. A frame shows the canvas if the tick
+skip drawing, the previous picture stays. `gpu_busy()` says beforehand
+whether it would. A frame that draws other pictures first (shadow maps,
+reflections) should ask before any of it, or that work is done for a frame
+that is then refused, and the GPU falls further behind:
+
+```c
+void tick() {
+    try simulate();
+    if (gpu_busy()) { return; }         // no frame this tick; if this is false, the screen will not be refused
+    try draw_shadows();
+    try gpu_begin_depth(GPU_SCREEN, GPU_SCREEN_DEPTH, 0x000000);
+    ...
+}
+```
+ A frame shows the canvas if the tick
 drew to the screen with the GPU, otherwise the pixel buffer. The picture is
 scaled to fit the window and keeps its shape.
 
