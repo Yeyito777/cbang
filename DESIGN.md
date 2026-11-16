@@ -156,6 +156,26 @@ below exists to keep the two cleanly separable.
   float and depth textures, compute shaders, and buffers a compute shader
   writes and a draw reads. What stays out is what C! can do itself (matrices,
   meshes, cameras, text).
+- The GPU library reports most mistakes as errors, but a few it answers by
+  aborting the process: anything wrong with work at the moment it is handed
+  over (a buffer or texture in it that was destroyed, work whose recording
+  failed), closing an error scope that is not open, and setting up a window
+  surface larger than the largest texture. Each is made unreachable rather
+  than checked for:
+  - The floor never destroys a buffer or texture. It lets go of it, and the
+    library frees it once nothing else holds it. A binding set made from a
+    freed texture is therefore stale, never fatal; using it is an Error
+    (`BadHandle`), because drawing with something freed is a mistake the
+    program should hear about.
+  - Work is handed over in one place, and only after the error scope it was
+    recorded in came out clean.
+  - The device has one stack of error scopes for all threads. Whoever opens a
+    scope holds a lock until it closes it: the game thread for the length of
+    a pass, the presenter while it draws a frame. Neither waits for the
+    display while holding it.
+  - The window surface is never asked to be larger than the largest texture.
+  What remains is the device being lost under a running game (a GPU reset),
+  which the floor cannot prevent.
 - Rules of the underlying API that a program could trip over without being
   wrong are absorbed by the floor. A pipeline with no depth test can draw in a
   pass that has depth: the floor builds the copy the GPU wants, and the copy

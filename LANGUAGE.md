@@ -434,7 +434,7 @@ leaving the GPU.
 | `gpu_pipeline(shader, attrs, flags)` | the short form. `attrs`: the float count of each vertex attribute in location order, ending at 0 (`{2, 4, 0}` is a vec2 then a vec4). `flags`: a blend mode plus `GPU_TRIANGLES`, `GPU_LINES` or `GPU_POINTS` |
 | `gpu_pipeline_with(shader, options)` | the full form: a list of options, each followed by its value or values (below) |
 | `gpu_compute(shader)` | a compute pipeline |
-| `gpu_bind(pipeline, resources)` | what the shader's `@group(0)` reads, in binding order, ending at 0. A `GPU_UNIFORM` or `GPU_STORAGE` buffer takes one binding. A texture takes two, the texture and then its sampler; write `GPU_NO_SAMPLER` before a texture the shader only reads with `textureLoad`, and it takes one. Belongs to that one pipeline, render or compute |
+| `gpu_bind(pipeline, resources)` | what the shader's `@group(0)` reads, in binding order, ending at 0. The set is usable only while everything in it is alive: after `gpu_free` on one of its buffers or textures (to make a larger one, say), drawing with the set is `BadHandle`; free the set too and make it again. A `GPU_UNIFORM` or `GPU_STORAGE` buffer takes one binding. A texture takes two, the texture and then its sampler; write `GPU_NO_SAMPLER` before a texture the shader only reads with `textureLoad`, and it takes one. Belongs to that one pipeline, render or compute |
 
 Options for `gpu_pipeline_with`, in any order:
 

@@ -177,6 +177,8 @@ typedef struct {
     WGPUBindGroupEntry *entries;    /* what the set holds, each kept alive, so the copy can be made later */
     int nentries;
     int bind_pipeline;      /* the pipeline handle a binding set was made for */
+    int32_t made_of[32];    /* ... and the buffers and textures it holds: it is only usable while all are alive */
+    int nmade;
 } Res;
 
 static Res res[MAX_RES];
@@ -289,9 +291,21 @@ static void on_scope(WGPUPopErrorScopeStatus st, WGPUErrorType type, WGPUStringV
     set_msg(msg.data ? msg.data : "GPU validation error", msg.data ? msg.length : 20);
 }
 
-static void scope_begin(void) {
-    uncaptured = 0;
+/* The device keeps one stack of scopes for every thread, and popping an empty
+ * one aborts. So whoever opens a scope holds this lock until it closes it: the
+ * game thread for as long as a pass is open, the presenter while it draws a
+ * frame onto the window. Neither ever waits for the display while holding it. */
+static pthread_mutex_t scope_mu = PTHREAD_MUTEX_INITIALIZER;
+static int scope_depth;         /* the game thread's own nesting */
+
+static void scope_push(void) {
+    if (scope_depth++ == 0) pthread_mutex_lock(&scope_mu);
     wgpuDevicePushErrorScope(dev, WGPUErrorFilter_Validation);
+}
+
+static void scope_begin(void) {
+    scope_push();
+    uncaptured = 0;
 }
 
 /* returns 1 if anything inside the scope was refused; gpu_msg then says why */
@@ -300,7 +314,17 @@ static int scope_end(void) {
     WGPUPopErrorScopeCallbackInfo info = { .mode = WGPUCallbackMode_AllowSpontaneous, .callback = on_scope };
     wgpuDevicePopErrorScope(dev, info);
     for (int i = 0; !scope_done && i < 200; i++) pump();
-    return scope_failed || uncaptured || !scope_done;
+    int bad = scope_failed || uncaptured || !scope_done;
+    if (--scope_depth == 0) pthread_mutex_unlock(&scope_mu);
+    return bad;
+}
+
+/* Handing work to the GPU is the one step that cannot be taken back: the GPU
+ * library aborts the whole process if anything is wrong with it. So nothing
+ * is submitted unless the scope it was put together in came out clean, and
+ * (see drop) nothing it could refer to is ever destroyed under it. */
+static void hand_over(WGPUCommandBuffer cb) {
+    if (!lost) wgpuQueueSubmit(queue, 1, &cb);
 }
 
 static WGPUTexture make_texture_full(int w, int h, WGPUTextureFormat fmt, WGPUTextureUsage usage, int mips, int layers, int samples) {
@@ -316,22 +340,22 @@ static WGPUTexture make_texture(int w, int h, WGPUTextureFormat fmt, WGPUTexture
 /* The size is changed under the lock: the presenter reads it there. */
 static int make_canvas(int w, int h) {
     if (canvas && canvas_made_w == w && canvas_made_h == h && canvas_made_aa == canvas_aa) return 0;
+    scope_begin();
     pthread_mutex_lock(&canvas_mu);
     canvas_w = w;
     canvas_h = h;
     if (canvas_smooth_view) wgpuTextureViewRelease(canvas_smooth_view);
-    if (canvas_smooth) { wgpuTextureDestroy(canvas_smooth); wgpuTextureRelease(canvas_smooth); }
+    if (canvas_smooth) wgpuTextureRelease(canvas_smooth);
     canvas_smooth = NULL;
     canvas_smooth_view = NULL;
     if (canvas_view) wgpuTextureViewRelease(canvas_view);
-    if (canvas) { wgpuTextureDestroy(canvas); wgpuTextureRelease(canvas); }
+    if (canvas) wgpuTextureRelease(canvas);
     if (canvas_depth_view) wgpuTextureViewRelease(canvas_depth_view);
-    if (canvas_depth) { wgpuTextureDestroy(canvas_depth); wgpuTextureRelease(canvas_depth); }
+    if (canvas_depth) wgpuTextureRelease(canvas_depth);
     if (front_view) wgpuTextureViewRelease(front_view);
-    if (front) { wgpuTextureDestroy(front); wgpuTextureRelease(front); }
+    if (front) wgpuTextureRelease(front);
     canvas = canvas_depth = front = NULL;
     canvas_view = canvas_depth_view = front_view = NULL;
-    scope_begin();
     canvas = make_texture(canvas_w, canvas_h, WGPUTextureFormat_RGBA8Unorm,
                           WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc | WGPUTextureUsage_TextureBinding, 1);
     if (canvas) canvas_view = wgpuTextureCreateView(canvas, NULL);
@@ -345,13 +369,13 @@ static int make_canvas(int w, int h) {
         canvas_smooth = make_texture_full(canvas_w, canvas_h, WGPUTextureFormat_RGBA8Unorm, WGPUTextureUsage_RenderAttachment, 1, 1, 4);
         if (canvas_smooth) canvas_smooth_view = wgpuTextureCreateView(canvas_smooth, NULL);
     }
-    int bad = scope_end() || !canvas || !canvas_view || (surface && !front_view) || (canvas_aa && !canvas_smooth_view);
+    int bad = !canvas || !canvas_view || (surface && !front_view) || (canvas_aa && !canvas_smooth_view);
     canvas_made_w = canvas_w;
     canvas_made_h = canvas_h;
     canvas_made_aa = canvas_aa;
     canvas_serial++;
     pthread_mutex_unlock(&canvas_mu);
-    return bad ? -1 : 0;
+    return scope_end() || bad ? -1 : 0;
 }
 
 /* the screen's own depth buffer, made the first time a pass asks for it */
@@ -748,16 +772,20 @@ static int take_slot(int kind, Res **out, int32_t *handle) {
     return 0;
 }
 
+/* Nothing here is destroyed, only let go of. A binding set or work already
+ * handed over may still hold a buffer or texture; the GPU library keeps it
+ * alive until they are gone too, and frees it then. Destroying it at once
+ * would make that later work fatal. */
 static void drop(Res *r) {
     if (r->shader) wgpuShaderModuleRelease(r->shader);
-    if (r->staging) { wgpuBufferDestroy(r->staging); wgpuBufferRelease(r->staging); }
-    if (r->buffer) { wgpuBufferDestroy(r->buffer); wgpuBufferRelease(r->buffer); }
+    if (r->staging) wgpuBufferRelease(r->staging);
+    if (r->buffer) wgpuBufferRelease(r->buffer);
     free(r->cpu);
     if (r->view) wgpuTextureViewRelease(r->view);
     if (r->smooth_view) wgpuTextureViewRelease(r->smooth_view);
-    if (r->smooth) { wgpuTextureDestroy(r->smooth); wgpuTextureRelease(r->smooth); }
+    if (r->smooth) wgpuTextureRelease(r->smooth);
     if (r->sampler) wgpuSamplerRelease(r->sampler);
-    if (r->texture) { wgpuTextureDestroy(r->texture); wgpuTextureRelease(r->texture); }
+    if (r->texture) wgpuTextureRelease(r->texture);
     if (r->pipeline) wgpuRenderPipelineRelease(r->pipeline);
     for (int v = 1; v < 4; v++) if (r->variant[v]) wgpuRenderPipelineRelease(r->variant[v]);
     if (r->made_from) wgpuShaderModuleRelease(r->made_from);
@@ -1170,7 +1198,7 @@ static WGPURenderPipeline pipeline_variant(Res *p, int v) {
     if (v == 0) return p->pipeline;
     if (p->variant[v]) return p->variant[v];
     double t0 = ms_now();
-    wgpuDevicePushErrorScope(dev, WGPUErrorFilter_Validation);
+    scope_push();
     WGPURenderPipeline made = make_pipeline(dev, p->made_from, p->desc, NULL, NULL, v & 1, v & 2 ? 4 : 1, NULL);
     if (quiet_end() && made) { wgpuRenderPipelineRelease(made); made = NULL; }
     built(B_PIPELINE, t0);
@@ -1184,7 +1212,7 @@ static WGPUBindGroup bind_variant(Res *bg, int v, WGPURenderPipeline for_pipelin
     if (bg->bind_variant[v]) return bg->bind_variant[v];
     if (!bg->entries) return NULL;
     double t0 = ms_now();
-    wgpuDevicePushErrorScope(dev, WGPUErrorFilter_Validation);
+    scope_push();
     WGPUBindGroupLayout layout = wgpuRenderPipelineGetBindGroupLayout(for_pipeline, 0);
     WGPUBindGroup made = NULL;
     if (layout) {
@@ -1272,6 +1300,19 @@ static int g_compute(CbCtx *c, int32_t shader, int32_t *out) {
     return 0;
 }
 
+/* whether everything a binding set was made from is still alive */
+static int bind_whole(const Res *bg) {
+    static int unchecked = -1;      /* test hook: skip the check, to show that a stale set is then harmless, not fatal */
+    if (unchecked < 0) unchecked = getenv("CBANG_TEST_STALE_SETS") != NULL;
+    if (unchecked) return 1;
+    for (int i = 0; i < bg->nmade; i++) {
+        uint32_t idx = (uint32_t)bg->made_of[i] & 0xFFFF, gen = (uint32_t)bg->made_of[i] >> 16;
+        if (res[idx].kind == R_FREE || res[idx].gen != gen) return 0;
+    }
+    return 1;
+}
+#define STALE_SET "this binding set holds a buffer or texture that has been freed: make the set again with gpu_bind"
+
 /* resources: what the shader's @group(0) reads, in binding order. A buffer
  * takes one binding; a texture takes two, the texture and then its sampler,
  * unless GPU_NO_SAMPLER comes before it. Works for render and compute pipelines. */
@@ -1282,10 +1323,12 @@ static int g_bind(CbCtx *c, int32_t pipeline, CbSlice resources, int32_t *out) {
     WGPUBindGroupEntry en[32];
     memset(en, 0, sizeof en);
     const int32_t *hs = resources.p;
-    int n = 0, bare = 0;
+    int32_t made_of[32];
+    int n = 0, bare = 0, nmade = 0;
     for (uint32_t i = 0; i < resources.n && hs[i] != 0; i++) {
         if (hs[i] == -1) { bare = 1; continue; }
         if (n + 2 > 32) return fail(CB_E_BOUNDS, "too many resources in one binding set");
+        made_of[nmade++] = hs[i];
         Res *b = get(hs[i], R_BUFFER), *t = get(hs[i], R_TEXTURE);
         if (b && (b->usage == 3 || b->usage == 4)) {
             en[n].binding = (uint32_t)n;
@@ -1318,6 +1361,8 @@ static int g_bind(CbCtx *c, int32_t pipeline, CbSlice resources, int32_t *out) {
         wgpuBindGroupLayoutRelease(layout);
     }
     r->bind_pipeline = pipeline;
+    memcpy(r->made_of, made_of, sizeof(int32_t) * (size_t)nmade);
+    r->nmade = nmade;
     int bad = scope_end() || !r->bind;
     built(B_BIND, t0);
     if (!bad && p && n) r->entries = malloc(sizeof *en * (size_t)n);
@@ -1466,6 +1511,7 @@ static int draw_setup(int32_t pipeline, int32_t bindings, int32_t vertices, int3
         bg = get(bindings, R_BIND);
         if (!bg) return fail(CB_E_BADHANDLE, "not a live binding set");
         if (bg->bind_pipeline != pipeline) return fail(CB_E_BADHANDLE, "this binding set was made for a different pipeline");
+        if (!bind_whole(bg)) return fail(CB_E_BADHANDLE, STALE_SET);
     }
     if (p->desc->depth && !pass_depth) return fail(CB_E_BADHANDLE, "this pipeline tests depth, but the pass has none: begin the pass with gpu_begin_depth");
     int form = (!p->desc->depth && pass_depth ? 1 : 0) | (pass_smooth ? 2 : 0);
@@ -1578,7 +1624,7 @@ static int end_pass(int submit) {
     enc = NULL;
     int bad = scope_end();
     if (cb && submit && !bad) {
-        wgpuQueueSubmit(queue, 1, &cb);
+        hand_over(cb);
         if (pass_screen) {
             tick_drew = 1;
             floor_show_gpu(1);
@@ -1601,6 +1647,7 @@ static int g_run(CbCtx *c, int32_t compute, int32_t bindings, int32_t x, int32_t
         bg = get(bindings, R_BIND);
         if (!bg) return fail(CB_E_BADHANDLE, "not a live binding set");
         if (bg->bind_pipeline != compute) return fail(CB_E_BADHANDLE, "this binding set was made for a different pipeline");
+        if (!bind_whole(bg)) return fail(CB_E_BADHANDLE, STALE_SET);
     }
     c->budget -= (int64_t)x * y * z / 16 + 500;
     computes++;
@@ -1617,7 +1664,7 @@ static int g_run(CbCtx *c, int32_t compute, int32_t bindings, int32_t x, int32_t
     WGPUCommandBuffer cb = e ? wgpuCommandEncoderFinish(e, NULL) : NULL;
     if (e) wgpuCommandEncoderRelease(e);
     int bad = scope_end() || !cb;
-    if (cb && !bad) wgpuQueueSubmit(queue, 1, &cb);
+    if (cb && !bad) hand_over(cb);
     if (cb) wgpuCommandBufferRelease(cb);
     return bad ? CB_E_GPU : 0;
 }
@@ -1655,7 +1702,7 @@ static int g_read_request(CbCtx *c, int32_t buffer) {
     if (e) wgpuCommandEncoderRelease(e);
     int bad = scope_end() || !cb;
     if (cb && !bad) {
-        wgpuQueueSubmit(queue, 1, &cb);
+        hand_over(cb);
         r->read_state = 1;
         reads_pending++;
         __atomic_store_n(&read_note[r - res], 0, __ATOMIC_RELEASE);
@@ -1716,14 +1763,20 @@ void gpu_tick_end(int patient) {
     if (in_pass) end_pass(0);
     if (tick_drew) {
         tick_drew = 0;
-        if (surface_ok && front) {
+        if (surface_ok && front && canvas) {
+            scope_push();
             WGPUCommandEncoder e = wgpuDeviceCreateCommandEncoder(dev, NULL);
             WGPUTexelCopyTextureInfo src = { .texture = canvas, .aspect = WGPUTextureAspect_All }, dst = { .texture = front, .aspect = WGPUTextureAspect_All };
             WGPUExtent3D size = { (uint32_t)canvas_w, (uint32_t)canvas_h, 1 };
-            wgpuCommandEncoderCopyTextureToTexture(e, &src, &dst, &size);
-            WGPUCommandBuffer cb = wgpuCommandEncoderFinish(e, NULL);
-            wgpuCommandEncoderRelease(e);
-            if (cb) { wgpuQueueSubmit(queue, 1, &cb); wgpuCommandBufferRelease(cb); }
+            WGPUCommandBuffer cb = NULL;
+            if (e) {
+                wgpuCommandEncoderCopyTextureToTexture(e, &src, &dst, &size);
+                cb = wgpuCommandEncoderFinish(e, NULL);
+                wgpuCommandEncoderRelease(e);
+            }
+            int bad = quiet_end();
+            if (cb && !bad) hand_over(cb);
+            if (cb) wgpuCommandBufferRelease(cb);
         }
         frames_sent++;
         WGPUQueueWorkDoneCallbackInfo wi = { .mode = WGPUCallbackMode_AllowSpontaneous, .callback = on_frame_done };
@@ -1758,7 +1811,7 @@ const uint8_t *gpu_capture(int *w, int *h, int wait_ms) {
     uint32_t row = ((uint32_t)canvas_w * 4 + 255u) & ~255u;
     if (capture_now() == 0) {
         if (!readback || readback_w != canvas_w || readback_h != canvas_h) {
-            if (readback) { wgpuBufferDestroy(readback); wgpuBufferRelease(readback); }
+            if (readback) wgpuBufferRelease(readback);
             WGPUBufferDescriptor bd = { .usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst, .size = (uint64_t)row * (uint32_t)canvas_h };
             readback = wgpuDeviceCreateBuffer(dev, &bd);
             uint8_t *px = realloc(frame_px, (size_t)canvas_w * (size_t)canvas_h * 4);
@@ -1767,15 +1820,23 @@ const uint8_t *gpu_capture(int *w, int *h, int wait_ms) {
             readback_w = canvas_w;
             readback_h = canvas_h;
         }
+        if (!canvas) return NULL;
+        scope_push();
         WGPUCommandEncoder e = wgpuDeviceCreateCommandEncoder(dev, NULL);
         WGPUTexelCopyTextureInfo src = { .texture = canvas, .aspect = WGPUTextureAspect_All };
         WGPUTexelCopyBufferInfo dst = { .layout = { .bytesPerRow = row, .rowsPerImage = (uint32_t)canvas_h }, .buffer = readback };
         WGPUExtent3D size = { (uint32_t)canvas_w, (uint32_t)canvas_h, 1 };
-        wgpuCommandEncoderCopyTextureToBuffer(e, &src, &dst, &size);
-        WGPUCommandBuffer cb = wgpuCommandEncoderFinish(e, NULL);
-        wgpuCommandEncoderRelease(e);
-        if (!cb) return NULL;
-        wgpuQueueSubmit(queue, 1, &cb);
+        WGPUCommandBuffer cb = NULL;
+        if (e) {
+            wgpuCommandEncoderCopyTextureToBuffer(e, &src, &dst, &size);
+            cb = wgpuCommandEncoderFinish(e, NULL);
+            wgpuCommandEncoderRelease(e);
+        }
+        if (quiet_end() || !cb) {
+            if (cb) wgpuCommandBufferRelease(cb);
+            return NULL;
+        }
+        hand_over(cb);
         wgpuCommandBufferRelease(cb);
         __atomic_store_n(&capture_state, 1, __ATOMIC_RELEASE);
         WGPUBufferMapCallbackInfo mi = { .mode = WGPUCallbackMode_AllowSpontaneous, .callback = on_capture };
@@ -1923,6 +1984,11 @@ static int display_ready(void) {
 }
 #endif
 
+static void on_present_scope(WGPUPopErrorScopeStatus st, WGPUErrorType type, WGPUStringView msg, void *u1, void *u2) {
+    (void)st; (void)msg; (void)u2;
+    *(int *)u1 = type != WGPUErrorType_NoError;
+}
+
 /* Shows one frame: the last finished GPU frame if show_canvas, else the
  * fbw x fbh pixel buffer `fb` (0xAARRGGBB). Runs on the presenter thread and
  * may wait for the display. Returns 1 if a frame was shown. */
@@ -1931,6 +1997,9 @@ int gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
     if (!have_presenter) { presenter = pthread_self(); __atomic_store_n(&have_presenter, 1, __ATOMIC_RELEASE); }
     int ww = __atomic_load_n(&window_w, __ATOMIC_RELAXED), wh = __atomic_load_n(&window_h, __ATOMIC_RELAXED);
     if (ww < 1 || wh < 1) { __atomic_add_fetch(&present_skips, 1, __ATOMIC_RELAXED); return 0; }
+    /* a window larger than the GPU's largest texture is drawn at that size and stretched; asking for more would be fatal */
+    if (ww > MAX_CANVAS) ww = MAX_CANVAS;
+    if (wh > MAX_CANVAS) wh = MAX_CANVAS;
     if (ww != surface_w || wh != surface_h) {
         WGPUSurfaceConfiguration cfg = { .device = dev, .format = surface_format, .usage = WGPUTextureUsage_RenderAttachment, .width = (uint32_t)ww,
                                          .height = (uint32_t)wh, .alphaMode = WGPUCompositeAlphaMode_Auto, .presentMode = WGPUPresentMode_Fifo };
@@ -1953,9 +2022,12 @@ int gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
         __atomic_add_fetch(&present_skips, 1, __ATOMIC_RELAXED);
         return 0;
     }
-    WGPUTextureView out = wgpuTextureCreateView(st.texture, NULL);
     WGPUBindGroup bind;
     int pw, ph;
+    /* everything from here to the hand-over is put together inside one scope, with the lock that goes with it */
+    pthread_mutex_lock(&scope_mu);
+    wgpuDevicePushErrorScope(dev, WGPUErrorFilter_Validation);
+    WGPUTextureView out = wgpuTextureCreateView(st.texture, NULL);
     pthread_mutex_lock(&canvas_mu);
     if (show_canvas && front_view) {
         pw = canvas_w;
@@ -1981,7 +2053,7 @@ int gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
         if (!fb_tex || fb_tex_w != fbw || fb_tex_h != fbh) {
             if (blit_fb_bind) wgpuBindGroupRelease(blit_fb_bind);
             if (fb_view) wgpuTextureViewRelease(fb_view);
-            if (fb_tex) { wgpuTextureDestroy(fb_tex); wgpuTextureRelease(fb_tex); }
+            if (fb_tex) wgpuTextureRelease(fb_tex);
             fb_tex = make_texture(fbw, fbh, WGPUTextureFormat_BGRA8Unorm, WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst, 1);
             fb_view = fb_tex ? wgpuTextureCreateView(fb_tex, NULL) : NULL;
             blit_fb_bind = fb_view ? blit_bind(fb_view, blit_nearest) : NULL;
@@ -2011,16 +2083,20 @@ int gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
     wgpuRenderPassEncoderRelease(rp);
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(e, NULL);
     wgpuCommandEncoderRelease(e);
-    if (cb) {
-        wgpuQueueSubmit(queue, 1, &cb);
-        wgpuCommandBufferRelease(cb);
-    }
+    int refused = 1;
+    WGPUPopErrorScopeCallbackInfo info = { .mode = WGPUCallbackMode_AllowSpontaneous, .callback = on_present_scope, .userdata1 = &refused };
+    wgpuDevicePopErrorScope(dev, info);     /* answers before it returns */
+    int shown = cb && !refused && !lost;
+    if (shown) hand_over(cb);
+    if (cb) wgpuCommandBufferRelease(cb);
     pthread_mutex_unlock(&canvas_mu);       /* held this long so the picture cannot be replaced under the drawing */
-    wgpuSurfacePresent(surface);
-    wgpuTextureViewRelease(out);
+    pthread_mutex_unlock(&scope_mu);
+    if (shown) wgpuSurfacePresent(surface);
+    else __atomic_add_fetch(&present_errors, 1, __ATOMIC_RELAXED);      /* the window's image goes back unused */
+    if (out) wgpuTextureViewRelease(out);
     wgpuTextureRelease(st.texture);
-    __atomic_add_fetch(&presents, 1, __ATOMIC_RELAXED);
-    return 1;
+    if (shown) __atomic_add_fetch(&presents, 1, __ATOMIC_RELAXED);
+    return shown;
 }
 
 void gpu_stats(Buf *b) {

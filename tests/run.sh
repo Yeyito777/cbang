@@ -1765,6 +1765,106 @@ start "$d" && {
     "$CB" quit "$d" >/dev/null
 }
 
+d=$(mkprog stale)
+cat > "$d/changeable/main.cbang" <<'X'
+// a binding set outliving what it was made from: every use must be an Error, never a crash
+int ready; int mode; int refused; int frames; int after; int reused;
+int pTex; int pUni; int pComp; int verts; int tex; int uni; int store; int bTex; int bUni; int bComp;
+byte msg[300];
+
+void setup() {
+    try gpu_resize(32, 32);
+    int o[] = { GPU_ATTRS, 2 };
+    pTex = try gpu_pipeline_with(try gpu_shader("@group(0) @binding(0) var t: texture_2d<f32>; @group(0) @binding(1) var s: sampler; @vertex fn vs_main(@location(0) p: vec2f) -> @builtin(position) vec4f { return vec4f(p, 0.0, 1.0); } @fragment fn fs_main() -> @location(0) vec4f { return textureSample(t, s, vec2f(0.5, 0.5)); }"), o);
+    pUni = try gpu_pipeline_with(try gpu_shader("struct U { c: vec4f }; @group(0) @binding(0) var<uniform> u: U; @vertex fn vs_main(@location(0) p: vec2f) -> @builtin(position) vec4f { return vec4f(p, 0.0, 1.0); } @fragment fn fs_main() -> @location(0) vec4f { return u.c; }"), o);
+    pComp = try gpu_compute(try gpu_shader("@group(0) @binding(0) var<storage, read_write> d: array<f32>; @compute @workgroup_size(1) fn cs_main() { d[0] = 1.0; }"));
+    float tri[] = { -1.0, -1.0,  3.0, -1.0,  -1.0, 3.0 };
+    verts = try gpu_buffer(24, GPU_VERTEX);
+    try gpu_write_floats(verts, 0, tri);
+    tex = try gpu_texture_with(2, 2, GPU_RGBA8, 0);
+    int px[] = { 0xFF00FF00, 0xFF00FF00, 0xFF00FF00, 0xFF00FF00 };
+    try gpu_texture_write(tex, px);
+    uni = try gpu_buffer(16, GPU_UNIFORM);
+    float c[] = { 1.0, 0.0, 0.0, 1.0 };
+    try gpu_write_floats(uni, 0, c);
+    store = try gpu_buffer(16, GPU_STORAGE);
+    int rT[] = { tex };
+    bTex = try gpu_bind(pTex, rT);
+    int rU[] = { uni };
+    bUni = try gpu_bind(pUni, rU);
+    int rS[] = { store };
+    bComp = try gpu_bind(pComp, rS);
+    ready = 1;
+}
+
+void tick() {
+    if (!gpu_ok()) { return; }
+    if (ready == 0) { setup() catch (e) { gpu_message(msg); print("setup failed:", e, msg); ready = -1; } }
+    if (ready != 1) { return; }
+    if (frames == 2) {
+        // free what the three sets were made from, and keep using the sets
+        try gpu_free(tex);
+        try gpu_free(uni);
+        try gpu_free(store);
+        // new objects may land in the freed slots: the old sets must not pick them up
+        tex = try gpu_texture_with(2, 2, GPU_RGBA8, 0);
+        uni = try gpu_buffer(16, GPU_UNIFORM);
+        mode = 1;
+    }
+    gpu_run(pComp, bComp, 1, 1, 1) catch (e) { if (e == BadHandle) { refused += 1; gpu_message(msg); } }
+    try gpu_begin(GPU_SCREEN, 0x000000);
+    gpu_draw(pTex, bTex, verts, 0, 3) catch (e) { if (e == BadHandle) { refused += 1; } }
+    gpu_draw(pUni, bUni, verts, 0, 3) catch (e) { if (e == BadHandle) { refused += 1; } }
+    try gpu_end();
+    frames += 1;
+    if (mode == 1) { after += 1; }
+    if (after == 2 && reused == 0) {
+        // made again, the sets work again
+        int rT[] = { tex };
+        gpu_free(bTex) catch { }
+        bTex = try gpu_bind(pTex, rT);
+        int px[] = { 0xFF0000FF, 0xFF0000FF, 0xFF0000FF, 0xFF0000FF };
+        try gpu_texture_write(tex, px);
+        reused = 1;
+    }
+}
+void init() { }
+X
+start "$d" && {
+    "$CB" step "$d" 4 >/dev/null
+    out=$("$CB" dump "$d")
+    if echo "$out" | grep -q "ready = 1"; then
+        has "a binding set whose texture or buffer was freed is an Error on every use" "$out" "refused = 6"
+        has "and says what to do" "$out" 'msg = "this binding set holds a buffer or texture that has been freed'
+        "$CB" shot "$d" "$d/b.ppm" >/dev/null
+        has "nothing was drawn with the stale sets" "$(pixel "$d/b.ppm" 16 16)" "0 0 0"
+        "$CB" step "$d" 3 >/dev/null
+        "$CB" shot "$d" "$d/c.ppm" >/dev/null
+        has "a set made again draws again" "$(pixel "$d/c.ppm" 16 16)" "0 0 255"
+        has "the game is still running" "$("$CB" status "$d")" "tick=7"
+    else
+        echo "    (no GPU: stale binding set checks skipped)"
+    fi
+    "$CB" quit "$d" >/dev/null
+}
+# the same program with the check switched off: the freed objects are kept alive
+# under the sets that hold them, so drawing with them is stale, not fatal
+rm -rf "$d/binary"
+CBANG_TEST_STALE_SETS=1
+export CBANG_TEST_STALE_SETS
+start "$d" && {
+    unset CBANG_TEST_STALE_SETS
+    "$CB" step "$d" 6 >/dev/null
+    out=$("$CB" dump "$d")
+    if echo "$out" | grep -q "ready = 1"; then
+        has "unchecked, the stale sets are used" "$out" "refused = 0"
+        has "and the process survives it" "$("$CB" status "$d")" "tick=6"
+        has "with no Error either" "$("$CB" errors "$d")" "no uncaught Errors"
+    fi
+    "$CB" quit "$d" >/dev/null
+}
+unset CBANG_TEST_STALE_SETS
+
 d=$(mkprog shaderswap)
 mkdir -p "$d/changeable/assets"
 SH='struct V { @builtin(position) pos: vec4f, @location(0) tint: f32 };

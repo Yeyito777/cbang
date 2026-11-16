@@ -108,6 +108,10 @@ if (asset_version("water.wgsl") != seen) {
   that reuses the name of anything already visible, globals included; when it
   does, rename, do not restructure.
 - **A new feature does nothing.** Its setup was put in `init`.
+- **`BadHandle` on a draw that worked a moment ago.** A texture or buffer was
+  freed and made again (a resize, usually), and a binding set made from the
+  old one is still in use. Whatever frees a GPU object must also free and
+  remake every binding set that holds it, in the same place.
 - **The GPU says `Busy`.** The GPU is two frames behind. Skip drawing this
   tick; it is not an error.
 - **`... needs a newer cbang than the one running this game`.** The game was
