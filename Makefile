@@ -8,7 +8,7 @@ UNAME_M := $(shell uname -m)
 FEATURES =
 LIBS = -lm -ldl -lpthread
 ifeq ($(UNAME_S),Darwin)
-LIBS += -framework Foundation -framework CoreVideo
+LIBS += -framework Foundation -framework CoreVideo -framework AudioToolbox
 endif
 
 SDL_LIBS := $(shell sdl2-config --libs 2>/dev/null)

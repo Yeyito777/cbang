@@ -927,6 +927,7 @@ static void *present_main(void *arg) {
 #ifdef __APPLE__
     pthread_setname_np("cbang presenter");
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    cb_join_game_group();
 #endif
     uint32_t *mine = malloc((size_t)fbw * (size_t)fbh * sizeof *mine);
     double holdoff = 0;

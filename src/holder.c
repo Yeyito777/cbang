@@ -12,7 +12,8 @@
 #include <pthread/qos.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
-#include <mach/thread_policy.h>
+#include <os/workgroup.h>
+#include <AudioToolbox/AudioWorkInterval.h>
 #endif
 #include <signal.h>
 #include <spawn.h>
@@ -376,6 +377,7 @@ static void *par_worker(void *arg) {
     int who = (int)(intptr_t)arg;
 #ifdef __APPLE__
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    cb_join_game_group();
 #endif
     pthread_mutex_lock(&par_mu);
     for (;;) {
@@ -1341,26 +1343,52 @@ static void on_signal(int sig) { (void)sig; set_quit(); }
 static RunOpts *run_opts;
 
 #ifdef __APPLE__
-/* A game's thread does a little work every tick and must not be late with it,
- * which is what the scheduler means by a real-time thread. Asked only for a
- * high priority (above), it is taken for light duty instead: on an Apple
- * silicon Mac it was run on the efficiency cores at a low clock, among
- * whatever else was there. AnyCraft at 120 ticks a second on an M4 Pro: 93% of
- * its CPU time on efficiency cores at 1.4 GHz, a tick 2.4 ms on average, one in
- * fifty longer than a frame; as a real-time thread 78% on performance cores,
- * 0.9 ms, none. A tick that runs long only loses the privilege until the next.
- * A game without a window keeps its ordinary thread: copies under test must
- * not take the cores from the one being played. */
-static void game_thread_realtime(double tick_ms) {
+/* A game's thread does a little work every tick and must not be late with it.
+ * macOS takes such a thread for light duty: on an Apple silicon Mac it is run
+ * on the efficiency cores at a low clock whenever the machine is otherwise
+ * quiet, which for a game being played is most of the time. Neither the
+ * highest priority class nor a real-time thread changes that (both were
+ * tried). What does is a work interval: the game's threads join one, and each
+ * tick is declared as work begun now and due a quarter of a tick from now. The
+ * scheduler then gives them the cores and the clock that meet it. With the
+ * deadline a whole tick away it slows them down to just meet that instead.
+ *
+ * A thread working 0.65 ms every 8.33 ms on an M4 Pro, as measured: without,
+ * 1 to 17% of its time on performance cores and the work took 1.3 to 1.7 ms;
+ * with, 100% and 0.65 ms, every time. AnyCraft being played, before: 3 to 9%
+ * on performance cores, a tick 2.5 to 3 ms and two to four a second longer
+ * than a frame.
+ *
+ * Only a game with a window and a tick rate: copies run without one, as tests
+ * are, must not take the cores from the game being played. */
+static os_workgroup_interval_t game_group;
+static uint64_t game_due;               /* how long after a tick begins it is due, in the scheduler's units */
+
+static void game_group_make(double tick_ms) {
     mach_timebase_info_data_t tb;
     if (mach_timebase_info(&tb) != KERN_SUCCESS || !tb.numer) return;
-    double ms = 1e6 * (double)tb.denom / (double)tb.numer;          /* a millisecond in the scheduler's units */
-    thread_time_constraint_policy_data_t pol = { .period = (uint32_t)(tick_ms * ms), .computation = (uint32_t)(tick_ms * 0.3 * ms),
-                                                 .constraint = (uint32_t)(tick_ms * ms), .preemptible = 1 };
-    mach_port_t self = mach_thread_self();
-    thread_policy_set(self, THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&pol, THREAD_TIME_CONSTRAINT_POLICY_COUNT);   /* refused: it stays as it was */
-    mach_port_deallocate(mach_task_self(), self);
+    game_due = (uint64_t)(tick_ms * 0.25 * 1e6 * (double)tb.denom / (double)tb.numer);
+    if (__builtin_available(macOS 13.0, *)) game_group = AudioWorkIntervalCreate("cbang game", OS_CLOCK_MACH_ABSOLUTE_TIME, NULL);
 }
+
+/* called by each of the game's threads as it starts: the one that runs the ticks, those that share its
+ * parallel work, the one that shows the frames */
+void cb_join_game_group(void) {
+    static _Thread_local os_workgroup_join_token_s token;
+    if (game_group && os_workgroup_join(game_group, &token)) { /* refused: the thread stays as it was */ }
+}
+
+static void game_tick_begins(void) {
+    if (!game_group) return;
+    uint64_t now = mach_absolute_time();
+    if (os_workgroup_interval_start(game_group, now, now + game_due, NULL)) { }
+}
+
+static void game_tick_ends(void) {
+    if (game_group && os_workgroup_interval_finish(game_group, NULL)) { }
+}
+#else
+void cb_join_game_group(void) { }
 #endif
 
 /* The game: ticks, commands and swaps. Game time advances in fixed ticks of T
@@ -1371,10 +1399,8 @@ static void *game_main(void *arg) {
     (void)arg;
     RunOpts *o = run_opts;
 #ifdef __APPLE__
-    if (!o->headless) {
-        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-        if (o->fps > 0) game_thread_realtime(1000.0 / o->fps);
-    }
+    if (!o->headless) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    cb_join_game_group();
 #endif
     run_entry(cur.m->init, "init");
     floor_after_tick(0);
@@ -1421,11 +1447,17 @@ static void *game_main(void *arg) {
         for (int i = 0; i < due && !quitting(); i++) {
             if (o->headless) floor_set_virtual_ms(tick_no * 1000 / (tick_hz > 0 ? tick_hz : 60));
             double t0 = now_ms();
+#ifdef __APPLE__
+            game_tick_begins();
+#endif
             floor_input_tick();
             run_entry(cur.m->tick, "tick");
             double t1 = now_ms();
             stat_add(&st_tick, t1 - t0, frame_ms);
             floor_after_tick(0);
+#ifdef __APPLE__
+            game_tick_ends();
+#endif
             handover += now_ms() - t1;
             tick_no++;
             if (o->ticks && tick_no >= o->ticks) break;
@@ -1530,6 +1562,9 @@ int cb_run(const char *dir, RunOpts *o) {
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setstacksize(&attr, 8u * 1024 * 1024);     /* as much as a main thread has: the stack bound assumes it */
+#ifdef __APPLE__
+        if (o->fps > 0) game_group_make(1000.0 / o->fps);      /* before any of the threads that join it */
+#endif
         if (pthread_create(&game, &attr, game_main, NULL)) { fprintf(stderr, "cbang: cannot start the game thread\n"); return 1; }
         floor_window_loop(&want_quit);
         set_quit();
