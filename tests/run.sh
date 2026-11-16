@@ -2384,6 +2384,19 @@ X
     "$CB" quit "$d" >/dev/null
 }
 
+# every game these tests started must have ended by itself: a crash on the way
+# out fails no check above
+for d in "$T"/*/; do "$CB" quit "$d" >/dev/null 2>&1; done
+sleep 0.5
+unclean=""
+for d in "$T"/*/; do
+    [ -f "$d/err.txt" ] && grep -q "cbang: running" "$d/err.txt" || continue
+    i=0; while [ $i -lt 30 ] && ! grep -q "stopped at tick" "$d/err.txt"; do sleep 0.1; i=$((i + 1)); done
+    grep -q "stopped at tick" "$d/err.txt" || unclean="$unclean $(basename "$d"): $(tail -1 "$d/err.txt")
+"
+done
+[ -z "$unclean" ] && ok || bad "games that did not end cleanly" "$unclean"
+
 echo
 echo "$PASS passed, $FAIL failed"
 [ $FAIL -eq 0 ]

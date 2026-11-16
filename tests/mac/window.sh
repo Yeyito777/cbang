@@ -13,8 +13,15 @@ T="$(mktemp -d /tmp/cbang-window.XXXXXX)"
 PASS=0
 FAIL=0
 trap 'for d in "$T"/*/; do "$CB" quit "$d" >/dev/null 2>&1; done; rm -rf "$T"' EXIT
+touch "$T/started"
 ok() { PASS=$((PASS + 1)); }
 bad() { FAIL=$((FAIL + 1)); echo "FAIL: $1"; [ -n "$2" ] && echo "$2" | sed 's/^/    /'; }
+# finish DIR: quits the game and checks that it ended by itself, not by crashing on the way out
+finish() {
+    "$CB" quit "$1" >/dev/null
+    i=0; while [ $i -lt 50 ]; do grep -q "stopped at tick" "${1%/}.log" 2>/dev/null && { ok; return; }; sleep 0.1; i=$((i + 1)); done
+    bad "$(basename "$1"): did not end cleanly after quit" "$(tail -5 "${1%/}.log")"
+}
 num() { echo "$1" | sed -n "s/.*$2.*/\\1/p" | head -1; }
 
 # run NAME [ENV=VALUE]: copies examples/NAME and starts it in a window
@@ -61,7 +68,7 @@ for game in dodge swarm galaxy; do
     [ "$((b - a))" -gt 60 ] && ok || bad "$game: frames did not come back after the window did"
     has_err=$("$CB" errors "$d")
     echo "$has_err" | grep -q "no uncaught Errors" && ok || bad "$game: Errors" "$has_err"
-    "$CB" quit "$d" >/dev/null
+    finish "$d"
 done
 
 # With a window, two canvases take turns. A program that never clears must
@@ -92,7 +99,7 @@ done
 a=$(shown "$T/paint-plain")
 [ -n "$a" ] && [ "$a" -gt 10 ] && ok || bad "paint: the window was not given the frames" "$("$CB" gpu "$T/paint-plain")"
 cmp -s "$T/paint-plain/s.ppm" "$T/paint-bare/s.ppm" && ok || bad "paint: the picture with a window differs from the one without"
-for kind in plain smooth bare; do "$CB" quit "$T/paint-$kind" >/dev/null; done
+for kind in plain smooth bare; do finish "$T/paint-$kind"; done
 
 # the presenter keeps offering frames to a window that cannot take them: the
 # game thread must not feel it
@@ -109,8 +116,13 @@ run swarm CBANG_TEST_SHOW_HIDDEN=1 && {
     [ -n "$w" ] && [ "$w" -lt 20 ] && ok || bad "the game thread was held up" "$("$CB" perf "$d")"
     w=$(worst "$d" "tick()")
     [ -n "$w" ] && [ "$w" -lt 30 ] && ok || bad "a tick was held up" "$("$CB" perf "$d")"
-    "$CB" quit "$d" >/dev/null
+    finish "$d"
 }
+
+# a crash while a game closes shows nowhere above but in the system's crash reports
+sleep 3
+reports=$(find "$HOME/Library/Logs/DiagnosticReports" -name 'cbang*' -newer "$T/started" 2>/dev/null)
+[ -z "$reports" ] && ok || bad "cbang crashed during these tests" "$reports"
 
 echo
 echo "$PASS passed, $FAIL failed"
