@@ -961,6 +961,7 @@ static void *present_main(void *arg) {
 #endif
     }
     free(mine);
+    cb_leave_game_group();
     return NULL;
 }
 #endif

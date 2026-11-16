@@ -1373,9 +1373,16 @@ static void game_group_make(double tick_ms) {
 
 /* called by each of the game's threads as it starts: the one that runs the ticks, those that share its
  * parallel work, the one that shows the frames */
+static _Thread_local os_workgroup_join_token_s game_token;
+static _Thread_local int game_joined;
+
 void cb_join_game_group(void) {
-    static _Thread_local os_workgroup_join_token_s token;
-    if (game_group && os_workgroup_join(game_group, &token)) { /* refused: the thread stays as it was */ }
+    if (game_group && !game_joined && os_workgroup_join(game_group, &game_token) == 0) game_joined = 1;    /* refused: the thread stays as it was */
+}
+
+/* a thread must leave before it ends: one that ends while still joined is killed, and the process with it */
+void cb_leave_game_group(void) {
+    if (game_joined) { os_workgroup_leave(game_group, &game_token); game_joined = 0; }
 }
 
 static void game_tick_begins(void) {
@@ -1389,6 +1396,7 @@ static void game_tick_ends(void) {
 }
 #else
 void cb_join_game_group(void) { }
+void cb_leave_game_group(void) { }
 #endif
 
 /* The game: ticks, commands and swaps. Game time advances in fixed ticks of T
@@ -1484,6 +1492,7 @@ static void *game_main(void *arg) {
     }
     set_quit();
     floor_wake();
+    cb_leave_game_group();
     return NULL;
 }
 
