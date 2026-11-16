@@ -10,6 +10,9 @@
 #include <pthread.h>
 #ifdef __APPLE__
 #include <pthread/qos.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
 #endif
 #include <signal.h>
 #include <spawn.h>
@@ -1337,6 +1340,29 @@ static void on_signal(int sig) { (void)sig; set_quit(); }
 
 static RunOpts *run_opts;
 
+#ifdef __APPLE__
+/* A game's thread does a little work every tick and must not be late with it,
+ * which is what the scheduler means by a real-time thread. Asked only for a
+ * high priority (above), it is taken for light duty instead: on an Apple
+ * silicon Mac it was run on the efficiency cores at a low clock, among
+ * whatever else was there. AnyCraft at 120 ticks a second on an M4 Pro: 93% of
+ * its CPU time on efficiency cores at 1.4 GHz, a tick 2.4 ms on average, one in
+ * fifty longer than a frame; as a real-time thread 78% on performance cores,
+ * 0.9 ms, none. A tick that runs long only loses the privilege until the next.
+ * A game without a window keeps its ordinary thread: copies under test must
+ * not take the cores from the one being played. */
+static void game_thread_realtime(double tick_ms) {
+    mach_timebase_info_data_t tb;
+    if (mach_timebase_info(&tb) != KERN_SUCCESS || !tb.numer) return;
+    double ms = 1e6 * (double)tb.denom / (double)tb.numer;          /* a millisecond in the scheduler's units */
+    thread_time_constraint_policy_data_t pol = { .period = (uint32_t)(tick_ms * ms), .computation = (uint32_t)(tick_ms * 0.3 * ms),
+                                                 .constraint = (uint32_t)(tick_ms * ms), .preemptible = 1 };
+    mach_port_t self = mach_thread_self();
+    thread_policy_set(self, THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&pol, THREAD_TIME_CONSTRAINT_POLICY_COUNT);   /* refused: it stays as it was */
+    mach_port_deallocate(mach_task_self(), self);
+}
+#endif
+
 /* The game: ticks, commands and swaps. Game time advances in fixed ticks of T
  * ms. The display paces the loop when there is one, and a timer on an absolute
  * grid does otherwise. Measured time is snapped to whole periods so jitter
@@ -1345,7 +1371,10 @@ static void *game_main(void *arg) {
     (void)arg;
     RunOpts *o = run_opts;
 #ifdef __APPLE__
-    if (!o->headless) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    if (!o->headless) {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        if (o->fps > 0) game_thread_realtime(1000.0 / o->fps);
+    }
 #endif
     run_entry(cur.m->init, "init");
     floor_after_tick(0);
