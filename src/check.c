@@ -191,6 +191,7 @@ static const Builtin builtins[] = {
     { "env_read", "isS", NULL, "env_read", 0, 9 },
     { "gpu_texture_3d", "iiiiii", NULL, "gpu_texture_3d", 1, 10 },
     { "gpu_busy", "b", NULL, "gpu_busy", 0, 11 },
+    { "tick_us", "i", NULL, "tick_us", 0, 12 },
     { NULL, NULL, NULL }
 };
 

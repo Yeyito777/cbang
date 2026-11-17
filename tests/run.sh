@@ -769,6 +769,28 @@ start "$d" && {
     "$CB" quit "$d" >/dev/null
 }
 
+# the tick's own clock stands still where ticks are not timed
+d=$(mkprog tickus)
+cat > "$d/changeable/main.cbang" <<'X'
+error Moved;
+int most; int ticks;
+void init() { }
+void tick() {
+    int spin = 0;
+    for (int i = 0; i < 200000; i++) { spin += i & 3; }
+    if (tick_us() > most) { most = tick_us(); }
+    parallel for (int i = 0; i < 64; i++) { if (tick_us() != 0) { fail Moved; } }
+    ticks += 1;
+}
+X
+start "$d" && {
+    "$CB" step "$d" 3 >/dev/null
+    out=$("$CB" dump "$d")
+    has "tick_us is 0 with no window" "$out" "most = 0"
+    has "and may be asked on any core" "$out" "ticks = 3"
+    "$CB" quit "$d" >/dev/null
+}
+
 echo "== cores"
 
 d=$(mkprog cores)

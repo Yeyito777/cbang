@@ -40,6 +40,7 @@ static int headless;
 static uint32_t rng = 0x9E3779B9u;
 static int64_t virtual_ms = -1;
 static struct timespec t0;
+static struct timespec tick_t0;         /* when the tick being run began */
 
 #ifdef CB_SDL
 static SDL_Window *win;
@@ -381,6 +382,7 @@ static void in_move(float x, float y, float dx, float dy) {
 
 /* the game thread, just before a tick */
 void floor_input_tick(void) {
+    clock_gettime(CLOCK_MONOTONIC, &tick_t0);
     pthread_mutex_lock(&in_mu);
     in = pending;
     memset(pending.pressed, 0, sizeof pending.pressed);
@@ -487,6 +489,18 @@ void floor_add_text(const char *text) {
     pthread_mutex_unlock(&in_mu);
 }
 
+/* Microseconds since this tick began, for work that must fit in what is left
+ * of it. 0 where ticks are not timed (no window: the clock stands still within
+ * a tick there, so the same steps always give the same result). */
+static int32_t f_tick_us(CbCtx *c) {
+    (void)c;
+    if (virtual_ms >= 0 || !tick_t0.tv_sec) return 0;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    int64_t us = (int64_t)(now.tv_sec - tick_t0.tv_sec) * 1000000 + (now.tv_nsec - tick_t0.tv_nsec) / 1000;
+    return us < 0 ? 0 : us > 2000000000 ? 2000000000 : (int32_t)us;
+}
+
 static int32_t f_time_ms(CbCtx *c) {
     (void)c;
     if (virtual_ms >= 0) return (int32_t)virtual_ms;
@@ -534,6 +548,7 @@ void floor_fill_host(CbHost *h) {
     h->mouse_show = f_mouse_show;
     h->window_focused = f_window_focused;
     h->time_ms = f_time_ms;
+    h->tick_us = f_tick_us;
     h->rand = f_rand;
     h->blit = f_blit;
     h->audio_rate = f_audio_rate;

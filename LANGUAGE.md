@@ -394,7 +394,10 @@ Key names:
 
 **Time**: `tick_rate()` is how many times a second `tick` is called (60
 unless the program was started with `--fps N`; a first-person game on a
-120 Hz display wants `--fps 120`). `time_ms()` is milliseconds since start; `rand()` is a non-negative
+120 Hz display wants `--fps 120`). `time_ms()` is milliseconds since start; `tick_us()` is microseconds since
+this tick began, for work that must fit in what is left of the tick (0 in a
+game with no window, whose ticks are not timed, so the same steps always give
+the same result); `rand()` is a non-negative
 random int.
 
 **Sound**
