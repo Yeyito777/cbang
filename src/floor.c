@@ -40,7 +40,7 @@ static int headless;
 static uint32_t rng = 0x9E3779B9u;
 static int64_t virtual_ms = -1;
 static struct timespec t0;
-static struct timespec tick_t0;         /* when the tick being run began */
+static struct timespec tick_t0;         /* when the ticks being run were due to begin */
 
 #ifdef CB_SDL
 static SDL_Window *win;
@@ -381,8 +381,10 @@ static void in_move(float x, float y, float dx, float dy) {
 }
 
 /* the game thread, just before a tick */
+/* The game's loop is about to run the ticks that are due: one, or more when it is catching up. */
+void floor_ticks_begin(void) { clock_gettime(CLOCK_MONOTONIC, &tick_t0); }
+
 void floor_input_tick(void) {
-    clock_gettime(CLOCK_MONOTONIC, &tick_t0);
     pthread_mutex_lock(&in_mu);
     in = pending;
     memset(pending.pressed, 0, sizeof pending.pressed);
@@ -489,9 +491,12 @@ void floor_add_text(const char *text) {
     pthread_mutex_unlock(&in_mu);
 }
 
-/* Microseconds since this tick began, for work that must fit in what is left
- * of it. 0 where ticks are not timed (no window: the clock stands still within
- * a tick there, so the same steps always give the same result). */
+/* Microseconds since this tick was due to begin: since the display's refresh
+ * (or the timer's beat) the game's loop woke on. For work that must fit in
+ * what is left of the tick. A tick run straight after another, to catch up,
+ * finds the other's time already gone, and so does none of that work. 0 where
+ * ticks are not timed (no window: the clock stands still within a tick there,
+ * so the same steps always give the same result). */
 static int32_t f_tick_us(CbCtx *c) {
     (void)c;
     if (virtual_ms >= 0 || !tick_t0.tv_sec) return 0;

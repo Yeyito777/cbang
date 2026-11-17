@@ -22,6 +22,7 @@ void floor_input_tick(void);
 void floor_set_virtual_ms(int64_t ms);
 int floor_shot(const char *path);
 double floor_refresh_ms(void);
+void floor_ticks_begin(void);
 void floor_audio_tick(void);
 void floor_audio_stats(Buf *b);
 int floor_audio_wav(const char *path);

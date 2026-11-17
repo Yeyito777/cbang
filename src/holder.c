@@ -1297,6 +1297,7 @@ static void server_poll(void) {
             while (pending_steps > 0 && !quitting()) {
                 swap_poll(0);
                 floor_set_virtual_ms(tick_no * 1000 / (tick_hz > 0 ? tick_hz : 60));
+                floor_ticks_begin();        /* each tick stepped by hand has its whole time */
                 floor_input_tick();
                 run_entry(cur.m->tick, "tick");
                 floor_after_tick(1);
@@ -1452,6 +1453,7 @@ static void *game_main(void *arg) {
         }
         if (!paused) ticks_per_frame[due < 3 ? due : 3]++;
         double handover = 0;
+        floor_ticks_begin();
         for (int i = 0; i < due && !quitting(); i++) {
             if (o->headless) floor_set_virtual_ms(tick_no * 1000 / (tick_hz > 0 ? tick_hz : 60));
             double t0 = now_ms();
