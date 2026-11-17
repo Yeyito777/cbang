@@ -87,6 +87,8 @@ static int32_t g_read(CbCtx *c, int32_t b, int32_t off, CbSlice d) { (void)c; (v
 static int g_free(CbCtx *c, int32_t h) { (void)c; (void)h; return no_gpu(); }
 static int g_antialias(CbCtx *c, int32_t on) { (void)c; (void)on; return no_gpu(); }
 static int32_t g_busy(CbCtx *c) { (void)c; return 0; }
+static int32_t g_show(CbCtx *c) { (void)c; return 0; }
+uint64_t gpu_frame_count(void) { return 0; }
 static int g_draw_from(CbCtx *c, int32_t p, int32_t b, int32_t v, int32_t i, int32_t f, int32_t n, int32_t fi, int32_t k) { (void)c; (void)p; (void)b; (void)v; (void)i; (void)f; (void)n; (void)fi; (void)k; return no_gpu(); }
 static int g_draw_indexed_from(CbCtx *c, int32_t p, int32_t b, int32_t v, int32_t i, int32_t x, int32_t f, int32_t n, int32_t bv, int32_t fi, int32_t k) { (void)c; (void)p; (void)b; (void)v; (void)i; (void)x; (void)f; (void)n; (void)bv; (void)fi; (void)k; return no_gpu(); }
 static int g_draw_list(CbCtx *c, int32_t p, int32_t b, int32_t v, int32_t i, CbSlice l, int32_t n) { (void)c; (void)p; (void)b; (void)v; (void)i; (void)l; (void)n; return no_gpu(); }
@@ -1797,6 +1799,41 @@ static int g_free(CbCtx *c, int32_t h) {
     return 0;
 }
 
+/* The frame drawn on the screen this tick is finished: it is set aside for the window. */
+static void frame_over(void) {
+    if (!tick_drew) return;
+    tick_drew = 0;
+    if (surface_ok && front && canvas) {
+        pthread_mutex_lock(&canvas_mu);     /* the presenter is not in the middle of drawing either of them */
+        WGPUTexture t = canvas;
+        WGPUTextureView v = canvas_view;
+        canvas = front;
+        canvas_view = front_view;
+        front = t;
+        front_view = v;
+        front_ready = 1;
+        pthread_mutex_unlock(&canvas_mu);
+        carry = !canvas_aa;     /* antialiased passes write every pixel of the canvas from their own picture */
+    }
+    frames_sent++;
+    WGPUQueueWorkDoneCallbackInfo wi = { .mode = WGPUCallbackMode_AllowSpontaneous, .callback = on_frame_done };
+    wgpuQueueOnSubmittedWorkDone(queue, wi);
+}
+
+uint64_t gpu_frame_count(void) { return frames_sent; }
+
+/* gpu_show(): the tick's frame goes to the window now, not at the tick's end,
+ * so that what the tick still has to do cannot make it late. Only where the
+ * GPU draws onto the window itself; elsewhere, and with nothing drawn, it
+ * does nothing and the frame is shown at the tick's end as ever. */
+static int32_t g_show(CbCtx *c) {
+    (void)c;
+    if (state != 1 || in_pass || !tick_drew || !surface_ok) return 0;
+    frame_over();
+    floor_publish();
+    return 1;
+}
+
 /* After every tick: a pass left open (an Error on the way, usually) is thrown
  * away, a finished frame is set aside for the window, and whatever the GPU
  * has finished is noticed. `patient` waits for the GPU to catch up, which is
@@ -1805,24 +1842,7 @@ static int g_free(CbCtx *c, int32_t h) {
 void gpu_tick_end(int patient) {
     if (state != 1) return;
     if (in_pass) end_pass(0);
-    if (tick_drew) {
-        tick_drew = 0;
-        if (surface_ok && front && canvas) {
-            pthread_mutex_lock(&canvas_mu);     /* the presenter is not in the middle of drawing either of them */
-            WGPUTexture t = canvas;
-            WGPUTextureView v = canvas_view;
-            canvas = front;
-            canvas_view = front_view;
-            front = t;
-            front_view = v;
-            front_ready = 1;
-            pthread_mutex_unlock(&canvas_mu);
-            carry = !canvas_aa;     /* antialiased passes write every pixel of the canvas from their own picture */
-        }
-        frames_sent++;
-        WGPUQueueWorkDoneCallbackInfo wi = { .mode = WGPUCallbackMode_AllowSpontaneous, .callback = on_frame_done };
-        wgpuQueueOnSubmittedWorkDone(queue, wi);
-    }
+    frame_over();
     pump();
     finish_reads();
     double deadline = ms_now() + 500;
@@ -2287,6 +2307,7 @@ void gpu_fill_host(CbHost *h) {
     h->gpu_texture_array = g_texture_array;
     h->gpu_texture_3d = g_texture_3d;
     h->gpu_busy = g_busy;
+    h->gpu_show = g_show;
     h->gpu_texture_write_layer = g_texture_write_layer;
     h->gpu_compute = g_compute;
     h->gpu_run = g_run;

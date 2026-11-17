@@ -22,7 +22,9 @@ void floor_input_tick(void);
 void floor_set_virtual_ms(int64_t ms);
 int floor_shot(const char *path);
 double floor_refresh_ms(void);
-void floor_ticks_begin(void);
+void floor_ticks_begin(int by_display);
+void floor_set_behind(int n);
+void floor_publish(void);
 void floor_audio_tick(void);
 void floor_audio_stats(Buf *b);
 int floor_audio_wav(const char *path);
@@ -43,6 +45,7 @@ void gpu_warm(const char *old_hash, const char *new_hash, const void *text, size
 const uint8_t *gpu_capture(int *w, int *h, int wait_ms);
 int gpu_window_attach(int kind, void *a, void *b);
 int gpu_window_shown(void);
+uint64_t gpu_frame_count(void);
 void gpu_window_size(int w, int h);
 int gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas);
 void gpu_picture_size(int show_canvas, int fbw, int fbh, int *w, int *h);

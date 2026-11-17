@@ -1297,7 +1297,8 @@ static void server_poll(void) {
             while (pending_steps > 0 && !quitting()) {
                 swap_poll(0);
                 floor_set_virtual_ms(tick_no * 1000 / (tick_hz > 0 ? tick_hz : 60));
-                floor_ticks_begin();        /* each tick stepped by hand has its whole time */
+                floor_ticks_begin(0);       /* each tick stepped by hand has its whole time */
+                floor_set_behind(0);
                 floor_input_tick();
                 run_entry(cur.m->tick, "tick");
                 floor_after_tick(1);
@@ -1421,10 +1422,11 @@ static void *game_main(void *arg) {
     int misses = 0;
     while (!quitting() && (!o->ticks || tick_no < o->ticks)) {
         /* wait for the display's next refresh, if a display is pacing us */
-        int by_display = 0;
+        int by_display = 0;         /* how many refreshes the game is being told of now (one, unless it ran long) */
         display_ms = o->headless ? 0 : floor_refresh_ms();
         if (display_ms > 0 && now_ms() >= timer_until) {
-            if (floor_wait_vblank(display_ms + 4.0)) { by_display = 1; misses = 0; }
+            by_display = floor_wait_vblank(display_ms + 4.0);
+            if (by_display) misses = 0;
             else if (++misses >= 3) { timer_until = now_ms() + 2000; misses = 0; }      /* no signal: use the timer for a while */
         }
         double loop0 = now_ms();
@@ -1445,7 +1447,10 @@ static void *game_main(void *arg) {
             last = loop0;
             stat_add(&st_interval, dt, G * 1.5);
             double k = floor(dt / G + 0.5);
-            if (k >= 1 && fabs(dt - k * G) < 0.25 * G) dt = k * G;
+            /* Paced by the display, time is counted in its refreshes, not measured: a pass that began late
+             * because the last tick ran long is still one refresh's worth, and the next is not a short one. */
+            if (by_display && fabs(dt - by_display * display_ms) < 1.5 * display_ms) dt = by_display * display_ms;
+            else if (k >= 1 && fabs(dt - k * G) < 0.25 * G) dt = k * G;
             if (dt > 250.0) dt = T;         /* after a long stall, carry on from here */
             acc += dt;
             due = (int)floor(acc / T + 1e-6);
@@ -1453,8 +1458,9 @@ static void *game_main(void *arg) {
         }
         if (!paused) ticks_per_frame[due < 3 ? due : 3]++;
         double handover = 0;
-        floor_ticks_begin();
+        floor_ticks_begin(by_display);
         for (int i = 0; i < due && !quitting(); i++) {
+            floor_set_behind(due - 1 - i);
             if (o->headless) floor_set_virtual_ms(tick_no * 1000 / (tick_hz > 0 ? tick_hz : 60));
             double t0 = now_ms();
 #ifdef __APPLE__

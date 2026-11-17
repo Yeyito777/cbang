@@ -395,10 +395,13 @@ Key names:
 **Time**: `tick_rate()` is how many times a second `tick` is called (60
 unless the program was started with `--fps N`; a first-person game on a
 120 Hz display wants `--fps 120`). `time_ms()` is milliseconds since start; `tick_us()` is microseconds since
-this tick was due to begin (the display's refresh the game woke on), for work
-that must fit in what is left of the tick: a tick run straight after another
-to catch up finds the other's time already gone (0 in a game with no window,
-whose ticks are not timed, so the same steps always give the same result); `rand()` is a non-negative
+this tick was due to begin (the display's refresh it belongs to), for work
+that must fit in what is left of the tick: a tick that begins late, because
+the one before it ran long, finds that much of its time already gone (0 in a
+game with no window, whose ticks are not timed, so the same steps always give
+the same result); `ticks_behind()` is how many more ticks run straight after
+this one because the game is catching up (0 almost always: a tick that is not
+the last of them need draw no frame, as only the last one's is seen); `rand()` is a non-negative
 random int.
 
 **Sound**
@@ -429,6 +432,7 @@ leaving the GPU.
 | `gpu_width()`, `gpu_height()` | the canvas size; `gpu_resize(w, h)` changes it |
 | `window_width()`, `window_height()` | the window in real pixels (on a high-density display, more than its size in points). `gpu_resize(window_width(), window_height())` draws at full sharpness; check each tick, the window can be resized. Without a window, the canvas size |
 | `gpu_busy()` | whether a frame for the screen would be refused as `Busy` right now. Never fails |
+| `gpu_show()` | the frame drawn on the screen so far this tick is finished: it goes to the window now instead of at the tick's end, so whatever the tick does afterwards (loading, saving) cannot make the frame late. Call it after the last `gpu_end` of the frame. Returns whether it did (not in a pass, something was drawn, and the GPU draws onto the window itself); otherwise the frame is shown at the tick's end as ever. Never fails |
 | `gpu_antialias(on)` | smooth the edges of everything drawn on the screen from now on (four samples per pixel). Costs GPU memory, about five times the canvas, and some speed |
 | `gpu_message(dst)` | copy the text of the last GPU error into a `byte[]`, including the shader compiler's line and reason |
 | `gpu_free(handle)` | release any GPU object |

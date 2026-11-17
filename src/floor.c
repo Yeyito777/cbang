@@ -103,21 +103,27 @@ static size_t shown_gpu_cap;
 static uint32_t display_us;             /* refresh period of the display that paces us in microseconds, or 0 */
 static pthread_mutex_t stats_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t presents, slow_presents, skipped_presents;
+static uint64_t missed_refreshes, shown_at;    /* refreshes that went by without a new frame; the refresh count as the last frame was shown */
 static double present_sum, present_max, window_busy_max;
 
 /* the display's refreshes, as a signal the game thread can wait for */
 static pthread_mutex_t vb_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t vb_cv = PTHREAD_COND_INITIALIZER;
-static uint64_t vb_count;
+static uint64_t vb_count, vb_seen;
+static struct timespec vb_time;         /* when the last one came */
 
 static void vblank_signal(void) {
     pthread_mutex_lock(&vb_mu);
     vb_count++;
+    clock_gettime(CLOCK_MONOTONIC, &vb_time);
     pthread_cond_broadcast(&vb_cv);
     pthread_mutex_unlock(&vb_mu);
 }
 
-/* waits for the next refresh; 0 if none came within timeout_ms */
+/* Waits for a refresh the game has not been told of yet, and returns how many
+ * there were since the last call: more than none at once, if one came while
+ * the game was still busy (a tick that ran long must not cost the refresh
+ * after it as well). 0 if none came within timeout_ms. */
 int floor_wait_vblank(double timeout_ms) {
     struct timespec until;
     clock_gettime(CLOCK_REALTIME, &until);
@@ -125,12 +131,13 @@ int floor_wait_vblank(double timeout_ms) {
     until.tv_sec += ns / 1000000000L;
     until.tv_nsec = ns % 1000000000L;
     pthread_mutex_lock(&vb_mu);
-    uint64_t seen = vb_count;
     int rc = 0;
-    while (vb_count == seen && rc == 0) rc = pthread_cond_timedwait(&vb_cv, &vb_mu, &until);
-    int got = vb_count != seen;
+    while (vb_count == vb_seen && rc == 0) rc = pthread_cond_timedwait(&vb_cv, &vb_mu, &until);
+    uint64_t got = vb_count - vb_seen;
+    vb_seen = vb_count;
+    if (got) tick_t0 = vb_time;         /* the ticks about to run belong to this refresh (floor_ticks_begin) */
     pthread_mutex_unlock(&vb_mu);
-    return got;
+    return got > 1000 ? 1000 : (int)got;
 }
 
 /* the refresh period of the display pacing the game, or 0 when a timer must */
@@ -141,6 +148,7 @@ void floor_window_stats(Buf *b, double frame) {
     if (!presents) { pthread_mutex_unlock(&stats_mu); return; }
     buf_printf(b, "present   n %-8llu avg %-7.3f max %-8.3f %llu longer than one frame, %llu skipped while hidden or stalled\n", (unsigned long long)presents,
                present_sum / (double)presents, present_max, (unsigned long long)slow_presents, (unsigned long long)skipped_presents);
+    if (display_us) buf_printf(b, "display   %llu of its refreshes went by without a new frame\n", (unsigned long long)missed_refreshes);
     buf_printf(b, "window    the longest the window thread was away from the OS event loop: %.3f\n", window_busy_max);
 #ifdef CB_SDL
     buf_printf(b, "          %s\n", direct ? "frames are drawn onto the window by the GPU, on a thread of their own" : "frames are copied to the window");
@@ -152,6 +160,7 @@ void floor_window_stats(Buf *b, double frame) {
 void floor_window_stats_reset(void) {
     pthread_mutex_lock(&stats_mu);
     presents = slow_presents = skipped_presents = 0;
+    missed_refreshes = 0;
     present_sum = present_max = window_busy_max = 0;
     pthread_mutex_unlock(&stats_mu);
 }
@@ -381,8 +390,14 @@ static void in_move(float x, float y, float dx, float dy) {
 }
 
 /* the game thread, just before a tick */
-/* The game's loop is about to run the ticks that are due: one, or more when it is catching up. */
-void floor_ticks_begin(void) { clock_gettime(CLOCK_MONOTONIC, &tick_t0); }
+/* The game's loop is about to run the ticks that are due: one, or more when it
+ * is catching up. Their time counts from the display's refresh they belong to
+ * (floor_wait_vblank has noted it), or from now when a timer paces the game. */
+void floor_ticks_begin(int by_display) { if (!by_display) clock_gettime(CLOCK_MONOTONIC, &tick_t0); }
+
+static int ticks_behind;
+void floor_set_behind(int n) { ticks_behind = n; }
+static int32_t f_ticks_behind(CbCtx *c) { (void)c; return ticks_behind; }
 
 void floor_input_tick(void) {
     pthread_mutex_lock(&in_mu);
@@ -492,11 +507,12 @@ void floor_add_text(const char *text) {
 }
 
 /* Microseconds since this tick was due to begin: since the display's refresh
- * (or the timer's beat) the game's loop woke on. For work that must fit in
- * what is left of the tick. A tick run straight after another, to catch up,
- * finds the other's time already gone, and so does none of that work. 0 where
- * ticks are not timed (no window: the clock stands still within a tick there,
- * so the same steps always give the same result). */
+ * it belongs to (or the timer's beat the game's loop woke on). For work that
+ * must fit in what is left of the tick. A tick that begins late, because the
+ * one before it ran long, finds that much of its time already gone, and so
+ * the game is back in step a tick later. 0 where ticks are not timed (no
+ * window: the clock stands still within a tick there, so the same steps
+ * always give the same result). */
 static int32_t f_tick_us(CbCtx *c) {
     (void)c;
     if (virtual_ms >= 0 || !tick_t0.tv_sec) return 0;
@@ -554,6 +570,7 @@ void floor_fill_host(CbHost *h) {
     h->window_focused = f_window_focused;
     h->time_ms = f_time_ms;
     h->tick_us = f_tick_us;
+    h->ticks_behind = f_ticks_behind;
     h->rand = f_rand;
     h->blit = f_blit;
     h->audio_rate = f_audio_rate;
@@ -998,7 +1015,14 @@ void floor_publish(void) {
 #ifdef CB_SDL
     __atomic_store_n(&shown_kind, show_gpu, __ATOMIC_RELAXED);
     if (direct) {
-        /* a GPU frame is already where the presenter will find it */
+        /* a GPU frame is already where the presenter will find it; one that was shown
+         * as soon as it was drawn (gpu_show) is not shown again at the tick's end */
+        static uint64_t published;
+        if (show_gpu) {
+            uint64_t n = gpu_frame_count();
+            if (n == published) return;
+            published = n;
+        }
         pthread_mutex_lock(&shown_mu);
         if (!show_gpu) memcpy(shown_fb, fb, (size_t)fbw * (size_t)fbh * sizeof *fb);
         shown_is_gpu = show_gpu;
@@ -1089,12 +1113,18 @@ static void *present_main(void *arg) {
         int shown = 0;
         if (p0 >= holdoff && __atomic_load_n(&win_visible, __ATOMIC_RELAXED)) shown = gpu_window_present(mine, fbw, fbh, is_gpu);
         double took = wall_ms() - p0;
+        pthread_mutex_lock(&vb_mu);
+        uint64_t vb_now = vb_count;
+        pthread_mutex_unlock(&vb_mu);
         pthread_mutex_lock(&stats_mu);
         if (shown) {
             presents++;
             present_sum += took;
             if (took > present_max) present_max = took;
             if (took > 1000.0 / 60) slow_presents++;
+            /* shown in one refresh, and the next frame not until two or more later: the display repeated a picture */
+            if (shown_at && vb_now > shown_at + 1 && vb_now < shown_at + 60) missed_refreshes += vb_now - shown_at - 1;
+            shown_at = vb_now;
         } else skipped_presents++;
         pthread_mutex_unlock(&stats_mu);
         if (took > 100) holdoff = p0 + took + 300;      /* the display is not taking frames: stop offering for a moment */
