@@ -66,7 +66,9 @@ static void stop_display_link(void);
 #endif
 
 static int vsync_on;
+#ifndef __APPLE__
 static int link_on;                     /* a thread of its own hears the display's refreshes (Linux); presenting then never paces */
+#endif
 
 /* macOS slows the timers of a process whose window is not visible ("App Nap"),
  * which would make a hidden game stutter. Declare the loop latency-critical. */
