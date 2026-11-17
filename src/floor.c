@@ -7,6 +7,7 @@
 #include <time.h>
 #include <pthread.h>
 #include <signal.h>
+#include <errno.h>
 #ifdef CB_SDL
 #include <SDL.h>
 #include <SDL_syswm.h>
@@ -14,6 +15,16 @@
 #if defined(CB_SDL) && defined(__APPLE__)
 #include <CoreVideo/CoreVideo.h>
 #define CB_DISPLAYLINK 1       /* the display tells us when it refreshes; presenting never waits */
+#endif
+#if defined(CB_SDL) && defined(__linux__) && defined(__has_include)
+#if __has_include(<drm/drm.h>) && __has_include(<drm/drm_mode.h>)
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <drm/drm.h>
+#include <drm/drm_mode.h>
+#define CB_DRMLINK 1           /* the kernel tells us when the display refreshes */
+#endif
 #endif
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
@@ -44,6 +55,9 @@ static void *nswindow;
 #endif
 static void update_display_period(void);
 static void update_window_pixels(void);
+#ifdef CB_DRMLINK
+static void start_drm_link(void);
+#endif
 #ifdef __APPLE__
 static void start_display_link(void);
 static void stop_display_link(void);
@@ -51,6 +65,7 @@ static void stop_display_link(void);
 #endif
 
 static int vsync_on;
+static int link_on;                     /* a thread of its own hears the display's refreshes (Linux); presenting then never paces */
 
 /* macOS slows the timers of a process whose window is not visible ("App Nap"),
  * which would make a hidden game stutter. Declare the loop latency-critical. */
@@ -544,16 +559,11 @@ int floor_init(RunOpts *o, const char *title) {
 #ifdef CB_SDL
     SDL_SetMainReady();
     if (SDL_Init(SDL_INIT_VIDEO)) { fprintf(stderr, "cbang: SDL: %s\n", SDL_GetError()); return -1; }
-    /* CBANG_PRESENT=gpu draws frames onto the window with the GPU; =copy has
-     * SDL show them, GPU frames being copied back first. On macOS the first is
-     * the default. On Linux it has not been tried on a real display yet, so
-     * there it must be asked for. */
+    /* CBANG_PRESENT=copy has SDL show the frames, GPU frames being copied back
+     * first (5 ms a frame at 1920x1080); otherwise the GPU draws them onto the
+     * window itself. */
     const char *how = getenv("CBANG_PRESENT");
-#ifdef __APPLE__
     int want_direct = !(how && !strcmp(how, "copy"));
-#else
-    int want_direct = how && !strcmp(how, "gpu");
-#endif
     Uint32 flags = SDL_WINDOW_RESIZABLE;
     if (want_direct) flags |= SDL_WINDOW_ALLOW_HIGHDPI;
 #ifdef __APPLE__
@@ -582,7 +592,11 @@ int floor_init(RunOpts *o, const char *title) {
 #if defined(SDL_VIDEO_DRIVER_WAYLAND)
         if (wm.subsystem == SDL_SYSWM_WAYLAND) direct = gpu_window_attach(3, wm.info.wl.display, wm.info.wl.surface);
 #endif
-        if (direct) vsync_on = want_pacing;     /* the presenter thread waits for the display, and says so */
+        /* The display's refreshes pace the game where the kernel reports them. Where it does not, the
+         * game's timer does: the present call does not wait for the display, so it cannot say when one was. */
+#ifdef CB_DRMLINK
+        if (direct && want_pacing) start_drm_link();
+#endif
     }
 #endif
     if (!direct) {
@@ -722,7 +736,115 @@ static void stop_display_link(void) {
 #pragma clang diagnostic pop
 #endif
 
+#ifdef CB_DRMLINK
+/* Linux: the kernel's graphics device reports each refresh of a display to
+ * anyone who asks, whatever draws the window (X11 or Wayland, any GPU
+ * library). The thread below waits for each one and passes it on, so the game
+ * is paced by the display itself and the presenter never has to wait for it.
+ * While no display answers (asleep, switching modes), display_us is 0 and the
+ * game's own timer paces it. */
+static pthread_t drm_thread;
+static int drm_started, drm_stop;
+static int drm_want_x, drm_want_y;      /* where the window's display begins, to tell displays apart */
+
+/* the display at x,y of the first graphics device that has one (else its first lit display); its period in microseconds */
+static int drm_find(int x, int y, int *pipe, uint32_t *us) {
+    for (int card = 0; card < 8; card++) {
+        char path[32];
+        snprintf(path, sizeof path, "/dev/dri/card%d", card);
+        int fd = open(path, O_RDWR | O_CLOEXEC);
+        if (fd < 0) continue;
+        uint32_t ids[32];
+        struct drm_mode_card_res res;
+        memset(&res, 0, sizeof res);
+        res.crtc_id_ptr = (uint64_t)(uintptr_t)ids;
+        res.count_crtcs = 32;
+        int found = -1;
+        uint32_t found_us = 0;
+        if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) == 0) {
+            int n = res.count_crtcs > 32 ? 32 : (int)res.count_crtcs;
+            for (int i = 0; i < n; i++) {
+                struct drm_mode_crtc c;
+                memset(&c, 0, sizeof c);
+                c.crtc_id = ids[i];
+                if (ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &c) || !c.mode_valid || !c.mode.clock || !c.mode.htotal || !c.mode.vtotal) continue;
+                int here = (int)c.x == x && (int)c.y == y;
+                if (found >= 0 && !here) continue;
+                found = i;
+                found_us = (uint32_t)((uint64_t)c.mode.htotal * c.mode.vtotal * 1000 / c.mode.clock);
+                if (here) break;
+            }
+        }
+        if (found >= 0 && found_us > 0) { *pipe = found; *us = found_us; return fd; }
+        close(fd);
+    }
+    return -1;
+}
+
+static void *drm_main(void *arg) {
+    (void)arg;
+    int fd = -1, pipe = 0, n = 0, x = 0, y = 0;
+    while (!__atomic_load_n(&drm_stop, __ATOMIC_RELAXED)) {
+        int wx = __atomic_load_n(&drm_want_x, __ATOMIC_RELAXED), wy = __atomic_load_n(&drm_want_y, __ATOMIC_RELAXED);
+        if (fd < 0 || n >= 240 || wx != x || wy != y) {        /* look again every few seconds: the mode or the display may have changed */
+            if (fd >= 0) close(fd);
+            uint32_t us = 0;
+            x = wx;
+            y = wy;
+            n = 0;
+            fd = drm_find(x, y, &pipe, &us);
+            __atomic_store_n(&display_us, fd >= 0 ? us : 0, __ATOMIC_RELAXED);
+            if (fd < 0) { SDL_Delay(200); continue; }
+        }
+        union drm_wait_vblank v;
+        memset(&v, 0, sizeof v);
+        v.request.type = _DRM_VBLANK_RELATIVE | (((uint32_t)pipe << _DRM_VBLANK_HIGH_CRTC_SHIFT) & _DRM_VBLANK_HIGH_CRTC_MASK);
+        v.request.sequence = 1;
+        if (ioctl(fd, DRM_IOCTL_WAIT_VBLANK, &v)) {
+            if (errno == EINTR) continue;
+            close(fd);                  /* the display stopped answering: the timer paces the game until one does again */
+            fd = -1;
+            __atomic_store_n(&display_us, 0, __ATOMIC_RELAXED);
+            SDL_Delay(200);
+            continue;
+        }
+        n++;
+        vblank_signal();
+    }
+    if (fd >= 0) close(fd);
+    return NULL;
+}
+
+static void start_drm_link(void) {
+    int pipe;
+    uint32_t us;
+    int fd = drm_find(0, 0, &pipe, &us);
+    if (fd < 0) return;
+    close(fd);
+    drm_started = pthread_create(&drm_thread, NULL, drm_main, NULL) == 0;
+    link_on = drm_started;
+}
+
+static void stop_drm_link(void) {
+    if (!drm_started) return;
+    __atomic_store_n(&drm_stop, 1, __ATOMIC_RELAXED);
+    pthread_join(drm_thread, NULL);
+    drm_started = 0;
+}
+#endif
+
 static void update_display_period(void) {
+#ifdef CB_DRMLINK
+    if (link_on) {      /* the link's thread keeps the period itself; tell it which display the window is on */
+        SDL_Rect r;
+        int d = SDL_GetWindowDisplayIndex(win);
+        if (d >= 0 && SDL_GetDisplayBounds(d, &r) == 0) {
+            __atomic_store_n(&drm_want_x, r.x, __ATOMIC_RELAXED);
+            __atomic_store_n(&drm_want_y, r.y, __ATOMIC_RELAXED);
+        }
+        return;
+    }
+#endif
     int paced = vsync_on;
 #ifdef CB_DISPLAYLINK
     paced = display_link_on;
@@ -957,7 +1079,7 @@ static void *present_main(void *arg) {
         pthread_mutex_unlock(&stats_mu);
         if (took > 100) holdoff = p0 + took + 300;      /* the display is not taking frames: stop offering for a moment */
 #ifndef CB_DISPLAYLINK
-        if (shown && vsync_on) vblank_signal();
+        if (shown && vsync_on && !link_on) vblank_signal();
 #endif
     }
     free(mine);
@@ -1094,6 +1216,9 @@ void floor_shutdown(void) {
     if (au_dev) SDL_CloseAudioDevice(au_dev);
 #ifdef CB_DISPLAYLINK
     stop_display_link();
+#endif
+#ifdef CB_DRMLINK
+    stop_drm_link();
 #endif
     if (!headless) {
         if (tex) SDL_DestroyTexture(tex);
