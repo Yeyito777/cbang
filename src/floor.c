@@ -1287,6 +1287,14 @@ static void *present_main(void *arg) {
             if (p0 >= holdoff && __atomic_load_n(&win_visible, __ATOMIC_RELAXED))
                 shown = ready ? gpu_window_present(boot, boot_made_w, boot_made_h, 0) : gpu_window_present(&black, 1, 1, 0);
             if (shown) boot_shown(1);
+            else {
+                /* not taken (a window not on the screen yet takes nothing): offer it again shortly */
+                pthread_mutex_lock(&shown_mu);
+                if (shown_boot) shown_dirty = 1;
+                pthread_mutex_unlock(&shown_mu);
+                struct timespec d = { 0, 8000000L };
+                nanosleep(&d, NULL);
+            }
         } else if (p0 >= holdoff && __atomic_load_n(&win_visible, __ATOMIC_RELAXED)) {
             shown = gpu_window_present(mine, fbw, fbh, is_gpu);
             if (shown) boot_shown(0);
