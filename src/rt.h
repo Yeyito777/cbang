@@ -203,6 +203,8 @@ typedef struct CbHost {
     /* floor level 14 */
     void (*quit)(CbCtx *);
     void (*local_time)(CbCtx *, CbSlice dst);
+    /* floor level 15 */
+    void (*restart)(CbCtx *);
 } CbHost;
 
 struct CbCtx {

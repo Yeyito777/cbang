@@ -102,7 +102,8 @@ static uint8_t *shown_gpu;              /* ... or GPU canvas */
 static int shown_gw, shown_gh, shown_is_gpu, shown_dirty;
 static int shown_kind;                  /* 1 while the picture on the window is the GPU's; read by the window thread */
 static int shown_boot;                  /* the window shows the boot picture: the program has not drawn a frame yet */
-static int booting;                     /* the same, as the game thread knows it */
+static int booting;                     /* the program has not drawn a frame since it started: the window keeps what it shows */
+static uint64_t booting_frames;         /* GPU frames finished before it started */
 static size_t shown_gpu_cap;
 static uint32_t display_us;             /* refresh period of the display that paces us in microseconds, or 0 */
 static pthread_mutex_t stats_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1154,7 +1155,7 @@ void floor_publish(void) {
 #ifdef CB_SDL
     if (booting) {
         /* nothing drawn yet: the boot picture stays up */
-        if (show_gpu ? gpu_frame_count() == 0 : !fb_drawn) return;
+        if (show_gpu ? gpu_frame_count() <= booting_frames : !fb_drawn) return;
         booting = 0;
     }
     __atomic_store_n(&shown_kind, show_gpu, __ATOMIC_RELAXED);
@@ -1486,6 +1487,21 @@ void floor_shutdown(void) {
 #endif
     free(fb);
     fb = NULL;
+}
+
+/* The program starts again (restart()), in the same window: what it drew and
+ * asked of the window is undone, and the window keeps its last picture until
+ * the program draws again, as the boot picture stays at a start. */
+void floor_restart(void) {
+    memset(fb, 0, (size_t)fbw * (size_t)fbh * sizeof *fb);
+    fb_drawn = 0;
+    show_gpu = 0;
+    __atomic_store_n(&want_capture, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&want_cursor, 1, __ATOMIC_RELAXED);
+    gpu_restart();
+    booting_frames = gpu_frame_count();
+    booting = !headless;
+    floor_wake();
 }
 
 void floor_set_virtual_ms(int64_t ms) { virtual_ms = ms; }

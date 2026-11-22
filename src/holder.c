@@ -547,6 +547,11 @@ static int32_t h_tick_rate(CbCtx *c) { (void)c; return tick_hz; }
 /* the program asks to end, as if its window were closed: the tick under way finishes, and no other begins */
 static void h_quit(CbCtx *c) { (void)c; set_quit(); }
 
+/* the program asks to start again: done after the tick under way (do_restart) */
+static int want_restart;
+static void do_restart(void);
+static void h_restart(CbCtx *c) { (void)c; __atomic_store_n(&want_restart, 1, __ATOMIC_RELAXED); }
+
 /* ---------- the program's own source ----------
  * A program can read and write the files it is made of, under changeable/,
  * and ask for them to be applied to itself: the same thing `cbang apply`
@@ -1307,6 +1312,7 @@ static void server_poll(void) {
                 floor_after_tick(1);
                 tick_no++;
                 pending_steps--;
+                if (__atomic_load_n(&want_restart, __ATOMIC_RELAXED)) do_restart();
             }
         }
         send_reply(fd, &reply);
@@ -1439,6 +1445,7 @@ static void *game_main(void *arg) {
         server_poll();
         swap_poll(0);                       /* swaps happen here, between ticks, with an empty stack */
         apply_poll();
+        if (__atomic_load_n(&want_restart, __ATOMIC_RELAXED) && !quitting()) do_restart();
 
         int due = 0;
         if (paused) {
@@ -1480,6 +1487,7 @@ static void *game_main(void *arg) {
             handover += now_ms() - t1;
             tick_no++;
             if (o->ticks && tick_no >= o->ticks) break;
+            if (__atomic_load_n(&want_restart, __ATOMIC_RELAXED)) break;      /* the rest of the ticks due belong to the program after it */
         }
         if (due > 0 || stepped) {
             stepped = 0;
@@ -1505,6 +1513,40 @@ static void *game_main(void *arg) {
     floor_wake();
     cb_leave_game_group();
     return NULL;
+}
+
+/* the program's memory as a fresh start has it: every global at its default, every pool empty.
+ * The old memory, if any, is let go only once the new is in place. */
+static int fresh_memory(void) {
+    const CbModule *m = cur.m;
+    uint8_t *state = malloc(m->types[m->state_type].size ? m->types[m->state_type].size : 1);
+    CbPool *pools = calloc((size_t)m->ntypes, sizeof *pools);
+    uint32_t *depth = calloc((size_t)(m->ndepth ? m->ndepth : 1), sizeof *depth);
+    if (!state || !pools || !depth) { free(state); free(pools); free(depth); return -1; }
+    if (ctx.pools)
+        for (int i = 0; i < m->ntypes; i++) pool_destroy(&ctx.pools[i]);
+    free(ctx.pools);
+    free(ctx.state);
+    free(ctx.depth);
+    ctx.state = state;
+    ctx.pools = pools;
+    ctx.depth = depth;
+    init_value(m, &m->types[m->state_type], ctx.state);
+    for (int i = 0; i < m->ntypes; i++) pool_setup(&ctx.pools[i], m->types[i].size);
+    return 0;
+}
+
+/* restart(): the program starts again as on a fresh start, with the code it has
+ * now: new memory, and everything it held in the floor let go. Between ticks. */
+static void do_restart(void) {
+    __atomic_store_n(&want_restart, 0, __ATOMIC_RELAXED);
+    if (fresh_memory()) { fprintf(stderr, "cbang: no memory to restart %s in; it carries on as it was\n", prog_dir); return; }
+    net_restart();
+    floor_restart();
+    fprintf(stderr, "cbang: restarted %s at tick %ld\n", prog_dir, tick_no);
+    run_entry(cur.m->init, "init");
+    floor_after_tick(0);
+    floor_publish();
 }
 
 /* compiles the program and loads it: before the window opens with no window, after it with one */
@@ -1550,17 +1592,11 @@ static int prepare(const char *dir) {
     host.assets_version = h_assets_version;
     host.par_run = h_par_run;
     host.quit = h_quit;
+    host.restart = h_restart;
 
-    const CbModule *m = cur.m;
     memset(&ctx, 0, sizeof ctx);
     ctx.host = &host;
-    ctx.state = malloc(m->types[m->state_type].size ? m->types[m->state_type].size : 1);
-    ctx.pools = calloc((size_t)m->ntypes, sizeof *ctx.pools);
-    ctx.depth = calloc((size_t)(m->ndepth ? m->ndepth : 1), sizeof *ctx.depth);
-    if (!ctx.state || !ctx.pools || !ctx.depth) { fprintf(stderr, "cbang: out of memory\n"); return 1; }
-    init_value(m, &m->types[m->state_type], ctx.state);
-    for (int i = 0; i < m->ntypes; i++) pool_setup(&ctx.pools[i], m->types[i].size);
-
+    if (fresh_memory()) { fprintf(stderr, "cbang: out of memory\n"); return 1; }
     return 0;
 }
 

@@ -762,6 +762,19 @@ and the files stay as written until it writes them again.
 closed: the tick under way runs to its end, and no other begins. It never
 fails, and works with no window too.
 
+`restart()` starts the program again as on a fresh start, with the code it
+has now, in the same process and window: once the tick under way has run to
+its end, its memory is replaced by new memory (every global at its default,
+every pool empty), everything it held in the floor is let go (GPU objects,
+sockets, connections and listeners, addresses; the canvas goes back to its
+first size, without antialiasing; the pointer is no longer captured, and is
+shown), and `init` runs. Its `data/` files are kept, so a program saves
+first and reads its save again in `init`. The window keeps showing the last
+frame until the program draws a new one, as at a start it keeps the boot
+picture. The assets stay those of the running version, sound already queued
+plays out, and `time_ms()` keeps counting from the process's start. It never
+fails, and works with no window too; a `quit()` in the same tick wins.
+
 **Other**: `print(...)` for strings and values, and the usual functions on
 `float`: `sqrt sin cos tan asin acos atan atan2 pow exp log log2 fmod floor
 ceil round fabs fmin fmax`, with `abs` for `int`.

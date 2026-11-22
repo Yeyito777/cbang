@@ -196,6 +196,7 @@ static const Builtin builtins[] = {
     { "ticks_behind", "i", NULL, "ticks_behind", 0, 13 },
     { "quit", "v", NULL, "quit", 0, 14 },
     { "local_time", "vJ", NULL, "local_time", 0, 14 },
+    { "restart", "v", NULL, "restart", 0, 15 },
     { NULL, NULL, NULL }
 };
 

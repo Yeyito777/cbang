@@ -13,6 +13,7 @@ int floor_wait_vblank(double timeout_ms);
 void floor_window_stats(Buf *b, double frame);
 void floor_window_stats_reset(void);
 void floor_shutdown(void);
+void floor_restart(void);
 void floor_set_key(int code, int down);
 void floor_set_mouse(float x, float y);
 void floor_set_button(int button, int down);
@@ -36,6 +37,7 @@ int floor_window_show(int show);
 void net_fill_host(CbHost *h);
 void net_stats(Buf *b);
 void net_shutdown(void);
+void net_restart(void);
 
 /* gpu.c */
 void gpu_fill_host(CbHost *h);
@@ -51,5 +53,6 @@ int gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas);
 void gpu_picture_size(int show_canvas, int fbw, int fbh, int *w, int *h);
 void gpu_stats(Buf *b);
 void gpu_shutdown(void);
+void gpu_restart(void);
 
 #endif

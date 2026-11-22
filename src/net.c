@@ -657,6 +657,16 @@ void net_stats(Buf *b) {
                (unsigned long long)(sent_bytes / 1024), (unsigned long long)got_packets, (unsigned long long)(got_bytes / 1024), (unsigned long long)refused_busy);
 }
 
+/* the program starts again: everything it held is let go, and the addresses it knew are forgotten (their handles go stale) */
+void net_restart(void) {
+    net_shutdown();
+    for (int i = 0; i < MAX_ADDR; i++) addrs[i].live = 0;
+    pthread_mutex_lock(&lookup_mu);
+    for (int i = 0; i < LOOKUPS; i++)
+        if (lookups[i].state != 1) lookups[i].state = 0;        /* one under way finishes into its own slot, unasked for */
+    pthread_mutex_unlock(&lookup_mu);
+}
+
 void net_shutdown(void) {
     for (int i = 1; i < MAX_SOCK; i++)
         if (socks[i].kind != S_FREE) drop_sock(&socks[i]);

@@ -834,6 +834,49 @@ start "$d" && {
     "$CB" quit "$d" >/dev/null
 }
 
+# restart(): after the tick, the same code starts again with new memory, and what it held is let go
+d=$(mkprog restart)
+cat > "$d/changeable/main.cbang" <<'X'
+struct Thing { int v; }
+int boots; int ticks; int opened; int w; int sock;
+byte buf[4];
+void init() {
+    int n = file_read("boots", buf) catch (e) { }
+    if (n == 4) { boots = try get_int(buf, 0); }
+    boots += 1;
+    try put_int(buf, 0, boots);
+    try file_write("boots", buf, 4);
+    sock = udp_open(47123) catch (e) { }
+    if (sock != 0) { opened = 1; }
+    w = gpu_width();
+    if (gpu_ok()) { int t = try gpu_texture(4, 4, GPU_NEAREST); }
+}
+void tick() {
+    ticks += 1;
+    Thing@ t = try new Thing;
+    if (boots == 1 && ticks == 3) {
+        if (gpu_ok()) { try gpu_resize(100, 50); int t2 = try gpu_texture(4, 4, GPU_NEAREST); int t3 = try gpu_texture(4, 4, GPU_NEAREST); }
+        restart();
+        print("the tick that asked goes on to its end");
+    }
+}
+X
+start "$d" && {
+    "$CB" step "$d" 3 >/dev/null
+    "$CB" step "$d" 2 >/dev/null
+    out=$("$CB" dump "$d")
+    has "restart: init ran again (data files are kept)" "$out" "boots = 2"
+    has "restart: memory is new" "$out" "ticks = 2"
+    has "restart: pools start empty" "$out" "Thing: 2 alive"
+    has "restart: the socket was let go, so its port opens again" "$out" "opened = 1"
+    has "restart: the canvas is back to its first size" "$out" "w = 960"
+    has "restart: the tick that asked ran to its end" "$(cat "$d/err.txt" "$d/out.txt")" "goes on to its end"
+    has "restart: said on stderr" "$(cat "$d/err.txt")" "restarted .* at tick 3"
+    g=$("$CB" gpu "$d")
+    if echo "$g" | grep -q "frames drawn"; then has "restart: GPU objects were let go" "$g" " 1 objects"; else echo "    (no GPU: restart GPU check skipped)"; fi
+    "$CB" quit "$d" >/dev/null
+}
+
 echo "== cores"
 
 d=$(mkprog cores)

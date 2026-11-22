@@ -131,7 +131,7 @@ typedef struct Builtin {
 /* The floor only grows. A running game's holder has the floor it was started
  * with, so a program may use a function only if that holder has it. Levels up
  * to 5 predate this scheme. */
-#define CB_FLOOR_LEVEL 14
+#define CB_FLOOR_LEVEL 15
 
 struct Expr {
     int kind;

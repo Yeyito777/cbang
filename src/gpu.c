@@ -97,6 +97,7 @@ static int g_texture_array(CbCtx *c, int32_t w, int32_t h, int32_t l, int32_t f,
 static int g_texture_3d(CbCtx *c, int32_t w, int32_t h, int32_t d, int32_t f, int32_t fl, int32_t *o) { (void)c; (void)w; (void)h; (void)d; (void)f; (void)fl; (void)o; return no_gpu(); }
 static int g_texture_write_layer(CbCtx *c, int32_t t, int32_t l, CbSlice d) { (void)c; (void)t; (void)l; (void)d; return no_gpu(); }
 void gpu_tick_end(int patient) { (void)patient; }
+void gpu_restart(void) { }
 void gpu_warm(const char *old_hash, const char *new_hash, const void *text, size_t n) { (void)old_hash; (void)new_hash; (void)text; (void)n; }
 void gpu_set_default_size(int w, int h) { (void)w; (void)h; }
 const uint8_t *gpu_capture(int *w, int *h, int wait_ms) { (void)w; (void)h; (void)wait_ms; return NULL; }
@@ -210,12 +211,13 @@ static int canvas_aa, canvas_made_aa;   /* antialiased: passes on the screen dra
 static WGPUSurface surface;             /* the window, when frames are shown straight from the GPU */
 static int surface_ok;
 static int canvas_w = 960, canvas_h = 720, canvas_made_w, canvas_made_h;
+static int default_w = 960, default_h = 720;    /* the canvas a program starts with */
 static uint32_t canvas_serial;          /* changes whenever the canvas texture is replaced */
 
 void gpu_set_default_size(int w, int h) {
     if (state || w < 1 || h < 1 || w > MAX_CANVAS || h > MAX_CANVAS) return;
-    canvas_w = w;
-    canvas_h = h;
+    canvas_w = default_w = w;
+    canvas_h = default_h = h;
 }
 
 /* frames: how many were handed to the GPU, and how many it has finished.
@@ -2245,6 +2247,21 @@ static void gpu_shutdown_objects(void) {
     surface_ok = surface_w = surface_h = 0;
     free(frame_px);
     frame_px = NULL;
+}
+
+/* The program starts again (restart()): every object it made is let go, as
+ * gpu_free would, and the canvas is as a fresh start finds it. The finished
+ * frame stays on the window until the program draws a new one. */
+void gpu_restart(void) {
+    if (state != 1) return;
+    if (in_pass) end_pass(0);
+    for (uint32_t i = 1; i < res_top; i++)
+        if (res[i].kind != R_FREE) drop(&res[i]);
+    reads_pending = 0;
+    if (canvas_w != default_w || canvas_h != default_h || canvas_aa) {
+        canvas_aa = 0;
+        if (make_canvas(default_w, default_h)) { canvas_w = default_w; canvas_h = default_h; }   /* made again when next drawn into */
+    }
 }
 
 void gpu_shutdown(void) {
