@@ -194,6 +194,8 @@ static const Builtin builtins[] = {
     { "tick_us", "i", NULL, "tick_us", 0, 12 },
     { "gpu_show", "b", NULL, "gpu_show", 0, 13 },
     { "ticks_behind", "i", NULL, "ticks_behind", 0, 13 },
+    { "quit", "v", NULL, "quit", 0, 14 },
+    { "local_time", "vJ", NULL, "local_time", 0, 14 },
     { NULL, NULL, NULL }
 };
 
@@ -1321,9 +1323,9 @@ static void declare_types(Program *p) {
                 diag(ed->loc, "enum member '%s' is defined twice", ed->members[a]);
         }
     }
-    qsort(p->structs, (size_t)p->nstructs, sizeof *p->structs, cmp_struct);
-    qsort(p->enums, (size_t)p->nenums, sizeof *p->enums, cmp_enum);
-    qsort(p->globals, (size_t)p->nglobals, sizeof *p->globals, cmp_field);
+    if (p->nstructs > 1) qsort(p->structs, (size_t)p->nstructs, sizeof *p->structs, cmp_struct);
+    if (p->nenums > 1) qsort(p->enums, (size_t)p->nenums, sizeof *p->enums, cmp_enum);
+    if (p->nglobals > 1) qsort(p->globals, (size_t)p->nglobals, sizeof *p->globals, cmp_field);
     for (int i = 0; i < p->nstructs; i++) p->structs[i]->index = i;
     for (int i = 0; i < p->nenums; i++) p->enums[i]->index = i;
 

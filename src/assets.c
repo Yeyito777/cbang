@@ -80,7 +80,7 @@ int cb_snapshot_assets(const char *dir, char id[17]) {
     int before = cb_nerrors;
     walk(xfmt("%s/changeable/assets", dir), "", store);
     if (cb_nerrors != before) return -1;
-    qsort(entries, (size_t)nentries, sizeof *entries, cmp_entry);
+    if (nentries > 1) qsort(entries, (size_t)nentries, sizeof *entries, cmp_entry);
     Buf b = { 0 };
     buf_puts(&b, "");
     for (int i = 0; i < nentries; i++) buf_printf(&b, "%s %ld %s\n", entries[i].hash, entries[i].size, entries[i].name);

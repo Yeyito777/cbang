@@ -81,7 +81,7 @@ static Program *load_program(const char *dir, const char *from_text, char **main
     files = NULL;
     nfiles = 0;
     scan_dir(changeable, 0);
-    qsort(files, (size_t)nfiles, sizeof *files, cmp_str);
+    if (nfiles > 1) qsort(files, (size_t)nfiles, sizeof *files, cmp_str);
     *main_path = xfmt("%s/main.cbang", changeable);
     char *migrate_path = xfmt("%s/migrate.cbang", changeable);
     if (!file_exists(*main_path)) {

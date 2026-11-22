@@ -540,6 +540,18 @@ static int32_t f_rand(CbCtx *c) {
     return (int32_t)(rng & 0x7FFFFFFFu);
 }
 
+/* the wall clock in the machine's time zone: year, month 1-12, day 1-31, hour, minute, second, as many as dst holds */
+static void f_local_time(CbCtx *c, CbSlice dst) {
+    (void)c;
+    time_t now = time(NULL);
+    struct tm t;
+    memset(&t, 0, sizeof t);
+    if (!localtime_r(&now, &t)) memset(&t, 0, sizeof t);
+    int32_t v[6] = { t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec };
+    int32_t *out = dst.p;
+    for (uint32_t i = 0; i < dst.n && i < 6; i++) out[i] = v[i];
+}
+
 void floor_fill_host(CbHost *h) {
     h->width = f_width;
     h->height = f_height;
@@ -578,6 +590,7 @@ void floor_fill_host(CbHost *h) {
     h->audio_rate = f_audio_rate;
     h->audio_queued = f_audio_queued;
     h->audio_push = f_audio_push;
+    h->local_time = f_local_time;
     gpu_fill_host(h);
 }
 

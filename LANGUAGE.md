@@ -402,7 +402,10 @@ game with no window, whose ticks are not timed, so the same steps always give
 the same result); `ticks_behind()` is how many more ticks run straight after
 this one because the game is catching up (0 almost always: a tick that is not
 the last of them need draw no frame, as only the last one's is seen); `rand()` is a non-negative
-random int.
+random int. `local_time(dst)` writes the wall clock in the machine's time
+zone into an `int[]`: year, month 1-12, day 1-31, hour 0-23, minute,
+second, in that order. It never fails: a shorter `dst` gets as many of
+them as fit, and a longer one keeps the rest of what it held.
 
 **Sound**
 
@@ -735,6 +738,10 @@ network this lets one program hand new code to another.
 
 A refused apply changes nothing: the program keeps running the code it had,
 and the files stay as written until it writes them again.
+
+**The process**: `quit()` ends the program, the same as its window being
+closed: the tick under way runs to its end, and no other begins. It never
+fails, and works with no window too.
 
 **Other**: `print(...)` for strings and values, and the usual functions on
 `float`: `sqrt sin cos tan asin acos atan atan2 pow exp log log2 fmod floor

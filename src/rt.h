@@ -200,6 +200,9 @@ typedef struct CbHost {
     /* floor level 13 */
     int32_t (*gpu_show)(CbCtx *);
     int32_t (*ticks_behind)(CbCtx *);
+    /* floor level 14 */
+    void (*quit)(CbCtx *);
+    void (*local_time)(CbCtx *, CbSlice dst);
 } CbHost;
 
 struct CbCtx {

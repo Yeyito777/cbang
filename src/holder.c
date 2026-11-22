@@ -544,6 +544,9 @@ static int h_file_remove(CbCtx *c, CbSlice name) {
 static int tick_hz;
 static int32_t h_tick_rate(CbCtx *c) { (void)c; return tick_hz; }
 
+/* the program asks to end, as if its window were closed: the tick under way finishes, and no other begins */
+static void h_quit(CbCtx *c) { (void)c; set_quit(); }
+
 /* ---------- the program's own source ----------
  * A program can read and write the files it is made of, under changeable/,
  * and ask for them to be applied to itself: the same thing `cbang apply`
@@ -832,7 +835,7 @@ static int migrate_memory(const CbModule *nm, void **out_state, CbPool **out_poo
         if (!pool_reserve(np, op->hi, 0)) { buf_puts(why, "out of memory while migrating"); ok = 0; break; }
         np->hi = op->hi;
         np->live = op->live;
-        memcpy(np->gens, op->gens, sizeof(uint32_t) * op->hi);
+        if (op->hi) memcpy(np->gens, op->gens, sizeof(uint32_t) * op->hi);
         if (op->nfree) {
             np->free_list = malloc(sizeof(uint32_t) * op->nfree);
             if (!np->free_list) { buf_puts(why, "out of memory while migrating"); ok = 0; break; }
@@ -1555,6 +1558,7 @@ int cb_run(const char *dir, RunOpts *o) {
     host.asset_version = h_asset_version;
     host.assets_version = h_assets_version;
     host.par_run = h_par_run;
+    host.quit = h_quit;
 
     const CbModule *m = cur.m;
     memset(&ctx, 0, sizeof ctx);

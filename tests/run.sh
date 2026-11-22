@@ -791,6 +791,49 @@ start "$d" && {
     "$CB" quit "$d" >/dev/null
 }
 
+# the program ends itself: the tick under way finishes, and no other begins
+d=$(mkprog quitself)
+cat > "$d/changeable/main.cbang" <<'X'
+int ticks;
+void init() { }
+void tick() {
+    ticks += 1;
+    if (ticks == 3) { quit(); print("after quit"); }
+}
+X
+out=$(timeout 20 "$CB" "$d" --headless 2>&1)
+rc=$?
+[ $rc -eq 0 ] && ok || bad "quit() ends the program cleanly" "$out"
+has "quit() lets its tick finish" "$out" "after quit"
+has "and runs no tick after it" "$out" "stopped at tick 3"
+
+# the wall clock in the machine's time zone, as many parts as fit
+d=$(mkprog localtime)
+cat > "$d/changeable/main.cbang" <<'X'
+int t[8]; int short_[2]; int fine;
+void init() {
+    fill(t, -1);
+    local_time(t);
+    local_time(short_);
+    parallel for (int i = 0; i < 4; i++) { int mine[6]; local_time(mine); }
+    fine = 1;
+}
+void tick() { }
+X
+start "$d" && {
+    out=$("$CB" dump "$d")
+    year=$(date +%Y)
+    has "local_time gives the year" "$out" "t = \[$year, "
+    has "and leaves what is past the sixth" "$out" ", -1, -1\]"
+    has "a short array gets what fits" "$out" "short_ = \[$year, "
+    has "local_time on any core" "$out" "fine = 1"
+    m=$(echo "$out" | sed -n 's/.*t = \[[0-9]*, \([0-9]*\), \([0-9]*\), \([0-9]*\), \([0-9]*\), \([0-9]*\),.*/\1 \2 \3 \4 \5/p')
+    set -- $m
+    [ "$1" -ge 1 ] && [ "$1" -le 12 ] && [ "$2" -ge 1 ] && [ "$2" -le 31 ] && [ "$3" -le 23 ] && [ "$4" -le 59 ] && [ "$5" -le 60 ] && ok || bad "local_time parts in range" "$out"
+    [ "$3" = "$(date +%-H)" ] || [ "$4" = "0" ] && ok || bad "local_time is local, not UTC" "hour $3, date says $(date +%-H)"
+    "$CB" quit "$d" >/dev/null
+}
+
 echo "== cores"
 
 d=$(mkprog cores)
