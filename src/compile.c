@@ -254,11 +254,14 @@ int cb_compile(const char *dir, const char *from_schema, const char *from_text, 
     }
 
     char *c_src = cb_emit(p, res->code_hash, res->source_hash, schema_hash, changed ? from_schema : "");
+    /* the compiler's own files are this process's: two builds of one version at once (a start and
+     * `cbang build`) each make their own, and the library is moved into place whole */
+    int me = (int)getpid();
     char *c_path = xfmt("%s/%s.c", bin, res->code_hash);
-    char *o_path = xfmt("%s/%s.o", bin, res->code_hash);
-    char *su_path = xfmt("%s/%s.su", bin, res->code_hash);
-    char *err_path = xfmt("%s/%s.err", bin, res->code_hash);
-    char *tmp_lib = xfmt("%s/%s.so.tmp", bin, res->code_hash);
+    char *o_path = xfmt("%s/%s.%d.o", bin, res->code_hash, me);
+    char *su_path = xfmt("%s/%s.%d.su", bin, res->code_hash, me);
+    char *err_path = xfmt("%s/%s.%d.err", bin, res->code_hash, me);
+    char *tmp_lib = xfmt("%s/%s.so.tmp%d", bin, res->code_hash, me);
     char *rt_path = xfmt("%s/rt.h", bin);
     if (write_file(c_path, c_src, strlen(c_src)) || write_file(rt_path, (const char *)cb_rt_h, cb_rt_h_len)) {
         diag(none, "cannot write into %s", bin);
@@ -266,23 +269,27 @@ int cb_compile(const char *dir, const char *from_schema, const char *from_text, 
     }
     const char *cc = getenv("CBANG_CC");
     if (!cc) cc = "cc";
-    if (run_cc(xfmt("%s -std=gnu11 -O2 -fPIC -fwrapv -fno-strict-aliasing -fno-math-errno -w -fstack-usage -c '%s' -o '%s'", cc, c_path, o_path), err_path)) return -1;
-    if (run_cc(xfmt("%s -shared -o '%s' '%s' -lm", cc, tmp_lib, o_path), err_path)) return -1;
-
-    char *su = read_file(su_path, NULL);
-    res->stack_bound = su ? cb_stack_bound(p, su) : -1;
-    if (res->stack_bound > STACK_LIMIT) {
-        diag(none, "this program can need up to %ld KB of stack, more than the %ld KB available: lower a `depth(...)` limit or move large locals into globals or pooled structs",
-             res->stack_bound / 1024, STACK_LIMIT / 1024);
-        unlink(tmp_lib);
-        return -1;
+    int bad = run_cc(xfmt("%s -std=gnu11 -O2 -fPIC -fwrapv -fno-strict-aliasing -fno-math-errno -w -fstack-usage -c '%s' -o '%s'", cc, c_path, o_path), err_path) ||
+              run_cc(xfmt("%s -shared -o '%s' '%s' -lm", cc, tmp_lib, o_path), err_path);
+    if (!bad) {
+        char *su = read_file(su_path, NULL);
+        res->stack_bound = su ? cb_stack_bound(p, su) : -1;
+        if (res->stack_bound > STACK_LIMIT) {
+            diag(none, "this program can need up to %ld KB of stack, more than the %ld KB available: lower a `depth(...)` limit or move large locals into globals or pooled structs",
+                 res->stack_bound / 1024, STACK_LIMIT / 1024);
+            bad = 1;
+        } else if (rename(tmp_lib, res->lib_path)) {
+            diag(none, "cannot write %s", res->lib_path);
+            bad = 1;
+        }
     }
-    if (rename(tmp_lib, res->lib_path)) { diag(none, "cannot write %s", res->lib_path); return -1; }
-    char *meta = xfmt("schema=%s\nfrom=%s\nstack=%ld\nplatform=%s\n", schema_hash, changed ? from_schema : "", res->stack_bound, platform());
-    write_file(meta_path, meta, strlen(meta));
     unlink(o_path);
     unlink(su_path);
     unlink(err_path);
+    unlink(tmp_lib);
+    if (bad) return -1;
+    char *meta = xfmt("schema=%s\nfrom=%s\nstack=%ld\nplatform=%s\n", schema_hash, changed ? from_schema : "", res->stack_bound, platform());
+    write_file(meta_path, meta, strlen(meta));
     res->ok = 1;
     return 0;
 }

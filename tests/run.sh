@@ -2,6 +2,8 @@
 # End-to-end tests: compile-time rules, runtime crash resistance, live swaps.
 # Run from the repo root: sh tests/run.sh
 CB="${CBANG:-$(pwd)/cbang}"
+# a change that moves the memory layout starts a background build for fresh starts; only the test of it wants one
+export CBANG_NO_BACKGROUND_BUILD=1
 T="$(mktemp -d /tmp/cbang-test.XXXXXX)"
 PASS=0
 FAIL=0
@@ -2353,6 +2355,46 @@ has "a new broken file is reported, not skipped" "$out" "does not compile"
 rm "$d/changeable/broken.cbang"
 f=$(code "$d")
 [ "$f" = "$a" ] && ok || bad "back to the first source, back to its library" "$a / $f"
+
+# cbang build: what a fresh start loads, built ahead
+d=$(mkprog build)
+cat > "$d/changeable/main.cbang" <<'X'
+int n;
+void init() { n = 1; }
+void tick() { }
+X
+out=$("$CB" build "$d" 2>&1)
+has "cbang build builds" "$out" "^built (version [0-9a-f]*) in [0-9.]* s"
+v=$(echo "$out" | sed -n 's/.*(version \([0-9a-f]*\)).*/\1/p')
+out=$("$CB" build "$d" 2>&1)
+has "cbang build again: already built" "$out" "already built (version $v)"
+has "a start loads what cbang build made" "$("$CB" "$d" --headless --ticks 1 2>&1)" "(code $v)"
+echo 'void init() { n = ; }' > "$d/changeable/main.cbang"
+out=$("$CB" build "$d" 2>&1)
+rc=$?
+[ $rc -ne 0 ] && echo "$out" | grep -q "does not compile" && ok || bad "cbang build reports a program that does not compile" "$out"
+ls "$d/binary" | grep -q '\.[0-9]*\.\(o\|err\|su\)$\|\.tmp' && bad "a failed build leaves no files of its own" "$(ls "$d/binary")" || ok
+
+# after a change that moves the memory layout, the fresh start's build is made in the background
+d=$(mkprog bgbuild)
+cat > "$d/changeable/main.cbang" <<'X'
+int n;
+void init() { n = 1; }
+void tick() { }
+X
+start "$d" && {
+    printf 'int n; int added = 5;\nvoid init() { n = 1; }\nvoid tick() { }\n' > "$d/changeable/main.cbang"
+    out=$(env -u CBANG_NO_BACKGROUND_BUILD "$CB" apply "$d" --quick 2>&1)
+    has "a layout change is applied" "$out" "^ok"
+    has "and its fresh start is built in the background" "$out" "in the background"
+    c=$(mkprog bgcopy)
+    cp "$d/changeable/main.cbang" "$c/changeable/"
+    v=$("$CB" build "$c" 2>&1 | sed -n 's/.*(version \([0-9a-f]*\)).*/\1/p')
+    i=0; while [ $i -lt 300 ] && ! { [ -f "$d/binary/$v.so" ] && [ -f "$d/binary/$v.meta" ]; }; do sleep 0.1; i=$((i + 1)); done
+    [ -n "$v" ] && [ -f "$d/binary/$v.meta" ] && ok || bad "the background build arrives" "$(ls "$d/binary")"
+    has "a start after it compiles nothing" "$("$CB" build "$d" 2>&1)" "already built (version $v)"
+    "$CB" quit "$d" >/dev/null
+}
 
 echo "== live swaps"
 

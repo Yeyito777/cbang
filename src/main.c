@@ -2,6 +2,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <time.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/resource.h>
 
 static void usage(void) {
     fputs(
@@ -17,6 +20,7 @@ static void usage(void) {
         "  cbang apply DIR        swap the running program to the current source, then report\n"
         "                         whether the new code is returning Errors (--quick: do not wait)\n"
         "  cbang check DIR        compile only, report errors\n"
+        "  cbang build DIR        build what a fresh start of DIR runs, so that it starts without compiling\n"
         "  cbang status DIR       source and build ids, layout id and tick of the running program\n"
         "  cbang dump DIR         print the running program's memory\n"
         "  cbang errors DIR       uncaught Errors since the last swap\n"
@@ -91,6 +95,61 @@ static void report_after_swap(const char *dir, const char *swap_reply, int quick
     }
 }
 
+static double secs(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+/* Builds the library a fresh start of DIR loads, unless it is already built.
+ * One build at a time per program (binary/build.lock): a second one waits,
+ * then finds the work done. Returns 0 when it is built. */
+static int build_fresh(const char *dir, int say) {
+    double t0 = secs();
+    CompileResult res;
+    if (!cb_compile_cached(dir, &res)) {
+        if (say) printf("already built (version %s)\n", res.code_hash);
+        return 0;
+    }
+    char *bin = xfmt("%s/binary", dir);
+    mkdir(bin, 0755);
+    int lock = open(xfmt("%s/build.lock", bin), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (lock >= 0) flock(lock, LOCK_EX);
+    int rc = 0;
+    if (!cb_compile_cached(dir, &res)) {
+        if (say) printf("already built (version %s), by another build that finished %.1f s after this one began\n", res.code_hash, secs() - t0);
+    } else if (cb_compile(dir, NULL, NULL, 0, &res)) {
+        if (say) {
+            fputs(cb_diag.p ? cb_diag.p : "", stderr);
+            fprintf(stderr, "cbang: does not compile\n");
+        }
+        rc = 1;
+    } else if (say) {
+        printf("%s (version %s) in %.1f s\n", res.cached ? "already built" : "built", res.code_hash, secs() - t0);
+    }
+    if (lock >= 0) close(lock);     /* lets go of the lock */
+    return rc;
+}
+
+/* After a change that moved the memory's layout, the running code is a build
+ * for migrating, not the one a fresh start loads. That one is built here, in a
+ * process of its own at the lowest priority (on a Mac, on the cores the game is
+ * not using), after the swap and its report, and with nothing tied to this
+ * command's output, so nothing waits for it. */
+static void build_fresh_later(const char *dir) {
+    pid_t pid = fork();
+    if (pid != 0) return;
+    setsid();
+    int null = open("/dev/null", O_RDWR);
+    if (null >= 0) { dup2(null, 0); dup2(null, 1); dup2(null, 2); }
+    for (int fd = 3; fd < 256; fd++) close(fd);
+    setpriority(PRIO_PROCESS, 0, 19);
+#ifdef __APPLE__
+    setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG);
+#endif
+    _exit(build_fresh(dir, 0));
+}
+
 static int cmd_apply(const char *dir, int check_only, int quick) {
     char code[17], schema[17], assets_now[17], assets_new[17] = "";
     int running = running_version(dir, code, schema, assets_now);
@@ -134,6 +193,11 @@ static int cmd_apply(const char *dir, int check_only, int quick) {
     } else if (file_exists(migrate_path)) {
         printf("note: migrate.cbang was not needed for this change and was left in place\n");
     }
+    if (res.schema_changed && !getenv("CBANG_NO_BACKGROUND_BUILD")) {
+        printf("a fresh start's build of this version is being made in the background, at low priority\n");
+        fflush(stdout);
+        build_fresh_later(dir);
+    }
     return 0;
 }
 
@@ -157,6 +221,10 @@ int main(int argc, char **argv) {
         int quick = argc == 4 && !strcmp(argv[3], "--quick");
         if (argc != 3 && !quick) { usage(); return 1; }
         return cmd_apply(argv[2], !strcmp(cmd, "check"), quick);
+    }
+    if (!strcmp(cmd, "build")) {
+        if (argc != 3) { usage(); return 1; }
+        return build_fresh(argv[2], 1);
     }
     if (!strcmp(cmd, "emit")) {
         if (argc != 3) { usage(); return 1; }

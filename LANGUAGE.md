@@ -41,7 +41,8 @@ program can show the same picture from its first tick and take over without
 a seam. Closing the window before the program has started ends the process
 at once; a program that does not compile prints its errors and the window
 closes. A start whose source has been built before (the same bytes in every
-file) loads that build without compiling anything. `cbang perf DIR` tells
+file) loads that build without compiling anything (`cbang build DIR` makes it
+ahead). `cbang perf DIR` tells
 how long after start the window opened, the boot picture was shown and the
 first frame came. With `--headless` there is no window and no boot picture.
 
@@ -818,3 +819,12 @@ everything that carried over by name. A migrate body may read `old` and write
 `new`; it cannot call functions, follow handles, or create and free objects.
 It runs once per live object. If any run fails, the swap is refused and
 nothing changes. After a successful apply the file is moved into `binary/`.
+
+A change that moves the memory's layout runs a build made for migrating from
+the old layout. A fresh start of the same source loads another build, so after
+such a swap `apply` makes that one too, in the background at the lowest
+priority (on a Mac, on the cores the game does not use), and returns without
+waiting for it. `cbang build DIR` makes it on demand, says how long it took or
+that it was already built, and is what to run before handing a program over to
+be started: the start then loads it at once instead of compiling. Builds of one
+program take turns.

@@ -28,6 +28,7 @@ Tested on macOS (arm64, clang) and Linux (x86-64, gcc).
 ./cbang dump examples/dodge         # print its live memory
 ./cbang errors examples/dodge       # Errors that reached the top of tick
 ./cbang perf examples/dodge         # tick, frame and swap timings
+./cbang build examples/dodge        # build what a fresh start loads, so it starts at once
 ```
 
 `cbang status DIR` prints `source` (the version of the source that is
