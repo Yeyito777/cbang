@@ -101,9 +101,12 @@ static uint32_t *shown_fb;              /* the frame handed over: pixel buffer .
 static uint8_t *shown_gpu;              /* ... or GPU canvas */
 static int shown_gw, shown_gh, shown_is_gpu, shown_dirty;
 static int shown_kind;                  /* 1 while the picture on the window is the GPU's; read by the window thread */
+static int shown_boot;                  /* the window shows the boot picture: the program has not drawn a frame yet */
+static int booting;                     /* the same, as the game thread knows it */
 static size_t shown_gpu_cap;
 static uint32_t display_us;             /* refresh period of the display that paces us in microseconds, or 0 */
 static pthread_mutex_t stats_mu = PTHREAD_MUTEX_INITIALIZER;
+static double started_ms, window_at, boot_at, first_at;     /* start-up: the process began; the window opened; the boot picture, the first frame were shown */
 static uint64_t presents, slow_presents, skipped_presents;
 static uint64_t missed_refreshes, shown_at;    /* refreshes that went by without a new frame; the refresh count as the last frame was shown */
 static double present_sum, present_max, window_busy_max;
@@ -152,6 +155,9 @@ void floor_window_stats(Buf *b, double frame) {
                present_sum / (double)presents, present_max, (unsigned long long)slow_presents, (unsigned long long)skipped_presents);
     if (display_us) buf_printf(b, "display   %llu of its refreshes went by without a new frame\n", (unsigned long long)missed_refreshes);
     buf_printf(b, "window    the longest the window thread was away from the OS event loop: %.3f\n", window_busy_max);
+    if (window_at > 0)
+        buf_printf(b, "start     after the process began: window open at %.0f ms, boot picture shown at %.0f ms, the program's first frame at %.0f ms\n",
+                   window_at - started_ms, boot_at > 0 ? boot_at - started_ms : 0.0, first_at > 0 ? first_at - started_ms : 0.0);
 #ifdef CB_SDL
     buf_printf(b, "          %s\n", direct ? "frames are drawn onto the window by the GPU, on a thread of their own" : "frames are copied to the window");
 #endif
@@ -169,6 +175,7 @@ void floor_window_stats_reset(void) {
 
 /* which picture the next frame shows: the pixel buffer, or the GPU canvas */
 static int show_gpu;
+static int fb_drawn;                    /* the program has drawn into the pixel buffer: until it has, or has finished a GPU frame, the boot picture stays */
 void floor_show_gpu(int on) { show_gpu = on; }
 
 static int32_t f_width(CbCtx *c) { (void)c; return fbw; }
@@ -176,6 +183,7 @@ static int32_t f_height(CbCtx *c) { (void)c; return fbh; }
 
 static void f_clear(CbCtx *c, int32_t color) {
     show_gpu = 0;
+    fb_drawn = 1;
     c->budget -= (int64_t)fbw * fbh / 32 + 1;
     uint32_t px = 0xFF000000u | ((uint32_t)color & 0xFFFFFFu);
     for (int i = 0; i < fbw * fbh; i++) fb[i] = px;
@@ -183,6 +191,7 @@ static void f_clear(CbCtx *c, int32_t color) {
 
 static void f_pixel(CbCtx *c, int32_t x, int32_t y, int32_t color) {
     show_gpu = 0;
+    fb_drawn = 1;
     (void)c;
     if (x < 0 || y < 0 || x >= fbw || y >= fbh) return;
     fb[y * fbw + x] = 0xFF000000u | ((uint32_t)color & 0xFFFFFFu);
@@ -190,6 +199,7 @@ static void f_pixel(CbCtx *c, int32_t x, int32_t y, int32_t color) {
 
 static void f_rect(CbCtx *c, int32_t x, int32_t y, int32_t w, int32_t h, int32_t color) {
     show_gpu = 0;
+    fb_drawn = 1;
     int64_t x0 = x, y0 = y, x1 = (int64_t)x + w, y1 = (int64_t)y + h;
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
@@ -205,6 +215,7 @@ static void f_rect(CbCtx *c, int32_t x, int32_t y, int32_t w, int32_t h, int32_t
 static int f_blit(CbCtx *c, CbSlice px, int32_t w, int32_t h, int32_t x, int32_t y) {
     if (w < 0 || h < 0 || (int64_t)w * h > (int64_t)px.n) return CB_E_BOUNDS;
     show_gpu = 0;
+    fb_drawn = 1;
     c->budget -= (int64_t)w * h / 32 + 1;
     const int32_t *src = px.p;
     int64_t x0 = x < 0 ? -(int64_t)x : 0, x1 = (int64_t)x + w > fbw ? (int64_t)fbw - x : w;
@@ -540,6 +551,119 @@ static int32_t f_rand(CbCtx *c) {
     return (int32_t)(rng & 0x7FFFFFFFu);
 }
 
+/* ---- the boot picture ----
+ * From the moment the window opens until the program's first frame, while the
+ * program is still being compiled and while its first ticks draw nothing, the
+ * window shows changeable/assets/boot.ppm (a binary PPM, P6, 8 bits), or black.
+ * It covers the window, keeping its shape: what does not fit is cut off
+ * equally on both sides. It is read from the live directory, not the asset
+ * snapshot, which does not exist yet when the window opens. */
+static uint32_t *boot_px;               /* the picture as read, 0xFFRRGGBB */
+static int boot_w, boot_h;
+static int win_pw, win_ph;              /* the window in real pixels, kept by the window thread */
+static int boot_tell = -1;              /* test hook: say when each was, on stderr */
+
+static double mono_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+}
+
+/* the presenter put the boot picture (first) or one of the program's frames on the window */
+static void boot_shown(int is_boot) {
+    double now = mono_ms(), *at = is_boot ? &boot_at : &first_at;
+    pthread_mutex_lock(&stats_mu);
+    int first = *at == 0;
+    if (first) *at = now;
+    pthread_mutex_unlock(&stats_mu);
+    if (first && boot_tell > 0) fprintf(stderr, "cbang: %s on the window %.0f ms after start\n", is_boot ? "boot picture" : "first frame", now - started_ms);
+}
+
+static int ppm_number(const unsigned char *d, size_t n, size_t *at) {
+    for (;;) {                          /* whitespace and # comments */
+        while (*at < n && (d[*at] == ' ' || d[*at] == '\t' || d[*at] == '\n' || d[*at] == '\r')) (*at)++;
+        if (*at < n && d[*at] == '#') { while (*at < n && d[*at] != '\n') (*at)++; continue; }
+        break;
+    }
+    long v = 0;
+    int digits = 0;
+    while (*at < n && d[*at] >= '0' && d[*at] <= '9' && digits < 6) v = v * 10 + (d[(*at)++] - '0'), digits++;
+    return digits && (*at >= n || !(d[*at] >= '0' && d[*at] <= '9')) ? (int)v : -1;
+}
+
+static void boot_load(const char *dir) {
+    char *path = xfmt("%s/changeable/assets/boot.ppm", dir);
+    size_t n = 0;
+    unsigned char *d = (unsigned char *)read_file(path, &n);
+    if (!d) return;
+    size_t at = 2;
+    int w = -1, h = -1, max = -1;
+    if (n > 2 && d[0] == 'P' && d[1] == '6') {
+        w = ppm_number(d, n, &at);
+        h = ppm_number(d, n, &at);
+        max = ppm_number(d, n, &at);
+    }
+    at++;                               /* the one whitespace character before the pixels */
+    if (w < 1 || h < 1 || w > 8192 || h > 8192 || max != 255 || at > n || n - at < (size_t)w * (size_t)h * 3) {
+        fprintf(stderr, "cbang: %s is not a binary 8-bit PPM (P6, 255) of at most 8192x8192; the window stays black until the first frame\n", path);
+        free(d);
+        return;
+    }
+    boot_px = malloc((size_t)w * (size_t)h * sizeof *boot_px);
+    if (boot_px) {
+        const unsigned char *p = d + at;
+        for (size_t i = 0; i < (size_t)w * (size_t)h; i++, p += 3) boot_px[i] = 0xFF000000u | (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
+        boot_w = w;
+        boot_h = h;
+    }
+    free(d);
+}
+
+/* The boot picture made exactly w x h, covering, smoothed. Into *out (grown as needed); the presenter's only. */
+static void boot_cover(int w, int h, uint32_t **out, size_t *cap) {
+    size_t need = (size_t)w * (size_t)h;
+    if (need > *cap) {
+        uint32_t *p = realloc(*out, need * sizeof *p);
+        if (!p) return;
+        *out = p;
+        *cap = need;
+    }
+    uint32_t *dst = *out;
+    double s = (double)w / boot_w > (double)h / boot_h ? (double)w / boot_w : (double)h / boot_h;
+    double ox = (boot_w - w / s) * 0.5, oy = (boot_h - h / s) * 0.5;
+    int *x0 = malloc((size_t)w * sizeof *x0);
+    uint16_t *fx = malloc((size_t)w * sizeof *fx);
+    if (!x0 || !fx) { free(x0); free(fx); return; }
+    for (int x = 0; x < w; x++) {
+        double sx = ox + (x + 0.5) / s - 0.5;
+        if (sx < 0) sx = 0;
+        if (sx > boot_w - 1) sx = boot_w - 1;
+        x0[x] = (int)sx;
+        fx[x] = (uint16_t)((sx - x0[x]) * 256);
+    }
+    for (int y = 0; y < h; y++) {
+        double sy = oy + (y + 0.5) / s - 0.5;
+        if (sy < 0) sy = 0;
+        if (sy > boot_h - 1) sy = boot_h - 1;
+        int y0 = (int)sy, y1 = y0 + 1 < boot_h ? y0 + 1 : y0;
+        uint32_t fy = (uint32_t)((sy - y0) * 256);
+        const uint32_t *r0 = boot_px + (size_t)y0 * boot_w, *r1 = boot_px + (size_t)y1 * boot_w;
+        uint32_t *o = dst + (size_t)y * w;
+        for (int x = 0; x < w; x++) {
+            int a = x0[x], b = a + 1 < boot_w ? a + 1 : a;
+            uint32_t f = fx[x], px = 0xFF000000u;
+            for (int sh = 0; sh < 24; sh += 8) {
+                uint32_t top = ((r0[a] >> sh) & 255) * (256 - f) + ((r0[b] >> sh) & 255) * f;
+                uint32_t bot = ((r1[a] >> sh) & 255) * (256 - f) + ((r1[b] >> sh) & 255) * f;
+                px |= ((top * (256 - fy) + bot * fy) >> 16) << sh;
+            }
+            o[x] = px;
+        }
+    }
+    free(x0);
+    free(fx);
+}
+
 /* the wall clock in the machine's time zone: year, month 1-12, day 1-31, hour, minute, second, as many as dst holds */
 static void f_local_time(CbCtx *c, CbSlice dst) {
     (void)c;
@@ -606,6 +730,10 @@ int floor_init(RunOpts *o, const char *title) {
     gpu_set_default_size(fbw * fbscale, fbh * fbscale);
     keep_awake();
     if (headless) return 0;
+    started_ms = o->started_ms > 0 ? o->started_ms : mono_ms();
+    boot_tell = getenv("CBANG_TEST_BOOT") != NULL;
+    boot_load(title);
+    booting = shown_boot = shown_dirty = 1;
     rng ^= (uint32_t)t0.tv_nsec;
     if (!rng) rng = 1;
 #ifdef CB_SDL
@@ -623,6 +751,9 @@ int floor_init(RunOpts *o, const char *title) {
 #endif
     win = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, fbw * fbscale, fbh * fbscale, flags);
     if (!win) { fprintf(stderr, "cbang: SDL: %s\n", SDL_GetError()); return -1; }
+    SDL_PumpEvents();                   /* on the screen now, before the GPU is set up */
+    window_at = mono_ms();
+    if (boot_tell > 0) fprintf(stderr, "cbang: window open %.0f ms after start\n", window_at - started_ms);
     const char *novsync = getenv("CBANG_VSYNC");
     int want_pacing = !(novsync && !strcmp(novsync, "0"));
     SDL_SysWMinfo wm;
@@ -630,6 +761,11 @@ int floor_init(RunOpts *o, const char *title) {
     int have_wm = SDL_GetWindowWMInfo(win, &wm) == SDL_TRUE;
 #ifdef __APPLE__
     if (have_wm && wm.subsystem == SDL_SYSWM_COCOA) nswindow = (void *)wm.info.cocoa.window;
+    if (nswindow) {                     /* black, not the system's window colour, for the moment before anything is drawn */
+        Class color = objc_getClass("NSColor");
+        id black = color ? ((id (*)(Class, SEL))objc_msgSend)(color, sel_registerName("blackColor")) : NULL;
+        if (black) ((void (*)(id, SEL, id))objc_msgSend)((id)nswindow, sel_registerName("setBackgroundColor:"), black);
+    }
     if (want_direct) {
         metal_view = SDL_Metal_CreateView(win);
         void *layer = metal_view ? SDL_Metal_GetLayer(metal_view) : NULL;
@@ -934,6 +1070,8 @@ static void update_window_pixels(void) {
     if (w < 1) SDL_GetWindowSizeInPixels(win, &w, &h);
 #endif
     if (w < 1) SDL_GetWindowSize(win, &w, &h);
+    __atomic_store_n(&win_pw, w, __ATOMIC_RELAXED);
+    __atomic_store_n(&win_ph, h, __ATOMIC_RELAXED);
     gpu_window_size(w, h);
 }
 
@@ -962,7 +1100,7 @@ static void handle_event(SDL_Event *ev, int *quit) {
     if (ev->type == SDL_QUIT) { __atomic_store_n(quit, 1, __ATOMIC_RELAXED); return; }
     if (ev->type == SDL_WINDOWEVENT && (ev->window.event == SDL_WINDOWEVENT_SIZE_CHANGED || ev->window.event == SDL_WINDOWEVENT_EXPOSED)) {
         update_window_pixels();
-        if (direct) show_again();
+        show_again();
     }
     pthread_mutex_lock(&in_mu);
     switch (ev->type) {
@@ -1028,6 +1166,11 @@ static double wall_ms(void) {
 void floor_publish(void) {
     if (headless) return;
 #ifdef CB_SDL
+    if (booting) {
+        /* nothing drawn yet: the boot picture stays up */
+        if (show_gpu ? gpu_frame_count() == 0 : !fb_drawn) return;
+        booting = 0;
+    }
     __atomic_store_n(&shown_kind, show_gpu, __ATOMIC_RELAXED);
     if (direct) {
         /* a GPU frame is already where the presenter will find it; one that was shown
@@ -1041,6 +1184,7 @@ void floor_publish(void) {
         pthread_mutex_lock(&shown_mu);
         if (!show_gpu) memcpy(shown_fb, fb, (size_t)fbw * (size_t)fbh * sizeof *fb);
         shown_is_gpu = show_gpu;
+        shown_boot = 0;
         shown_dirty = 1;
         pthread_cond_signal(&shown_cv);
         pthread_mutex_unlock(&shown_mu);
@@ -1066,6 +1210,7 @@ void floor_publish(void) {
         memcpy(shown_fb, fb, (size_t)fbw * (size_t)fbh * sizeof *fb);
         shown_is_gpu = 0;
     }
+    shown_boot = 0;
     int was_dirty = shown_dirty;
     shown_dirty = 1;
     pthread_mutex_unlock(&shown_mu);
@@ -1111,6 +1256,9 @@ static void *present_main(void *arg) {
     cb_join_game_group();
 #endif
     uint32_t *mine = malloc((size_t)fbw * (size_t)fbh * sizeof *mine);
+    uint32_t *boot = NULL, black = 0xFF000000u;
+    size_t boot_cap = 0;
+    int boot_made_w = 0, boot_made_h = 0;
     double holdoff = 0;
     while (mine && !__atomic_load_n(quit, __ATOMIC_RELAXED)) {
         struct timespec until;
@@ -1119,14 +1267,30 @@ static void *present_main(void *arg) {
         if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
         pthread_mutex_lock(&shown_mu);
         if (!shown_dirty) pthread_cond_timedwait(&shown_cv, &shown_mu, &until);
-        int dirty = shown_dirty, is_gpu = shown_is_gpu;
-        if (dirty && !is_gpu) memcpy(mine, shown_fb, (size_t)fbw * (size_t)fbh * sizeof *mine);
+        int dirty = shown_dirty, is_gpu = shown_is_gpu, is_boot = shown_boot;
+        if (dirty && !is_gpu && !is_boot) memcpy(mine, shown_fb, (size_t)fbw * (size_t)fbh * sizeof *mine);
         shown_dirty = 0;
         pthread_mutex_unlock(&shown_mu);
         if (!dirty) continue;
         double p0 = wall_ms();
         int shown = 0;
-        if (p0 >= holdoff && __atomic_load_n(&win_visible, __ATOMIC_RELAXED)) shown = gpu_window_present(mine, fbw, fbh, is_gpu);
+        if (is_boot) {
+            /* made at the window's own size, so that it covers it exactly */
+            int w = __atomic_load_n(&win_pw, __ATOMIC_RELAXED), h = __atomic_load_n(&win_ph, __ATOMIC_RELAXED);
+            if (w > 8192) w = 8192;
+            if (h > 8192) h = 8192;
+            if (boot_px && w > 0 && h > 0 && (w != boot_made_w || h != boot_made_h)) {
+                boot_cover(w, h, &boot, &boot_cap);
+                if (boot && boot_cap >= (size_t)w * (size_t)h) { boot_made_w = w; boot_made_h = h; }
+            }
+            int ready = boot && boot_made_w > 0;
+            if (p0 >= holdoff && __atomic_load_n(&win_visible, __ATOMIC_RELAXED))
+                shown = ready ? gpu_window_present(boot, boot_made_w, boot_made_h, 0) : gpu_window_present(&black, 1, 1, 0);
+            if (shown) boot_shown(1);
+        } else if (p0 >= holdoff && __atomic_load_n(&win_visible, __ATOMIC_RELAXED)) {
+            shown = gpu_window_present(mine, fbw, fbh, is_gpu);
+            if (shown) boot_shown(0);
+        }
         double took = wall_ms() - p0;
         pthread_mutex_lock(&vb_mu);
         uint64_t vb_now = vb_count;
@@ -1148,10 +1312,34 @@ static void *present_main(void *arg) {
 #endif
     }
     free(mine);
+    free(boot);
     cb_leave_game_group();
     return NULL;
 }
 #endif
+
+/* the boot picture through SDL's renderer, covering the window; frames are copied to the window (no GPU drawing onto it) */
+static void boot_render(void) {
+    static SDL_Texture *t;
+    if (!boot_px) return;
+    if (!t) {
+        t = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, boot_w, boot_h);
+        if (!t) return;
+        SDL_SetTextureScaleMode(t, SDL_ScaleModeLinear);
+        SDL_UpdateTexture(t, NULL, boot_px, boot_w * (int)sizeof *boot_px);
+    }
+    int w = 0, h = 0;
+    if (SDL_GetRendererOutputSize(ren, &w, &h) || w < 1 || h < 1) return;
+    double s = (double)w / boot_w > (double)h / boot_h ? (double)w / boot_w : (double)h / boot_h;
+    SDL_Rect src;
+    src.w = (int)(w / s + 0.5);
+    src.h = (int)(h / s + 0.5);
+    if (src.w > boot_w) src.w = boot_w;
+    if (src.h > boot_h) src.h = boot_h;
+    src.x = (boot_w - src.w) / 2;
+    src.y = (boot_h - src.h) / 2;
+    SDL_RenderCopy(ren, t, &src, NULL);
+}
 
 /* The main thread's whole job while a game runs: wait in the OS event loop,
  * take input, and show each frame the game hands over (or, when the GPU
@@ -1159,7 +1347,7 @@ static void *present_main(void *arg) {
 void floor_window_loop(int *quit) {
 #ifdef CB_SDL
     double holdoff = 0, checked = 0, stalled = 0;
-    int have_capture = 0, have_cursor = 1, have_shown = 1;
+    int have_capture = 0, have_cursor = 1, have_shown = 1, boot_logical = 0;
     pthread_t present_thread;
     int presenting = direct && pthread_create(&present_thread, NULL, present_main, quit) == 0;
     SDL_StartTextInput();
@@ -1204,8 +1392,8 @@ void floor_window_loop(int *quit) {
         if (cursor != have_cursor) { SDL_ShowCursor(cursor ? SDL_ENABLE : SDL_DISABLE); have_cursor = cursor; }
 
         pthread_mutex_lock(&shown_mu);
-        int dirty = shown_dirty;
-        if (dirty) {
+        int dirty = shown_dirty, is_boot = shown_boot;
+        if (dirty && !is_boot) {
             if (shown_is_gpu) {
                 if (!tex_gpu || shown_gw != tex_gpu_w || shown_gh != tex_gpu_h) {
                     if (tex_gpu) SDL_DestroyTexture(tex_gpu);
@@ -1218,8 +1406,8 @@ void floor_window_loop(int *quit) {
                 SDL_UpdateTexture(tex, NULL, shown_fb, fbw * (int)sizeof *shown_fb);
                 cur_tex = tex;
             }
-            shown_dirty = 0;
         }
+        shown_dirty = 0;
         pthread_mutex_unlock(&shown_mu);
 
         int presented = 0;
@@ -1235,9 +1423,18 @@ void floor_window_loop(int *quit) {
                 skipped_presents++;
                 pthread_mutex_unlock(&stats_mu);
             } else {
+                if (is_boot != boot_logical) {
+                    /* the boot picture is placed on the window's own pixels, not the buffer's */
+                    if (is_boot) SDL_RenderSetLogicalSize(ren, 0, 0);
+                    else SDL_RenderSetLogicalSize(ren, fbw, fbh);
+                    boot_logical = is_boot;
+                }
+                SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
                 SDL_RenderClear(ren);
-                SDL_RenderCopy(ren, cur_tex, NULL, NULL);
+                if (is_boot) boot_render();
+                else SDL_RenderCopy(ren, cur_tex, NULL, NULL);
                 SDL_RenderPresent(ren);
+                boot_shown(is_boot);
                 double took = wall_ms() - p0;
                 pthread_mutex_lock(&stats_mu);
                 presents++;

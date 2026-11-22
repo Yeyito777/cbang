@@ -79,6 +79,8 @@ For automation there is `--headless --paused` with `cbang step DIR N`,
 - Assets applied together with the code, on the same tick.
 - Frames paced by the display, and swaps that pause the game for about a
   millisecond; `cbang perf DIR` shows the timings.
+- The window opens at once and shows the program's `assets/boot.ppm` while
+  the program compiles and until it draws (LANGUAGE.md, "Starting").
 
 ## Not built yet
 

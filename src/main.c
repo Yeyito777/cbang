@@ -1,6 +1,7 @@
 #include "cbang.h"
 #include <sys/stat.h>
 #include <unistd.h>
+#include <time.h>
 
 static void usage(void) {
     fputs(
@@ -137,6 +138,8 @@ static int cmd_apply(const char *dir, int check_only, int quick) {
 }
 
 int main(int argc, char **argv) {
+    struct timespec began;
+    clock_gettime(CLOCK_MONOTONIC, &began);
     if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) { usage(); return argc < 2; }
     const char *cmd = argv[1];
     if (!strcmp(cmd, "perf") && argc == 4 && !strcmp(argv[3], "reset")) {
@@ -210,6 +213,7 @@ int main(int argc, char **argv) {
     }
 
     RunOpts o = { 0 };
+    o.started_ms = (double)began.tv_sec * 1000.0 + (double)began.tv_nsec / 1e6;
     o.fps = 60;
     o.width = 320;
     o.height = 240;

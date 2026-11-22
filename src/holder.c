@@ -1507,10 +1507,10 @@ static void *game_main(void *arg) {
     return NULL;
 }
 
-int cb_run(const char *dir, RunOpts *o) {
-    prog_dir = dir;
+/* compiles the program and loads it: before the window opens with no window, after it with one */
+static int prepare(const char *dir) {
     CompileResult res;
-    if (cb_compile(dir, NULL, NULL, 0, &res)) {
+    if (cb_compile_cached(dir, &res) && cb_compile(dir, NULL, NULL, 0, &res)) {
         fputs(cb_diag.p ? cb_diag.p : "", stderr);
         fprintf(stderr, "cbang: %s does not compile\n", dir);
         return 1;
@@ -1524,15 +1524,6 @@ int cb_run(const char *dir, RunOpts *o) {
     Buf why = { 0 };
     buf_puts(&why, "");
     if (lib_open(res.lib_path, &cur, &why)) { fprintf(stderr, "cbang: %s\n", why.p); return 1; }
-    const char *env;
-    if ((env = getenv("CBANG_BUDGET")) && atoll(env) > 0) tick_budget = atoll(env);
-    if ((env = getenv("CBANG_MEM_MB")) && atoll(env) > 0) mem_limit = (size_t)atoll(env) << 20;
-
-    signal(SIGPIPE, SIG_IGN);
-    signal(SIGINT, on_signal);
-    signal(SIGTERM, on_signal);
-    if (server_start()) return 1;
-    if (floor_init(o, dir)) { unlink(sock_path); return 1; }
 
     memset(&host, 0, sizeof host);
     host.alloc = h_alloc;
@@ -1570,12 +1561,64 @@ int cb_run(const char *dir, RunOpts *o) {
     init_value(m, &m->types[m->state_type], ctx.state);
     for (int i = 0; i < m->ntypes; i++) pool_setup(&ctx.pools[i], m->types[i].size);
 
+    return 0;
+}
+
+/* With a window, the game's thread first compiles the program, while the
+ * window is already up showing the boot picture and the main thread answers
+ * the OS. Until the program starts, closing the window ends the process at
+ * once (boot_end): nothing of the program exists yet, and the compiler's
+ * files are written whole or not at all. */
+static pthread_mutex_t boot_mu = PTHREAD_MUTEX_INITIALIZER;
+static int boot_state;          /* 0 compiling, 1 the program is running, 2 it could not be started, 3 closed before it started */
+
+static void *boot_main(void *arg) {
+    (void)arg;
+    cb_cc_group = 1;
+    int failed = prepare(prog_dir);
+    cb_cc_group = 0;
+    pthread_mutex_lock(&boot_mu);
+    int go = !failed && !quitting();
+    boot_state = failed ? 2 : go ? 1 : 3;
+    pthread_mutex_unlock(&boot_mu);
+    if (!go) {
+        set_quit();
+        floor_wake();
+        return NULL;
+    }
+    fprintf(stderr, "cbang: running %s (code %s)%s\n", prog_dir, cur.m->code_hash, paused ? ", paused: advance with `cbang step`" : "");
+    return game_main(NULL);
+}
+
+/* the window closed: if the program never started, there is nothing to keep and nothing to wait for */
+static void boot_end(void) {
+    pthread_mutex_lock(&boot_mu);
+    if (boot_state != 0) { pthread_mutex_unlock(&boot_mu); return; }
+    pid_t cc = __atomic_load_n(&cb_cc_pid, __ATOMIC_RELAXED);
+    if (cc > 0) kill(-cc, SIGTERM);       /* its process group: the shell and the compiler under it */
+    unlink(sock_path);
+    fprintf(stderr, "cbang: closed before %s had started\n", prog_dir);
+    _exit(0);
+}
+
+int cb_run(const char *dir, RunOpts *o) {
+    prog_dir = dir;
+    const char *env;
+    if ((env = getenv("CBANG_BUDGET")) && atoll(env) > 0) tick_budget = atoll(env);
+    if ((env = getenv("CBANG_MEM_MB")) && atoll(env) > 0) mem_limit = (size_t)atoll(env) << 20;
     paused = o->paused;
-    if (o->headless) floor_set_virtual_ms(0);
-    fprintf(stderr, "cbang: running %s (code %s)%s\n", dir, m->code_hash, paused ? ", paused: advance with `cbang step`" : "");
     run_opts = o;
     tick_hz = o->fps > 0 ? o->fps : 0;
+    if (o->headless && prepare(dir)) return 1;
+
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+    if (server_start()) return 1;
+    if (floor_init(o, dir)) { unlink(sock_path); return 1; }
     if (o->headless) {
+        floor_set_virtual_ms(0);
+        fprintf(stderr, "cbang: running %s (code %s)%s\n", dir, cur.m->code_hash, paused ? ", paused: advance with `cbang step`" : "");
         game_main(NULL);
     } else {
         /* the game gets its own thread; this one stays with the window system */
@@ -1586,10 +1629,17 @@ int cb_run(const char *dir, RunOpts *o) {
 #ifdef __APPLE__
         if (o->fps > 0) game_group_make(1000.0 / o->fps);      /* before any of the threads that join it */
 #endif
-        if (pthread_create(&game, &attr, game_main, NULL)) { fprintf(stderr, "cbang: cannot start the game thread\n"); return 1; }
+        if (pthread_create(&game, &attr, boot_main, NULL)) { fprintf(stderr, "cbang: cannot start the game thread\n"); unlink(sock_path); return 1; }
         floor_window_loop(&want_quit);
         set_quit();
+        boot_end();
         pthread_join(game, NULL);
+        if (boot_state != 1) {
+            close(srv);
+            unlink(sock_path);
+            floor_shutdown();
+            return boot_state == 2;
+        }
     }
     swap_poll(1);
     close(srv);

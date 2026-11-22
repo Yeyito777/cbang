@@ -26,6 +26,24 @@ void init() { }   // once, on a fresh start
 void tick() { }   // every tick (60 per second by default)
 ```
 
+**Starting.** `cbang DIR` opens the window first and compiles the program
+while it is up, so the window appears at once however long the compile
+takes. Until the program's first frame, the window shows
+`changeable/assets/boot.ppm` if there is one, else black. That file is a
+binary PPM (`P6`, 8 bits a channel, at most 8192 x 8192 pixels), read from
+the directory as it is at start. It covers the window keeping its shape: it
+is scaled, smoothly, until it fills the window, and what is left over is cut
+off equally on both sides, so make it larger than the window and keep what
+matters near the middle. It stays up until the program draws: anything drawn
+into the pixel buffer, or a finished GPU frame, takes its place, so a
+program can show the same picture from its first tick and take over without
+a seam. Closing the window before the program has started ends the process
+at once; a program that does not compile prints its errors and the window
+closes. A start whose source has been built before (the same bytes in every
+file) loads that build without compiling anything. `cbang perf DIR` tells
+how long after start the window opened, the boot picture was shown and the
+first frame came. With `--headless` there is no window and no boot picture.
+
 ## Types
 
 | Type | Meaning |

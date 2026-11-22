@@ -2285,6 +2285,32 @@ start "$d" && {
     "$CB" quit "$d" >/dev/null
 }
 
+# a fresh start finds its library by the bytes of the source alone: any change is compiled again
+d=$(mkprog cached)
+cat > "$d/changeable/main.cbang" <<'X'
+int n;
+void init() { n = 1; }
+void tick() { }
+X
+code() { "$CB" "$1" --headless --ticks 1 2>&1 | sed -n 's/.*(code \([0-9a-f]*\)).*/\1/p'; }
+a=$(code "$d")
+b=$(code "$d")
+[ -n "$a" ] && [ "$a" = "$b" ] && ok || bad "a cached start runs the same code" "$a / $b"
+sed -i.bak 's/n = 1/n = 2/' "$d/changeable/main.cbang"
+c=$(code "$d")
+[ -n "$c" ] && [ "$c" != "$a" ] && ok || bad "an edited source is compiled again, not served from the cache" "$a / $c"
+mv "$d/changeable/main.cbang.bak" "$d/changeable/main.cbang"
+echo 'void helper() { }' > "$d/changeable/more.cbang"
+e=$(code "$d")
+[ -n "$e" ] && [ "$e" != "$a" ] && ok || bad "a new source file is compiled again" "$a / $e"
+rm "$d/changeable/more.cbang"
+echo 'void init() { x = ; }' > "$d/changeable/broken.cbang"
+out=$("$CB" "$d" --headless --ticks 1 2>&1)
+has "a new broken file is reported, not skipped" "$out" "does not compile"
+rm "$d/changeable/broken.cbang"
+f=$(code "$d")
+[ "$f" = "$a" ] && ok || bad "back to the first source, back to its library" "$a / $f"
+
 echo "== live swaps"
 
 d=$(mkprog swap)

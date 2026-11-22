@@ -1,5 +1,6 @@
 #include "cbang.h"
 #include <sys/stat.h>
+#include <unistd.h>
 
 void *xalloc(size_t n) {
     void *p = calloc(1, n ? n : 1);
@@ -69,12 +70,18 @@ char *read_file(const char *path, size_t *len) {
     return p;
 }
 
+/* whole or not at all: the file is written beside its place and moved in, so a
+ * process stopped half-way (a window closed during the compile) leaves no part of one */
 int write_file(const char *path, const char *data, size_t len) {
-    FILE *f = fopen(path, "wb");
+    static unsigned serial;
+    char tmp[4200];
+    snprintf(tmp, sizeof tmp, "%s.tmp%d.%u", path, (int)getpid(), __atomic_add_fetch(&serial, 1, __ATOMIC_RELAXED));
+    FILE *f = fopen(tmp, "wb");
     if (!f) return -1;
     size_t w = fwrite(data, 1, len, f);
-    fclose(f);
-    return w == len ? 0 : -1;
+    int bad = fclose(f) != 0 || w != len;
+    if (bad || rename(tmp, path)) { unlink(tmp); return -1; }
+    return 0;
 }
 
 int file_exists(const char *path) {

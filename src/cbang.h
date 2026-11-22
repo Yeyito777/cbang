@@ -6,6 +6,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdarg.h>
+#include <sys/types.h>
 
 #define CB_VERSION "cbang-0.1"
 
@@ -262,6 +263,9 @@ typedef struct {
  * NULL for a fresh build.
  * Diagnostics are left in cb_diag. */
 int cb_compile(const char *dir, const char *from_schema, const char *from_text, int holder_level, CompileResult *out);
+int cb_compile_cached(const char *dir, CompileResult *out);   /* a fresh start's library if already built, without parsing; 0 if found */
+extern volatile pid_t cb_cc_pid;      /* the C compiler while cb_compile runs it, else 0 */
+extern int cb_cc_group;               /* run it in a process group of its own (whose id is cb_cc_pid) */
 char *cb_emit_only(const char *dir);
 
 /* ---------- key codes ----------
@@ -295,6 +299,7 @@ typedef struct {
     long ticks;         /* 0 = run until quit */
     int fps;            /* 0 = unthrottled (headless only) */
     int width, height, scale;
+    double started_ms;  /* CLOCK_MONOTONIC when the process began, for the start-up times in `cbang perf` */
 } RunOpts;
 
 /* macOS: the calling thread joins the game's work interval, if there is one (holder.c); nothing elsewhere */

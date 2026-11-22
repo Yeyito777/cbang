@@ -4,6 +4,9 @@
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <unistd.h>
+#include <errno.h>
+#include <spawn.h>
+#include <sys/wait.h>
 
 extern const unsigned char cb_rt_h[];
 extern const unsigned int cb_rt_h_len;
@@ -33,9 +36,32 @@ static void scan_dir(const char *dir, int depth) {
     closedir(d);
 }
 
+/* the C compiler while it runs, so a holder closed during its first compile can stop it (holder.c);
+ * with cb_cc_group set it runs in a process group of its own, which is then stopped whole */
+volatile pid_t cb_cc_pid;
+int cb_cc_group;
+
 static int run_cc(const char *cmd, const char *errfile) {
     char *full = xfmt("%s 2> '%s'", cmd, errfile);
-    int rc = system(full);
+    char *argv[] = { "sh", "-c", full, NULL };
+    extern char **environ;
+    pid_t pid;
+    int rc = -1;
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    if (cb_cc_group) {
+        posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+        posix_spawnattr_setpgroup(&attr, 0);
+    }
+    int spawned = posix_spawn(&pid, "/bin/sh", NULL, &attr, argv, environ) == 0;
+    posix_spawnattr_destroy(&attr);
+    if (spawned) {
+        __atomic_store_n(&cb_cc_pid, pid, __ATOMIC_RELAXED);
+        int st = -1;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) { }
+        __atomic_store_n(&cb_cc_pid, 0, __ATOMIC_RELAXED);
+        rc = WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : -1;
+    }
     if (rc != 0) {
         char *err = read_file(errfile, NULL);
         Loc none = { 0 };
@@ -113,6 +139,50 @@ static Program *load_program(const char *dir, const char *from_text, char **main
         p->old = old;
     }
     return p;
+}
+
+/* A fresh start's library, if it is already built, found without parsing or
+ * checking anything. On a fresh start the code hash is the source hash: this
+ * cbang's version, rt.h, and the name and bytes of every source file except
+ * migrate.cbang, hashed exactly as load_program does. A library under that
+ * hash is what cb_compile would return after checking the same bytes, so this
+ * cannot give older code than the source. Returns 0 if found. */
+int cb_compile_cached(const char *dir, CompileResult *res) {
+    memset(res, 0, sizeof *res);
+    char *changeable = xfmt("%s/changeable", dir);
+    char *main_path = xfmt("%s/main.cbang", changeable), *migrate_path = xfmt("%s/migrate.cbang", changeable);
+    if (!file_exists(main_path)) return -1;
+    files = NULL;
+    nfiles = 0;
+    scan_dir(changeable, 0);
+    if (nfiles > 1) qsort(files, (size_t)nfiles, sizeof *files, cmp_str);
+    uint64_t h = fnv1a(CB_VERSION, strlen(CB_VERSION), FNV_SEED);
+    h = fnv1a(cb_rt_h, cb_rt_h_len, h);
+    for (int i = 0; i < nfiles; i++) {
+        if (!strcmp(files[i], migrate_path)) continue;
+        size_t len;
+        char *src = read_file(files[i], &len);
+        if (!src) return -1;
+        h = fnv1a(files[i] + strlen(changeable), strlen(files[i]) - strlen(changeable), h);
+        h = fnv1a(src, len + 1, h);
+        free(src);
+    }
+    char hash[17];
+    hash_hex(h, hash);
+    char *bin = xfmt("%s/binary", dir);
+    char *meta = read_file(xfmt("%s/%s.meta", bin, hash), NULL);
+    char schema[64], from[64], built_for[160], stack[64];
+    if (!meta || !meta_get(meta, "platform", built_for, sizeof built_for) || strcmp(built_for, platform()) || !meta_get(meta, "schema", schema, sizeof schema) ||
+        strlen(schema) != 16 || (meta_get(meta, "from", from, sizeof from) && from[0]))
+        return -1;
+    snprintf(res->lib_path, sizeof res->lib_path, "%s/%s.so", bin, hash);
+    if (!file_exists(res->lib_path) || !file_exists(xfmt("%s/schema-%s.cbang", bin, schema))) return -1;
+    memcpy(res->source_hash, hash, 17);
+    memcpy(res->code_hash, hash, 17);
+    memcpy(res->schema_hash, schema, 17);
+    if (meta_get(meta, "stack", stack, sizeof stack)) res->stack_bound = atol(stack);
+    res->cached = res->ok = 1;
+    return 0;
 }
 
 int cb_compile(const char *dir, const char *from_schema, const char *from_text, int holder_level, CompileResult *res) {

@@ -117,6 +117,11 @@ below exists to keep the two cleanly separable.
   accessibility client (window managers, screen readers) feels it.
 - The display's refresh reaches the game thread as a signal (a display link on
   macOS), not by blocking a present call.
+- The window opens before the program is compiled: the game thread compiles
+  it first, while the presenter shows the boot picture and the main thread
+  stays in the event loop. Until the program starts, closing the window ends
+  the process at once, stopping the compiler; every file the compiler keeps
+  is written whole or not at all, so nothing half-written is left behind.
 
 ## Cores
 
