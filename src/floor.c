@@ -619,7 +619,9 @@ static void boot_load(const char *dir) {
     free(d);
 }
 
-/* The boot picture made exactly w x h, covering, smoothed. Into *out (grown as needed); the presenter's only. */
+/* The boot picture made exactly w x h, covering, each pixel the nearest of
+ * the picture's (pixel art at a whole multiple stays exact). Into *out (grown
+ * as needed); the presenter's only. */
 static void boot_cover(int w, int h, uint32_t **out, size_t *cap) {
     size_t need = (size_t)w * (size_t)h;
     if (need > *cap) {
@@ -631,37 +633,21 @@ static void boot_cover(int w, int h, uint32_t **out, size_t *cap) {
     uint32_t *dst = *out;
     double s = (double)w / boot_w > (double)h / boot_h ? (double)w / boot_w : (double)h / boot_h;
     double ox = (boot_w - w / s) * 0.5, oy = (boot_h - h / s) * 0.5;
-    int *x0 = malloc((size_t)w * sizeof *x0);
-    uint16_t *fx = malloc((size_t)w * sizeof *fx);
-    if (!x0 || !fx) { free(x0); free(fx); return; }
+    int *col = malloc((size_t)w * sizeof *col);
+    if (!col) return;
     for (int x = 0; x < w; x++) {
-        double sx = ox + (x + 0.5) / s - 0.5;
-        if (sx < 0) sx = 0;
-        if (sx > boot_w - 1) sx = boot_w - 1;
-        x0[x] = (int)sx;
-        fx[x] = (uint16_t)((sx - x0[x]) * 256);
+        int sx = (int)floor(ox + (x + 0.5) / s);
+        col[x] = sx < 0 ? 0 : sx >= boot_w ? boot_w - 1 : sx;
     }
     for (int y = 0; y < h; y++) {
-        double sy = oy + (y + 0.5) / s - 0.5;
+        int sy = (int)floor(oy + (y + 0.5) / s);
         if (sy < 0) sy = 0;
-        if (sy > boot_h - 1) sy = boot_h - 1;
-        int y0 = (int)sy, y1 = y0 + 1 < boot_h ? y0 + 1 : y0;
-        uint32_t fy = (uint32_t)((sy - y0) * 256);
-        const uint32_t *r0 = boot_px + (size_t)y0 * boot_w, *r1 = boot_px + (size_t)y1 * boot_w;
+        if (sy >= boot_h) sy = boot_h - 1;
+        const uint32_t *row = boot_px + (size_t)sy * boot_w;
         uint32_t *o = dst + (size_t)y * w;
-        for (int x = 0; x < w; x++) {
-            int a = x0[x], b = a + 1 < boot_w ? a + 1 : a;
-            uint32_t f = fx[x], px = 0xFF000000u;
-            for (int sh = 0; sh < 24; sh += 8) {
-                uint32_t top = ((r0[a] >> sh) & 255) * (256 - f) + ((r0[b] >> sh) & 255) * f;
-                uint32_t bot = ((r1[a] >> sh) & 255) * (256 - f) + ((r1[b] >> sh) & 255) * f;
-                px |= ((top * (256 - fy) + bot * fy) >> 16) << sh;
-            }
-            o[x] = px;
-        }
+        for (int x = 0; x < w; x++) o[x] = row[col[x]];
     }
-    free(x0);
-    free(fx);
+    free(col);
 }
 
 /* the wall clock in the machine's time zone: year, month 1-12, day 1-31, hour, minute, second, as many as dst holds */
@@ -1333,7 +1319,7 @@ static void boot_render(void) {
     if (!t) {
         t = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, boot_w, boot_h);
         if (!t) return;
-        SDL_SetTextureScaleMode(t, SDL_ScaleModeLinear);
+        SDL_SetTextureScaleMode(t, SDL_ScaleModeNearest);
         SDL_UpdateTexture(t, NULL, boot_px, boot_w * (int)sizeof *boot_px);
     }
     int w = 0, h = 0;
