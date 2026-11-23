@@ -670,6 +670,7 @@ static void emit_struct(StructDecl *sd) {
         O("    %s;\n", cdecl(sd->fields[i]->type, xfmt("f_%s", sd->fields[i]->name)));
     if (!sd->nfields) O("    char _empty;\n");
     O("};\n");
+    O("_Static_assert(sizeof(%s) <= %lldu, \"%s is larger than the checker counted\");\n", sname(sd), (long long)CB_MAX_TYPE_BYTES, sd->name);
     const char *pre = sd->is_old ? "O" : "S";
     O("static void init_%s_%s(%s *p) {\n    memset(p, 0, sizeof *p);\n", pre, sd->name, sname(sd));
     for (int i = 0; i < sd->nfields; i++) {

@@ -53,6 +53,12 @@ below exists to keep the two cleanly separable.
   removed from the source.
 - A migration builds the new memory beside the old. If it fails, the swap is
   refused and nothing has changed. This is the only rollback in the system.
+- A migration costs what changed, not what exists. What it needs to know
+  (which old field feeds each new one, which types are laid out as before) is
+  worked out once per type; a value of an unchanged type is copied as bytes, a
+  pool of one moves to the new memory once nothing can fail, and only pages
+  of a large plain array that hold anything but zeros are copied into the
+  new globals, which start as untouched zero pages.
 - Recovery from a bad change is always another change. Therefore no change may
   be able to break swapping: the compiler, loader and swap path are fixed.
 - There is no fallback to a previous version.

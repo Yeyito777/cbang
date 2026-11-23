@@ -133,6 +133,13 @@ typedef struct Builtin {
  * to 5 predate this scheme. */
 #define CB_FLOOR_LEVEL 15
 
+/* A struct, or all globals together, may be at most 1 GB. The layout tables
+ * the holder reads (rt.h) hold sizes and offsets in 32 bits, so 4 GB is the
+ * hard end; a live change that moves the layout holds the old memory and the
+ * new together while it migrates, and a fresh start zeroes all of it. The
+ * generated C asserts it too. */
+#define CB_MAX_TYPE_BYTES ((int64_t)1 << 30)
+
 struct Expr {
     int kind;
     Loc loc;

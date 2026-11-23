@@ -1268,27 +1268,42 @@ static void check_default(Field *f, const char *owner) {
     }
 }
 
-#define MAX_TYPE_BYTES ((int64_t)1 << 28)
+#define MAX_TYPE_BYTES CB_MAX_TYPE_BYTES
 
-/* an upper bound on a type's size; -1 once it is absurd */
-static int64_t type_bytes(Type *t) {
-    int64_t n;
+/* a type's size and alignment as the generated C lays it out (emit.c: uint8_t
+ * for bool and byte, int32_t or float for the rest, CbHandle as two uint32_t,
+ * fields in order, an empty struct one byte); size -1 once it passes
+ * MAX_TYPE_BYTES */
+static int64_t type_layout(Type *t, int64_t *align) {
+    int64_t n, a, fa;
     switch (t->kind) {
-    case TY_BOOL: return 4;
-    case TY_HANDLE: return 8;
+    case TY_BOOL: case TY_BYTE: *align = 1; return 1;
+    case TY_HANDLE: *align = 4; return 8;
     case TY_STRUCT:
         n = 0;
+        a = 1;
         for (int i = 0; i < t->sd->nfields; i++) {
-            int64_t f = type_bytes(t->sd->fields[i]->type);
-            if (f < 0 || (n += f) > MAX_TYPE_BYTES) return -1;
+            int64_t f = type_layout(t->sd->fields[i]->type, &fa);
+            if (f < 0) return -1;
+            if (fa > a) a = fa;
+            n = (n + fa - 1) / fa * fa + f;
+            if (n > MAX_TYPE_BYTES) return -1;
         }
-        return n;
+        if (!t->sd->nfields) n = 1;
+        n = (n + a - 1) / a * a;
+        *align = a;
+        return n > MAX_TYPE_BYTES ? -1 : n;
     case TY_ARRAY:
-        n = type_bytes(t->elem);
+        n = type_layout(t->elem, align);
         if (n < 0 || n * t->count > MAX_TYPE_BYTES) return -1;
         return n * t->count;
-    default: return 4;
+    default: *align = 4; return 4;
     }
+}
+
+static int64_t cb_type_bytes(Type *t) {
+    int64_t a;
+    return type_layout(t, &a);
 }
 
 static void check_value_cycle(StructDecl *sd) {
@@ -1379,7 +1394,7 @@ static void declare_types(Program *p) {
         StructDecl *sd = i < p->nstructs ? p->structs[i] : st;
         Type whole = { TY_STRUCT };
         whole.sd = sd;
-        if (type_bytes(&whole) < 0) {
+        if (cb_type_bytes(&whole) < 0) {
             if (sd == st) diag(sd->nfields ? sd->fields[0]->loc : sd->loc, "the globals add up to more than %lld MB", (long long)(MAX_TYPE_BYTES >> 20));
             else diag(sd->loc, "struct %s is larger than %lld MB", sd->name, (long long)(MAX_TYPE_BYTES >> 20));
         }

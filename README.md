@@ -79,7 +79,10 @@ For automation there is `--headless --paused` with `cbang step DIR N`,
   read-only assets and a data directory for saves.
 - Assets applied together with the code, on the same tick.
 - Frames paced by the display, and swaps that pause the game for about a
-  millisecond; `cbang perf DIR` shows the timings.
+  millisecond; one that changes the memory's layout pauses it for the time it
+  takes to copy the globals that are not zero (AnyCraft with 235 MB of them:
+  about 75 ms on a desktop), types whose layout did not change copied whole
+  and their pools handed over as they are. `cbang perf DIR` shows the timings.
 - The window opens at once and shows the program's `assets/boot.ppm` while
   the program compiles and until it draws (LANGUAGE.md, "Starting").
 
@@ -98,4 +101,3 @@ For automation there is `--headless --paused` with `cbang step DIR N`,
 - A project's own `floor/` directory.
 - Growable arrays, multi-dimensional arrays, saving memory to disk.
 - The stack is checked against a fixed 6 MB limit, not resized at each swap.
-- An unchanged type is still copied when any other type's layout changes.

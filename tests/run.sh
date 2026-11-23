@@ -380,6 +380,29 @@ void init() { }
 void tick() { }
 X
 
+# globals are counted as they are laid out: a byte or bool is one byte, padding counts
+d=$(mkprog bigbytes)
+{ i=0; while [ $i -lt 20 ]; do echo "byte saves$i[16000000];"; i=$((i + 1)); done
+  echo "bool marks[16000000];"
+  echo "void init() { }"
+  echo "void tick() { }"; } > "$d/changeable/main.cbang"
+out=$("$CB" check "$d" 2>&1) && ok || bad "336 MB of byte and bool globals should compile" "$out"
+
+d=$(mkprog bigints)
+{ i=0; while [ $i -lt 17 ]; do echo "int cells$i[16000000];"; i=$((i + 1)); done
+  echo "void init() { }"
+  echo "void tick() { }"; } > "$d/changeable/main.cbang"
+out=$("$CB" check "$d" 2>&1)
+has "globals past 1 GB are refused" "$out" "the globals add up to more than 1024 MB"
+
+d=$(mkprog bigpad)
+{ echo "struct Pad { byte b; int i; }"
+  i=0; while [ $i -lt 9 ]; do echo "Pad pads$i[16000000];"; i=$((i + 1)); done
+  echo "void init() { }"
+  echo "void tick() { }"; } > "$d/changeable/main.cbang"
+out=$("$CB" check "$d" 2>&1)
+has "padding between fields is counted" "$out" "the globals add up to more than 1024 MB"
+
 d=$(mkprog biglocal)
 cat > "$d/changeable/main.cbang" <<'X'
 void init() { }
@@ -2557,6 +2580,95 @@ X
     has "renamed global converted by migrate state" "$out" "score = 70"
     has "nested struct migrated inside a global" "$out" "flagship = { pos = { x = 3.0, y = 0.0, z = 1.5 }, fuel = \[0, 0, 9, 0, 0\] }"
     has "array of structs grew and kept its values" "$out" "{ pos = { x = 0.0, y = 5.0, z = 1.5 }, fuel = \[0, 0, 0, 0, 0\] }, { pos = { x = 0.0, y = 0.0, z = 1.5 }"
+    "$CB" quit "$d" >/dev/null
+}
+
+# a migration copies large arrays whole, keeping each value, whether they grow or shrink;
+# a pool whose type did not change is handed to the new memory as it is
+d=$(mkprog migbig)
+cat > "$d/changeable/main.cbang" <<'X'
+enum Kind { RED, GREEN, BLUE }
+struct Box { int v; }
+struct Pair { int a; float b; Kind k; }
+int big[300000];
+byte raw[300000];
+float wide[300000];
+Box@ boxes[1000];
+Pair pairs[1000];
+Kind kinds[1000];
+int sparse[100000];
+void init() {
+    try sparse[50000] = 9;
+    try sparse[99999] = 4;
+    for (int i = 0; i < 300000; i++) { try big[i] = i % 1000 + 1; try raw[i] = (byte)(i % 251); try wide[i] = (float)(i % 100) * 0.5; }
+    for (int i = 0; i < 1000; i++) {
+        try boxes[i] = new Box;
+        try boxes[i].v = i;
+        try pairs[i].a = i;
+        try pairs[i].b = 2.0;
+        if (i % 2 == 0) { try kinds[i] = BLUE; try pairs[i].k = GREEN; }
+    }
+    try free boxes[7];
+}
+void tick() { }
+X
+start "$d" && {
+    cat > "$d/changeable/main.cbang" <<'X'
+enum Kind { RED, GREEN, BLUE }
+struct Box { int v; }
+struct Pair { int a; float b; Kind k; }
+int first;
+int big[400000];
+byte raw[200000];
+float wide[300000];
+Box@ boxes[1000];
+Pair pairs[1000];
+Kind kinds[1000];
+int sparse[100000];
+int sum_sparse;
+int sum_big;
+int sum_raw;
+int sum_wide;
+int sum_box;
+int sum_pair;
+int blues;
+int greens;
+int done;
+void init() { }
+void tick() {
+    if (done == 1) { return; }
+    done = 1;
+    for (int i = 0; i < 400000; i++) { try sum_big += big[i]; }
+    for (int i = 0; i < 100000; i++) { try sum_sparse += sparse[i] * (i % 7 + 1); }
+    for (int i = 0; i < 200000; i++) { try sum_raw += (int)raw[i]; }
+    for (int i = 0; i < 300000; i++) { try sum_wide += (int)wide[i]; }
+    for (int i = 0; i < 1000; i++) {
+        int v = boxes[i].v catch -1000;
+        sum_box += v;
+        try sum_pair += pairs[i].a + (int)pairs[i].b;
+        Kind kd = kinds[i] catch RED;
+        if (kd == BLUE) { blues += 1; }
+        Kind kp = pairs[i].k catch RED;
+        if (kp == GREEN) { greens += 1; }
+    }
+    try boxes[7] = new Box;
+    try boxes[7].v = 77;
+    try free boxes[8];
+}
+X
+    out=$("$CB" apply "$d" 2>&1)
+    has "large arrays migrate" "$out" "memory migrated"
+    "$CB" step "$d" 1 >/dev/null
+    out=$("$CB" dump "$d")
+    has "a grown int array kept every value, and its new end is zero" "$out" "sum_big = 150150000"
+    has "a mostly zero array kept its few values" "$out" "sum_sparse = 83"
+    has "a shrunk byte array kept the values that fit" "$out" "sum_raw = 24995206"
+    has "a float array kept every value" "$out" "sum_wide = 7350000"
+    has "an unchanged pool kept its objects, and the freed one stayed freed" "$out" "sum_box = 498493"
+    has "an array of unchanged structs kept its values" "$out" "sum_pair = 501500"
+    has "an array of an unchanged enum kept its values" "$out" "blues = 500"
+    has "an enum inside an unchanged struct kept its values" "$out" "greens = 500"
+    has "the handed-over pool takes new objects and frees them" "$out" "Box: 999 alive"
     "$CB" quit "$d" >/dev/null
 }
 

@@ -87,8 +87,11 @@ Everything starts zeroed unless it has a default. Only `int`, `float`, `bool`,
 initialiser syntax, so fill them in `init`.
 
 Limits: an array has at most 16,777,216 elements; a struct, or all globals
-together, at most 256 MB; pools together 1 GB (`CBANG_MEM_MB`); the stack 6 MB.
-Memory a pool has grown into is reused by later objects but not returned.
+together, at most 1 GB, counted as laid out (a `byte` or `bool` is one byte,
+an `int`, `float`, enum or `Error` four, a handle eight, with the padding
+between fields); pools together 1 GB (`CBANG_MEM_MB`); the stack 6 MB.
+Globals the program never writes take no memory. Memory a pool has grown into
+is reused by later objects but not returned.
 
 ## Objects
 
