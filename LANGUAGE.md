@@ -838,4 +838,6 @@ program is still one piece. A source file's functions stay in one piece where
 it fits, so they can be inlined into each other; a small function is copied
 into every piece that calls it, and one called only from its own piece stays
 `static`, so the pieces run as fast as one file. The whole file is kept in
-`binary/` as before.
+`binary/` as before. Pieces can leave a function out of line that one file
+inlines, which counts against the stack bound; a build in pieces over the
+limit is made again as one file, so what built before still builds.

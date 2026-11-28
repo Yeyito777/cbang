@@ -854,6 +854,13 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     /* A function called from another piece is CB_FN, hidden inside the library;
      * the rest are static, as free to inline as in one piece. */
     O("#define CB_FN __attribute__((visibility(\"hidden\")))\n\n");
+    /* a program may be emitted again (compile.c, a build in one piece after one in pieces) */
+    for (int i = 0; i < p->nstructs; i++) p->structs[i]->emitted = 0;
+    p->state->emitted = 0;
+    if (p->old) {
+        for (int i = 0; i < p->old->nstructs; i++) p->old->structs[i]->emitted = 0;
+        if (p->old->state) p->old->state->emitted = 0;
+    }
     for (int i = 0; i < p->nstructs; i++) emit_struct(p->structs[i]);
     emit_struct(p->state);
     if (p->old && p->nmigrates) {
