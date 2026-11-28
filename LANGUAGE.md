@@ -835,8 +835,7 @@ program take turns.
 A build's C is compiled in pieces at once, one for each core (`CBANG_JOBS=N`
 to choose how many), each piece no smaller than 256 KB of C, so a small
 program is still one piece. A source file's functions stay in one piece where
-it fits, so they can be inlined into each other; a small function, and any
-function that is part of a recursion, is copied into every piece that calls
-it (so the stack bound is no larger than in one file), and one called only from its own piece stays
+it fits, so they can be inlined into each other; a small function is copied
+into every piece that calls it, and one called only from its own piece stays
 `static`, so the pieces run as fast as one file. The whole file is kept in
 `binary/` as before.

@@ -836,17 +836,6 @@ static void assign_units(Program *p, Buf *texts, int n, int units, int *unit_of)
         for (int i = runs[r].from; i < runs[r].to; i++) unit_of[i] = best;
         fill[best] += runs[r].size;
     }
-    /* functions that call each other round in a circle have their home in one
-     * piece, the piece of the first of them */
-    int *scc_unit = xalloc(sizeof(int) * (size_t)(p->nscc + 1));
-    for (int s = 0; s <= p->nscc; s++) scc_unit[s] = -1;
-    for (int i = 0; i < p->nfuncs; i++) {
-        Func *f = p->funcs[i];
-        if (!f->recursive || f->scc < 0 || f->scc >= p->nscc) continue;
-        if (scc_unit[f->scc] < 0) scc_unit[f->scc] = unit_of[i];
-        else unit_of[i] = scc_unit[f->scc];
-    }
-    free(scc_unit);
     free(fill);
     free(runs);
 }
@@ -909,17 +898,11 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     if (units > 1) assign_units(p, texts, n, units, unit_of);
 
     /* A small function is copied, static, into every piece that calls it, so
-     * that it is inlined as it would be in one piece; so is every function that
-     * calls round in a circle, whatever its size. The stack bound counts each of
-     * those frames times its depth limit (1000 by default), so one of them left
-     * out of line where one piece would have inlined it costs megabytes
-     * (AnyCraft, Nov 2026: hydrology_in, called from other pieces, kept its own
-     * 1.2 KB frame: +1.2 MB on whale, +1 MB on the Mac; copied, the bound fell
-     * below one piece's). The rest live in one piece, and are CB_FN if a
-     * function in another piece calls them. */
+     * that it is inlined as it would be in one piece; the rest live in one
+     * piece, and are CB_FN if a function in another piece calls them. */
     char *small = xalloc((size_t)(n + 1));
     for (int i = 0; i < p->nfuncs && units > 1 && !call_unknown; i++)
-        small[i] = (texts[i].n <= DUP_MAX || p->funcs[i]->recursive) && strcmp(p->funcs[i]->name, "init") && strcmp(p->funcs[i]->name, "tick");
+        small[i] = texts[i].n <= DUP_MAX && strcmp(p->funcs[i]->name, "init") && strcmp(p->funcs[i]->name, "tick");
     int *ncallees = xalloc(sizeof(int) * (size_t)(n + 1)), **callees = xalloc(sizeof(int *) * (size_t)(n + 1));
     for (int e = 0; e + 1 < ncall_edges; e += 2) PUSH(callees[call_edges[e]], ncallees[call_edges[e]], call_edges[e + 1]);
     char *in = xalloc((size_t)units * (size_t)(n + 1));     /* in[k * n + i]: function i is in piece k */
