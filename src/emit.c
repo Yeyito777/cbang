@@ -15,6 +15,12 @@ static int nloops;
 
 #define O(...) buf_printf(out, __VA_ARGS__)
 
+/* calls between functions, seen as they are emitted: pairs of indexes into the
+ * program's functions, from the one being emitted (calls_from) to its callee */
+static int calls_from = -1;
+static int *call_edges, ncall_edges;
+static int call_unknown;    /* a call to a function not found by its index: everything is kept external */
+
 static const char *sname(StructDecl *sd) {
     return xfmt("struct %s_%s", sd->is_old ? "O" : "S", sd->name);
 }
@@ -211,6 +217,11 @@ static void emit_call(Expr *e) {
         return;
     }
     Func *fn = e->fn;
+    if (calls_from >= 0 && fn->index >= 0 && fn->index < P->nfuncs && P->funcs[fn->index] == fn) {
+        int edge[2] = { calls_from, fn->index };
+        PUSH(call_edges, ncall_edges, edge[0]);
+        PUSH(call_edges, ncall_edges, edge[1]);
+    } else if (calls_from >= 0) call_unknown = 1;
     if (fn->ret->kind != TY_VOID) O("%s __r%d; ", ctype(fn->ret), id);
     O("int __c%d = fn_%s(c%s%s); ", id, fn->name, args.p, fn->ret->kind != TY_VOID ? xfmt(", &__r%d", id) : "");
     O("if (__c%d) ", id);
@@ -741,21 +752,31 @@ static void emit_tables(void) {
     O("};\n");
 }
 
+/* a function's C signature, without linkage */
+static void emit_sig(Func *f) {
+    if (f->is_migrate) {
+        O("int mig_%s(CbCtx *c, const void *__old, void *__new)", f->mig_type);
+        return;
+    }
+    O("int fn_%s(CbCtx *c", f->name);
+    for (int i = 0; i < f->nparams; i++) O(", %s", cdecl(f->params[i]->type, vname(f->params[i])));
+    if (f->ret->kind != TY_VOID) O(", %s *__ret", ctype(f->ret));
+    O(")");
+}
+
 static void emit_func(Func *f) {
     F = f;
     ntgt = 0;
     tgt[ntgt++] = 0;
     nloops = 0;
+    emit_sig(f);
     if (f->is_migrate) {
-        O("static int mig_%s(CbCtx *c, const void *__old, void *__new) {\n    int __e = 0; (void)c;\n", f->mig_type);
+        O(" {\n    int __e = 0; (void)c;\n");
         Var *vo = f->params[0], *vn = f->params[1];
         O("    const %s *l_%s_%d = __old; %s *l_%s_%d = __new;\n", sname(f->mig_old_sd), vo->name, vo->id, sname(f->mig_sd), vn->name, vn->id);
         O("    (void)l_%s_%d; (void)l_%s_%d;\n", vo->name, vo->id, vn->name, vn->id);
     } else {
-        O("static int fn_%s(CbCtx *c", f->name);
-        for (int i = 0; i < f->nparams; i++) O(", %s", cdecl(f->params[i]->type, vname(f->params[i])));
-        if (f->ret->kind != TY_VOID) O(", %s *__ret", ctype(f->ret));
-        O(") {\n    int __e = 0;\n    struct S_state *st = (struct S_state *)c->state; (void)st;\n");
+        O(" {\n    int __e = 0;\n    struct S_state *st = (struct S_state *)c->state; (void)st;\n");
         if (f->recursive) {
             O("    if (c->depth[%d] >= %du) { cb_raise(c, CB_E_DEPTH, \"%s\", %d); return CB_E_DEPTH; }\n", f->depth_slot,
               (unsigned)f->depth_limit, f->name, f->loc.line);
@@ -770,12 +791,69 @@ static void emit_func(Func *f) {
     F = NULL;
 }
 
+/* Pieces of the program compiled apart (compile.c cuts the C at CB_UNIT_MARK):
+ * a source file's functions stay in one piece, so that they can be inlined
+ * into each other, unless the file is larger than a piece; the largest go
+ * first, each into the smallest piece so far. */
+typedef struct { int from, to; size_t size; } Run;
+/* Functions up to this many bytes of C are copied into each piece that calls
+ * them. On AnyCraft (Nov 2026, 18k functions, 12 pieces, gcc, instructions a
+ * tick against one piece): no copies +8-10%, 2 KB +1-3%, 6 KB -0.5..+0.6%,
+ * 12 KB +0.6..+1.5% and a third more compile work. */
+#define DUP_MAX 6144
+static int cmp_run_size(const void *a, const void *b) {
+    const Run *x = a, *y = b;
+    if (x->size != y->size) return x->size < y->size ? 1 : -1;
+    return x->from - y->from;
+}
+static void assign_units(Program *p, Buf *texts, int n, int units, int *unit_of) {
+    size_t total = 0;
+    for (int i = 0; i < n; i++) total += texts[i].n;
+    size_t target = total / (size_t)units + 1;
+    Run *runs = NULL;
+    int nruns = 0;
+    for (int i = 0; i < n;) {
+        Func *f = i < p->nfuncs ? p->funcs[i] : p->migrates[i - p->nfuncs];
+        int j = i;
+        size_t size = 0;
+        while (j < n) {
+            Func *g = j < p->nfuncs ? p->funcs[j] : p->migrates[j - p->nfuncs];
+            if (j > i && (!f->loc.file || !g->loc.file || strcmp(f->loc.file, g->loc.file))) break;
+            if (j > i && size + texts[j].n > target) break;
+            size += texts[j].n;
+            j++;
+        }
+        Run r = { i, j, size };
+        PUSH(runs, nruns, r);
+        i = j;
+    }
+    qsort(runs, (size_t)nruns, sizeof *runs, cmp_run_size);
+    size_t *fill = xalloc(sizeof *fill * (size_t)units);
+    for (int r = 0; r < nruns; r++) {
+        int best = 0;
+        for (int k = 1; k < units; k++)
+            if (fill[k] < fill[best]) best = k;
+        for (int i = runs[r].from; i < runs[r].to; i++) unit_of[i] = best;
+        fill[best] += runs[r].size;
+    }
+    free(fill);
+    free(runs);
+}
+
 char *cb_emit(Program *p, const char *code_hash, const char *source_hash, const char *schema_hash, const char *from_hash) {
+    return cb_emit_units(p, code_hash, source_hash, schema_hash, from_hash, 1, 0);
+}
+
+char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, const char *schema_hash, const char *from_hash,
+                    int max_units, size_t unit_min) {
     Buf b = { 0 };
     out = &b;
     P = p;
     label = 0;
     O("/* generated by %s: do not edit */\n#include \"rt.h\"\n\n", CB_VERSION);
+    /* A function called from another piece is CB_FN, hidden inside the library;
+     * the rest are static, as free to inline as in one piece. */
+    O("#define CB_FN __attribute__((visibility(\"hidden\")))\n\n");
     for (int i = 0; i < p->nstructs; i++) emit_struct(p->structs[i]);
     emit_struct(p->state);
     if (p->old && p->nmigrates) {
@@ -785,27 +863,99 @@ char *cb_emit(Program *p, const char *code_hash, const char *source_hash, const 
     O("\n");
     emit_schema();
     O("\n");
-    for (int i = 0; i < p->nfuncs; i++) {
-        Func *f = p->funcs[i];
-        O("static int fn_%s(CbCtx *c", f->name);
-        for (int k = 0; k < f->nparams; k++) O(", %s", cdecl(f->params[k]->type, vname(f->params[k])));
-        if (f->ret->kind != TY_VOID) O(", %s *__ret", ctype(f->ret));
-        O(");\n");
-    }
-    O("\n");
-    for (int i = 0; i < p->nfuncs + p->nmigrates; i++) {
-        /* parallel bodies found inside a function must come before it */
+
+    /* every function's C on its own first (parallel bodies found inside one come before it) */
+    int n = p->nfuncs + p->nmigrates;
+    Buf *texts = xalloc(sizeof *texts * (size_t)(n + 1));
+    size_t *sig_at = xalloc(sizeof *sig_at * (size_t)(n + 1));
+    call_edges = NULL;
+    ncall_edges = 0;
+    call_unknown = 0;
+    size_t total = 0;
+    for (int i = 0; i < n; i++) {
         Buf body = { 0 };
         buf_puts(&body, "");
         outlined.n = 0;
         if (outlined.p) outlined.p[0] = 0;
         out = &body;
+        calls_from = i < p->nfuncs ? i : -1;
         emit_func(i < p->nfuncs ? p->funcs[i] : p->migrates[i - p->nfuncs]);
-        out = &b;
-        if (outlined.n) buf_puts(&b, outlined.p);
-        buf_puts(&b, body.p);
+        calls_from = -1;
+        buf_puts(&texts[i], "");
+        if (outlined.n) buf_putn(&texts[i], outlined.p, outlined.n);
+        sig_at[i] = texts[i].n;     /* the definition's linkage goes here, once it is known */
+        buf_putn(&texts[i], body.p, body.n);
+        total += texts[i].n;
         free(body.p);
     }
+    out = &b;
+
+    int units = max_units < 1 ? 1 : max_units;
+    if (unit_min && (size_t)units > total / unit_min) units = (int)(total / unit_min);
+    if (units > n) units = n;
+    if (units < 1) units = 1;
+    int *unit_of = xalloc(sizeof(int) * (size_t)(n + 1));
+    if (units > 1) assign_units(p, texts, n, units, unit_of);
+
+    /* A small function is copied, static, into every piece that calls it, so
+     * that it is inlined as it would be in one piece; the rest live in one
+     * piece, and are CB_FN if a function in another piece calls them. */
+    char *small = xalloc((size_t)(n + 1));
+    for (int i = 0; i < p->nfuncs && units > 1 && !call_unknown; i++)
+        small[i] = texts[i].n <= DUP_MAX && strcmp(p->funcs[i]->name, "init") && strcmp(p->funcs[i]->name, "tick");
+    int *ncallees = xalloc(sizeof(int) * (size_t)(n + 1)), **callees = xalloc(sizeof(int *) * (size_t)(n + 1));
+    for (int e = 0; e + 1 < ncall_edges; e += 2) PUSH(callees[call_edges[e]], ncallees[call_edges[e]], call_edges[e + 1]);
+    char *in = xalloc((size_t)units * (size_t)(n + 1));     /* in[k * n + i]: function i is in piece k */
+    int *todo = xalloc(sizeof(int) * (size_t)(n + 1));
+    for (int k = 0; k < units; k++) {
+        char *ink = in + (size_t)k * (size_t)n;
+        int ntodo = 0;
+        for (int i = 0; i < n; i++)
+            if (unit_of[i] == k) { ink[i] = 1; todo[ntodo++] = i; }
+        while (ntodo) {
+            int f = todo[--ntodo];
+            for (int c = 0; c < ncallees[f]; c++) {
+                int g = callees[f][c];
+                if (small[g] && !ink[g]) { ink[g] = 1; todo[ntodo++] = g; }
+            }
+        }
+    }
+    char *external = xalloc((size_t)(n + 1));
+    for (int i = 0; i < n; i++)
+        external[i] = i >= p->nfuncs || !strcmp(p->funcs[i]->name, "init") || !strcmp(p->funcs[i]->name, "tick") || call_unknown;
+    for (int k = 0; k < units; k++)
+        for (int e = 0; e + 1 < ncall_edges; e += 2)
+            if (in[(size_t)k * (size_t)n + (size_t)call_edges[e]] && !small[call_edges[e + 1]] && unit_of[call_edges[e + 1]] != k)
+                external[call_edges[e + 1]] = 1;
+
+    for (int i = 0; i < n; i++)
+        if (external[i]) { O("CB_FN "); emit_sig(i < p->nfuncs ? p->funcs[i] : p->migrates[i - p->nfuncs]); O(";\n"); }
+    for (int k = 0; k < units; k++) {
+        char *ink = in + (size_t)k * (size_t)n;
+        O("%s", CB_UNIT_MARK);
+        for (int i = 0; i < n; i++)
+            if (ink[i] && !external[i]) { O("static "); emit_sig(p->funcs[i]); O(";\n"); }
+        O("\n");
+        for (int i = 0; i < n; i++) {
+            if (!ink[i]) continue;
+            buf_putn(&b, texts[i].p, sig_at[i]);
+            O("%s", external[i] ? "CB_FN " : "static ");
+            buf_putn(&b, texts[i].p + sig_at[i], texts[i].n - sig_at[i]);
+        }
+    }
+    for (int i = 0; i < n; i++) free(texts[i].p);
+    free(texts);
+    free(sig_at);
+    free(unit_of);
+    free(external);
+    free(small);
+    for (int i = 0; i < n; i++) free(callees[i]);
+    free(callees);
+    free(ncallees);
+    free(in);
+    free(todo);
+    free(call_edges);
+    call_edges = NULL;
 
     emit_tables();
     O("static const CbErrName cb_errors[] = {\n");

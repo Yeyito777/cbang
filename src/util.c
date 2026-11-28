@@ -37,13 +37,14 @@ static void buf_reserve(Buf *b, size_t extra) {
     }
 }
 
-void buf_puts(Buf *b, const char *s) {
-    size_t n = strlen(s);
+void buf_putn(Buf *b, const char *s, size_t n) {
     buf_reserve(b, n);
     memcpy(b->p + b->n, s, n);
     b->n += n;
     b->p[b->n] = 0;
 }
+
+void buf_puts(Buf *b, const char *s) { buf_putn(b, s, strlen(s)); }
 
 void buf_printf(Buf *b, const char *fmt, ...) {
     va_list ap, ap2;
@@ -93,6 +94,46 @@ uint64_t fnv1a(const void *data, size_t n, uint64_t h) {
     const unsigned char *p = data;
     for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ULL; }
     return h;
+}
+
+static uint32_t nmap_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    while (*s) { h ^= (unsigned char)*s++; h *= 16777619u; }
+    return h;
+}
+
+void *nmap_get(const NameMap *m, const char *key) {
+    if (!m->cap) return NULL;
+    for (uint32_t i = nmap_hash(key) & (uint32_t)(m->cap - 1);; i = (i + 1) & (uint32_t)(m->cap - 1)) {
+        if (!m->keys[i]) return NULL;
+        if (!strcmp(m->keys[i], key)) return m->vals[i];
+    }
+}
+
+void nmap_put(NameMap *m, const char *key, void *val) {
+    if ((m->n + 1) * 2 > m->cap) {
+        NameMap big = { 0 };
+        big.cap = m->cap ? m->cap * 2 : 64;
+        big.keys = xalloc(sizeof *big.keys * (size_t)big.cap);
+        big.vals = xalloc(sizeof *big.vals * (size_t)big.cap);
+        for (int i = 0; i < m->cap; i++)
+            if (m->keys[i]) nmap_put(&big, m->keys[i], m->vals[i]);
+        free(m->keys);
+        free(m->vals);
+        *m = big;
+    }
+    uint32_t i = nmap_hash(key) & (uint32_t)(m->cap - 1);
+    for (; m->keys[i]; i = (i + 1) & (uint32_t)(m->cap - 1))
+        if (!strcmp(m->keys[i], key)) return;
+    m->keys[i] = key;
+    m->vals[i] = val;
+    m->n++;
+}
+
+void nmap_clear(NameMap *m) {
+    free(m->keys);
+    free(m->vals);
+    memset(m, 0, sizeof *m);
 }
 
 /* the identity of a file's content: used for assets, and to recognise a shader's text */

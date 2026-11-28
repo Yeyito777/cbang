@@ -250,26 +250,62 @@ static EnumDecl *find_enum(Program *p, const char *name) {
         if (!strcmp(p->enums[i]->name, name)) return p->enums[i];
     return NULL;
 }
+/* Lookups by name. Functions and constants are only ever appended, so an index
+ * of a program grows with it; enums are sorted once declared, so their index is
+ * rebuilt then (idx_reset), and whenever the program or its counts change. */
+typedef struct { NameMap m; Program *p; int n, total; } NameIdx;
+static NameIdx func_idx, const_idx, enum_idx;
+typedef struct { EnumDecl *ed; int val; } EnumAt;
+
+static void idx_reset(void) {
+    NameIdx *all[] = { &func_idx, &const_idx, &enum_idx };
+    for (int i = 0; i < 3; i++) {
+        nmap_clear(&all[i]->m);
+        all[i]->p = NULL;
+        all[i]->n = all[i]->total = 0;
+    }
+}
 static Func *find_func(const char *name) {
-    for (int i = 0; i < P->nfuncs; i++)
-        if (!strcmp(P->funcs[i]->name, name)) return P->funcs[i];
-    return NULL;
+    if (func_idx.p != P || func_idx.n > P->nfuncs) { nmap_clear(&func_idx.m); func_idx.p = P; func_idx.n = 0; }
+    for (; func_idx.n < P->nfuncs; func_idx.n++) nmap_put(&func_idx.m, P->funcs[func_idx.n]->name, P->funcs[func_idx.n]);
+    return nmap_get(&func_idx.m, name);
 }
 static ConstDecl *find_const(const char *name) {
-    for (int i = 0; i < P->nconsts; i++)
-        if (!strcmp(P->consts[i]->name, name)) return P->consts[i];
-    return NULL;
+    if (const_idx.p != P || const_idx.n > P->nconsts) { nmap_clear(&const_idx.m); const_idx.p = P; const_idx.n = 0; }
+    for (; const_idx.n < P->nconsts; const_idx.n++) nmap_put(&const_idx.m, P->consts[const_idx.n]->name, P->consts[const_idx.n]);
+    return nmap_get(&const_idx.m, name);
 }
 static Field *find_field(StructDecl *sd, const char *name) {
-    for (int i = 0; i < sd->nfields; i++)
-        if (!strcmp(sd->fields[i]->name, name)) return sd->fields[i];
-    return NULL;
+    if (sd->nfields < 8) {
+        for (int i = 0; i < sd->nfields; i++)
+            if (!strcmp(sd->fields[i]->name, name)) return sd->fields[i];
+        return NULL;
+    }
+    if (sd->fmap_n > sd->nfields) { nmap_clear(&sd->fmap); sd->fmap_n = 0; }
+    for (; sd->fmap_n < sd->nfields; sd->fmap_n++) nmap_put(&sd->fmap, sd->fields[sd->fmap_n]->name, sd->fields[sd->fmap_n]);
+    return nmap_get(&sd->fmap, name);
 }
 static int find_enum_member(const char *name, EnumDecl **ed, int *val) {
-    for (int i = 0; i < P->nenums; i++)
-        for (int j = 0; j < P->enums[i]->n; j++)
-            if (!strcmp(P->enums[i]->members[j], name)) { *ed = P->enums[i]; *val = j; return 1; }
-    return 0;
+    int total = 0;
+    for (int i = 0; i < P->nenums; i++) total += P->enums[i]->n;
+    if (enum_idx.p != P || enum_idx.n != P->nenums || enum_idx.total != total) {
+        nmap_clear(&enum_idx.m);
+        enum_idx.p = P;
+        enum_idx.n = P->nenums;
+        enum_idx.total = total;
+        for (int i = 0; i < P->nenums; i++)
+            for (int j = 0; j < P->enums[i]->n; j++) {
+                EnumAt *at = xalloc(sizeof *at);
+                at->ed = P->enums[i];
+                at->val = j;
+                nmap_put(&enum_idx.m, P->enums[i]->members[j], at);
+            }
+    }
+    EnumAt *at = nmap_get(&enum_idx.m, name);
+    if (!at) return 0;
+    *ed = at->ed;
+    *val = at->val;
+    return 1;
 }
 static int find_error(const char *name, int *code) {
     for (int i = 0; builtin_errors[i].name; i++)
@@ -1342,6 +1378,7 @@ static void declare_types(Program *p) {
     if (p->nstructs > 1) qsort(p->structs, (size_t)p->nstructs, sizeof *p->structs, cmp_struct);
     if (p->nenums > 1) qsort(p->enums, (size_t)p->nenums, sizeof *p->enums, cmp_enum);
     if (p->nglobals > 1) qsort(p->globals, (size_t)p->nglobals, sizeof *p->globals, cmp_field);
+    idx_reset();
     for (int i = 0; i < p->nstructs; i++) p->structs[i]->index = i;
     for (int i = 0; i < p->nenums; i++) p->enums[i]->index = i;
 
@@ -1349,8 +1386,7 @@ static void declare_types(Program *p) {
     for (int i = 0; i < p->nconsts; i++) {
         ConstDecl *cd = p->consts[i];
         CV cv;
-        for (int j = 0; j < i; j++)
-            if (!strcmp(p->consts[j]->name, cd->name)) diag(cd->loc, "constant %s is defined twice", cd->name);
+        if (find_const(cd->name) != cd) diag(cd->loc, "constant %s is defined twice", cd->name);
         if (cd->type->kind != TY_INT && cd->type->kind != TY_FLOAT && cd->type->kind != TY_BOOL) {
             diag(cd->loc, "a constant must be int, float or bool");
             cd->type = &t_int;
@@ -1490,6 +1526,7 @@ static void check_func(Func *f) {
 }
 
 void cb_check(Program *p, const char *entry_file) {
+    idx_reset();
     if (p->old) {
         declare_types(p->old);
         if (cb_nerrors) return;
@@ -1517,8 +1554,7 @@ void cb_check(Program *p, const char *entry_file) {
     for (int i = 0; i < p->nfuncs; i++) {
         Func *f = p->funcs[i];
         f->index = i;
-        for (int j = 0; j < i; j++)
-            if (!strcmp(p->funcs[j]->name, f->name)) diag(f->loc, "function %s is defined twice", f->name);
+        if (find_func(f->name) != f) diag(f->loc, "function %s is defined twice", f->name);
         if (!strcmp(f->name, "print") || !strcmp(f->name, "alive") || !strcmp(f->name, "count") || !strcmp(f->name, "len"))
             diag(f->loc, "'%s' is built in", f->name);
         resolve_type(p, f->ret, 1);
@@ -1652,7 +1688,11 @@ static long scc_bound(Program *p, int id) {
 
 long cb_stack_bound(Program *p, const char *su_text) {
     long other = 0;
-    for (int i = 0; i < p->nfuncs; i++) p->funcs[i]->frame = 0;
+    NameMap by_name = { 0 };
+    for (int i = 0; i < p->nfuncs; i++) {
+        p->funcs[i]->frame = 0;
+        nmap_put(&by_name, p->funcs[i]->name, p->funcs[i]);
+    }
     const char *line = su_text;
     while (line && *line) {
         const char *nl = strchr(line, '\n');
@@ -1665,13 +1705,14 @@ long cb_stack_bound(Program *p, const char *su_text) {
             char *name = strrchr(row, ':');
             name = name ? name + 1 : row;
             if (!strncmp(name, "fn_", 3)) {
-                for (int i = 0; i < p->nfuncs; i++)
-                    if (!strcmp(p->funcs[i]->name, name + 3)) p->funcs[i]->frame = size;
+                Func *f = nmap_get(&by_name, name + 3);
+                if (f && size > f->frame) f->frame = size;     /* a function copied into several pieces: its largest frame */
             } else if (size > other) other = size;
         }
         free(row);
         line = nl ? nl + 1 : NULL;
     }
+    nmap_clear(&by_name);
     if (!p->nscc) return other;
     scc_total = xalloc(sizeof(long) * (size_t)p->nscc);
     scc_done = xalloc(sizeof(int) * (size_t)p->nscc);

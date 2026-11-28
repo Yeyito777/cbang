@@ -30,12 +30,16 @@ static void set_add(Set s, int r) {
     if (!(s.w[r >> 6] & bit)) { s.w[r >> 6] |= bit; changed = 1; }
 }
 
+/* a field's slot is set as the regions are laid out; the scans are for a field
+ * that is not where its slot says */
 static int global_region(Field *g) {
+    if (g->slot >= 0 && g->slot < P->state->nfields && P->state->fields[g->slot] == g) return g->slot;
     for (int i = 0; i < P->state->nfields; i++)
         if (P->state->fields[i] == g) return i;
     return 0;
 }
 static int field_region(StructDecl *sd, Field *f) {
+    if (f->slot >= 0 && f->slot < sd->nfields && sd->fields[f->slot] == f) return struct_base[sd->index] + f->slot;
     for (int i = 0; i < sd->nfields; i++)
         if (sd->fields[i] == f) return struct_base[sd->index] + i;
     return struct_base[sd->index];
@@ -92,6 +96,29 @@ static void record(int region, int write, Origin o, Var *range_var, Loc loc) {
 }
 
 static const Origin ABS = { O_ABS, 0, NULL };
+
+static int set_any(Set s) {
+    for (int i = 0; i < nwords; i++)
+        if (s.w[i]) return 1;
+    return 0;
+}
+
+/* record() for every region in a callee's set: word by word when no parallel
+ * body is being walked (then a region only lands in this function's own sets),
+ * else region by region, visiting only the regions present */
+static void record_set(Set src, int write, Origin o, Loc loc) {
+    if (!npars) {
+        Set dst = o.kind == O_PARAM ? (write ? F->fx->pw[o.param] : F->fx->pr[o.param]) : (write ? F->fx->w : F->fx->r);
+        for (int i = 0; i < nwords; i++) {
+            uint64_t add = src.w[i] & ~dst.w[i];
+            if (add) { dst.w[i] |= add; changed = 1; }
+        }
+        return;
+    }
+    for (int i = 0; i < nwords; i++)
+        for (uint64_t bits = src.w[i]; bits; bits &= bits - 1)
+            record(i * 64 + __builtin_ctzll(bits), write, o, NULL, loc);
+}
 
 /* how the object behind a handle expression is known to this function */
 static Origin origin_of(Expr *b) {
@@ -205,23 +232,18 @@ static void fx_call(Expr *e) {
         Expr *a = e->args[i];
         if (pt->kind == TY_SLICE) {
             Path p = fx_path(a);
-            int reads = 0, writes = 0;
-            for (int r = 0; r < nreg; r++) { reads |= set_has(g->fx->pr[i], r); writes |= set_has(g->fx->pw[i], r); }
+            int reads = set_any(g->fx->pr[i]), writes = set_any(g->fx->pw[i]);
             if (reads) record(p.region, 0, p.o, p.range_var, a->loc);
             if (writes) record(p.region, 1, p.o, p.range_var, a->loc);
         } else if (pt->kind == TY_HANDLE) {
             fx_expr(a);
             Origin o = origin_of(a);
-            for (int r = 0; r < nreg; r++) {
-                if (set_has(g->fx->pr[i], r)) record(r, 0, o, NULL, a->loc);
-                if (set_has(g->fx->pw[i], r)) record(r, 1, o, NULL, a->loc);
-            }
+            record_set(g->fx->pr[i], 0, o, a->loc);
+            record_set(g->fx->pw[i], 1, o, a->loc);
         } else fx_expr(a);
     }
-    for (int r = 0; r < nreg; r++) {
-        if (set_has(g->fx->r, r)) record(r, 0, ABS, NULL, e->loc);
-        if (set_has(g->fx->w, r)) record(r, 1, ABS, NULL, e->loc);
-    }
+    record_set(g->fx->r, 0, ABS, e->loc);
+    record_set(g->fx->w, 1, ABS, e->loc);
 }
 
 static void fx_expr(Expr *e) {
@@ -344,7 +366,9 @@ void cb_effects(Program *p) {
     P = p;
     struct_base = xalloc(sizeof(int) * (size_t)(p->nstructs + 1));
     nreg = p->state->nfields;
+    for (int i = 0; i < p->state->nfields; i++) p->state->fields[i]->slot = i;
     for (int i = 0; i < p->nstructs; i++) {
+        for (int k = 0; k < p->structs[i]->nfields; k++) p->structs[i]->fields[k]->slot = k;
         struct_base[i] = nreg;
         nreg += p->structs[i]->nfields + 1;
     }

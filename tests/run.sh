@@ -2396,7 +2396,38 @@ echo 'void init() { n = ; }' > "$d/changeable/main.cbang"
 out=$("$CB" build "$d" 2>&1)
 rc=$?
 [ $rc -ne 0 ] && echo "$out" | grep -q "does not compile" && ok || bad "cbang build reports a program that does not compile" "$out"
-ls "$d/binary" | grep -q '\.[0-9]*\.\(o\|err\|su\)$\|\.tmp' && bad "a failed build leaves no files of its own" "$(ls "$d/binary")" || ok
+ls "$d/binary" | grep -q '\.[0-9]*\.\(o\|err\|su\|h\)$\|\.u[0-9]*\.\|\.tmp' && bad "a failed build leaves no files of its own" "$(ls "$d/binary")" || ok
+
+# a program's C is compiled in pieces at once, cut between source files; the
+# pieces call into each other, share the enums' names, and keep parallel bodies
+d=$(mkprog pieces)
+cat > "$d/changeable/main.cbang" <<'X'
+int total; int ticks;
+Mood m;
+void init() { m = ANGRY; }
+void tick() {
+    ticks += 1;
+    fill() catch (e) { }
+    total = try sum_to(10) + twice(ticks);
+    if (ticks == 2) { print("pieces", total, m, try cells[63]); quit(); }
+}
+X
+cat > "$d/changeable/a.cbang" <<'X'
+enum Mood { CALM, ANGRY }
+int twice(int x) { return x * 2; }
+X
+cat > "$d/changeable/b.cbang" <<'X'
+int cells[64];
+depth(50) int sum_to(int n) { if (n <= 0) { return 0; } return n + try sum_to(n - 1); }
+void fill() { parallel for (int i = 0; i < 64; i++) { try cells[i] = i * 3; } }
+X
+printf '#!/bin/sh\ncase " $* " in *" -c "*) echo x >> "%s/compiles";; esac\nexec ${CBANG_CC_REAL:-cc} "$@"\n' "$d" > "$d/cc.sh"
+chmod +x "$d/cc.sh"
+out=$(CBANG_JOBS=4 CBANG_CC_REAL="${CBANG_CC:-cc}" CBANG_CC="$d/cc.sh" timeout 60 "$CB" "$d" --headless 2>&1)
+has "a program compiled in pieces runs" "$out" "pieces 59 ANGRY 189"
+n=$(wc -l < "$d/compiles" 2>/dev/null | tr -d ' ')
+[ "${n:-0}" -ge 2 ] && ok || bad "CBANG_JOBS=4 compiles a three-file program in pieces" "compiler runs: ${n:-0}"
+ls "$d/binary" | grep -q '\.u[0-9]*\.\|\.[0-9]*\.h$' && bad "the pieces are removed after the build" "$(ls "$d/binary")" || ok
 
 # after a change that moves the memory layout, the fresh start's build is made in the background
 d=$(mkprog bgbuild)

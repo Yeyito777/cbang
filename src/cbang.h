@@ -20,6 +20,7 @@ char *xstrndup(const char *s, size_t n);
 char *xfmt(const char *fmt, ...);
 void buf_printf(Buf *b, const char *fmt, ...);
 void buf_puts(Buf *b, const char *s);
+void buf_putn(Buf *b, const char *s, size_t n);
 char *read_file(const char *path, size_t *len);
 int write_file(const char *path, const char *data, size_t len);
 uint64_t fnv1a(const void *data, size_t n, uint64_t h);
@@ -27,6 +28,15 @@ uint64_t fnv1a(const void *data, size_t n, uint64_t h);
 void hash_hex(uint64_t h, char out[17]);
 void cb_content_hash(const void *data, size_t n, char out[33]);
 int file_exists(const char *path);
+
+/* names to things, for the checker's lookups: a program has thousands of
+ * globals, constants and functions, and scanning them for every name it reads
+ * was most of a compile. A name put twice keeps its first thing, as a scan
+ * from the front would find. */
+typedef struct { const char **keys; void **vals; int cap, n; } NameMap;
+void *nmap_get(const NameMap *m, const char *key);
+void nmap_put(NameMap *m, const char *key, void *val);
+void nmap_clear(NameMap *m);
 
 extern int cb_nerrors;
 extern Buf cb_diag;
@@ -76,6 +86,7 @@ struct Field {
     int has_default;
     int32_t def_i;
     float def_f;
+    int slot;               /* effects.c: its place in the struct that holds it */
 };
 
 struct StructDecl {
@@ -87,6 +98,8 @@ struct StructDecl {
     int index;              /* type index == pool index */
     int visiting, emitted;
     Func *migrate;
+    NameMap fmap;           /* check.c: fields by name, for the first fmap_n fields */
+    int fmap_n;
 };
 
 struct EnumDecl {
@@ -249,6 +262,12 @@ void cb_check(Program *p, const char *entry_file);
 void cb_effects(Program *p);
 char *cb_schema_text(Program *p);
 char *cb_emit(Program *p, const char *code_hash, const char *source_hash, const char *schema_hash, const char *from_hash);
+/* The same C laid out in up to max_units pieces of at least unit_min bytes (0:
+ * any size), each after a CB_UNIT_MARK: everything before the first mark,
+ * followed by one piece, is a translation unit of its own. */
+char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, const char *schema_hash, const char *from_hash,
+                    int max_units, size_t unit_min);
+#define CB_UNIT_MARK "\n/*@cbang-unit@*/\n"
 Type *ty_prim(int kind);
 const char *type_str(Type *t);
 long cb_stack_bound(Program *p, const char *su_text);

@@ -41,34 +41,82 @@ static void scan_dir(const char *dir, int depth) {
 volatile pid_t cb_cc_pid;
 int cb_cc_group;
 
-static int run_cc(const char *cmd, const char *errfile) {
-    char *full = xfmt("%s 2> '%s'", cmd, errfile);
-    char *argv[] = { "sh", "-c", full, NULL };
+/* Runs the n commands at once, each with its errors in its own file. With
+ * cb_cc_group set they share one process group, the first one's, which
+ * cb_cc_pid names while they run. */
+static int run_cc_all(char **cmds, char **errfiles, int n) {
     extern char **environ;
-    pid_t pid;
-    int rc = -1;
-    posix_spawnattr_t attr;
-    posix_spawnattr_init(&attr);
-    if (cb_cc_group) {
-        posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
-        posix_spawnattr_setpgroup(&attr, 0);
+    pid_t *pids = xalloc(sizeof *pids * (size_t)n);
+    pid_t group = 0;
+    for (int i = 0; i < n; i++) {
+        char *argv[] = { "sh", "-c", xfmt("%s 2> '%s'", cmds[i], errfiles[i]), NULL };
+        for (int try = 0; try < 2 && !pids[i]; try++) {
+            posix_spawnattr_t attr;
+            posix_spawnattr_init(&attr);
+            if (cb_cc_group) {
+                posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+                posix_spawnattr_setpgroup(&attr, try ? 0 : group);   /* the first's group may already be gone */
+            }
+            if (posix_spawn(&pids[i], "/bin/sh", NULL, &attr, argv, environ)) pids[i] = 0;
+            posix_spawnattr_destroy(&attr);
+        }
+        if (pids[i] && !group) {
+            group = pids[i];
+            __atomic_store_n(&cb_cc_pid, group, __ATOMIC_RELAXED);
+        }
     }
-    int spawned = posix_spawn(&pid, "/bin/sh", NULL, &attr, argv, environ) == 0;
-    posix_spawnattr_destroy(&attr);
-    if (spawned) {
-        __atomic_store_n(&cb_cc_pid, pid, __ATOMIC_RELAXED);
+    int bad = -1;
+    for (int i = 0; i < n; i++) {
         int st = -1;
-        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) { }
-        __atomic_store_n(&cb_cc_pid, 0, __ATOMIC_RELAXED);
-        rc = WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : -1;
+        if (pids[i]) while (waitpid(pids[i], &st, 0) < 0 && errno == EINTR) { }
+        if (bad < 0 && !(pids[i] && WIFEXITED(st) && WEXITSTATUS(st) == 0)) bad = i;
     }
-    if (rc != 0) {
-        char *err = read_file(errfile, NULL);
+    __atomic_store_n(&cb_cc_pid, 0, __ATOMIC_RELAXED);
+    free(pids);
+    if (bad >= 0) {
+        char *err = read_file(errfiles[bad], NULL);
         Loc none = { 0 };
-        diag(none, "the C compiler rejected the generated code (this is a cbang bug):\n%s\n%.2000s", cmd, err ? err : "");
+        diag(none, "the C compiler rejected the generated code (this is a cbang bug):\n%s\n%.2000s", cmds[bad], err ? err : "");
         return -1;
     }
     return 0;
+}
+
+static int run_cc(const char *cmd, const char *errfile) {
+    char *c = (char *)cmd, *e = (char *)errfile;
+    return run_cc_all(&c, &e, 1);
+}
+
+/* How many pieces to compile at once: CBANG_JOBS, else one for each core,
+ * none smaller than UNIT_MIN bytes of C, where starting another compiler costs
+ * more than it saves. */
+#define UNIT_MIN (256 * 1024)
+static int cc_jobs(size_t *unit_min) {
+    const char *env = getenv("CBANG_JOBS");
+    long n = env && atol(env) > 0 ? atol(env) : sysconf(_SC_NPROCESSORS_ONLN);
+    *unit_min = env && atol(env) > 0 ? 0 : UNIT_MIN;
+    return n < 1 ? 1 : n > 64 ? 64 : (int)n;
+}
+
+/* The pieces of generated C (cb_emit_units): the head before the first mark,
+ * and each piece after a mark. */
+typedef struct { const char *p; size_t n; } Span;
+static int split_units(const char *src, Span *head, Span **out) {
+    size_t ml = strlen(CB_UNIT_MARK);
+    const char *s = strstr(src, CB_UNIT_MARK);
+    if (!s) return 0;
+    head->p = src;
+    head->n = (size_t)(s - src);
+    Span *pcs = NULL;
+    int n = 0;
+    while (s) {
+        const char *next = strstr(s + ml, CB_UNIT_MARK);
+        Span sp = { s, next ? (size_t)(next - s) : strlen(s) };
+        PUSH(pcs, n, sp);
+        s = next;
+    }
+    *out = pcs;
+    return n;
 }
 
 static const char *meta_get(const char *meta, const char *key, char *out, size_t n) {
@@ -253,13 +301,13 @@ int cb_compile(const char *dir, const char *from_schema, const char *from_text, 
         }
     }
 
-    char *c_src = cb_emit(p, res->code_hash, res->source_hash, schema_hash, changed ? from_schema : "");
+    size_t unit_min;
+    int jobs = cc_jobs(&unit_min);
+    char *c_src = cb_emit_units(p, res->code_hash, res->source_hash, schema_hash, changed ? from_schema : "", jobs, unit_min);
     /* the compiler's own files are this process's: two builds of one version at once (a start and
      * `cbang build`) each make their own, and the library is moved into place whole */
     int me = (int)getpid();
     char *c_path = xfmt("%s/%s.c", bin, res->code_hash);
-    char *o_path = xfmt("%s/%s.%d.o", bin, res->code_hash, me);
-    char *su_path = xfmt("%s/%s.%d.su", bin, res->code_hash, me);
     char *err_path = xfmt("%s/%s.%d.err", bin, res->code_hash, me);
     char *tmp_lib = xfmt("%s/%s.so.tmp%d", bin, res->code_hash, me);
     char *rt_path = xfmt("%s/rt.h", bin);
@@ -269,11 +317,54 @@ int cb_compile(const char *dir, const char *from_schema, const char *from_text, 
     }
     const char *cc = getenv("CBANG_CC");
     if (!cc) cc = "cc";
-    int bad = run_cc(xfmt("%s -std=gnu11 -O2 -fPIC -fwrapv -fno-strict-aliasing -fno-math-errno -w -fstack-usage -c '%s' -o '%s'", cc, c_path, o_path), err_path) ||
-              run_cc(xfmt("%s -shared -o '%s' '%s' -lm", cc, tmp_lib, o_path), err_path);
+
+    /* The whole file is kept as the program's C; what is compiled is that file
+     * cut into one piece for each core, compiled at once (a large game is
+     * hundreds of thousands of lines, a minute for one compiler). */
+    Span head, *pcs = NULL;
+    int nunits = split_units(c_src, &head, &pcs);
+    if (nunits < 2) nunits = 0;     /* one piece: the whole file is compiled as it is */
+    char *head_path = xfmt("%s/%s.%d.h", bin, res->code_hash, me);
+    char **unit_c = xalloc(sizeof(char *) * (size_t)(nunits + 1)), **unit_o = xalloc(sizeof(char *) * (size_t)(nunits + 1));
+    char **unit_su = xalloc(sizeof(char *) * (size_t)(nunits + 1)), **unit_err = xalloc(sizeof(char *) * (size_t)(nunits + 1));
+    char **cmds = xalloc(sizeof(char *) * (size_t)(nunits + 1));
+    int nobj = nunits ? nunits : 1, bad = 0;
+    if (nunits && write_file(head_path, head.p, head.n)) bad = 1;
+    for (int k = 0; k < nobj && !bad; k++) {
+        if (nunits) {
+            unit_c[k] = xfmt("%s/%s.%d.u%d.c", bin, res->code_hash, me, k);
+            Buf u = { 0 };
+            buf_printf(&u, "#include \"%s.%d.h\"\n", res->code_hash, me);
+            buf_putn(&u, pcs[k].p, pcs[k].n);
+            if (write_file(unit_c[k], u.p, u.n)) bad = 1;
+            free(u.p);
+        } else unit_c[k] = c_path;
+        unit_o[k] = xfmt("%s/%s.%d.u%d.o", bin, res->code_hash, me, k);
+        unit_su[k] = xfmt("%s/%s.%d.u%d.su", bin, res->code_hash, me, k);
+        unit_err[k] = xfmt("%s/%s.%d.u%d.err", bin, res->code_hash, me, k);
+        cmds[k] = xfmt("%s -std=gnu11 -O2 -fPIC -fwrapv -fno-strict-aliasing -fno-math-errno -w -fstack-usage -c '%s' -o '%s'", cc, unit_c[k], unit_o[k]);
+    }
+    if (bad) diag(none, "cannot write into %s", bin);
+    if (!bad) bad = run_cc_all(cmds, unit_err, nobj);
     if (!bad) {
-        char *su = read_file(su_path, NULL);
-        res->stack_bound = su ? cb_stack_bound(p, su) : -1;
+        Buf objs = { 0 };
+        buf_puts(&objs, "");
+        for (int k = 0; k < nobj; k++) buf_printf(&objs, " '%s'", unit_o[k]);
+        bad = run_cc(xfmt("%s -shared -o '%s'%s -lm", cc, tmp_lib, objs.p), err_path);
+        free(objs.p);
+    }
+    if (!bad) {
+        Buf su = { 0 };
+        int have_su = 1;
+        buf_puts(&su, "");
+        for (int k = 0; k < nobj && have_su; k++) {
+            char *one = read_file(unit_su[k], NULL);
+            if (one) buf_puts(&su, one);
+            else have_su = 0;
+            free(one);
+        }
+        res->stack_bound = have_su ? cb_stack_bound(p, su.p) : -1;
+        free(su.p);
         if (res->stack_bound > STACK_LIMIT) {
             diag(none, "this program can need up to %ld KB of stack, more than the %ld KB available: lower a `depth(...)` limit or move large locals into globals or pooled structs",
                  res->stack_bound / 1024, STACK_LIMIT / 1024);
@@ -283,8 +374,11 @@ int cb_compile(const char *dir, const char *from_schema, const char *from_text, 
             bad = 1;
         }
     }
-    unlink(o_path);
-    unlink(su_path);
+    for (int k = 0; k < nobj; k++) {
+        if (nunits && unit_c[k]) unlink(unit_c[k]);
+        if (unit_o[k]) { unlink(unit_o[k]); unlink(unit_su[k]); unlink(unit_err[k]); }
+    }
+    if (nunits) unlink(head_path);
     unlink(err_path);
     unlink(tmp_lib);
     if (bad) return -1;
