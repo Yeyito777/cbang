@@ -630,8 +630,19 @@ static const char *member_name(const char *name, Loc loc, int exported, Func *fu
     if (!exported && !scope->is_registry) nmap_put(&prog->private_names, full, scope);
     return full;
 }
+static int ident_is(Token *t, const char *word) {
+    return t->kind == T_IDENT && !strcmp(t->text, word);
+}
+
+static void parse_task(void);
 
 static void parse_toplevel(void) {
+    /* Contextual: task is still a legal type, function or variable name. */
+    if (!scope && ident_is(peek(), "task") && peekn(1)->kind == T_IDENT &&
+        (is_tok(peekn(2), "{") || ident_is(peekn(2), "retries"))) {
+        parse_task();
+        return;
+    }
     Token *t = peek();
     if (!scope && t->kind == T_IDENT && !strcmp(t->text, "use") && peekn(1)->kind == T_IDENT && !strcmp(peekn(1)->text, "scheduler") && is_tok(peekn(2), ";")) {
         advance(); advance(); advance();
@@ -779,6 +790,134 @@ static void parse_toplevel(void) {
 }
 
 #include "generic.inc"
+/* Tasks are sugar for ordinary C! declarations. Parse the user's blocks as
+ * functions in place (preserving their source locations), then parse just the
+ * scheduler from fixed templates. Only identifiers and checked integers are
+ * interpolated. All of it goes through the usual type, effects, recursion,
+ * stack, budget and migration checks. No saved stack or holder-side state. */
+static int task_number(int min) {
+    Token *t = peek();
+    if (panic_stop) return 0;
+    if (t->kind != T_INT || t->ival < min || t->ival > INT32_MAX) {
+        diag(t->loc, "expected a task %s", min ? "batch size of at least 1" : "retry count of at least 0");
+        panic_stop = 1;
+        return 0;
+    }
+    advance();
+    return (int)t->ival;
+}
+
+static void parse_task(void) {
+    Loc loc = advance()->loc;
+    const char *name = expect_ident("a task name");
+    int retries = -1;
+    if (ident_is(peek(), "retries")) {
+        advance();
+        expect("(");
+        retries = task_number(0);
+        expect(")");
+    }
+    expect("{");
+    Buf fields = {0}, run = {0}, done = {0}, progress = {0};
+    int n = 0;
+    while (!panic_stop && !at("}") && peek()->kind != T_EOF) {
+        Token *kind = advance();
+        int each = ident_is(kind, "each"), poll = ident_is(kind, "await");
+        if (!each && !poll && !ident_is(kind, "step")) {
+            diag(kind->loc, "expected step, each or await in task %s", name);
+            panic_stop = 1;
+            return;
+        }
+        const char *label = expect_ident("a step name");
+        Func *f = xalloc(sizeof *f);
+        f->name = xfmt("%s_%s", name, label);
+        f->ret = ty_prim(poll ? TY_BOOL : TY_VOID);
+        f->loc = kind->loc;
+        const char *limit = "1";
+        int batch = 1;
+        if (each) {
+            expect("(");
+            const char *index = expect_ident("an index name");
+            Var *v = new_var(index, ty_prim(TY_INT), f->loc);
+            PUSH(f->params, f->nparams, v);
+            expect(",");
+            if (panic_stop) return;
+            ConstDecl *count = xalloc(sizeof *count);
+            count->name = limit = xfmt("%s_count", f->name);
+            count->loc = peek()->loc;
+            count->type = ty_prim(TY_INT);
+            count->task_count = 1;
+            count->value = parse_ternary();
+            PUSH(prog->consts, prog->nconsts, count);
+            expect(",");
+            batch = task_number(1);
+            expect(")");
+        }
+        if (panic_stop) return;
+        f->body = parse_block();
+        if (panic_stop) return;
+        PUSH(prog->funcs, prog->nfuncs, f);
+        n++;
+
+        /* Named cursors, never ordinals: moving a step or inserting another
+         * cannot give it its neighbour's completion or retry count. */
+        const char *cursor = xfmt("%s_state.next_%s", name, label);
+        const char *tries = xfmt("%s_state.tries_%s", name, label);
+        buf_printf(&fields, "int next_%s;", label);
+        buf_printf(&done, "if (%s < %s) { return false; }", cursor, limit);
+        buf_printf(&progress, "%s_fraction += %s >= %s ? 1.0 : (float)%s / (float)%s;",
+                   name, cursor, limit, cursor, limit);
+        buf_printf(&run, "if (%s < %s) {", cursor, limit);
+        if (each)
+            buf_printf(&run, "for (int %s_batch = 0; %s_batch < %d && %s < %s; %s_batch++) {",
+                       name, name, batch, cursor, limit, name);
+        if (retries < 0) buf_puts(&run, "try ");
+        if (poll) buf_printf(&run, "bool %s_ready = ", name);
+        buf_printf(&run, "%s(%s)", f->name, each ? cursor : "");
+        if (retries < 0) buf_puts(&run, ";");
+        else {
+            buf_printf(&fields, "int tries_%s;", label);
+            buf_printf(&run,
+                " catch (%s_error) {"
+                " if (%s_error != OutOfBudget) { fail %s_error; }"
+                " %s_state.failures++;"
+                " print(\"task %s.%s ran out of budget, attempt\", %s + 1);"
+                " if (%s < %d) { %s++; return false; }"
+                " %s = 0; %s++; fail %s_error; }"
+                " %s = 0;", name, name, name, name, name, label, tries,
+                tries, retries, tries, tries, cursor, name, tries);
+        }
+        if (poll) buf_printf(&run, "if (!%s_ready) { return false; }", name);
+        buf_printf(&run, "%s++;", cursor);
+        if (each) buf_puts(&run, "}");
+        buf_printf(&run, "return try %s_done(); }", name);
+    }
+    expect("}");
+    if (panic_stop) return;
+    if (!n) { diag(loc, "task %s needs at least one step", name); return; }
+
+    Buf src = {0};
+    buf_printf(&src, "struct %s_State { %s %s } %s_State %s_state;",
+               name, fields.p, retries < 0 ? "" : "int failures;", name, name);
+    buf_printf(&src, "const int %s_steps = %d;", name, n);
+    buf_printf(&src, "void %s_reset() { %s_State %s_empty; %s_state = %s_empty; }",
+               name, name, name, name, name);
+    buf_printf(&src, "bool %s_done() { %s return true; }", name, done.p);
+    buf_printf(&src, "float %s_progress() { float %s_fraction; %s return %s_fraction / %d.0; }",
+               name, name, progress.p, name, n);
+    buf_printf(&src, "bool %s() { %s return true; }", name, run.p);
+    free(fields.p); free(done.p); free(progress.p); free(run.p);
+
+    Token *saved = toks;
+    int at_token = pos, length = ntoks;
+    toks = cb_lex(loc.file, src.p, &ntoks);
+    for (int i = 0; i < ntoks; i++) toks[i].loc = loc;
+    pos = 0;
+    while (peek()->kind != T_EOF && !panic_stop) parse_toplevel();
+    free(src.p);
+    free(toks);
+    toks = saved; pos = at_token; ntoks = length;
+}
 
 void cb_parse(Program *p, const char *file, const char *src) {
     int before = cb_nerrors;
