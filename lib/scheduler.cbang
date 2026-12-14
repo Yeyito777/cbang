@@ -6,6 +6,7 @@ int schedule_turn;
 bool schedule_busy;
 int schedule_overruns;
 int schedule_before;
+int schedule_reserve;
 int schedule_peak;
 
 void schedule_begin(int percent, int reserve_us) {
@@ -21,6 +22,7 @@ void schedule_begin(int percent, int reserve_us) {
     schedule_busy = false;
     schedule_peak = 0;
     schedule_before = budget_left();
+    schedule_reserve = schedule_before / 5;
 }
 
 // Give one lane priority, then visit all others in declaration order.
@@ -45,7 +47,7 @@ int schedule_next(const int[] rotation, int slot) {
     return try schedule_lane(rotation, slot);
 }
 
-bool schedule_yield() { return tick_us() >= schedule_cutoff; }
+bool schedule_yield() { return tick_us() >= schedule_cutoff || budget_left() <= schedule_reserve; }
 bool schedule_round(int round) {
     if (round == 0 && !schedule_busy) { return true; }
     if (round > 0 && tick_us() == 0) { return false; }
@@ -80,4 +82,36 @@ int schedule_sample(int estimate, int started_us, int units) {
 
 void schedule_end() {
     if (tick_us() > schedule_due + 1000) { schedule_overruns += 1; }
+}
+
+// Parallel work spends the budget of the busiest worker. Measure it along
+// with elapsed time so fewer cores and untimed ticks both choose safe batches.
+struct ScheduleCost { int us; int work; }
+
+ScheduleCost schedule_mark() {
+    ScheduleCost mark;
+    mark.us = tick_us();
+    mark.work = budget_left();
+    return mark;
+}
+
+ScheduleCost schedule_measure(ScheduleCost cost, ScheduleCost mark, int units) {
+    if (units <= 0) { return cost; }
+    int used = try (mark.work - budget_left()) / units;
+    cost.work -= cost.work / 64;
+    if (used > cost.work) { cost.work = used; }
+    cost.us = try schedule_sample(cost.us, mark.us, units);
+    return cost;
+}
+
+int schedule_capacity(ScheduleCost cost, int limit) {
+    int n = try schedule_batch(cost.us, 0, limit);
+    if (n == 0) { return 0; }
+    if (cost.work <= 0) { return 1; }   // measure the first unit
+    int left = budget_left() - schedule_reserve;
+    if (left <= 0) { return 0; }
+    // Reserve headroom for uneven distribution and expensive inputs.
+    int room = try (left - left / 4) / cost.work;
+    if (room == 0 && !schedule_busy && budget_left() >= cost.work) { return 1; }
+    return room < n ? room : n;
 }

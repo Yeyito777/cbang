@@ -24,6 +24,12 @@ void tick() {
     if (try schedule_batch(30000, 0, 10) != 0) { return; }
     if (try schedule_yield() || try schedule_round(1)) { return; }
     try schedule_end();
+    ScheduleCost cost;
+    if (try schedule_capacity(cost, 20) != 1) { return; }
+    ScheduleCost mark = try schedule_mark();
+    for (int job = 0; job < 1000; job++) {}
+    cost = try schedule_measure(cost, mark, 1);
+    if (cost.work < 1000 || try schedule_capacity(cost, 20) != 5) { return; }
     int remaining = budget_left();
     if (try schedule_next(order, 0) < 0) { return; }
     for (int u = 0; u < remaining / 2 + 1; u++) {}
