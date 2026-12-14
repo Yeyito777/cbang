@@ -137,9 +137,10 @@ below exists to keep the two cleanly separable.
   function reads and writes is known exactly from its text and its callees.
 - Built: jobs inside a tick (`parallel for` over a pool or a range,
   `parallel { }` blocks). A job writes only its own object or array element.
-- Not built: isolated islands, for work with its own clock or lasting many
-  ticks (real-time audio synthesis, background generation). They would have
-  their own memory and tick, joined to the rest by non-blocking queues.
+- [Islands](ISLANDS.md) run independent ticks with private memory. They
+  exchange data through bounded queues. The game owns persistent requests.
+  A swap retires the worker and its queues together, holding its code until
+  its stack is empty.
 - No locks and no blocking calls, ever: a deadlock is a hang.
 
 ## GPU
@@ -199,7 +200,6 @@ below exists to keep the two cleanly separable.
 
 ## Decided, not built yet
 
-- **Islands** (see Cores).
 - **Project floor.** A program's `floor/` directory may add a device the
   canonical floor lacks, in C. It is an escape hatch that knowingly leaves the
   guarantee, loaded at startup only.

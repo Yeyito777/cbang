@@ -294,6 +294,11 @@ implicitly; the other way needs `(int)`, which saturates and maps NaN to 0.
 
 ## More than one core
 
+[Islands](ISLANDS.md) run background work across ticks. Each has its own
+memory, clock and budget, with bounded queues for exchanging messages.
+A code swap retires the old workers. Keep outstanding requests in the
+game's memory so they can be resubmitted.
+
 Three statements run work on every core at once:
 
 ```c

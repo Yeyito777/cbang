@@ -144,7 +144,7 @@ typedef struct Builtin {
 /* The floor only grows. A running game's holder has the floor it was started
  * with, so a program may use a function only if that holder has it. Levels up
  * to 5 predate this scheme. */
-#define CB_FLOOR_LEVEL 15
+#define CB_FLOOR_LEVEL 16
 
 /* A struct, or all globals together, may be at most 1 GB. The layout tables
  * the holder reads (rt.h) hold sizes and offsets in 32 bits, so 4 GB is the
@@ -228,6 +228,9 @@ struct Func {
     int index;
     Func **callees;
     int ncallees;
+    int island_entry, island_checked;
+    const char *game_only;      /* operation unavailable in a worker */
+    Loc game_only_at;
     int is_migrate;
     const char *mig_type, *mig_old, *mig_new;
     StructDecl *mig_sd, *mig_old_sd;

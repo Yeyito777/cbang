@@ -11,8 +11,8 @@
  * `parallel for (Zombie@ z in Zombie)` writes only the job's own zombie. */
 #include "cbang.h"
 
-enum { DEV_SCREEN, DEV_RNG, DEV_AUDIO, DEV_GPU, DEV_FILES, DEV_WINDOW, DEV_NET, DEV_SOURCE, NDEV };
-static const char *dev_names[NDEV] = { "the screen", "the random number generator", "the sound queue", "the GPU", "the data files", "the window", "the network", "the program's source" };
+enum { DEV_SCREEN, DEV_RNG, DEV_AUDIO, DEV_GPU, DEV_FILES, DEV_WINDOW, DEV_NET, DEV_SOURCE, DEV_ISLAND, NDEV };
+static const char *dev_names[NDEV] = { "the screen", "the random number generator", "the sound queue", "the GPU", "the data files", "the window", "the network", "the program's source", "an island queue" };
 
 typedef struct { uint64_t *w; } Set;
 struct Effects { Set r, w; Set *pr, *pw; };
@@ -79,6 +79,8 @@ static int npars;
 
 static void record(int region, int write, Origin o, Var *range_var, Loc loc) {
     if (region < 0) return;
+    if (report && npars && region == reg_dev0 + DEV_ISLAND)
+        diag(loc, "island operations cannot run in parallel jobs");
     if (o.kind == O_PARAM) set_add(write ? F->fx->pw[o.param] : F->fx->pr[o.param], region);
     else set_add(write ? F->fx->w : F->fx->r, region);
     for (int i = 0; i < npars; i++) {
@@ -187,6 +189,7 @@ static int device_of(const char *name, int *write) {
     if (!strcmp(name, "file_write") || !strcmp(name, "file_remove")) return DEV_FILES;
     if (!strcmp(name, "file_read") || !strcmp(name, "file_size")) { *write = 0; return DEV_FILES; }
     if (!strncmp(name, "net_", 4) || !strncmp(name, "udp_", 4) || !strncmp(name, "tcp_", 4) || !strcmp(name, "local_connect") || !strcmp(name, "local_listen")) return DEV_NET;
+    if (!strncmp(name, "island_", 7)) return DEV_ISLAND;
     if (!strncmp(name, "source_", 7)) return DEV_SOURCE;
     if (!strncmp(name, "gpu_", 4) && strcmp(name, "gpu_ok") && strcmp(name, "gpu_width") && strcmp(name, "gpu_height")) return DEV_GPU;
     return -1;
@@ -216,7 +219,7 @@ static void fx_call(Expr *e) {
             char k = sig[i + 1];
             if (k == 'S' || k == 'G' || k == 'J') touch(e->args[i], 1);
             else if (k == 's' || k == 'F' || k == 'I') touch(e->args[i], 0);
-            else fx_expr(e->args[i]);
+            else if (k != 'W') fx_expr(e->args[i]);
         }
         int write, dev = device_of(e->bi->name, &write);
         if (dev >= 0) record(reg_dev0 + dev, write, ABS, NULL, e->loc);
