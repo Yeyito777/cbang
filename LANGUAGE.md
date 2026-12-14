@@ -53,6 +53,8 @@ first frame came. With `--headless` there is no window and no boot picture.
 |---|---|
 | `int` | 32-bit signed; arithmetic wraps |
 | `float` | 32-bit |
+| `long` | 64-bit signed, wrapping arithmetic (`42L`) |
+| `double` | 64-bit floating point (`0.1d`) |
 | `bool` | `true` / `false` |
 | `byte` | 0 to 255; arithmetic is done as `int`, storing back wraps |
 | `Error` | an error value |
@@ -86,13 +88,16 @@ Monster@ boss;
 int cells[240][W];
 ```
 
-Everything starts zeroed unless it has a default. Only `int`, `float`, `bool`,
+See [64-bit numbers](NUMBERS.md) for literals, mixed arithmetic, casts,
+precision and live changes.
+
+Everything starts zeroed unless it has a default. Only `int`, `float`, `long`, `double`, `bool`,
 `byte`, enum and `Error` fields can have defaults; arrays and structs have no
 initialiser syntax, so fill them in `init`.
 
 Limits: a fixed array has at most 16,777,216 elements; a struct, or all globals
 together, at most 1 GB, counted as laid out (a `byte` or `bool` is one byte,
-an `int`, `float`, enum or `Error` four, a handle eight, with the padding
+an `int`, `float`, enum or `Error` four, a handle, `long` or `double` eight, with the padding
 between fields); pools together 1 GB (`CBANG_MEM_MB`); the stack 60 MiB (6 MiB on holders before level 18).
 Globals the program never writes take no memory. Memory a pool has grown into
 is reused by later objects but not returned.
@@ -294,7 +299,7 @@ Progress is ordinary schema data that follows the step names across swaps.
 `continue`, `return`, and:
 
 ```c
-switch (kind) {                     // int or enum; no fall-through, no break needed
+switch (kind) {                     // int, long or enum; no fall-through, no break needed
     case WALKER: speed = 1;
     case FLYER, SWIMMER: speed = 3;
     default: speed = 0;
@@ -806,8 +811,8 @@ plays out, and `time_ms()` keeps counting from the process's start. It never
 fails, and works with no window too; a `quit()` in the same tick wins.
 
 **Other**: `print(...)` for strings and values, and the usual functions on
-`float`: `sqrt sin cos tan asin acos atan atan2 pow exp log log2 fmod floor
-ceil round fabs fmin fmax`, with `abs` for `int`.
+`float` and `double`: `sqrt sin cos tan asin acos atan atan2 pow exp log log2 fmod floor
+ceil round fabs fmin fmax`, with `abs` for `int` and `long`.
 
 Input can also be given from outside, for testing and automation:
 `cbang key DIR KEY_F5 1`, `cbang mouse DIR X Y`, `cbang button DIR MOUSE_RIGHT 1`,

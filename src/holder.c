@@ -180,7 +180,7 @@ static void log_entry_error(CbCtx *c, int code, const char *where) {
 static void h_phase_error(int32_t code, const char *phase) {
     char where[80];
     snprintf(where, sizeof where, "phase %s", phase);
-    log_error(code, where);
+    log_entry_error(&ctx, code, where);
 }
 
 /* a path built for one call; the main thread only */
@@ -267,6 +267,7 @@ static void init_fields(const CbModule *m, const CbType *t, uint8_t *p) {
                 uint8_t *q = p + f->offset + (size_t)k * f->elem_size;
                 if (f->kind == CB_K_BOOL) *q = f->def.i ? 1 : 0;
                 else if (f->kind == CB_K_BYTE) *q = (uint8_t)f->def.i;
+                else if (f->kind == CB_K_LONG || f->kind == CB_K_DOUBLE) memcpy(q, &m->wide_defaults[f->def.i], 8);
                 else memcpy(q, &f->def, 4);
             }
         }
@@ -733,7 +734,7 @@ static int lib_open(const char *path, Lib *l, Buf *why) {
     const CbModule *(*get)(void) = (const CbModule *(*)(void))dlsym(l->dl, "cbang_module");
     if (!get) { buf_printf(why, "%s is not a cbang binary", path); dlclose(l->dl); return -1; }
     l->m = get();
-    if (l->m->abi != CB_ABI) { buf_printf(why, "%s was built for a different cbang", path); dlclose(l->dl); return -1; }
+    if (l->m->abi != CB_ABI && !(l->m->abi == CB_ABI_WIDE && floor_level() >= CB_WIDE_LEVEL)) { buf_printf(why, "%s was built for a different cbang", path); dlclose(l->dl); return -1; }
     return 0;
 }
 
@@ -956,7 +957,7 @@ static int conv_struct(Mig *g, int ni, const uint8_t *op, uint8_t *np) {
         const uint8_t *oq0 = op + of->offset;
         uint8_t *nq0 = np + nf->offset;
         if (of->elem_size == nf->elem_size &&
-            (nf->kind == CB_K_INT || nf->kind == CB_K_FLOAT || nf->kind == CB_K_ERR || nf->kind == CB_K_BYTE || nf->kind == CB_K_HANDLE ||
+            (nf->kind == CB_K_INT || nf->kind == CB_K_FLOAT || nf->kind == CB_K_LONG || nf->kind == CB_K_DOUBLE || nf->kind == CB_K_ERR || nf->kind == CB_K_BYTE || nf->kind == CB_K_HANDLE ||
              (nf->kind == CB_K_STRUCT && g->same[nf->ref]) || (nf->kind == CB_K_ENUM && enum_same(g, nf->ref)))) {
             size_t bytes = (size_t)n * nf->elem_size;
             /* a plain field with no default is still all zeros in the new value */
@@ -971,6 +972,7 @@ static int conv_struct(Mig *g, int ni, const uint8_t *op, uint8_t *np) {
             case CB_K_BOOL: *nq = *oq ? 1 : 0; break;
             case CB_K_BYTE: *nq = *oq; break;
             case CB_K_INT: case CB_K_FLOAT: case CB_K_ERR: memcpy(nq, oq, 4); break;
+            case CB_K_LONG: case CB_K_DOUBLE: memcpy(nq, oq, 8); break;
             case CB_K_HANDLE: memcpy(nq, oq, sizeof(CbHandle)); break;
             case CB_K_ENUM: {
                 /* enum values are matched by member name */
@@ -1284,6 +1286,8 @@ static int dump_text(Buf *b, const CbField *f, const uint8_t *q) {
 static void dump_value(Buf *b, const CbModule *m, const CbField *f, const uint8_t *q) {
     switch (f->kind) {
     case CB_K_INT: { int32_t v; memcpy(&v, q, 4); buf_printf(b, "%d", v); break; }
+    case CB_K_LONG: { int64_t v; memcpy(&v, q, 8); buf_printf(b, "%lld", (long long)v); break; }
+    case CB_K_DOUBLE: { double v; memcpy(&v, q, 8); buf_printf(b, "%.17g", v); break; }
     case CB_K_FLOAT: {
         float v;
         char tmp[48];
@@ -1392,6 +1396,8 @@ static const char *kind_name(const CbModule *m, const CbField *f) {
     switch (f->kind) {
     case CB_K_INT: return "int";
     case CB_K_FLOAT: return "float";
+    case CB_K_LONG: return "long";
+    case CB_K_DOUBLE: return "double";
     case CB_K_BOOL: return "bool";
     case CB_K_BYTE: return "byte";
     case CB_K_ERR: return "Error";

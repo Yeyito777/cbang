@@ -4,6 +4,7 @@
 #define DEFAULT_DEPTH 1000
 #define MAX_ARRAY (1 << 24)
 
+static Type t_long = { TY_LONG }, t_double = { TY_DOUBLE };
 static Type t_void = { TY_VOID }, t_int = { TY_INT }, t_float = { TY_FLOAT }, t_bool = { TY_BOOL },
             t_err = { TY_ERR }, t_str = { TY_STR }, t_null = { TY_NULL }, t_bad = { TY_BAD }, t_byte = { TY_BYTE };
 /* views of the element types the floor deals in */
@@ -15,6 +16,8 @@ Type *ty_prim(int kind) {
     switch (kind) {
     case TY_VOID: return &t_void;
     case TY_INT: return &t_int;
+    case TY_LONG: return &t_long;
+    case TY_DOUBLE: return &t_double;
     case TY_FLOAT: return &t_float;
     case TY_BOOL: return &t_bool;
     case TY_ERR: return &t_err;
@@ -40,6 +43,8 @@ const char *type_str(Type *t) {
     switch (t->kind) {
     case TY_VOID: return "void";
     case TY_INT: return "int";
+    case TY_LONG: return "long";
+    case TY_DOUBLE: return "double";
     case TY_FLOAT: return "float";
     case TY_BOOL: return "bool";
     case TY_ERR: return "Error";
@@ -91,26 +96,26 @@ static const Builtin builtins[] = {
     { "window_focused", "b", "(c->host->window_focused(c) != 0)" },
     { "time_ms", "i", "c->host->time_ms(c)" },
     { "rand", "i", "c->host->rand(c)" },
-    { "sqrt", "ff", "sqrtf(%s)", .pure = 1 },
-    { "sin", "ff", "sinf(%s)", .pure = 1 },
-    { "cos", "ff", "cosf(%s)", .pure = 1 },
-    { "atan2", "fff", "atan2f(%s)", .pure = 1 },
-    { "floor", "ff", "floorf(%s)", .pure = 1 },
-    { "fabs", "ff", "fabsf(%s)", .pure = 1 },
-    { "abs", "ii", "cb_iabs(%s)", .pure = 1 },
-    { "tan", "ff", "tanf(%s)", .pure = 1 },
-    { "asin", "ff", "asinf(%s)", .pure = 1 },
-    { "acos", "ff", "acosf(%s)", .pure = 1 },
-    { "atan", "ff", "atanf(%s)", .pure = 1 },
-    { "pow", "fff", "powf(%s)", .pure = 1 },
-    { "exp", "ff", "expf(%s)", .pure = 1 },
-    { "log", "ff", "logf(%s)", .pure = 1 },
-    { "log2", "ff", "log2f(%s)", .pure = 1 },
-    { "fmod", "fff", "fmodf(%s)", .pure = 1 },
-    { "ceil", "ff", "ceilf(%s)", .pure = 1 },
-    { "round", "ff", "roundf(%s)", .pure = 1 },
-    { "fmin", "fff", "fminf(%s)", .pure = 1 },
-    { "fmax", "fff", "fmaxf(%s)", .pure = 1 },
+    { "sqrt", "ff", "sqrtf(%s)", .wide_cfmt = "sqrt(%s)", .pure = 1 },
+    { "sin", "ff", "sinf(%s)", .wide_cfmt = "sin(%s)", .pure = 1 },
+    { "cos", "ff", "cosf(%s)", .wide_cfmt = "cos(%s)", .pure = 1 },
+    { "atan2", "fff", "atan2f(%s)", .wide_cfmt = "atan2(%s)", .pure = 1 },
+    { "floor", "ff", "floorf(%s)", .wide_cfmt = "floor(%s)", .pure = 1 },
+    { "fabs", "ff", "fabsf(%s)", .wide_cfmt = "fabs(%s)", .pure = 1 },
+    { "abs", "ii", "cb_iabs(%s)", .wide_cfmt = "cb_labs(%s)", .pure = 1 },
+    { "tan", "ff", "tanf(%s)", .wide_cfmt = "tan(%s)", .pure = 1 },
+    { "asin", "ff", "asinf(%s)", .wide_cfmt = "asin(%s)", .pure = 1 },
+    { "acos", "ff", "acosf(%s)", .wide_cfmt = "acos(%s)", .pure = 1 },
+    { "atan", "ff", "atanf(%s)", .wide_cfmt = "atan(%s)", .pure = 1 },
+    { "pow", "fff", "powf(%s)", .wide_cfmt = "pow(%s)", .pure = 1 },
+    { "exp", "ff", "expf(%s)", .wide_cfmt = "exp(%s)", .pure = 1 },
+    { "log", "ff", "logf(%s)", .wide_cfmt = "log(%s)", .pure = 1 },
+    { "log2", "ff", "log2f(%s)", .wide_cfmt = "log2(%s)", .pure = 1 },
+    { "fmod", "fff", "fmodf(%s)", .wide_cfmt = "fmod(%s)", .pure = 1 },
+    { "ceil", "ff", "ceilf(%s)", .wide_cfmt = "ceil(%s)", .pure = 1 },
+    { "round", "ff", "roundf(%s)", .wide_cfmt = "round(%s)", .pure = 1 },
+    { "fmin", "fff", "fminf(%s)", .wide_cfmt = "fmin(%s)", .pure = 1 },
+    { "fmax", "fff", "fmaxf(%s)", .wide_cfmt = "fmax(%s)", .pure = 1 },
     { "float_bits", "if", "cb_float_bits(%s)", .pure = 1 },
     { "bits_float", "fi", "cb_bits_float(%s)", .pure = 1 },
     { "put_int", "vSii", NULL, "cb_put_int", 1, .pure = 1 },
@@ -347,6 +352,20 @@ static Var *find_var(const char *name) {
 /* ---------- constants ---------- */
 typedef struct { int kind; EnumDecl *ed; int64_t i; double f; } CV;
 
+static int integral(int kind) { return kind == TY_INT || kind == TY_LONG; }
+static int real(int kind) { return kind == TY_FLOAT || kind == TY_DOUBLE; }
+static int numeric(int kind) { return integral(kind) || real(kind); }
+static int common_kind(int a, int b) {
+    if (a == TY_DOUBLE || b == TY_DOUBLE) return TY_DOUBLE;
+    if (a == TY_LONG || b == TY_LONG) return a == TY_FLOAT || b == TY_FLOAT ? TY_DOUBLE : TY_LONG;
+    return a == TY_FLOAT || b == TY_FLOAT ? TY_FLOAT : TY_INT;
+}
+
+static double as_double(CV v) {
+    if (v.kind == TY_FLOAT) return cb_d2f(v.f);
+    return v.kind == TY_DOUBLE ? v.f : (double)v.i;
+}
+
 static int const_eval(Expr *e, CV *out, int quiet);
 
 static int const_ident(Expr *e, CV *out, int quiet) {
@@ -374,6 +393,8 @@ static int const_eval(Expr *e, CV *out, int quiet) {
     CV a, b;
     memset(out, 0, sizeof *out);
     switch (e->kind) {
+    case EX_LONG: out->kind = TY_LONG; out->i = e->ival; return 1;
+    case EX_DOUBLE: out->kind = TY_DOUBLE; out->f = e->fval; return 1;
     case EX_INT: out->kind = TY_INT; out->i = (int32_t)e->ival; return 1;
     case EX_FLOAT: out->kind = TY_FLOAT; out->f = e->fval; return 1;
     case EX_BOOL: out->kind = TY_BOOL; out->i = e->ival; return 1;
@@ -388,17 +409,21 @@ static int const_eval(Expr *e, CV *out, int quiet) {
         break;
     case EX_CAST:
         if (!const_eval(e->a, &a, quiet)) return 0;
-        if (e->cast_to->kind == TY_FLOAT) {
-            out->kind = TY_FLOAT;
-            out->f = a.kind == TY_FLOAT ? a.f : (double)a.i;
+        out->kind = e->cast_to->kind;
+        if (out->kind == TY_DOUBLE && numeric(a.kind)) { out->f = as_double(a); return 1; }
+        if (out->kind == TY_FLOAT) {
+            out->f = a.kind == TY_LONG ? (float)a.i : cb_d2f(as_double(a));
             return 1;
         }
-        if (e->cast_to->kind == TY_INT) {
-            out->kind = TY_INT;
-            out->i = a.kind == TY_FLOAT ? cb_f2i((float)a.f) : (int32_t)a.i;
+        if (out->kind == TY_LONG) {
+            out->i = real(a.kind) ? cb_d2l(as_double(a)) : a.i;
             return 1;
         }
-        if (e->cast_to->kind == TY_BYTE && a.kind != TY_FLOAT) {
+        if (out->kind == TY_INT) {
+            out->i = real(a.kind) ? cb_f2i(as_double(a)) : (int32_t)a.i;
+            return 1;
+        }
+        if (out->kind == TY_BYTE && !real(a.kind)) {
             out->kind = TY_INT;
             out->i = (int32_t)a.i & 255;
             return 1;
@@ -408,42 +433,44 @@ static int const_eval(Expr *e, CV *out, int quiet) {
         if (!const_eval(e->a, &a, quiet)) return 0;
         *out = a;
         if (e->op[0] == '-' && a.kind == TY_INT) { out->i = cb_neg((int32_t)a.i); return 1; }
-        if (e->op[0] == '-' && a.kind == TY_FLOAT) { out->f = -a.f; return 1; }
+        if (e->op[0] == '-' && a.kind == TY_LONG) { out->i = cb_lneg(a.i); return 1; }
+        if (e->op[0] == '~' && a.kind == TY_LONG) { out->i = ~a.i; return 1; }
+        if (e->op[0] == '-' && real(a.kind)) { out->f = -a.f; return 1; }
         if (e->op[0] == '~' && a.kind == TY_INT) { out->i = ~(int32_t)a.i; return 1; }
         if (e->op[0] == '!' && a.kind == TY_BOOL) { out->i = !a.i; return 1; }
         break;
     case EX_BINARY: {
         if (!const_eval(e->a, &a, quiet) || !const_eval(e->b, &b, quiet)) return 0;
         const char *op = e->op;
-        if (a.kind == TY_INT && b.kind == TY_INT) {
-            int32_t x = (int32_t)a.i, y = (int32_t)b.i;
-            out->kind = TY_INT;
-            if (!strcmp(op, "+")) out->i = cb_add(x, y);
-            else if (!strcmp(op, "-")) out->i = cb_sub(x, y);
-            else if (!strcmp(op, "*")) out->i = cb_mul(x, y);
+        if (!numeric(a.kind) || !numeric(b.kind)) break;
+        out->kind = common_kind(a.kind, b.kind);
+        if (integral(out->kind)) {
+            int wide = out->kind == TY_LONG;
+            int64_t x = a.i, y = b.i;
+            if (!strcmp(op, "+")) out->i = wide ? cb_ladd(x, y) : cb_add(x, y);
+            else if (!strcmp(op, "-")) out->i = wide ? cb_lsub(x, y) : cb_sub(x, y);
+            else if (!strcmp(op, "*")) out->i = wide ? cb_lmul(x, y) : cb_mul(x, y);
             else if (!strcmp(op, "/") || !strcmp(op, "%")) {
                 if (y == 0) { if (!quiet) diag(e->loc, "division by zero in a constant"); return 0; }
-                out->i = op[0] == '/' ? cb_div(x, y) : cb_mod(x, y);
+                if (op[0] == '/') out->i = wide ? cb_ldiv(x, y) : cb_div(x, y);
+                else out->i = wide ? cb_lmod(x, y) : cb_mod(x, y);
             }
-            else if (!strcmp(op, "<<")) out->i = cb_shl(x, y);
-            else if (!strcmp(op, ">>")) out->i = cb_shr(x, y);
+            else if (!strcmp(op, "<<")) out->i = wide ? cb_lshl(x, y) : cb_shl(x, y);
+            else if (!strcmp(op, ">>")) out->i = wide ? cb_lshr(x, y) : cb_shr(x, y);
             else if (!strcmp(op, "&")) out->i = x & y;
             else if (!strcmp(op, "|")) out->i = x | y;
             else if (!strcmp(op, "^")) out->i = x ^ y;
             else break;
             return 1;
         }
-        if ((a.kind == TY_FLOAT || a.kind == TY_INT) && (b.kind == TY_FLOAT || b.kind == TY_INT)) {
-            double x = a.kind == TY_FLOAT ? a.f : (double)a.i, y = b.kind == TY_FLOAT ? b.f : (double)b.i;
-            out->kind = TY_FLOAT;
-            if (!strcmp(op, "+")) out->f = (float)x + (float)y;
-            else if (!strcmp(op, "-")) out->f = (float)x - (float)y;
-            else if (!strcmp(op, "*")) out->f = (float)x * (float)y;
-            else if (!strcmp(op, "/")) out->f = (float)x / (float)y;
-            else break;
-            return 1;
-        }
-        break;
+        double x = as_double(a), y = as_double(b);
+        int wide = out->kind == TY_DOUBLE;
+        if (!strcmp(op, "+")) out->f = wide ? x + y : (float)x + (float)y;
+        else if (!strcmp(op, "-")) out->f = wide ? x - y : (float)x - (float)y;
+        else if (!strcmp(op, "*")) out->f = wide ? x * y : (float)x * (float)y;
+        else if (!strcmp(op, "/")) out->f = wide ? x / y : (float)x / (float)y;
+        else break;
+        return 1;
     }
     default:
         break;
@@ -477,7 +504,9 @@ static Type *resolve_type(Program *p, Type *t, int allow_void) {
         else if (ed) {
             if (t->is_handle) { diag(t->loc, "'%s' is an enum; only structs can be referenced with '@'", t->name); t->kind = TY_BAD; }
             else { t->kind = TY_ENUM; t->ed = ed; }
-        } else { diag(t->loc, "unknown type '%s'", t->name); t->kind = TY_BAD; }
+        } else if (!t->is_handle && !strcmp(t->name, "long")) t->kind = TY_LONG;
+        else if (!t->is_handle && !strcmp(t->name, "double")) t->kind = TY_DOUBLE;
+        else { diag(t->loc, "unknown type '%s'", t->name); t->kind = TY_BAD; }
         return t;
     }
     case TY_VECTOR:
@@ -587,8 +616,11 @@ static int coerce(Expr **pe, Type *want) {
     Type *have = e->type;
     if (!have || have->kind == TY_BAD || want->kind == TY_BAD) return 1;
     if (type_eq(have, want)) return 1;
-    if (want->kind == TY_FLOAT && have->kind == TY_INT) { *pe = wrap_cast(e, &t_float); return 1; }
-    if ((want->kind == TY_INT || want->kind == TY_FLOAT) && have->kind == TY_BYTE) {
+    if (numeric(want->kind) && numeric(have->kind) && common_kind(want->kind, have->kind) == want->kind) {
+        *pe = wrap_cast(e, want);
+        return 1;
+    }
+    if (numeric(want->kind) && have->kind == TY_BYTE) {
         *pe = wrap_cast(wrap_cast(e, &t_int), want);
         return 1;
     }
@@ -605,7 +637,19 @@ static int coerce(Expr **pe, Type *want) {
     return 0;
 }
 
-static int is_numeric(Type *t) { return t->kind == TY_INT || t->kind == TY_FLOAT; }
+static int is_numeric(Type *t) { return numeric(t->kind); }
+
+static Type *common_number(Expr **a, Expr **b) {
+    Type *t = ty_prim(common_kind((*a)->type->kind, (*b)->type->kind));
+    coerce(a, t);
+    coerce(b, t);
+    return t;
+}
+
+static int nonzero(Expr *e) {
+    CV cv;
+    return const_eval(e, &cv, 1) && integral(cv.kind) && cv.i != 0;
+}
 
 /* a byte takes part in arithmetic as an int */
 static Type *promote(Expr **pe) {
@@ -822,6 +866,7 @@ static Type *check_call(Expr *e, int cov) {
         if (b->level > P->floor_needed) { P->floor_needed = b->level; P->floor_needed_by = b->name; }
         if (b->fallible) need(cov, e->loc, xfmt("%s", b->name));
         if (e->nargs != np) diag(e->loc, "%s takes %d argument%s, not %d", e->name, np, np == 1 ? "" : "s", e->nargs);
+        Type *wide = NULL;
         for (int k = 0; k < e->nargs; k++) {
             if (k < np && b->sig[k + 1] == 'W') {
                 /* A bare function name, never a value or a call on this stack. */
@@ -832,12 +877,18 @@ static Type *check_call(Expr *e, int cov) {
                 else { a->fn = worker; worker->island_entry = 1; }
                 continue;
             }
-            cx(e->args[k], cov);
-            if (k < np && !coerce(&e->args[k], sig_type(b->sig[k + 1])))
-                diag(e->args[k]->loc, "argument %d of %s must be %s, not %s", k + 1, e->name,
-                     type_str(sig_type(b->sig[k + 1])), type_str(e->args[k]->type));
+            Type *t = cx(e->args[k], cov);
+            if (b->wide_cfmt && (t->kind == TY_LONG || t->kind == TY_DOUBLE))
+                wide = b->sig[0] == 'i' ? &t_long : &t_double;
         }
-        return sig_type(b->sig[0]);
+        for (int k = 0; k < e->nargs && k < np; k++) {
+            if (b->sig[k + 1] == 'W') continue;
+            Type *want = wide ? wide : sig_type(b->sig[k + 1]);
+            if (!coerce(&e->args[k], want))
+                diag(e->args[k]->loc, "argument %d of %s must be %s, not %s", k + 1, e->name,
+                     type_str(want), type_str(e->args[k]->type));
+        }
+        return wide ? wide : sig_type(b->sig[0]);
     }
     e->bi = NULL;
     Func *fn = find_func(e->name);
@@ -873,7 +924,7 @@ static Type *check_binary(Expr *e, int cov) {
     }
     if (!strcmp(op, "==") || !strcmp(op, "!=")) {
         if (is_numeric(ta) && is_numeric(tb)) {
-            if (ta->kind != tb->kind) { coerce(&e->a, &t_float); coerce(&e->b, &t_float); }
+            common_number(&e->a, &e->b);
             return &t_bool;
         }
         if (ta->kind == TY_NULL && tb->kind == TY_HANDLE) { e->a->type = tb; return &t_bool; }
@@ -885,7 +936,7 @@ static Type *check_binary(Expr *e, int cov) {
     }
     if (!strcmp(op, "<") || !strcmp(op, "<=") || !strcmp(op, ">") || !strcmp(op, ">=")) {
         if (!is_numeric(ta) || !is_numeric(tb)) diag(e->loc, "'%s' needs numbers, not %s and %s", op, type_str(ta), type_str(tb));
-        else if (ta->kind != tb->kind) { coerce(&e->a, &t_float); coerce(&e->b, &t_float); }
+        else common_number(&e->a, &e->b);
         return &t_bool;
     }
     if (!strcmp(op, "+") || !strcmp(op, "-") || !strcmp(op, "*") || !strcmp(op, "/")) {
@@ -893,34 +944,22 @@ static Type *check_binary(Expr *e, int cov) {
             diag(e->loc, "'%s' needs numbers, not %s and %s", op, type_str(ta), type_str(tb));
             return &t_bad;
         }
-        if (ta->kind == TY_FLOAT || tb->kind == TY_FLOAT) {
-            coerce(&e->a, &t_float);
-            coerce(&e->b, &t_float);
-            return &t_float;
-        }
-        if (op[0] == '/') {
-            CV cv;
-            if (const_eval(e->b, &cv, 1) && cv.kind == TY_INT && cv.i != 0) e->static_ok = 1;
-            else need(cov, e->loc, "integer division");
-        }
-        return &t_int;
-    }
-    /* % & | ^ << >> */
-    if (ta->kind != TY_INT || tb->kind != TY_INT) {
-        diag(e->loc, "'%s' needs int on both sides, not %s and %s", op, type_str(ta), type_str(tb));
+    } else if (!integral(ta->kind) || !integral(tb->kind)) {
+        diag(e->loc, "'%s' needs integers on both sides, not %s and %s", op, type_str(ta), type_str(tb));
         return &t_bad;
     }
-    if (op[0] == '%') {
-        CV cv;
-        if (const_eval(e->b, &cv, 1) && cv.kind == TY_INT && cv.i != 0) e->static_ok = 1;
-        else need(cov, e->loc, "integer remainder");
+    Type *result = common_number(&e->a, &e->b);
+    if (integral(result->kind) && (op[0] == '/' || op[0] == '%')) {
+        if (!nonzero(e->b)) need(cov, e->loc, op[0] == '/' ? "integer division" : "integer remainder");
     }
-    return &t_int;
+    return result;
 }
 
 static Type *cx(Expr *e, int cov) {
     Type *t = &t_bad;
     switch (e->kind) {
+    case EX_LONG: t = &t_long; break;
+    case EX_DOUBLE: t = &t_double; break;
     case EX_INT: t = &t_int; break;
     case EX_FLOAT: t = &t_float; break;
     case EX_BOOL: t = &t_bool; break;
@@ -944,7 +983,9 @@ static Type *cx(Expr *e, int cov) {
         }
         if ((cd = find_const(e->name))) {
             e->ident_kind = ID_CONST;
-            if (cd->type->kind == TY_FLOAT) { e->kind = EX_FLOAT; e->fval = cd->f; t = &t_float; }
+            if (cd->type->kind == TY_LONG) { e->kind = EX_LONG; e->ival = cd->i; t = &t_long; }
+            else if (cd->type->kind == TY_DOUBLE) { e->kind = EX_DOUBLE; e->fval = cd->f; t = &t_double; }
+            else if (cd->type->kind == TY_FLOAT) { e->kind = EX_FLOAT; e->fval = cd->f; t = &t_float; }
             else if (cd->type->kind == TY_BOOL) { e->kind = EX_BOOL; e->ival = cd->i; t = &t_bool; }
             else { e->kind = EX_INT; e->ival = cd->i; t = &t_int; }
             break;
@@ -1008,6 +1049,9 @@ static Type *cx(Expr *e, int cov) {
         CV cv;
         if (const_eval(e->b, &cv, 1) && cv.kind == TY_INT) {
             if (cv.i < 0 || cv.i >= ta->count) diag(e->loc, "index %d is outside the array (length %d)", (int)cv.i, ta->count);
+            /* Use the exact value proved in bounds. Recomputing a floating
+             * expression in generated C could round differently. */
+            e->ival = cv.i;
             e->static_ok = 1;
         } else need(cov, e->loc, "indexing");
         t = ta->elem;
@@ -1022,7 +1066,7 @@ static Type *cx(Expr *e, int cov) {
         if (ta->kind == TY_BAD) break;
         if (e->op[0] == '-' && is_numeric(ta)) t = ta;
         else if (e->op[0] == '!' && ta->kind == TY_BOOL) t = ta;
-        else if (e->op[0] == '~' && ta->kind == TY_INT) t = ta;
+        else if (e->op[0] == '~' && integral(ta->kind)) t = ta;
         else diag(e->loc, "'%s' cannot be applied to %s", e->op, type_str(ta));
         break;
     }
@@ -1035,10 +1079,9 @@ static Type *cx(Expr *e, int cov) {
         t = to;
         if (ta->kind == TY_BAD) break;
         int ok = 0;
-        if (to->kind == TY_INT) ok = ta->kind == TY_INT || ta->kind == TY_FLOAT || ta->kind == TY_BOOL || ta->kind == TY_ENUM || ta->kind == TY_ERR || ta->kind == TY_BYTE;
-        else if (to->kind == TY_FLOAT) ok = ta->kind == TY_INT || ta->kind == TY_FLOAT || ta->kind == TY_BYTE;
-        else if (to->kind == TY_BOOL) ok = ta->kind == TY_INT || ta->kind == TY_BOOL || ta->kind == TY_BYTE;
-        else if (to->kind == TY_BYTE) ok = ta->kind == TY_INT || ta->kind == TY_BYTE || ta->kind == TY_BOOL;
+        if (integral(to->kind)) ok = is_numeric(ta) || ta->kind == TY_BOOL || ta->kind == TY_ENUM || ta->kind == TY_ERR || ta->kind == TY_BYTE;
+        else if (real(to->kind)) ok = is_numeric(ta) || ta->kind == TY_BYTE;
+        else if (to->kind == TY_BOOL || to->kind == TY_BYTE) ok = integral(ta->kind) || ta->kind == TY_BOOL || ta->kind == TY_BYTE;
         if (!ok) diag(e->loc, "cannot cast %s to %s", type_str(ta), type_str(to));
         break;
     }
@@ -1066,7 +1109,7 @@ static Type *cx(Expr *e, int cov) {
         if (ta->kind == TY_VECTOR || ta->kind == TY_ARRAY) { diag(e->loc, "a whole array cannot be used as a value"); break; }
         if (ta->kind == TY_VOID) { diag(e->loc, "this has no value, so 'catch' needs a { block } instead of a fallback value"); break; }
         if (ta->kind == TY_NULL && tb->kind == TY_HANDLE) { e->a->type = tb; t = tb; break; }
-        if (ta->kind == TY_INT && tb->kind == TY_FLOAT) { coerce(&e->a, &t_float); t = &t_float; break; }
+        if (is_numeric(ta) && is_numeric(tb)) { t = common_number(&e->a, &e->b); break; }
         if (!coerce(&e->b, ta)) diag(e->b->loc, "the fallback must be %s, not %s", type_str(ta), type_str(tb));
         break;
     }
@@ -1078,7 +1121,7 @@ static Type *cx(Expr *e, int cov) {
         if (ta->kind == TY_BAD || tb->kind == TY_BAD) break;
         if (ta->kind == TY_VECTOR) { diag(e->loc, "a whole array cannot be used as a value"); break; }
         if (ta->kind == TY_NULL && tb->kind == TY_HANDLE) { e->b->type = tb; t = tb; break; }
-        if (ta->kind == TY_INT && tb->kind == TY_FLOAT) { coerce(&e->b, &t_float); t = &t_float; break; }
+        if (is_numeric(ta) && is_numeric(tb)) { t = common_number(&e->b, &e->c); break; }
         if (!coerce(&e->c, ta)) diag(e->loc, "both branches must have one type, not %s and %s", type_str(ta), type_str(tb));
         break;
     }
@@ -1264,19 +1307,16 @@ static void cs(Stmt *s) {
         if (byte_target) tl = &t_int;
         if (op == '+' || op == '-' || op == '*' || op == '/') {
             if (!is_numeric(tl) || !is_numeric(tr)) { diag(s->loc, "'%s' needs numbers, not %s and %s", s->op, type_str(tl), type_str(tr)); break; }
-            if (tl->kind == TY_INT && tr->kind == TY_FLOAT) { diag(s->loc, "cannot store float into int without a cast"); break; }
-            coerce(&s->e, tl);
-            if (op == '/' && tl->kind == TY_INT) {
-                CV cv;
-                if (!(const_eval(s->e, &cv, 1) && cv.kind == TY_INT && cv.i != 0)) need(cov, s->loc, "integer division");
-            }
-        } else {
-            if (tl->kind != TY_INT || tr->kind != TY_INT) { diag(s->loc, "'%s' needs int on both sides", s->op); break; }
-            if (op == '%') {
-                CV cv;
-                if (!(const_eval(s->e, &cv, 1) && cv.kind == TY_INT && cv.i != 0)) need(cov, s->loc, "integer remainder");
-            }
+        } else if (!integral(tl->kind) || !integral(tr->kind)) {
+            diag(s->loc, "'%s' needs integers on both sides", s->op);
+            break;
         }
+        if (!coerce(&s->e, tl)) {
+            diag(s->loc, "cannot store %s into %s without a cast", type_str(tr), type_str(tl));
+            break;
+        }
+        if (integral(tl->kind) && (op == '/' || op == '%') && !nonzero(s->e))
+            need(cov, s->loc, op == '/' ? "integer division" : "integer remainder");
         break;
     }
     case ST_EXPR:
@@ -1383,7 +1423,7 @@ static void cs(Stmt *s) {
     case ST_SWITCH: {
         cx(s->e, 0);
         Type *t = promote(&s->e);
-        if (t->kind != TY_INT && t->kind != TY_ENUM && t->kind != TY_BAD) diag(s->e->loc, "'switch' takes an int or an enum, not %s", type_str(t));
+        if (!integral(t->kind) && t->kind != TY_ENUM && t->kind != TY_BAD) diag(s->e->loc, "'switch' takes an integer or an enum, not %s", type_str(t));
         int ndefault = 0;
         int64_t *seen = NULL;
         int nseen = 0;
@@ -1394,12 +1434,12 @@ static void cs(Stmt *s) {
                 CV cv;
                 Type *lt = cx(c->labels[k], 1);
                 if (!const_eval(c->labels[k], &cv, 0)) continue;
-                if (t->kind != TY_BAD && lt->kind != TY_BAD && !type_eq(lt, t)) diag(c->labels[k]->loc, "case label is %s but the switch is on %s", type_str(lt), type_str(t));
+                if (t->kind != TY_BAD && lt->kind != TY_BAD && !type_eq(lt, t) && !(t->kind == TY_LONG && lt->kind == TY_INT)) diag(c->labels[k]->loc, "case label is %s but the switch is on %s", type_str(lt), type_str(t));
                 for (int q = 0; q < nseen; q++)
                     if (seen[q] == cv.i) diag(c->labels[k]->loc, "duplicate case label");
                 PUSH(seen, nseen, cv.i);
                 c->labels[k]->ival = cv.i;
-                c->labels[k]->kind = EX_INT;
+                c->labels[k]->kind = t->kind == TY_LONG ? EX_LONG : EX_INT;
             }
             check_body(c->body, c->nbody);
         }
@@ -1454,14 +1494,18 @@ static void check_default(Field *f, const char *owner) {
     CV cv;
     Type *t = f->type;
     if (t->kind == TY_BAD) return;
-    if (t->kind != TY_INT && t->kind != TY_FLOAT && t->kind != TY_BOOL && t->kind != TY_ENUM && t->kind != TY_ERR && t->kind != TY_BYTE) {
-        diag(f->loc, "%s.%s: only int, float, bool, byte, enum and Error fields can have a default; others start zeroed", owner, f->name);
+    if (!is_numeric(t) && t->kind != TY_BOOL && t->kind != TY_ENUM && t->kind != TY_ERR && t->kind != TY_BYTE) {
+        diag(f->loc, "%s.%s: only int, float, long, double, bool, byte, enum and Error fields can have a default; others start zeroed", owner, f->name);
         return;
     }
     if (!const_eval(f->def, &cv, 0)) return;
     f->has_default = 1;
-    if (t->kind == TY_FLOAT && (cv.kind == TY_FLOAT || cv.kind == TY_INT)) {
-        f->def_f = cv.kind == TY_FLOAT ? (float)cv.f : (float)cv.i;
+    if (t->kind == TY_DOUBLE && numeric(cv.kind)) {
+        f->def_f = as_double(cv);
+    } else if (t->kind == TY_LONG && integral(cv.kind)) {
+        f->def_i = cv.i;
+    } else if (t->kind == TY_FLOAT && (cv.kind == TY_FLOAT || cv.kind == TY_INT)) {
+        f->def_f = cb_d2f(as_double(cv));
     } else if (t->kind == TY_BYTE && cv.kind == TY_INT && cv.i >= 0 && cv.i <= 255) {
         f->def_i = (int32_t)cv.i;
     } else if (t->kind == cv.kind && (t->kind != TY_ENUM || t->ed == cv.ed)) {
@@ -1475,13 +1519,14 @@ static void check_default(Field *f, const char *owner) {
 #define MAX_TYPE_BYTES CB_MAX_TYPE_BYTES
 
 /* a type's size and alignment as the generated C lays it out (emit.c: uint8_t
- * for bool and byte, int32_t or float for the rest, CbHandle as two uint32_t,
+ * for bool and byte, eight-byte long and double, other numbers four, CbHandle as two uint32_t,
  * fields in order, an empty struct one byte); size -1 once it passes
  * MAX_TYPE_BYTES */
 static int64_t type_layout(Type *t, int64_t *align) {
     int64_t n, a, fa;
     switch (t->kind) {
     case TY_BOOL: case TY_BYTE: *align = 1; return 1;
+    case TY_LONG: case TY_DOUBLE: *align = 8; return 8;
     case TY_HANDLE: *align = 4; return 8;
     case TY_STRUCT:
         n = 0;
@@ -1579,12 +1624,15 @@ static void declare_types(Program *p) {
         if (cd->task_count != bounds) continue;
         CV cv;
         if (find_const(cd->name) != cd) diag(cd->loc, "constant %s is defined twice", cd->name);
-        if (cd->type->kind != TY_INT && cd->type->kind != TY_FLOAT && cd->type->kind != TY_BOOL) {
-            diag(cd->loc, "a constant must be int, float or bool");
+        if (cd->type->kind == TY_NAMED) resolve_type(p, cd->type, 0);
+        if (!is_numeric(cd->type) && cd->type->kind != TY_BOOL) {
+            diag(cd->loc, "a constant must be int, float, long, double or bool");
             cd->type = &t_int;
         }
         if (const_eval(cd->value, &cv, 0)) {
-            if (cd->type->kind == TY_FLOAT && (cv.kind == TY_FLOAT || cv.kind == TY_INT)) cd->f = cv.kind == TY_FLOAT ? (float)cv.f : (float)cv.i;
+            if (cd->type->kind == TY_DOUBLE && numeric(cv.kind)) cd->f = as_double(cv);
+            else if (cd->type->kind == TY_LONG && integral(cv.kind)) cd->i = cv.i;
+            else if (cd->type->kind == TY_FLOAT && (cv.kind == TY_FLOAT || cv.kind == TY_INT)) cd->f = cb_d2f(as_double(cv));
             else if (cd->type->kind == cv.kind) cd->i = cv.i;
             else diag(cd->loc, "constant %s must be %s", cd->name, type_str(cd->type));
         }
@@ -1622,6 +1670,17 @@ static void declare_types(Program *p) {
     for (int i = 0; i <= p->nstructs; i++) {
         StructDecl *sd = i < p->nstructs ? p->structs[i] : st;
         for (int k = 0; k < sd->nfields; k++) storage_types(p, sd, sd->fields[k]);
+        for (int k = 0; k < sd->nfields; k++) {
+            Type *t = sd->fields[k]->type;
+            while (t->kind == TY_ARRAY || t->kind == TY_VECTOR) t = t->elem;
+            if (t->kind == TY_LONG || t->kind == TY_DOUBLE) {
+                p->wide_schema = 1;
+                if (p->floor_needed < CB_WIDE_LEVEL) {
+                    p->floor_needed = CB_WIDE_LEVEL;
+                    p->floor_needed_by = "64-bit memory";
+                }
+            }
+        }
         Type whole = { TY_STRUCT };
         whole.sd = sd;
         if (cb_type_bytes(&whole) < 0) {

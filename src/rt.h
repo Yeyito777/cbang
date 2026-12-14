@@ -6,8 +6,13 @@
 #include <stddef.h>
 #include <string.h>
 #include <math.h>
+#include <float.h>
 
 #define CB_ABI 5
+/* Same field stride and module prefix as before. Older holders must reject
+ * modules using the new field kinds even if loaded outside ordinary apply. */
+#define CB_ABI_WIDE (CB_ABI | 0x10000)
+#define CB_WIDE_LEVEL 19
 
 /* Built-in Error codes. User errors are >= CB_E_USER (stable hash of the name). */
 enum {
@@ -227,7 +232,7 @@ struct CbCtx {
 };
 
 /* Schema tables: the layout of every type, readable by the holder. */
-enum { CB_K_INT = 1, CB_K_FLOAT, CB_K_BOOL, CB_K_ERR, CB_K_ENUM, CB_K_STRUCT, CB_K_HANDLE, CB_K_BYTE };
+enum { CB_K_INT = 1, CB_K_FLOAT, CB_K_BOOL, CB_K_ERR, CB_K_ENUM, CB_K_STRUCT, CB_K_HANDLE, CB_K_BYTE, CB_K_LONG, CB_K_DOUBLE };
 
 typedef struct CbField {
     const char *name;
@@ -237,7 +242,7 @@ typedef struct CbField {
     uint32_t count;         /* 0 = not an array */
     uint32_t elem_size;
     uint8_t has_default;
-    union { int32_t i; float f; } def;
+    union { int32_t i; float f; } def; /* for wide fields, i indexes wide_defaults */
 } CbField;
 
 typedef struct CbEnum {
@@ -265,6 +270,7 @@ typedef struct CbErrName { int32_t code; const char *name; } CbErrName;
  * safely refuse those swaps on the from-schema comparison, before any call. */
 #define CB_MIG_V2 "m2:"
 typedef struct { int type, field; const char *from; } CbRename; /* new indices, -1 for type rename */
+typedef union { int64_t l; double d; } CbWideDefault;
 
 typedef struct CbModule {
     int abi;
@@ -287,6 +293,7 @@ typedef struct CbModule {
     int nold;
     const CbOldSize *old_sizes;
     const CbRename *renames;      /* CB_MIG_V2 only, terminated by NULL from */
+    const CbWideDefault *wide_defaults; /* read only with CB_ABI_WIDE */
 } CbModule;
 
 /* ---- helpers used by generated code; all have defined behaviour ---- */
@@ -352,7 +359,34 @@ static inline int32_t cb_shr(int32_t a, int32_t b) {
     if (a < 0 && s) u |= ~(0xFFFFFFFFu >> s);
     return (int32_t)u;
 }
-static inline int32_t cb_f2i(float f) {
+/* Long follows int: wrap in unsigned arithmetic, mask shifts and avoid
+ * evaluating signed MIN / -1 or MIN % -1. */
+static inline int64_t cb_ladd(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
+static inline int64_t cb_lsub(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
+static inline int64_t cb_lmul(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }
+static inline int64_t cb_lneg(int64_t a) { return (int64_t)(0u - (uint64_t)a); }
+static inline int64_t cb_labs(int64_t a) { return a < 0 ? cb_lneg(a) : a; }
+static inline int64_t cb_ldiv(int64_t a, int64_t b) { return b == -1 ? cb_lneg(a) : a / b; }
+static inline int64_t cb_lmod(int64_t a, int64_t b) { return b == -1 ? 0 : a % b; }
+static inline int64_t cb_lshl(int64_t a, int64_t b) { return (int64_t)((uint64_t)a << ((uint64_t)b & 63u)); }
+static inline int64_t cb_lshr(int64_t a, int64_t b) {
+    unsigned s = (unsigned)b & 63u;
+    uint64_t u = (uint64_t)a >> s;
+    if (a < 0) u |= ~(UINT64_MAX >> s);
+    return (int64_t)u;
+}
+static inline int64_t cb_d2l(double d) {
+    if (isnan(d)) return 0;
+    if (d >= 0x1p63) return INT64_MAX;
+    if (d <= -0x1p63) return INT64_MIN;
+    return (int64_t)d;
+}
+static inline float cb_d2f(double d) {
+    if (d > FLT_MAX) return INFINITY;
+    if (d < -FLT_MAX) return -INFINITY;
+    return (float)d;
+}
+static inline int32_t cb_f2i(double f) {
     if (!(f == f)) return 0;
     if (f >= 2147483648.0f) return 2147483647;
     if (f <= -2147483648.0f) return (int32_t)(-2147483647 - 1);

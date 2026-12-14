@@ -65,9 +65,11 @@ Token *cb_lex(const char *file, const char *src, int *ntok) {
                     digits++;
                     p++;
                 }
-                if (digits == 0 || digits > 8) diag(t.loc, "hex literal must have 1 to 8 digits");
-                t.kind = T_INT;
-                t.ival = (int32_t)(uint32_t)v;   /* 0xFFFFFFFF wraps to -1 */
+                int wide = *p == 'L';
+                if (wide) p++;
+                if (digits == 0 || digits > (wide ? 16 : 8)) diag(t.loc, "hex literal must have 1 to %d digits", wide ? 16 : 8);
+                t.kind = wide ? T_LONG : T_INT;
+                t.ival = wide ? (int64_t)v : (int32_t)(uint32_t)v;   /* 0xFFFFFFFF wraps to -1 */
             } else {
                 int is_float = 0;
                 while (isdigit((unsigned char)*p)) p++;
@@ -79,12 +81,18 @@ Token *cb_lex(const char *file, const char *src, int *ntok) {
                     if (isdigit((unsigned char)*q)) { is_float = 1; p = q; while (isdigit((unsigned char)*p)) p++; }
                 }
                 char *txt = xstrndup(s, (size_t)(p - s));
-                if (*p == 'f' && is_float) p++;
-                if (is_float) { t.kind = T_FLOAT; t.fval = strtod(txt, NULL); }
+                if (*p == 'd' || *p == 'D') { p++; t.kind = T_DOUBLE; t.fval = strtod(txt, NULL); }
+                else if (is_float) { if (*p == 'f') p++; t.kind = T_FLOAT; t.fval = strtod(txt, NULL); }
                 else {
-                    t.kind = T_INT;
+                    int wide = *p == 'L';
+                    if (wide) p++;
+                    t.kind = wide ? T_LONG : T_INT;
                     unsigned long long v = strtoull(txt, NULL, 10);
-                    if (v > 2147483648ULL) { diag(t.loc, "integer literal %s does not fit in int", txt); v = 0; }
+                    if (v > (wide ? 9223372036854775808ULL : 2147483648ULL)) {
+                        diag(t.loc, "integer literal %s does not fit in %s", txt, wide ? "long" : "int");
+                        v = 0;
+                    }
+                    if (v == 9223372036854775808ULL) t.kind = T_LONG_MIN_MAG;
                     t.ival = (int64_t)v;
                 }
             }

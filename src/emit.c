@@ -28,6 +28,8 @@ static const char *sname(StructDecl *sd) {
 /* the C type of a non-array C! type */
 static const char *ctype(Type *t) {
     switch (t->kind) {
+    case TY_LONG: return "int64_t";
+    case TY_DOUBLE: return "double";
     case TY_INT: case TY_ERR: case TY_ENUM: return "int32_t";
     case TY_FLOAT: return "float";
     case TY_BOOL: case TY_BYTE: return "uint8_t";
@@ -70,6 +72,17 @@ static void emit_float(double f) {
     snprintf(tmp, sizeof tmp, "%.9g", f);
     if (!strpbrk(tmp, ".e")) strcat(tmp, ".0");
     O("(%sf)", tmp);
+}
+
+static void emit_double(double d) {
+    if (isnan(d)) O("((double)NAN)");
+    else if (isinf(d)) O(d > 0 ? "((double)INFINITY)" : "(-(double)INFINITY)");
+    else O("(%a)", d);
+}
+
+static void emit_long(int64_t v) {
+    if (v == INT64_MIN) O("INT64_MIN");
+    else O("(%lldLL)", (long long)v);
 }
 
 static void emit_int(int64_t v) {
@@ -128,6 +141,8 @@ static void emit_call(Expr *e) {
                 buf_puts(&fmt, "%.*s");
                 buf_printf(&args, ", cb_textlen(__a%d_%d), (const char *)__a%d_%d.p", id, k, id, k);
                 break;
+            case TY_LONG: buf_puts(&fmt, "%lld"); buf_printf(&args, ", (long long)__a%d_%d", id, k); break;
+            case TY_DOUBLE: buf_puts(&fmt, "%.17g"); buf_printf(&args, ", __a%d_%d", id, k); break;
             case TY_FLOAT: buf_puts(&fmt, "%g"); buf_printf(&args, ", (double)__a%d_%d", id, k); break;
             case TY_BOOL: buf_puts(&fmt, "%s"); buf_printf(&args, ", __a%d_%d ? \"true\" : \"false\"", id, k); break;
             case TY_ERR: buf_puts(&fmt, "%s"); buf_printf(&args, ", c->host->errname(c, __a%d_%d)", id, k); break;
@@ -217,8 +232,9 @@ static void emit_call(Expr *e) {
     }
     if (e->bi && e->bi->cfmt) {
         char call[512];
-        if (strstr(e->bi->cfmt, "%s")) snprintf(call, sizeof call, e->bi->cfmt, args.p);
-        else snprintf(call, sizeof call, "%s", e->bi->cfmt);
+        const char *fmt = e->type->kind == TY_DOUBLE || e->type->kind == TY_LONG ? e->bi->wide_cfmt : e->bi->cfmt;
+        if (strstr(fmt, "%s")) snprintf(call, sizeof call, fmt, args.p);
+        else snprintf(call, sizeof call, "%s", fmt);
         O("%s; })", call);
         return;
     }
@@ -254,6 +270,28 @@ static void emit_call(Expr *e) {
     else O(" (void)0; })");
 }
 
+/* Integer operations share the same helpers in expressions and compound
+ * assignments. Even a constant divisor is checked before evaluating C / or
+ * % in case a floating-point intermediate rounds differently. */
+static void emit_integer(Type *t, char op, const char *x, const char *y, int line) {
+    const char *name;
+    switch (op) {
+    case '+': name = "add"; break;
+    case '-': name = "sub"; break;
+    case '*': name = "mul"; break;
+    case '<': name = "shl"; break;
+    case '>': name = "shr"; break;
+    case '/': case '%':
+        O("if (%s == 0) ", y);
+        raise("CB_E_DIVZERO", line);
+        O(" ");
+        name = op == '/' ? "div" : "mod";
+        break;
+    default: O("(%s %c %s)", x, op, y); return;
+    }
+    O("cb_%s%s(%s, %s)", t->kind == TY_LONG ? "l" : "", name, x, y);
+}
+
 static void emit_binary(Expr *e) {
     const char *op = e->op;
     Type *ta = e->a->type, *tb = e->b->type;
@@ -274,7 +312,7 @@ static void emit_binary(Expr *e) {
     char x[32], y[32];
     snprintf(x, sizeof x, "__x%d", id);
     snprintf(y, sizeof y, "__y%d", id);
-    int is_int = ta->kind == TY_INT && tb->kind == TY_INT;
+    int is_int = ta->kind == TY_INT || ta->kind == TY_LONG;
     if (!strcmp(op, "==") || !strcmp(op, "!=")) {
         if (ta->kind == TY_HANDLE || ta->kind == TY_NULL) O("(%scb_heq(%s, %s))", op[0] == '!' ? "!" : "", x, y);
         else O("(%s %s %s)", x, op, y);
@@ -282,25 +320,14 @@ static void emit_binary(Expr *e) {
         O("(%s %s %s)", x, op, y);
     } else if (!is_int) {
         O("(%s %s %s)", x, op, y);     /* float + - * / */
-    } else if (!strcmp(op, "+")) O("cb_add(%s, %s)", x, y);
-    else if (!strcmp(op, "-")) O("cb_sub(%s, %s)", x, y);
-    else if (!strcmp(op, "*")) O("cb_mul(%s, %s)", x, y);
-    else if (!strcmp(op, "/") || !strcmp(op, "%")) {
-        if (!e->static_ok) {
-            O("if (%s == 0) ", y);
-            raise("CB_E_DIVZERO", e->loc.line);
-            O(" ");
-        }
-        O("%s(%s, %s)", op[0] == '/' ? "cb_div" : "cb_mod", x, y);
-    }
-    else if (!strcmp(op, "<<")) O("cb_shl(%s, %s)", x, y);
-    else if (!strcmp(op, ">>")) O("cb_shr(%s, %s)", x, y);
-    else O("(%s %s %s)", x, op, y);
+    } else emit_integer(ta, op[0], x, y, e->loc.line);
     O("; })");
 }
 
 static void ee(Expr *e) {
     switch (e->kind) {
+    case EX_LONG: emit_long(e->ival); break;
+    case EX_DOUBLE: emit_double(e->fval); break;
     case EX_INT: emit_int(e->ival); break;
     case EX_FLOAT: emit_float(e->fval); break;
     case EX_BOOL: O("(%d)", e->ival ? 1 : 0); break;
@@ -364,7 +391,7 @@ static void ee(Expr *e) {
         O("(");
         ee(e->a);
         O(")[");
-        if (e->static_ok) ee(e->b);
+        if (e->static_ok) emit_int(e->ival);
         else {
             int id = ++label;
             O("({ int32_t __i%d = ", id);
@@ -377,13 +404,18 @@ static void ee(Expr *e) {
         break;
     case EX_CALL: emit_call(e); break;
     case EX_UNARY:
-        if (e->op[0] == '-' && e->type->kind == TY_INT) { O("cb_neg("); ee(e->a); O(")"); }
+        if (e->op[0] == '-' && e->type->kind == TY_LONG) { O("cb_lneg("); ee(e->a); O(")"); }
+        else if (e->op[0] == '-' && e->type->kind == TY_INT) { O("cb_neg("); ee(e->a); O(")"); }
         else if (e->op[0] == '!') { O("(!("); ee(e->a); O("))"); }
         else { O("(%s(", e->op); ee(e->a); O("))"); }
         break;
     case EX_BINARY: emit_binary(e); break;
     case EX_CAST:
-        if (e->cast_to->kind == TY_INT && e->a->type->kind == TY_FLOAT) { O("cb_f2i("); ee(e->a); O(")"); }
+        if ((e->cast_to->kind == TY_INT || e->cast_to->kind == TY_LONG) &&
+            (e->a->type->kind == TY_FLOAT || e->a->type->kind == TY_DOUBLE)) {
+            O(e->cast_to->kind == TY_LONG ? "cb_d2l(" : "cb_f2i("); ee(e->a); O(")");
+        }
+        else if (e->cast_to->kind == TY_FLOAT && e->a->type->kind == TY_DOUBLE) { O("cb_d2f("); ee(e->a); O(")"); }
         else if (e->cast_to->kind == TY_BOOL) { O("(("); ee(e->a); O(") != 0)"); }
         else { O("((%s)(", ctype(e->cast_to)); ee(e->a); O("))"); }
         break;
@@ -477,18 +509,10 @@ static void emit_core(Stmt *s) {
         char cur[32], rhs[32];
         snprintf(cur, sizeof cur, "(*__q%d)", id);
         snprintf(rhs, sizeof rhs, "__t%d", id);
-        if (tl->kind == TY_FLOAT) O("%s = %s %c %s; }", cur, cur, op, rhs);
-        else if (op == '+') O("%s = cb_add(%s, %s); }", cur, cur, rhs);
-        else if (op == '-') O("%s = cb_sub(%s, %s); }", cur, cur, rhs);
-        else if (op == '*') O("%s = cb_mul(%s, %s); }", cur, cur, rhs);
-        else if (op == '/' || op == '%') {
-            O("if (%s == 0) ", rhs);
-            raise("CB_E_DIVZERO", s->loc.line);
-            O(" %s = %s(%s, %s); }", cur, op == '/' ? "cb_div" : "cb_mod", cur, rhs);
-        }
-        else if (op == '<') O("%s = cb_shl(%s, %s); }", cur, cur, rhs);
-        else if (op == '>') O("%s = cb_shr(%s, %s); }", cur, cur, rhs);
-        else O("%s = %s %c %s; }", cur, cur, op, rhs);
+        O("%s = ({ ", cur);
+        if (tl->kind == TY_FLOAT || tl->kind == TY_DOUBLE) O("%s %c %s", cur, op, rhs);
+        else emit_integer(tl, op, cur, rhs, s->loc.line);
+        O("; }); }");
         break;
     }
     case ST_EXPR:
@@ -690,7 +714,7 @@ static void es(Stmt *s) {
     case ST_BREAK: O("goto __brk%d;\n", loops[nloops - 1]); return;
     case ST_CONTINUE: O("goto __cont%d;\n", loops[nloops - 1]); return;
     case ST_SWITCH:
-        O("switch ((int32_t)(");
+        O("switch ((%s)(", ctype(s->e->type));
         ee(s->e);
         O(")) {\n");
         {
@@ -698,7 +722,7 @@ static void es(Stmt *s) {
             for (int i = 0; i < s->ncases; i++) {
                 Case *c = s->cases[i];
                 if (c->is_default) { O("default:"); has_default = 1; }
-                for (int k = 0; k < c->nlabels; k++) { O("case "); emit_int(c->labels[k]->ival); O(": "); }
+                for (int k = 0; k < c->nlabels; k++) { O("case "); ee(c->labels[k]); O(": "); }
                 O(" {\n");
                 for (int k = 0; k < c->nbody; k++) es(c->body[k]);
                 O("} break;\n");
@@ -755,7 +779,9 @@ static void emit_struct(StructDecl *sd) {
         Field *f = sd->fields[i];
         if (f->has_default) {
             O("    p->f_%s = ", cb_cname(f->name));
-            if (f->type->kind == TY_FLOAT) emit_float(f->def_f);
+            if (f->type->kind == TY_DOUBLE) emit_double(f->def_f);
+            else if (f->type->kind == TY_LONG) emit_long(f->def_i);
+            else if (f->type->kind == TY_FLOAT) emit_float(f->def_f);
             else emit_int(f->def_i);
             O(";\n");
         } else if (has_init(f->type)) {
@@ -772,6 +798,8 @@ static void field_kind(Type *t, const char **kind, int *ref) {
     switch (t->kind) {
     case TY_ARRAY: *kind = "CB_K_STRUCT"; *ref = t->storage; break;
     case TY_INT: *kind = "CB_K_INT"; break;
+    case TY_LONG: *kind = "CB_K_LONG"; break;
+    case TY_DOUBLE: *kind = "CB_K_DOUBLE"; break;
     case TY_FLOAT: *kind = "CB_K_FLOAT"; break;
     case TY_BOOL: *kind = "CB_K_BOOL"; break;
     case TY_ERR: *kind = "CB_K_ERR"; break;
@@ -796,6 +824,8 @@ static void emit_schema(void) {
 }
 
 static void emit_tables(void) {
+    int nwide = 0;
+    Buf defaults = { 0 };
     for (int i = 0; i <= P->nstructs; i++) {
         StructDecl *sd = i < P->nstructs ? P->structs[i] : P->state;
         O("static const CbField cb_fields_%d[] = {\n", i);
@@ -808,7 +838,15 @@ static void emit_tables(void) {
             O("    { \"%s\", %s, %d, offsetof(%s, f_%s), %d, sizeof(%s), %d, ", f->name, kind, ref, sname(sd), cb_cname(f->name),
               t->kind == TY_ARRAY ? t->count : 0, cdecl(base, ""), f->has_default);
             if (f->has_default && f->type->kind == TY_FLOAT) { O("{ .f = "); emit_float(f->def_f); O(" } },\n"); }
-            else O("{ .i = %d } },\n", f->has_default ? f->def_i : 0);
+            else if (f->has_default && (base->kind == TY_LONG || base->kind == TY_DOUBLE)) {
+                O("{ .i = %d } },\n", nwide++);
+                Buf *save = out;
+                out = &defaults;
+                if (base->kind == TY_LONG) { O("    { .l = "); emit_long(f->def_i); }
+                else { O("    { .d = "); emit_double(f->def_f); }
+                O(" },\n");
+                out = save;
+            } else O("{ .i = %d } },\n", f->has_default ? (int)f->def_i : 0);
         }
         O("    { 0 }\n};\n");
     }
@@ -822,6 +860,8 @@ static void emit_tables(void) {
         O("static const CbField cb_fields_%d[] = { { \"value\", %s, %d, 0, %d, sizeof(%s), 0, { 0 } } };\n",
           t->storage, kind, ref, t->count, cdecl(t->elem, ""));
     }
+    O("static const CbWideDefault cb_wide_defaults[] = {\n%s    { 0 }\n};\n", defaults.p ? defaults.p : "");
+    free(defaults.p);
     O("static const CbType cb_types[] = {\n");
     for (int i = 0; i <= P->nstructs; i++) {
         StructDecl *sd = i < P->nstructs ? P->structs[i] : P->state;
@@ -1083,14 +1123,14 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     }
     O("static const CbModule cb_module = {\n");
     if (p->migration_v2) from_hash = xfmt(CB_MIG_V2 "%s", from_hash);
-    O("    CB_ABI, \"%s\", \"%s\", \"%s\", \"%s\",\n", code_hash, source_hash, schema_hash, from_hash ? from_hash : "");
+    O("    %s, \"%s\", \"%s\", \"%s\", \"%s\",\n", p->wide_schema ? "CB_ABI_WIDE" : "CB_ABI", code_hash, source_hash, schema_hash, from_hash ? from_hash : "");
     O("    %d, cb_types, %d,\n", p->nstructs + 1 + p->nstorage, p->nstructs);
     O("    %d, cb_enums,\n", p->nenums);
     O("    %d,\n", p->ndepth);
     O("    %d, cb_errors,\n", 15 + p->nerrors);
     O("    cb_init_entry, cb_tick_entry,\n");
     O("    %d, cb_migrates,\n", p->nmigrates);
-    O("    %d, cb_old_sizes, cb_renames\n};\n", nold);
+    O("    %d, cb_old_sizes, cb_renames, cb_wide_defaults\n};\n", nold);
     O("const CbModule *cbang_module(void) { return &cb_module; }\n");
     return b.p;
 }
