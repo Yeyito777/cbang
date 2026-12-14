@@ -18,8 +18,9 @@ my-game/
     data/               files the program writes
 ```
 
-All `.cbang` files share one namespace; order and file boundaries do not
-matter. `main.cbang` must define:
+Files share the top-level namespace. [Modules and registries](MODULES.md)
+let code keep names private, export selected members and dispatch to a
+checked set of implementations across files. `main.cbang` must define:
 
 ```c
 void init() { }   // once, on a fresh start

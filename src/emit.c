@@ -223,7 +223,7 @@ static void emit_call(Expr *e) {
         PUSH(call_edges, ncall_edges, edge[1]);
     } else if (calls_from >= 0) call_unknown = 1;
     if (fn->ret->kind != TY_VOID) O("%s __r%d; ", ctype(fn->ret), id);
-    O("int __c%d = fn_%s(c%s%s); ", id, fn->name, args.p, fn->ret->kind != TY_VOID ? xfmt(", &__r%d", id) : "");
+    O("int __c%d = fn_%s(c%s%s); ", id, cb_cname(fn->name), args.p, fn->ret->kind != TY_VOID ? xfmt(", &__r%d", id) : "");
     O("if (__c%d) ", id);
     jump(xfmt("__c%d", id));
     if (fn->ret->kind != TY_VOID) O(" __r%d; })", id);
@@ -295,7 +295,7 @@ static void ee(Expr *e) {
     case EX_IDENT:
         switch (e->ident_kind) {
         case ID_VAR: O("%s", vname(e->var)); break;
-        case ID_GLOBAL: O("st->f_%s", e->field->name); break;
+        case ID_GLOBAL: O("st->f_%s", cb_cname(e->field->name)); break;
         default: emit_int(e->ival); break;
         }
         break;
@@ -303,14 +303,14 @@ static void ee(Expr *e) {
         if (!e->via_handle) {
             O("(");
             ee(e->a);
-            O(").f_%s", e->name);
+            O(").f_%s", cb_cname(e->name));
         } else {
             int id = ++label;
             O("(*({ CbHandle __h%d = ", id);
             ee(e->a);
             O("; %s *__p%d = (%s *)cb_deref(c, %d, __h%d); if (!__p%d) ", sname(e->sd), id, sname(e->sd), e->sd->index, id, id);
             raise("CB_E_STALE", e->loc.line);
-            O(" __p%d; })).f_%s", id, e->name);
+            O(" __p%d; })).f_%s", id, cb_cname(e->name));
         }
         break;
     case EX_INDEX:
@@ -678,7 +678,7 @@ static void emit_struct(StructDecl *sd) {
     }
     O("%s {\n", sname(sd));
     for (int i = 0; i < sd->nfields; i++)
-        O("    %s;\n", cdecl(sd->fields[i]->type, xfmt("f_%s", sd->fields[i]->name)));
+        O("    %s;\n", cdecl(sd->fields[i]->type, xfmt("f_%s", cb_cname(sd->fields[i]->name))));
     if (!sd->nfields) O("    char _empty;\n");
     O("};\n");
     O("_Static_assert(sizeof(%s) <= %lldu, \"%s is larger than the checker counted\");\n", sname(sd), (long long)CB_MAX_TYPE_BYTES, sd->name);
@@ -687,13 +687,13 @@ static void emit_struct(StructDecl *sd) {
     for (int i = 0; i < sd->nfields; i++) {
         Field *f = sd->fields[i];
         if (f->has_default) {
-            O("    p->f_%s = ", f->name);
+            O("    p->f_%s = ", cb_cname(f->name));
             if (f->type->kind == TY_FLOAT) emit_float(f->def_f);
             else emit_int(f->def_i);
             O(";\n");
         } else if (has_init(f->type)) {
             O("    ");
-            emit_default_init(f->type, xfmt("p->f_%s", f->name));
+            emit_default_init(f->type, xfmt("p->f_%s", cb_cname(f->name)));
             O("\n");
         }
     }
@@ -737,7 +737,7 @@ static void emit_tables(void) {
             const char *kind;
             int ref;
             field_kind(base, &kind, &ref);
-            O("    { \"%s\", %s, %d, offsetof(%s, f_%s), %d, sizeof(%s), %d, ", f->name, kind, ref, sname(sd), f->name,
+            O("    { \"%s\", %s, %d, offsetof(%s, f_%s), %d, sizeof(%s), %d, ", f->name, kind, ref, sname(sd), cb_cname(f->name),
               t->kind == TY_ARRAY ? t->count : 0, ctype(base), f->has_default);
             if (f->has_default && f->type->kind == TY_FLOAT) { O("{ .f = "); emit_float(f->def_f); O(" } },\n"); }
             else O("{ .i = %d } },\n", f->has_default ? f->def_i : 0);
@@ -758,7 +758,7 @@ static void emit_sig(Func *f) {
         O("int mig_%s(CbCtx *c, const void *__old, void *__new)", f->mig_type);
         return;
     }
-    O("int fn_%s(CbCtx *c", f->name);
+    O("int fn_%s(CbCtx *c", cb_cname(f->name));
     for (int i = 0; i < f->nparams; i++) O(", %s", cdecl(f->params[i]->type, vname(f->params[i])));
     if (f->ret->kind != TY_VOID) O(", %s *__ret", ctype(f->ret));
     O(")");
