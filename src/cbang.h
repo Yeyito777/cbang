@@ -8,7 +8,9 @@
 #include <stdarg.h>
 #include <sys/types.h>
 
-#define CB_VERSION "cbang-0.1"
+#define CB_VERSION "cbang-0.2"
+#define CB_THREAD_STACK (64u * 1024 * 1024)
+#define CB_LARGE_STACK_LEVEL 18
 
 /* ---------- util ---------- */
 typedef struct { const char *file; int line, col; } Loc;
@@ -144,7 +146,7 @@ typedef struct Builtin {
 /* The floor only grows. A running game's holder has the floor it was started
  * with, so a program may use a function only if that holder has it. Levels up
  * to 5 predate this scheme. */
-#define CB_FLOOR_LEVEL 15
+#define CB_FLOOR_LEVEL 18
 
 /* A struct, or all globals together, may be at most 1 GB. The layout tables
  * the holder reads (rt.h) hold sizes and offsets in 32 bits, so 4 GB is the

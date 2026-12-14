@@ -419,14 +419,19 @@ static void par_start(void) {
     if (par_started || par_threads <= 1) return;
     par_started = 1;
     pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 8u * 1024 * 1024);     /* the compiler bounds a program's stack well below this */
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_attr_init(&attr)) { par_threads = 1; return; }
+    if (pthread_attr_setstacksize(&attr, CB_THREAD_STACK) ||
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED)) {
+        pthread_attr_destroy(&attr);
+        par_threads = 1;
+        return;
+    }
     int made = 1;
     for (int i = 1; i < par_threads; i++) {
         pthread_t t;
         if (pthread_create(&t, &attr, par_worker, (void *)(intptr_t)made) == 0) made++;
     }
+    pthread_attr_destroy(&attr);
     par_threads = made;
 }
 
@@ -1791,6 +1796,17 @@ static void boot_end(void) {
     _exit(0);
 }
 
+/* Headless and windowed programs must have the same checked capacity.
+ * Reserve address space once so even a much larger swap needs no restart. */
+static int start_game_thread(pthread_t *game, void *(*entry)(void *)) {
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr)) return -1;
+    int rc = pthread_attr_setstacksize(&attr, CB_THREAD_STACK);
+    if (!rc) rc = pthread_create(game, &attr, entry, NULL);
+    pthread_attr_destroy(&attr);
+    return rc;
+}
+
 int cb_run(const char *dir, RunOpts *o) {
     prog_dir = dir;
     const char *env;
@@ -1809,17 +1825,22 @@ int cb_run(const char *dir, RunOpts *o) {
     if (o->headless) {
         floor_set_virtual_ms(0);
         fprintf(stderr, "cbang: running %s (code %s)%s\n", dir, cur.m->code_hash, paused ? ", paused: advance with `cbang step`" : "");
-        game_main(NULL);
+        pthread_t game;
+        if (start_game_thread(&game, game_main)) {
+            fprintf(stderr, "cbang: cannot start the game thread\n");
+            close(srv);
+            unlink(sock_path);
+            floor_shutdown();
+            return 1;
+        }
+        pthread_join(game, NULL);
     } else {
         /* the game gets its own thread; this one stays with the window system */
         pthread_t game;
-        pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setstacksize(&attr, 8u * 1024 * 1024);     /* as much as a main thread has: the stack bound assumes it */
 #ifdef __APPLE__
         if (o->fps > 0) game_group_make(1000.0 / o->fps);      /* before any of the threads that join it */
 #endif
-        if (pthread_create(&game, &attr, boot_main, NULL)) { fprintf(stderr, "cbang: cannot start the game thread\n"); unlink(sock_path); return 1; }
+        if (start_game_thread(&game, boot_main)) { fprintf(stderr, "cbang: cannot start the game thread\n"); unlink(sock_path); return 1; }
         floor_window_loop(&want_quit);
         set_quit();
         boot_end();

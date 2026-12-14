@@ -1705,6 +1705,9 @@ long cb_stack_bound(Program *p, const char *su_text) {
             char *name = strrchr(row, ':');
             name = name ? name + 1 : row;
             if (!strncmp(name, "fn_", 3)) {
+                /* GCC may clone a function as fn_name.constprop.0 or .isra.0. */
+                char *suffix = strchr(name, '.');
+                if (suffix) *suffix = 0;
                 Func *f = nmap_get(&by_name, name + 3);
                 if (f && size > f->frame) f->frame = size;     /* a function copied into several pieces: its largest frame */
             } else if (size > other) other = size;

@@ -100,4 +100,3 @@ For automation there is `--headless --paused` with `cbang step DIR N`,
 - Game controllers, sound input.
 - A project's own `floor/` directory.
 - Growable arrays, multi-dimensional arrays, saving memory to disk.
-- The stack is checked against a fixed 6 MB limit, not resized at each swap.

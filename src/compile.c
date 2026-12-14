@@ -11,7 +11,11 @@
 extern const unsigned char cb_rt_h[];
 extern const unsigned int cb_rt_h_len;
 
-#define STACK_LIMIT (6L * 1024 * 1024)   /* of the 8 MB main-thread stack */
+/* The old holder may still be running an 8 MiB game thread. Never send
+ * it a cached build that needs one of the new, larger stacks. */
+static long stack_limit(int holder_level) {
+    return holder_level && holder_level < CB_LARGE_STACK_LEVEL ? 6L << 20 : CB_THREAD_STACK - (4L << 20);
+}
 
 static char **files;
 static int nfiles;
@@ -228,7 +232,9 @@ int cb_compile_cached(const char *dir, CompileResult *res) {
     memcpy(res->source_hash, hash, 17);
     memcpy(res->code_hash, hash, 17);
     memcpy(res->schema_hash, schema, 17);
-    if (meta_get(meta, "stack", stack, sizeof stack)) res->stack_bound = atol(stack);
+    if (!meta_get(meta, "stack", stack, sizeof stack)) return -1;
+    res->stack_bound = atol(stack);
+    if (res->stack_bound < 0 || res->stack_bound > stack_limit(0)) return -1;
     res->cached = res->ok = 1;
     return 0;
 }
@@ -294,10 +300,13 @@ int cb_compile(const char *dir, const char *from_schema, const char *from_text, 
         char tmp[64], built_for[160];
         /* a library built on another kind of machine is built again here */
         if (meta && meta_get(meta, "platform", built_for, sizeof built_for) && !strcmp(built_for, platform())) {
-            if (meta_get(meta, "stack", tmp, sizeof tmp)) res->stack_bound = atol(tmp);
-            res->cached = 1;
-            res->ok = 1;
-            return 0;
+            if (meta_get(meta, "stack", tmp, sizeof tmp)) {
+                res->stack_bound = atol(tmp);
+                if (res->stack_bound >= 0 && res->stack_bound <= stack_limit(holder_level)) {
+                    res->cached = res->ok = 1;
+                    return 0;
+                }
+            }
         }
     }
 
@@ -373,12 +382,15 @@ again:
         }
         res->stack_bound = have_su ? cb_stack_bound(p, su.p) : -1;
         free(su.p);
-        if (res->stack_bound > STACK_LIMIT && nunits) {
+        if (!have_su || !su.n) {
+            diag(none, "the C compiler did not report stack usage; cannot check this build");
+            bad = 1;
+        } else if (res->stack_bound > stack_limit(holder_level) && nunits) {
             over_stack = 1;
             bad = 1;
-        } else if (res->stack_bound > STACK_LIMIT) {
+        } else if (res->stack_bound > stack_limit(holder_level)) {
             diag(none, "this program can need up to %ld KB of stack, more than the %ld KB available: lower a `depth(...)` limit or move large locals into globals or pooled structs",
-                 res->stack_bound / 1024, STACK_LIMIT / 1024);
+                 res->stack_bound / 1024, stack_limit(holder_level) / 1024);
             bad = 1;
         } else if (rename(tmp_lib, res->lib_path)) {
             diag(none, "cannot write %s", res->lib_path);

@@ -407,7 +407,7 @@ d=$(mkprog biglocal)
 cat > "$d/changeable/main.cbang" <<'X'
 void init() { }
 int sum;
-void tick() { int a[4000000]; int i = rand() % 4000000; try a[i] = 1; try sum += a[rand() % 4000000]; }
+void tick() { int a[16777216]; int i = rand() % 16777216; try a[i] = 1; try sum += a[rand() % 16777216]; }
 X
 out=$("$CB" check "$d" 2>&1)
 has "local too large for the stack is refused" "$out" "KB of stack"
