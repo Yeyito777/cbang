@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+export CBANG=${CBANG:-$PWD/cbang}
+export CBANG_NO_BACKGROUND_BUILD=1
+for feature in stack scheduler generics modules startup migrations islands recovery collections upgrade numeric parallel-affine; do
+    echo "== $feature"
+    sh "tests/$feature.sh"
+done
