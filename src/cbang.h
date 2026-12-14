@@ -8,7 +8,7 @@
 #include <stdarg.h>
 #include <sys/types.h>
 
-#define CB_VERSION "cbang-0.2"
+#define CB_VERSION "cbang-0.2.1"
 #define CB_THREAD_STACK (64u * 1024 * 1024)
 #define CB_LARGE_STACK_LEVEL 18
 

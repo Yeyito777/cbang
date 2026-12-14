@@ -1796,6 +1796,36 @@ static void check_renames(Program *p) {
         for (int k = 0; k < sd->nfields; k++)
             if (sd->fields[k] == nf) r->field_index = k;
     }
+    if (cb_nerrors) return;
+    /* Backing pools and row types also carry names derived from their
+     * owner, field and element. Follow each physical rename exactly once. */
+    int explicit_count = p->nrenames;
+    for (int i = 0; i <= p->nstructs; i++) {
+        StructDecl *sd = i == p->nstructs ? p->state : p->structs[i];
+        StructDecl *od = find_struct(p->old, old_name(sd));
+        if (!od) continue;
+        for (int k = 0; k < sd->nfields; k++) {
+            Type *n = sd->fields[k]->type;
+            if (n->kind != TY_VECTOR && n->kind != TY_ARRAY) continue;
+            const char *key = sd->fields[k]->name;
+            for (int j = 0; j < explicit_count; j++) {
+                Rename *r = p->renames[j];
+                if (r->type_index == i && r->field_index == k) key = r->from;
+            }
+            Field *before = find_field(od, key);
+            if (!before || !compat(before->type, n)) continue;
+            Type *o = before->type;
+            for (; n->kind == TY_VECTOR || n->kind == TY_ARRAY; n = n->elem, o = o->elem) {
+                if (!n->storage_name || !strcmp(n->storage_name, o->storage_name)) continue;
+                Rename *r = xalloc(sizeof *r);
+                r->from = o->storage_name;
+                r->to = n->storage_name;
+                r->type_index = n->storage;
+                r->field_index = -1;
+                PUSH(p->renames, p->nrenames, r);
+            }
+        }
+    }
 }
 
 static void check_against_old(Program *p) {
@@ -2029,14 +2059,28 @@ static long scc_bound(Program *p, int id) {
     for (int i = 0; i < p->nfuncs; i++) {
         Func *f = p->funcs[i];
         if (f->scc != id) continue;
-        self += f->frame * (f->recursive ? f->depth_limit : 1);
+        /* Some .su reports exclude by-value arguments placed on the
+         * caller's stack. In recursion each live frame may require a
+         * separate copy, even when the compiler optimized this test case. */
+        long frame = f->frame;
+        if (f->recursive) {
+            long args = 0;
+            for (int j = 0; j < f->nparams; j++) {
+                Type *t = f->params[j]->type;
+                if (t->kind == TY_STRUCT) args += cb_type_bytes(t);
+            }
+            if (args > frame) frame = args;
+        }
+        long depth = f->recursive ? f->depth_limit : 1;
+        if (frame > (CB_THREAD_STACK - self) / depth) return scc_total[id] = CB_THREAD_STACK;
+        self += frame * depth;
         for (int k = 0; k < f->ncallees; k++) {
             if (f->callees[k]->scc == id) continue;
             long b = scc_bound(p, f->callees[k]->scc);
             if (b > out) out = b;
         }
     }
-    scc_total[id] = self + out;
+    scc_total[id] = self + out > CB_THREAD_STACK ? CB_THREAD_STACK : self + out;
     return scc_total[id];
 }
 

@@ -757,10 +757,11 @@ static void parse_toplevel(void) {
             r->loc = t->loc;
             if (accept(".")) {
                 r->owner = f->mig_type;
-                r->from = expect_ident("the old field name");
+                r->from = qualified(expect_ident("the old field name"));
             } else r->from = f->mig_type;
             if (strcmp(expect_ident("'to'"), "to")) { diag(t->loc, "expected 'to' in rename"); panic_stop = 1; return; }
             r->to = expect_ident("the new name");
+            if (r->owner) r->to = qualified(r->to);
             expect(";");
             PUSH(prog->renames, prog->nrenames, r);
             return;
@@ -913,13 +914,20 @@ static void parse_task(void) {
             PUSH(f->params, f->nparams, v);
             expect(",");
             if (panic_stop) return;
-            ConstDecl *count = xalloc(sizeof *count);
-            count->name = limit = xfmt("%s_count", f->name);
-            count->loc = peek()->loc;
-            count->type = ty_prim(TY_INT);
-            count->task_count = 1;
-            count->value = parse_ternary();
-            PUSH(prog->consts, prog->nconsts, count);
+            if (ident_is(peek(), "len") && is_tok(peekn(1), "(")) {
+                advance(); advance();
+                const char *items = qualified(expect_ident("an array in len"));
+                expect(")");
+                limit = xfmt("len(%s)", items);
+            } else {
+                ConstDecl *count = xalloc(sizeof *count);
+                count->name = limit = xfmt("%s_count", f->name);
+                count->loc = peek()->loc;
+                count->type = ty_prim(TY_INT);
+                count->task_count = 1;
+                count->value = parse_ternary();
+                PUSH(prog->consts, prog->nconsts, count);
+            }
             expect(",");
             batch = task_number(1);
             expect(")");
@@ -1036,7 +1044,12 @@ void cb_parse(Program *p, const char *file, const char *src) {
         for (int i = 0; i < ntoks; i++) {
             if (is_tok(&toks[i], "!") && i + 1 < ntoks && toks[i+1].kind == T_IDENT) {
                 i++;
-                toks[i].text = xfmt("!%s", toks[i].text);
+                const char *name = toks[i].text;
+                if (i + 2 < ntoks && is_tok(&toks[i+1], "::") && toks[i+2].kind == T_IDENT) {
+                    i += 2;
+                    name = xfmt("%s::%s", name, toks[i].text);
+                }
+                toks[i].text = xfmt("!%s", name);
             }
             toks[n++] = toks[i];
         }
