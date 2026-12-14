@@ -474,6 +474,10 @@ static void fx_stmt(Stmt *s) {
         break;
     default: break;
     }
+    for (int i = 0; i < s->nprotected; i++) {
+        touch(s->protected_globals[i], 0);
+        touch(s->protected_globals[i], 1);
+    }
     if (s->catch_block) fx_stmt(s->catch_block);
 }
 

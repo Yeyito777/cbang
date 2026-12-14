@@ -237,7 +237,7 @@ static Stmt *par_stack[16];
 static int par_level;
 static int loop_par[128];       /* for each enclosing loop: is it a parallel one */
 static void capture(Var *v, Loc loc);
-static int loop_depth;
+static int loop_depth, for_header_depth;
 static Var **scope;
 static int nscope;
 static int var_id;
@@ -1112,6 +1112,39 @@ static void check_body(Stmt **body, int n) {
     nscope = mark;
 }
 
+static int64_t cb_type_bytes(Type *t);
+
+static void check_phase(Stmt *s) {
+    if (strcmp(F->name, "tick") || F->is_migrate || par_level || loop_depth || for_header_depth)
+        diag(s->loc, "a phase belongs in tick, outside loops and parallel jobs");
+    F->has_phase = 1;
+    if (!s->e->fn || s->e->type->kind != TY_VOID)
+        diag(s->loc, "a phase needs a call to a user-defined void function");
+    if (P->floor_needed < CB_PHASE_LEVEL) {
+        P->floor_needed = CB_PHASE_LEVEL;
+        P->floor_needed_by = "phase";
+    }
+    int64_t bytes = 0;
+    for (int i = 0; i < s->nprotected; i++) {
+        Expr *g = s->protected_globals[i];
+        Type *t = cx(g, 0);
+        if (g->ident_kind != ID_GLOBAL) {
+            diag(g->loc, "protect needs a global variable");
+            continue;
+        }
+        for (int j = 0; j < i; j++)
+            if (g->field == s->protected_globals[j]->field)
+                diag(g->loc, "protect lists '%s' twice", g->name);
+        bytes += cb_type_bytes(t);
+        if (bytes > 65536) {
+            diag(g->loc, "a phase can protect at most 65536 bytes of globals");
+            return;
+        }
+    }
+    /* Reserve the cost of both copies before changing anything. */
+    s->protect_cost = 2 * (s->nprotected + (int)(bytes / 64));
+}
+
 static void cs(Stmt *s) {
     int cov = s->is_try || s->catch_block != NULL;
     switch (s->kind) {
@@ -1197,7 +1230,8 @@ static void cs(Stmt *s) {
         break;
     }
     case ST_EXPR:
-        cx(s->e, cov);
+        cx(s->e, cov || s->phase_pct);
+        if (s->phase_pct) check_phase(s);
         break;
     case ST_IF:
         check_cond(s->e);
@@ -1212,9 +1246,11 @@ static void cs(Stmt *s) {
         break;
     case ST_FOR: {
         int mark = nscope;
+        for_header_depth++;  /* a step can have a catch block of its own */
         if (s->init) cs(s->init);
         if (s->e) check_cond(s->e);
         if (s->step) cs(s->step);
+        for_header_depth--;
         if (s->is_parallel) {
             /* only the plainest shape: for (int i = a; i < b; i++) */
             Var *v = s->init && s->init->kind == ST_DECL ? s->init->var : NULL;
@@ -1783,6 +1819,15 @@ void cb_check(Program *p, const char *entry_file) {
     for (int i = 0; i < p->nfuncs; i++)
         if (p->funcs[i]->island_entry) check_island(p->funcs[i]);
     if (cb_nerrors) return;
+    /* A phase reports directly to the holder. Keep it on the game thread
+     * even when a parallel job calls an ordinary helper indirectly. */
+    if (tick->has_phase) {
+        for (int i = 0; i < p->nfuncs; i++)
+            for (int j = 0; j < p->funcs[i]->ncallees; j++)
+                if (p->funcs[i]->callees[j] == tick)
+                    diag(p->funcs[i]->loc, "tick with phases can only be called by the holder");
+        if (cb_nerrors) return;
+    }
 
     tcounter = 0;
     ntstack = 0;

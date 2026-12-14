@@ -150,6 +150,7 @@ typedef struct Builtin {
  * with, so a program may use a function only if that holder has it. Levels up
  * to 5 predate this scheme. */
 #define CB_FLOOR_LEVEL 18
+#define CB_PHASE_LEVEL 17
 
 /* A struct, or all globals together, may be at most 1 GB. The layout tables
  * the holder reads (rt.h) hold sizes and offsets in 32 bits, so 4 GB is the
@@ -208,6 +209,10 @@ struct Stmt {
     Case **cases;
     int ncases;
     int is_try;
+    int phase_pct;           /* capped call in tick, 0 for ordinary statements */
+    Expr **protected_globals;
+    int nprotected;
+    int protect_cost;
     Stmt *catch_block;
     Var *catch_var;
     const char *catch_name;
@@ -227,6 +232,7 @@ struct Func {
     int nparams;
     Stmt *body;
     Loc loc;
+    int has_phase;
     int has_depth;
     Expr *depth_expr;
     int depth_limit;

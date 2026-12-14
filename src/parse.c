@@ -427,7 +427,34 @@ static Stmt *parse_handled(int need_semi) {
         advance();
         is_try = 1;
     }
+    /* Contextual: an existing call to a function named phase still parses
+     * as before. Only phase(N) followed by a name starts the new statement. */
+    int pct = 0;
+    if (t->kind == T_IDENT && !strcmp(t->text, "phase") && is_tok(peekn(1), "(") &&
+        peekn(2)->kind == T_INT && is_tok(peekn(3), ")") && peekn(4)->kind == T_IDENT) {
+        advance();
+        advance();
+        int64_t n = advance()->ival;
+        advance();
+        if (n < 1 || n > 100) diag(t->loc, "phase percentage must be between 1 and 100");
+        else pct = (int)n;
+    }
     Stmt *s = parse_simple();
+    if (pct && !panic_stop) {
+        s->phase_pct = pct;
+        if (s->kind != ST_EXPR || s->e->kind != EX_CALL)
+            diag(t->loc, "a phase needs a function call");
+        if (peek()->kind == T_IDENT && !strcmp(peek()->text, "protect")) {
+            advance();
+            expect("(");
+            do {
+                Expr *g = new_expr(EX_IDENT, peek()->loc);
+                g->name = expect_ident("a global to protect");
+                PUSH(s->protected_globals, s->nprotected, g);
+            } while (!panic_stop && accept(","));
+            expect(")");
+        }
+    }
     s->is_try = is_try;
     if (panic_stop) return s;
     if (catch_is_block()) {
