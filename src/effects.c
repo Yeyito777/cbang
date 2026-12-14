@@ -15,7 +15,7 @@ enum { DEV_SCREEN, DEV_RNG, DEV_AUDIO, DEV_GPU, DEV_FILES, DEV_WINDOW, DEV_NET, 
 static const char *dev_names[NDEV] = { "the screen", "the random number generator", "the sound queue", "the GPU", "the data files", "the window", "the network", "the program's source" };
 
 typedef struct { uint64_t *w; } Set;
-struct Effects { Set r, w; Set *pr, *pw; };
+struct Effects { Set r, w; Set *pr, *pw; int has_parallel; };
 
 static Program *P;
 static Func *F;
@@ -65,19 +65,81 @@ enum { PAR_POOL = 1, PAR_RANGE, PAR_BLOCK };
 enum { O_ABS, O_PARAM, O_OWN };
 typedef struct { int kind; int param; Var *var; } Origin;
 
+/* An index is stride * i + offset, with C!'s wrapping arithmetic. */
+typedef struct { uint32_t stride, offset; int known; } Affine;
+typedef struct { Var *var; Affine index; } Binding;
+typedef struct { int32_t stride, lo, hi; } Span;
+
 typedef struct {
     int kind;
     Stmt *s;
     Var *own;                   /* the loop variable */
     Set own_r, own_w, foreign_r, foreign_w;
     Loc *fr_loc, *fw_loc;       /* where each region was first touched from outside the job's own data */
+    uint64_t distance;          /* maximum distance between two range jobs */
+    Span *reads, *writes;       /* offsets used in each global */
+    Binding *bindings;
+    int nbindings, in_helper;
     int njobs, job;             /* PAR_BLOCK */
     Set *job_r, *job_w;
 } ParCtx;
 static ParCtx *pars[16];
 static int npars;
 
-static void record(int region, int write, Origin o, Var *range_var, Loc loc) {
+/* Work modulo 2^32 throughout, including intermediate expressions that
+ * overflow. Unknown input, narrowing conversions and nonlinear terms stay
+ * unknown. The checker has already replaced named constants by literals. */
+static Affine affine(ParCtx *c, Expr *e) {
+    const Affine unknown = { 0 };
+    if (!e || e->type->kind != TY_INT) return unknown;
+    if (e->kind == EX_INT) return (Affine){ 0, (uint32_t)e->ival, 1 };
+    if (e->kind == EX_IDENT && e->ident_kind == ID_VAR) {
+        if (e->var == c->own) return (Affine){ 1, 0, 1 };
+        for (int i = c->nbindings - 1; i >= 0; i--)
+            if (c->bindings[i].var == e->var) return c->bindings[i].index;
+    }
+    if (e->kind == EX_CAST || e->kind == EX_TRY) return affine(c, e->a);
+    if (e->kind == EX_UNARY && !strcmp(e->op, "-")) {
+        Affine a = affine(c, e->a);
+        return (Affine){ -a.stride, -a.offset, a.known };
+    }
+    if (e->kind != EX_BINARY) return unknown;
+    Affine a = affine(c, e->a), b = affine(c, e->b);
+    if (!a.known || !b.known) return unknown;
+    if (!strcmp(e->op, "+")) return (Affine){ a.stride + b.stride, a.offset + b.offset, 1 };
+    if (!strcmp(e->op, "-")) return (Affine){ a.stride - b.stride, a.offset - b.offset, 1 };
+    if (!strcmp(e->op, "*") && !(a.stride && b.stride))
+        return (Affine){ a.stride * b.offset + b.stride * a.offset, a.offset * b.offset, 1 };
+    if (!strcmp(e->op, "<<") && !b.stride)
+        return (Affine){ a.stride << (b.offset & 31), a.offset << (b.offset & 31), 1 };
+    return unknown;
+}
+
+/* A job owns a band of offsets narrower than the stride. Two different
+ * jobs' indexes then differ by at least |stride| - width, and by at most
+ * distance * |stride| + width. Keep the latter below 2^32 so even wrapping
+ * can't make the indexes equal. All products fit in uint64_t. */
+static int include_span(ParCtx *c, Span *s, Span add) {
+    if (s->stride && s->stride != add.stride) return 0;
+    if (s->stride && s->lo < add.lo) add.lo = s->lo;
+    if (s->stride && s->hi > add.hi) add.hi = s->hi;
+    uint64_t stride = add.stride < 0 ? -(int64_t)add.stride : add.stride;
+    uint64_t width = (int64_t)add.hi - add.lo;
+    if (width >= stride || c->distance * stride + width > UINT32_MAX) return 0;
+    *s = add;
+    return 1;
+}
+
+static int own_index(ParCtx *c, int region, int write, Expr *index, Loc loc) {
+    if (!report || !index) return 0;
+    Affine a = affine(c, index);
+    if (!a.known || !a.stride) return 0;
+    if (!write && !set_has(c->foreign_r, region)) c->fr_loc[region] = loc;
+    Span add = { (int32_t)a.stride, (int32_t)a.offset, (int32_t)a.offset };
+    return include_span(c, &(write ? c->writes : c->reads)[region], add);
+}
+
+static void record(int region, int write, Origin o, Expr *index, Loc loc) {
     if (region < 0) return;
     if (o.kind == O_PARAM) set_add(write ? F->fx->pw[o.param] : F->fx->pr[o.param], region);
     else set_add(write ? F->fx->w : F->fx->r, region);
@@ -88,7 +150,7 @@ static void record(int region, int write, Origin o, Var *range_var, Loc loc) {
             s.w[region >> 6] |= 1ULL << (region & 63);
             continue;
         }
-        int own = c->kind == PAR_POOL ? (o.kind == O_OWN && o.var == c->own) : (range_var && range_var == c->own);
+        int own = c->kind == PAR_POOL ? (o.kind == O_OWN && o.var == c->own) : own_index(c, region, write, index, loc);
         Set s = own ? (write ? c->own_w : c->own_r) : (write ? c->foreign_w : c->foreign_r);
         if (!own && !set_has(s, region)) (write ? c->fw_loc : c->fr_loc)[region] = loc;
         s.w[region >> 6] |= 1ULL << (region & 63);
@@ -132,7 +194,7 @@ static Origin origin_of(Expr *b) {
     return ABS;
 }
 
-typedef struct { int region; Origin o; Var *range_var; int indexed; } Path;
+typedef struct { int region; Origin o; Expr *index; int indexed; } Path;
 
 static void fx_expr(Expr *e);
 static void fx_stmt(Stmt *s);
@@ -160,8 +222,8 @@ static Path fx_path(Expr *e) {
     case EX_INDEX:
         p = fx_path(e->a);
         fx_expr(e->b);
-        if (!p.indexed && p.region >= 0 && p.region < P->state->nfields && e->b->kind == EX_IDENT && e->b->ident_kind == ID_VAR)
-            p.range_var = e->b->var;
+        if (!p.indexed && p.region >= 0 && p.region < P->state->nfields)
+            p.index = e->b;
         p.indexed = 1;
         return p;
     case EX_VIEW:
@@ -174,7 +236,7 @@ static Path fx_path(Expr *e) {
 
 static void touch(Expr *e, int write) {
     Path p = fx_path(e);
-    record(p.region, write, p.o, p.range_var, e->loc);
+    record(p.region, write, p.o, p.index, e->loc);
 }
 
 static int device_of(const char *name, int *write) {
@@ -190,6 +252,36 @@ static int device_of(const char *name, int *write) {
     if (!strncmp(name, "source_", 7)) return DEV_SOURCE;
     if (!strncmp(name, "gpu_", 4) && strcmp(name, "gpu_ok") && strcmp(name, "gpu_width") && strcmp(name, "gpu_height")) return DEV_GPU;
     return -1;
+}
+
+/* Check one level of ordinary helper calls with the job's integer
+ * arguments bound. Deeper calls use the usual conservative effects, as do
+ * functions with their own parallel statements or reference parameters. */
+static int check_range_call(Expr *e) {
+    Func *g = e->fn;
+    if (!report || npars != 1 || pars[0]->kind != PAR_RANGE || pars[0]->in_helper ||
+        g->fx->has_parallel || g->recursive) return 0;
+    ParCtx *c = pars[0];
+    for (int i = 0; i < g->nparams; i++) {
+        int kind = g->params[i]->type->kind;
+        if (kind == TY_HANDLE || kind == TY_SLICE) return 0;
+    }
+    int mark = c->nbindings;
+    for (int i = 0; i < g->nparams; i++) {
+        Var *v = g->params[i];
+        if (v->type->kind != TY_INT || v->assigned) continue;
+        Binding b = { v, affine(c, e->args[i]) };
+        if (b.index.known && b.index.stride) PUSH(c->bindings, c->nbindings, b);
+    }
+    if (mark == c->nbindings) return 0;
+    Func *caller = F;
+    F = g;
+    c->in_helper = 1;
+    fx_stmt(g->body);
+    c->in_helper = 0;
+    c->nbindings = mark;
+    F = caller;
+    return 1;
 }
 
 static void fx_call(Expr *e) {
@@ -233,8 +325,8 @@ static void fx_call(Expr *e) {
         if (pt->kind == TY_SLICE) {
             Path p = fx_path(a);
             int reads = set_any(g->fx->pr[i]), writes = set_any(g->fx->pw[i]);
-            if (reads) record(p.region, 0, p.o, p.range_var, a->loc);
-            if (writes) record(p.region, 1, p.o, p.range_var, a->loc);
+            if (reads) record(p.region, 0, p.o, p.index, a->loc);
+            if (writes) record(p.region, 1, p.o, p.index, a->loc);
         } else if (pt->kind == TY_HANDLE) {
             fx_expr(a);
             Origin o = origin_of(a);
@@ -242,6 +334,7 @@ static void fx_call(Expr *e) {
             record_set(g->fx->pw[i], 1, o, a->loc);
         } else fx_expr(a);
     }
+    if (check_range_call(e)) return;
     record_set(g->fx->r, 0, ABS, e->loc);
     record_set(g->fx->w, 1, ABS, e->loc);
 }
@@ -268,6 +361,14 @@ static ParCtx *push_par(int kind, Stmt *s, Var *own) {
     c->own_r = set_new(); c->own_w = set_new(); c->foreign_r = set_new(); c->foreign_w = set_new();
     c->fr_loc = xalloc(sizeof(Loc) * (size_t)nreg);
     c->fw_loc = xalloc(sizeof(Loc) * (size_t)nreg);
+    if (report && kind == PAR_RANGE) {
+        c->reads = xalloc(sizeof(Span) * (size_t)P->state->nfields);
+        c->writes = xalloc(sizeof(Span) * (size_t)P->state->nfields);
+        Affine start = affine(c, s->init->e), end = affine(c, s->range_end);
+        int64_t lo = start.known && !start.stride ? (int32_t)start.offset : INT32_MIN;
+        int64_t hi = end.known && !end.stride ? (int32_t)end.offset : INT32_MAX;
+        c->distance = hi > lo ? hi - lo - 1 : 0;
+    }
     pars[npars++] = c;
     return c;
 }
@@ -276,8 +377,10 @@ static void finish_loop(ParCtx *c) {
     npars--;
     if (!report) return;
     const char *mine = c->kind == PAR_POOL ? xfmt("its own object (through '%s')", c->own->name)
-                                           : xfmt("element '%s' of a global array", c->own->name);
+                                           : xfmt("disjoint elements of a global array indexed by '%s'", c->own->name);
     for (int r = 0; r < nreg; r++) {
+        if (c->kind == PAR_RANGE && set_has(c->own_r, r) && set_has(c->own_w, r) &&
+            !include_span(c, &c->writes[r], c->reads[r])) set_add(c->foreign_r, r);
         if (set_has(c->foreign_w, r))
             diag(c->fw_loc[r], "in a parallel for, a job may write only %s and its own locals; this writes %s, which every job shares", mine, region_name(r));
         else if (set_has(c->foreign_r, r) && set_has(c->own_w, r))
@@ -287,6 +390,7 @@ static void finish_loop(ParCtx *c) {
 
 static void fx_stmt(Stmt *s) {
     if (!s) return;
+    if (s->is_parallel) F->fx->has_parallel = 1;
     switch (s->kind) {
     case ST_BLOCK:
         if (s->is_parallel && npars < 16) {
@@ -317,6 +421,14 @@ static void fx_stmt(Stmt *s) {
         break;
     case ST_DECL:
         fx_expr(s->e);
+        if (report && s->e && !s->var->assigned && !s->var->readonly && s->var->type->kind == TY_INT) {
+            for (int i = 0; i < npars; i++) {
+                ParCtx *c = pars[i];
+                if (c->kind != PAR_RANGE) continue;
+                Binding b = { s->var, affine(c, s->e) };
+                if (b.index.known) PUSH(c->bindings, c->nbindings, b);
+            }
+        }
         for (int i = 0; i < s->ninits; i++) fx_expr(s->inits[i]);
         break;
     case ST_ASSIGN:
