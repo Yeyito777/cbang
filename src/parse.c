@@ -576,6 +576,11 @@ static void parse_enum(void) {
 
 static void parse_toplevel(void) {
     Token *t = peek();
+    if (t->kind == T_IDENT && !strcmp(t->text, "use") && peekn(1)->kind == T_IDENT && !strcmp(peekn(1)->text, "scheduler") && is_tok(peekn(2), ";")) {
+        advance(); advance(); advance();
+        prog->use_scheduler = 1;
+        return;
+    }
     if (accept("struct")) { parse_struct(); return; }
     if (accept("enum")) { parse_enum(); return; }
     if (accept("error")) {

@@ -242,6 +242,7 @@ struct Func {
 };
 
 struct Program {
+    int use_scheduler;
     StructDecl **structs; int nstructs;
     EnumDecl **enums; int nenums;
     ErrorDecl **errors; int nerrors;

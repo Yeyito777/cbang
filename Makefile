@@ -46,11 +46,13 @@ deps:
 	sh scripts/fetch-wgpu.sh
 
 # rt.h is embedded so the generated C can include it wherever cbang is installed
-build/rt_h.c: src/rt.h
+build/rt_h.c: src/rt.h lib/scheduler.cbang
 	mkdir -p build
 	(echo 'const unsigned char cb_rt_h[] = {'; \
 	 od -An -v -tx1 src/rt.h | sed 's/ *\([0-9a-f][0-9a-f]\)/0x\1,/g'; echo '};'; \
-	 echo 'const unsigned int cb_rt_h_len = sizeof cb_rt_h;') > $@
+	 echo 'const unsigned int cb_rt_h_len = sizeof cb_rt_h;'; \
+	 echo 'const unsigned char cb_scheduler[] = {'; \
+	 od -An -v -tx1 lib/scheduler.cbang | sed 's/ *\([0-9a-f][0-9a-f]\)/0x\1,/g'; echo '0};') > $@
 
 test: $(BIN)
 	CBANG=$(CURDIR)/$(BIN) sh tests/run.sh

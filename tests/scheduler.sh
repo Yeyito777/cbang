@@ -1,0 +1,31 @@
+#!/bin/sh
+set -eu
+cb=${CBANG:-$PWD/cbang}
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+mkdir "$d/changeable"
+echo 'use scheduler;' > "$d/changeable/other.cbang"
+cat > "$d/changeable/main.cbang" <<'CB'
+use scheduler;
+void init() {}
+int seen[3];
+void tick() {
+    try schedule_begin(60, 250);
+    int order[] = { 0, 1, 0, 2 };
+    fill(seen, 0);
+    for (int j = 0; j < 3; j++) {
+        int lane = try schedule_lane(order, j);
+        try seen[lane] += 1;
+    }
+    if (seen[0] != 1 || seen[1] != 1 || seen[2] != 1) { return; }
+    if (try schedule_batch(30000, 0, 10) != 1) { return; }
+    if (try schedule_batch(1000, 2000, 12) != 7) { return; }
+    if (try schedule_sample(640, 0, 1) != 630) { return; }
+    if (try schedule_batch(30000, 0, 10) != 0) { return; }
+    if (try schedule_yield() || try schedule_round(1)) { return; }
+    try schedule_end();
+    print("pass", try schedule_lane(order, 0));
+}
+CB
+"$cb" "$d" --headless --ticks 4 --fps 60 >"$d/log" 2>&1 || { cat "$d/log"; exit 1; }
+test "$(grep 'pass' "$d/log" | sed 's/^.*pass[^0-9]*\([0-9]\).*$/\1/' | tr -d '\n')" = 1020 || { cat "$d/log"; exit 1; }

@@ -1,0 +1,65 @@
+// The clock is the holder's. The policy is ordinary checked Cbang, and so
+// are the estimates and the turn counter that survive a code change.
+int schedule_due;
+int schedule_cutoff;
+int schedule_turn;
+bool schedule_busy;
+int schedule_overruns;
+
+void schedule_begin(int percent, int reserve_us) {
+    int hz = tick_rate();
+    if (hz < 30) { hz = 30; }
+    if (percent < 0) { percent = 0; }
+    if (percent > 100) { percent = 100; }
+    if (reserve_us < 0) { reserve_us = 0; }
+    schedule_due = (1000000 / hz catch 0) * percent / 100;
+    schedule_cutoff = schedule_due - reserve_us;
+    if (schedule_cutoff < 1) { schedule_cutoff = 1; }
+    schedule_turn = (schedule_turn + 1) & 0x7fffffff;
+    schedule_busy = false;
+}
+
+// Give one lane priority, then visit all others in declaration order.
+// Repeat a lane in the rotation to give it a larger share of first turns.
+int schedule_lane(const int[] rotation, int slot) {
+    int first = try rotation[schedule_turn % len(rotation)];
+    if (slot == 0) { return first; }
+    return slot <= first ? slot - 1 : slot;
+}
+
+bool schedule_yield() { return tick_us() >= schedule_cutoff; }
+bool schedule_round(int round) {
+    if (round == 0 && !schedule_busy) { return true; }
+    if (round > 0 && tick_us() == 0) { return false; }
+    return !(try schedule_yield());
+}
+
+// Unsplittable jobs. Let a single long job start even if its high-water
+// estimate exceeds the entire frame, so a slow sample cannot starve it.
+int schedule_batch(int cost, int held, int limit) {
+    if (limit <= 0) { return 0; }
+    int left = schedule_due - tick_us();
+    int minimum = !schedule_busy && held <= 0 ? 1 : 0;
+    if (held < 0) { held = 0; }
+    if (left < held) { return minimum; }
+    if (cost <= 0) { return limit; }
+    int room = try (left - held) / cost;
+    if (room < minimum) { return minimum; }
+    if (room > limit) { return limit; }
+    return room;
+}
+
+void schedule_ran() { schedule_busy = true; }
+
+int schedule_sample(int estimate, int started_us, int units) {
+    schedule_busy = true;
+    if (units <= 0 || started_us < 0) { return estimate; }
+    int elapsed = tick_us() - started_us;
+    int sample = try elapsed / units;
+    int decayed = estimate - estimate / 64;
+    return sample > decayed ? sample : decayed;
+}
+
+void schedule_end() {
+    if (tick_us() > schedule_due + 1000) { schedule_overruns += 1; }
+}

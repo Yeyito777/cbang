@@ -8,7 +8,7 @@
 #include <spawn.h>
 #include <sys/wait.h>
 
-extern const unsigned char cb_rt_h[];
+extern const unsigned char cb_rt_h[], cb_scheduler[];
 extern const unsigned int cb_rt_h_len;
 
 /* The old holder may still be running an 8 MiB game thread. Never send
@@ -169,6 +169,7 @@ static Program *load_program(const char *dir, const char *from_text, char **main
     Program *p = xalloc(sizeof *p);
     uint64_t h = fnv1a(CB_VERSION, strlen(CB_VERSION), FNV_SEED);
     h = fnv1a(cb_rt_h, cb_rt_h_len, h);
+    h = fnv1a(cb_scheduler, strlen((const char *)cb_scheduler), h);
     *migrate_src = NULL;
     for (int i = 0; i < nfiles; i++) {
         size_t len;
@@ -180,6 +181,7 @@ static Program *load_program(const char *dir, const char *from_text, char **main
         h = fnv1a(src, len + 1, h);
         cb_parse(p, name, src);
     }
+    if (p->use_scheduler) cb_parse(p, "(scheduler)", (const char *)cb_scheduler);
     *src_hash = h;
     if (cb_nerrors) return NULL;
 
@@ -210,6 +212,7 @@ int cb_compile_cached(const char *dir, CompileResult *res) {
     if (nfiles > 1) qsort(files, (size_t)nfiles, sizeof *files, cmp_str);
     uint64_t h = fnv1a(CB_VERSION, strlen(CB_VERSION), FNV_SEED);
     h = fnv1a(cb_rt_h, cb_rt_h_len, h);
+    h = fnv1a(cb_scheduler, strlen((const char *)cb_scheduler), h);
     for (int i = 0; i < nfiles; i++) {
         if (!strcmp(files[i], migrate_path)) continue;
         size_t len;

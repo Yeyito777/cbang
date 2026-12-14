@@ -841,3 +841,27 @@ into every piece that calls it, and one called only from its own piece stays
 `binary/` as before. Pieces can leave a function out of line that one file
 inlines, which counts against the stack bound; a build in pieces over the
 limit is made again as one file, so what built before still builds.
+
+## Scheduling frame work
+
+Write `use scheduler;` once in the program. The compiler includes
+[the scheduler](lib/scheduler.cbang) as checked Cbang source. Its state
+survives code swaps. Every tick call `try schedule_begin(60, 500);` to give
+work up to 60% of a frame measured from the scheduled refresh, reserving
+500 microseconds for collecting results. Adjust both values for your game.
+
+- For a resumable job, check `try schedule_yield()` at safe stopping points.
+  Workers may read this clock in parallel. Keep progress in ordinary data.
+- To schedule unsplittable units, keep an integer estimate for each kind of
+  job. `try schedule_batch(estimate, held_us, limit)` returns how many fit
+  while allowing for later work. Record the start with `tick_us()`, then
+  assign `estimate = try schedule_sample(estimate, start, count);` after
+  doing the work. The first job with no reservation can always make progress.
+  Call `try schedule_ran();` for work without a cost estimate.
+- `try schedule_lane(rotation, slot)` returns the lane to run in slot
+  0 through N−1. Put the lane numbers 0 through N−1 into a nonempty
+  rotation array, duplicating those that should receive more first turns.
+- `try schedule_round(round)` allows another round while time remains.
+  Headless ticks have no elapsed time and allow one round.
+- End with `try schedule_end();`. `schedule_overruns` counts overruns of
+  more than 1 ms. The tick's ordinary execution budget still applies.
