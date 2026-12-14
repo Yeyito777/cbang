@@ -34,7 +34,7 @@ or the player says something is wrong:
 
 | To see | Run |
 |---|---|
-| Errors reaching the top of `tick` | `cbang errors DIR` |
+| Errors reported by phases, islands or `tick` | `cbang errors DIR` |
 | the game's memory | `cbang dump DIR \| grep ...` |
 | tick, frame and swap timings | `cbang perf DIR` |
 | sound level, queue, underruns | `cbang audio DIR` |
@@ -62,6 +62,8 @@ so and let them choose.
   on the thing itself (`if (pipe == 0) { ... }`).
 - **GPU objects stay.** Handles in globals remain valid. Do not rebuild them
   after a swap.
+- **A rename** can preserve data with `migrate state.points to score;`.
+  See [MIGRATIONS.md](MIGRATIONS.md) for fields, struct names and old graphs.
 - **A changed field type** needs `changeable/migrate.cbang` in the same apply.
   Adding, removing and reordering fields needs nothing.
 
@@ -69,13 +71,15 @@ so and let them choose.
 
 `try` in `tick` passes an Error to cbang, and the rest of that tick is skipped,
 drawing included. A single bad index in the physics then shows as a frozen
-picture. Catch at the level of a whole subsystem:
+picture. Use [phases](PHASES.md) in `tick` where a subsystem also needs a
+budget limit. A phase reports its error to the holder and lets the next
+phase run. Ordinary handlers remain useful when repairing state locally.
 
 ```c
 void tick() {
-    simulate() catch (e) { lastError = e; }
-    sound() catch (e) { lastError = e; }
-    try draw();
+    phase(50) simulate() catch (e) { lastError = e; }
+    phase(40) sound();
+    phase(100) draw();
 }
 ```
 
@@ -117,8 +121,9 @@ if (asset_version("water.wgsl") != seen) {
   before shadow maps and other pictures drawn on the way to the screen.
 - **`... needs a newer cbang than the one running this game`.** The game was
   started before that floor function existed. Nothing was applied. Do the
-  change without it if you can; otherwise it needs a restart, which loses the
-  game's memory, so say so and let the player choose.
+  change without it if you can; otherwise explain the
+  [upgrade requirements](UPGRADE.md) and let the player choose. Holders
+  predating the handoff protocol still need a first restart.
 - **The game needs something cbang does not have at all** (a device, an
   input). That is a change to cbang, not to the game. Say so.
 - **Thousands of things drawn one call each, or moved one by one on the CPU.**

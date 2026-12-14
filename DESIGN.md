@@ -31,7 +31,7 @@ below exists to keep the two cleanly separable.
 - **Every fallible operation returns Error:** calls, indexing, integer
   division, allocation, stale handles, and running out of budget. The caller
   must handle it or pass it on. There is no panic, abort or undefined behaviour.
-- **An Error rolls nothing back.** The handler owns the cleanup. The AI is
+- **An ordinary Error rolls nothing back.** The handler owns the cleanup. The AI is
   trusted to handle Errors properly and produce them rarely.
 - **Recursion is allowed with a depth limit.** Each recursive function has a
   default limit, overridable per function. Exceeding it returns Error. The
@@ -52,7 +52,8 @@ below exists to keep the two cleanly separable.
 - A migration belongs to a change, not to the program. It runs once and is then
   removed from the source.
 - A migration builds the new memory beside the old. If it fails, the swap is
-  refused and nothing has changed. This is the only rollback in the system.
+  refused and nothing has changed. A tick can separately opt into a bounded
+  snapshot of named globals with [phase protection](PHASES.md).
 - A migration costs what changed, not what exists. What it needs to know
   (which old field feeds each new one, which types are laid out as before) is
   worked out once per type; a value of an unchanged type is copied as bytes, a
@@ -136,7 +137,8 @@ below exists to keep the two cleanly separable.
 - It can, because there are no pointers and no function values: what a
   function reads and writes is known exactly from its text and its callees.
 - Built: jobs inside a tick (`parallel for` over a pool or a range,
-  `parallel { }` blocks). A job writes only its own object or array element.
+  `parallel { }` blocks). Range jobs can also write sets of indices that
+  the [parallel checker](PARALLEL.md) proves disjoint.
 - [Islands](ISLANDS.md) run independent ticks with private memory. They
   exchange data through bounded queues. The game owns persistent requests.
   A swap retires the worker and its queues together, holding its code until

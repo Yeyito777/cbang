@@ -65,7 +65,8 @@ Other globals, pool objects, allocations, frees and device effects stay as
 the call left them. Saving a handle saves only its value. A restored handle
 can be stale if the call freed its object.
 
-List each global once, up to 65,536 bytes total including padding within
+Growable arrays live in pools and cannot be protected. Module globals
+must be public to be named from `tick`. List each global once, up to 65,536 bytes total including padding within
 structs. Stack limits still apply. Both copies are charged up front, each
 costing one unit per named global plus one per full 64 bytes of the group.
 If this would leave no work in the share, the phase skips the call and

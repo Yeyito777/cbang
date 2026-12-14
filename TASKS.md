@@ -39,7 +39,10 @@ in the same tick gives it another turn **on the same budget**.
 * `step name { ... }` runs a void function once.
 * `each name(i, count, batch) { ... }` runs a void function with an int
   parameter `i` for consecutive indices from zero up to but excluding
-  `count`. The count is a nonnegative constant int expression. The batch is
+  `count`. Use a nonnegative constant int expression for the count or
+  `len(items)` for a named global array. The task checks its current length
+  on each iteration. Only the cursor survives across ticks. Reset the task
+  if you replace or reorder its input. The batch is
   a positive integer literal giving the most calls this turn. Each success
   advances the cursor immediately. A zero count is already complete.
 * `await name { ... }` runs a bool function once. False means to run it
@@ -83,7 +86,7 @@ provides the following names in the program namespace.
 | `void prepare_reset()` | Clear this task's cursors and retry counters |
 | `prepare_State prepare_state` | Schema data with an int `next_NAME` cursor per step and, with retries, `tries_NAME` and `failures` |
 | `prepare_NAME` | The ordinary function implementing that block, callable independently without advancing the task |
-| `prepare_NAME_count` | Constant count for an each block |
+| `prepare_NAME_count` | Count for an each block with a constant bound |
 
 Leave the task's prefix available for these declarations and the generated
 locals. Each step needs a distinct name. Cursors count consumed items

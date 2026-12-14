@@ -92,8 +92,8 @@ See [64-bit numbers](NUMBERS.md) for literals, mixed arithmetic, casts,
 precision and live changes.
 
 Everything starts zeroed unless it has a default. Only `int`, `float`, `long`, `double`, `bool`,
-`byte`, enum and `Error` fields can have defaults; arrays and structs have no
-initialiser syntax, so fill them in `init`.
+`byte`, enum and `Error` fields can have defaults; locals can use
+array initializers. Initialize composite state in setup code.
 
 Limits: a fixed array has at most 16,777,216 elements; a struct, or all globals
 together, at most 1 GB, counted as laid out (a `byte` or `bool` is one byte,
@@ -885,14 +885,28 @@ work up to 60% of a frame measured from the scheduled refresh, reserving
 500 microseconds for collecting results. Adjust both values for your game.
 
 - For a resumable job, check `try schedule_yield()` at safe stopping points.
-  Workers may read this clock in parallel. Keep progress in ordinary data.
+  It checks elapsed time and the current worker's remaining budget.
+  `schedule_reserve` keeps one fifth of the initial share for collecting
+  results. Keep progress in ordinary data.
 - To schedule unsplittable units, keep an integer estimate for each kind of
   job. `try schedule_batch(estimate, held_us, limit)` returns how many fit
   while allowing for later work. Record the start with `tick_us()`, then
   assign `estimate = try schedule_sample(estimate, start, count);` after
   doing the work. The first job with no reservation can always make progress.
   Call `try schedule_ran();` for work without a cost estimate.
-- `try schedule_lane(rotation, slot)` returns the lane to run in slot
+- For batches whose cost varies with the available cores, keep a
+  `ScheduleCost cost;` and call `try schedule_capacity(cost, limit)`.
+  The first batch measures one unit. Immediately before the work take
+  `ScheduleCost start = try schedule_mark();`. Afterward assign
+  `cost = try schedule_measure(cost, start, units);` with the actual number
+  processed. Later batches use both elapsed time and the busiest core's
+  work, leaving room for uneven distribution.
+- `try schedule_next(rotation, slot)` returns the lane to run, or −1 when
+  it is time to stop. After the first lane it checks the deadline and leaves
+  enough execution budget for a lane as large as the largest so far this turn.
+  These are estimates. The hard budget remains in force. `budget_left()`
+  reads the current phase or tick budget, clamped to 0 through 2,147,483,647.
+- `try schedule_lane(rotation, slot)` returns the lane without those checks in slot
   0 through N−1. Put the lane numbers 0 through N−1 into a nonempty
   rotation array, duplicating those that should receive more first turns.
 - `try schedule_round(round)` allows another round while time remains.

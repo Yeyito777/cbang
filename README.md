@@ -53,9 +53,18 @@ For automation there is `--headless --paused` with `cbang step DIR N`,
 
 ## What exists
 
-- The language: structs, enums, pooled objects behind checked handles, fixed
-  arrays, forced Error handling, recursion with depth limits, a per-tick
-  budget, and a compile-time bound on stack use.
+- Structs, enums, checked handles, [64-bit numbers](NUMBERS.md),
+  [fixed, multidimensional and growable arrays](COLLECTIONS.md),
+  [generic functions and structs](GENERICS.md), and
+  [modules and registries](MODULES.md).
+- [Tasks](TASKS.md) split ordered work into resumable steps. The
+  [frame scheduler](LANGUAGE.md#scheduling-frame-work) shares a deadline
+  among jobs. [Islands](ISLANDS.md) run independently on private memory.
+- [Tick phases](PHASES.md) isolate failures and can protect selected globals.
+  Recursion limits, per-tick budgets and compile-time stack checks still apply.
+- [Checked migrations](MIGRATIONS.md) support explicit renames, pure helpers
+  and read-only traversal of old objects. [Runtime upgrades](UPGRADE.md)
+  preserve memory between compatible holders on the same machine.
 - Live swap between ticks: code-only swaps, automatic layout migration by
   field name, `migrate` functions for changed types, and refusal with nothing
   changed when a migration fails.
@@ -88,7 +97,6 @@ For automation there is `--headless --paused` with `cbang step DIR N`,
 
 ## Not built yet
 
-- Islands: work with its own memory and clock, joined by queues.
 - GPU: stencil, drawing into a cube's faces or a 3D texture, many draws from
   one GPU-side list. Shader files are
   compiled ahead of a swap; a shader written as text inside the code still
@@ -96,7 +104,6 @@ For automation there is `--headless --paused` with `cbang step DIR N`,
   window through SDL unless `CBANG_PRESENT=gpu` is set: drawing straight onto
   an X11 or Wayland window is written but has not been tried on a real
   display.
-- Moving a running game to a newer cbang without losing its memory.
 - Game controllers, sound input.
 - A project's own `floor/` directory.
-- Growable arrays, multi-dimensional arrays, saving memory to disk.
+- General-purpose disk snapshots of running memory. Games can write their own save files.
