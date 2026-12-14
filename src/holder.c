@@ -31,6 +31,7 @@
 typedef struct { void *dl; const CbModule *m; } Lib;
 
 static Lib cur;
+static int report_fd = -1;
 static CbCtx ctx;
 static CbHost host;
 static const char *prog_dir;
@@ -542,6 +543,7 @@ static int h_file_size(CbCtx *c, CbSlice name, int32_t *out) {
 
 /* writes the file whole, or not at all, under one of the program's directories */
 static int write_under(CbCtx *c, const char *sub, CbSlice name, CbSlice src, int32_t n) {
+    if (cb_restoring()) return CB_E_BUSY;
     char rel[256];
     if (!take_name(name, rel)) return CB_E_BADNAME;
     if (n < 0 || (uint32_t)n > src.n) return CB_E_BOUNDS;
@@ -566,6 +568,7 @@ static int write_under(CbCtx *c, const char *sub, CbSlice name, CbSlice src, int
 static int h_file_write(CbCtx *c, CbSlice name, CbSlice src, int32_t n) { return write_under(c, "data", name, src, n); }
 
 static int h_file_remove(CbCtx *c, CbSlice name) {
+    if (cb_restoring()) return CB_E_BUSY;
     char rel[256];
     if (!take_name(name, rel)) return CB_E_BADNAME;
     c->budget -= 100;
@@ -607,6 +610,7 @@ static int h_source_size(CbCtx *c, CbSlice name, int32_t *out) {
 }
 
 static int h_source_remove(CbCtx *c, CbSlice name) {
+    if (cb_restoring()) return CB_E_BUSY;
     char rel[256];
     if (!take_name(name, rel)) return CB_E_BADNAME;
     c->budget -= 100;
@@ -656,6 +660,7 @@ static void apply_poll(void) {
 
 extern char **environ;
 static int h_source_apply(CbCtx *c) {
+    if (cb_restoring()) return CB_E_BUSY;
     apply_poll();
     if (apply_state == 1) return CB_E_BUSY;
     c->budget -= 5000;
@@ -752,7 +757,7 @@ static int reset_memory(const CbModule *m, CbCtx *c, size_t *used) {
     c->state = state;
     c->pools = pools;
     c->depth = depth;
-    init_fields(m, &m->types[m->state_type], c->state);
+    if (c != &ctx || report_fd < 0) init_fields(m, &m->types[m->state_type], c->state);
     for (int i = 0; i < m->ntypes; i++) pool_setup(&c->pools[i], m->types[i].size);
     return 0;
 }
@@ -1431,6 +1436,7 @@ static void do_errors(Buf *b) {
 }
 
 /* ---------- control socket ---------- */
+static RunOpts *run_opts;
 static int srv = -1;
 static char sock_path[108];
 
@@ -1462,6 +1468,9 @@ static int server_start(void) {
     fcntl(srv, F_SETFL, fcntl(srv, F_GETFL) | O_NONBLOCK);
     return 0;
 }
+
+static int prepare(const char *dir);
+#include "upgrade.h"
 
 /* returns 1 if the answer is deferred and the connection must stay open */
 static int handle_command(char *line, Buf *reply) {
@@ -1547,7 +1556,16 @@ static void server_poll(void) {
         buf_puts(&reply, "");
         int stepping = !strncmp(line, "step ", 5);
         double c0 = now_ms();
-        int deferred = handle_command(line, &reply);
+        int deferred = 0;
+        if (!strcmp(line, "upgrade-info")) {
+            char info[512];
+            upgrade_info(info);
+            buf_puts(&reply, info);
+        } else if (!strncmp(line, "upgrade ", 8)) {
+            offer_upgrade(fd, line + 8, &reply);
+            send_reply(fd, &reply);
+            return;
+        } else deferred = handle_command(line, &reply);
         if (!stepping) stat_add(&st_command, now_ms() - c0, 2.0);
         if (deferred) {
             pend.fd = fd;
@@ -1605,8 +1623,6 @@ int cb_client(const char *dir, const char *cmd, int quiet, char **reply) {
 
 /* ---------- main loop ---------- */
 static void on_signal(int sig) { (void)sig; set_quit(); }
-
-static RunOpts *run_opts;
 
 #ifdef __APPLE__
 /* A game's thread does a little work every tick and must not be late with it.
@@ -1676,8 +1692,15 @@ static void *game_main(void *arg) {
     if (!o->headless) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     cb_join_game_group();
 #endif
-    run_entry(cur.m->init, "init");
-    floor_after_tick(0);
+    if (report_fd >= 0) {
+        if (receive_upgrade()) {
+            fprintf(stderr, "cbang: handoff refused or incomplete\n");
+            _exit(1);
+        }
+    } else {
+        run_entry(cur.m->init, "init");
+        floor_after_tick(0);
+    }
     floor_publish();
 
     double T = o->fps > 0 ? 1000.0 / o->fps : 0;
@@ -1851,7 +1874,7 @@ static int boot_state;          /* 0 compiling, 1 the program is running, 2 it c
 static void *boot_main(void *arg) {
     (void)arg;
     cb_cc_group = 1;
-    int failed = prepare(prog_dir);
+    int failed = report_fd < 0 && prepare(prog_dir);
     cb_cc_group = 0;
     pthread_mutex_lock(&boot_mu);
     int go = !failed && !quitting();
@@ -1872,7 +1895,7 @@ static void boot_end(void) {
     if (boot_state != 0) { pthread_mutex_unlock(&boot_mu); return; }
     pid_t cc = __atomic_load_n(&cb_cc_pid, __ATOMIC_RELAXED);
     if (cc > 0) kill(-cc, SIGTERM);       /* its process group: the shell and the compiler under it */
-    unlink(sock_path);
+    if (report_fd < 0 && !retired) unlink(sock_path);
     fprintf(stderr, "cbang: closed before %s had started\n", prog_dir);
     _exit(0);
 }
@@ -1891,18 +1914,18 @@ static int start_game_thread(pthread_t *game, void *(*entry)(void *)) {
 int cb_run(const char *dir, RunOpts *o) {
     prog_dir = dir;
     const char *env;
-    if ((env = getenv("CBANG_BUDGET")) && atoll(env) > 0) tick_budget = atoll(env);
-    if ((env = getenv("CBANG_MEM_MB")) && atoll(env) > 0) mem_limit = (size_t)atoll(env) << 20;
+    if (report_fd < 0 && (env = getenv("CBANG_BUDGET")) && atoll(env) > 0) tick_budget = atoll(env);
+    if (report_fd < 0 && (env = getenv("CBANG_MEM_MB")) && atoll(env) > 0) mem_limit = (size_t)atoll(env) << 20;
     paused = o->paused;
     run_opts = o;
     tick_hz = o->fps > 0 ? o->fps : 0;
-    if (o->headless && prepare(dir)) return 1;
+    if (report_fd < 0 && o->headless && prepare(dir)) return 1;
 
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
-    if (server_start()) return 1;
-    if (floor_init(o, dir)) { unlink(sock_path); return 1; }
+    if (report_fd < 0 && server_start()) return 1;
+    if (floor_init(o, dir)) { if (report_fd < 0 && !retired) unlink(sock_path); return 1; }
     if (o->headless) {
         floor_set_virtual_ms(0);
         fprintf(stderr, "cbang: running %s (code %s)%s\n", dir, cur.m->code_hash, paused ? ", paused: advance with `cbang step`" : "");
@@ -1921,21 +1944,21 @@ int cb_run(const char *dir, RunOpts *o) {
 #ifdef __APPLE__
         if (o->fps > 0) game_group_make(1000.0 / o->fps);      /* before any of the threads that join it */
 #endif
-        if (start_game_thread(&game, boot_main)) { fprintf(stderr, "cbang: cannot start the game thread\n"); unlink(sock_path); return 1; }
+        if (start_game_thread(&game, boot_main)) { fprintf(stderr, "cbang: cannot start the game thread\n"); if (report_fd < 0 && !retired) unlink(sock_path); return 1; }
         floor_window_loop(&want_quit);
         set_quit();
         boot_end();
         pthread_join(game, NULL);
         if (boot_state != 1) {
             close(srv);
-            unlink(sock_path);
+            if (report_fd < 0 && !retired) unlink(sock_path);
             floor_shutdown();
             return boot_state == 2;
         }
     }
     swap_poll(1);
     close(srv);
-    unlink(sock_path);
+    if (report_fd < 0 && !retired) unlink(sock_path);
     net_shutdown();
     floor_shutdown();
     fprintf(stderr, "cbang: stopped at tick %ld\n", tick_no);

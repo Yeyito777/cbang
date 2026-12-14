@@ -992,7 +992,7 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
      * piece, and are CB_FN if a function in another piece calls them. */
     char *small = xalloc((size_t)(n + 1));
     for (int i = 0; i < p->nfuncs && units > 1 && !call_unknown; i++)
-        small[i] = !p->funcs[i]->island_entry && texts[i].n <= DUP_MAX && strcmp(p->funcs[i]->name, "init") && strcmp(p->funcs[i]->name, "tick");
+        small[i] = !p->funcs[i]->island_entry && texts[i].n <= DUP_MAX && strcmp(p->funcs[i]->name, "init") && strcmp(p->funcs[i]->name, "tick") && strcmp(p->funcs[i]->name, "cbang_restore");
     int *ncallees = xalloc(sizeof(int) * (size_t)(n + 1)), **callees = xalloc(sizeof(int *) * (size_t)(n + 1));
     for (int e = 0; e + 1 < ncall_edges; e += 2) PUSH(callees[call_edges[e]], ncallees[call_edges[e]], call_edges[e + 1]);
     char *in = xalloc((size_t)units * (size_t)(n + 1));     /* in[k * n + i]: function i is in piece k */
@@ -1012,7 +1012,7 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     }
     char *external = xalloc((size_t)(n + 1));
     for (int i = 0; i < n; i++)
-        external[i] = i >= p->nfuncs || p->funcs[i]->island_entry || !strcmp(p->funcs[i]->name, "init") || !strcmp(p->funcs[i]->name, "tick") || call_unknown;
+        external[i] = i >= p->nfuncs || p->funcs[i]->island_entry || !strcmp(p->funcs[i]->name, "init") || !strcmp(p->funcs[i]->name, "tick") || !strcmp(p->funcs[i]->name, "cbang_restore") || call_unknown;
     for (int k = 0; k < units; k++)
         for (int e = 0; e + 1 < ncall_edges; e += 2)
             if (in[(size_t)k * (size_t)n + (size_t)call_edges[e]] && !small[call_edges[e + 1]] && unit_of[call_edges[e + 1]] != k)
@@ -1075,6 +1075,12 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     O("    { 0, 0, NULL }\n};\n");
     O("static int cb_init_entry(CbCtx *c) { return fn_init(c); }\n");
     O("static int cb_tick_entry(CbCtx *c) { return fn_tick(c); }\n");
+    /* Optional, outside CbModule so code still loads into older holders. */
+    for (int i = 0; i < p->nfuncs; i++) {
+        Func *f = p->funcs[i];
+        if (!strcmp(f->name, "cbang_restore") && !f->nparams && f->ret->kind == TY_BOOL)
+            O("int cbang_restore_v1(CbCtx *c, uint8_t *done) { return fn_cbang_restore(c, done); }\n");
+    }
     O("static const CbModule cb_module = {\n");
     if (p->migration_v2) from_hash = xfmt(CB_MIG_V2 "%s", from_hash);
     O("    CB_ABI, \"%s\", \"%s\", \"%s\", \"%s\",\n", code_hash, source_hash, schema_hash, from_hash ? from_hash : "");

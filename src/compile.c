@@ -285,7 +285,7 @@ int cb_compile(const char *dir, const char *from_schema, const char *from_text, 
     if (cb_nerrors) return -1;
     if (holder_level && p->floor_needed > holder_level) {
         diag(none, "%s needs a newer cbang than the one running this game, which was started before it existed. "
-                   "Everything else can still be applied; to use it, the game must be restarted (its memory is lost)", p->floor_needed_by);
+                   "Everything else can still be applied; use cbang upgrade with a compatible holder or restart the game", p->floor_needed_by);
         return -1;
     }
     if (!changed) p->old = NULL;    /* same layout: nothing to migrate */

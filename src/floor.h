@@ -3,6 +3,17 @@
 #include "cbang.h"
 #include "rt.h"
 
+/* The numbers needed to resume without reusing a stale device handle. */
+typedef struct {
+    uint32_t random, capture, cursor, drawn;
+    int64_t elapsed_ms;
+    uint32_t gpu, width, height, aa;
+    uint16_t resources[65536];
+    uint32_t sockets[1024], addresses[4096];
+} DeviceState;
+uint32_t *floor_resume(DeviceState *d, int load);
+int net_resume(DeviceState *d, int load);
+int gpu_resume_devices(DeviceState *d, int load);
 void floor_fill_host(CbHost *h);
 int floor_init(RunOpts *o, const char *title);
 #include <signal.h>

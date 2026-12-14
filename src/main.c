@@ -19,6 +19,7 @@ static void usage(void) {
         "      --scale N          window pixels per buffer pixel (default 3)\n"
         "  cbang apply DIR        swap the running program to the current source, then report\n"
         "                         whether the new code is returning Errors (--quick: do not wait)\n"
+        "  cbang upgrade DIR      hand running memory to this cbang (see UPGRADE.md)\n"
         "  cbang check DIR        compile only, report errors\n"
         "  cbang build DIR        build what a fresh start of DIR runs, so that it starts without compiling\n"
         "  cbang status DIR       source and build ids, layout id and tick of the running program\n"
@@ -228,6 +229,12 @@ int main(int argc, char **argv) {
         if (argc != 3 && !quick) { usage(); return 1; }
         return cmd_apply(argv[2], !strcmp(cmd, "check"), quick);
     }
+    if (!strcmp(cmd, "upgrade")) {
+        if (argc != 3) { usage(); return 1; }
+        return cb_upgrade(argv[2], -1);
+    }
+    if (!strcmp(cmd, "--receive-upgrade") && argc == 4 && atoi(argv[3]) >= 3)
+        return cb_upgrade(argv[2], atoi(argv[3]));
     if (!strcmp(cmd, "build")) {
         if (argc != 3) { usage(); return 1; }
         return build_fresh(argv[2], 1);

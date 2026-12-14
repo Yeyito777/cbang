@@ -142,6 +142,7 @@ static void islands_reset(void *dl) {
 }
 
 static int h_island_start(CbCtx *c, int32_t id, int (*tick)(CbCtx *), int32_t hz, int32_t *out) {
+    if (cb_restoring()) return CB_E_BUSY;
     if (c != &ctx || id < 1 || id > ISLANDS || hz < 1 || hz > 1000) return CB_E_BOUNDS;
     Island *w = &islands[id - 1];
     if (w->tick) {
