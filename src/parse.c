@@ -5,6 +5,11 @@ static int pos, ntoks;
 static Program *prog;
 static int panic_stop;
 
+static int type_param(Token *t);
+static void bind_type(Type *ty);
+static const char *pool_type(const char *name, Loc loc);
+static void bind_call(Expr *e);
+
 static Token *peek(void) { return &toks[pos]; }
 static Token *peekn(int k) { return &toks[pos + k < ntoks ? pos + k : ntoks - 1]; }
 static Token *advance(void) { Token *t = &toks[pos]; if (pos < ntoks - 1) pos++; return t; }
@@ -83,6 +88,7 @@ static Type *parse_type(void) {
     ty->kind = TY_NAMED;
     ty->name = t->text;
     if (accept("@")) ty->is_handle = 1;
+    bind_type(ty);
     return ty;
 }
 
@@ -152,6 +158,7 @@ static Expr *parse_primary(void) {
                 } while (!panic_stop && accept(","));
             }
             expect(")");
+            bind_call(e);
             return e;
         }
         e = new_expr(EX_IDENT, t->loc);
@@ -204,7 +211,7 @@ static Expr *parse_unary(void) {
         e->a = parse_unary();
         return e;
     }
-    if (at("(") && is_type_kw(peekn(1)) && is_tok(peekn(2), ")")) {
+    if (at("(") && (is_type_kw(peekn(1)) || type_param(peekn(1))) && is_tok(peekn(2), ")")) {
         advance();
         Expr *e = new_expr(EX_CAST, t->loc);
         e->cast_to = parse_type();
@@ -243,6 +250,7 @@ static Expr *parse_unary(void) {
     if (accept("new")) {
         Expr *e = new_expr(EX_NEW, t->loc);
         e->name = expect_ident("a struct name after 'new'");
+        e->name = pool_type(e->name, t->loc);
         return e;
     }
     return parse_postfix();
@@ -486,6 +494,7 @@ static Stmt *parse_stmt(void) {
                 s->decl_type = ty;
                 s->var = new_var(nt->text, ty, nt->loc);
                 s->pool_name = expect_ident("a struct name after 'in'");
+                s->pool_name = pool_type(s->pool_name, t->loc);
                 expect(")");
                 s->then = parse_stmt();
                 return s;
@@ -690,6 +699,8 @@ static void parse_toplevel(void) {
     PUSH(prog->globals, prog->nglobals, g);
 }
 
+#include "generic.inc"
+
 void cb_parse(Program *p, const char *file, const char *src) {
     int before = cb_nerrors;
     toks = cb_lex(file, src, &ntoks);
@@ -697,5 +708,7 @@ void cb_parse(Program *p, const char *file, const char *src) {
     pos = 0;
     prog = p;
     panic_stop = 0;
-    while (peek()->kind != T_EOF && !panic_stop) parse_toplevel();
+    while (peek()->kind != T_EOF && !panic_stop) {
+        if (!parse_generic()) parse_toplevel();
+    }
 }
