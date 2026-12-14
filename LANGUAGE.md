@@ -211,9 +211,10 @@ These operations can fail, and each must be handled where it is written:
 Two more arrive through calls: `DepthExceeded` (recursion limit) and
 `OutOfBudget` (the tick ran too long).
 
-Every call to a function you wrote needs `try` or `catch`, even when that
-function cannot fail today: it may after the next change. Floor functions,
-constant indexes and constant non-zero divisors need nothing.
+A call to a function you wrote needs `try`, `catch` or a [tick phase](PHASES.md),
+even when that function cannot fail today. It may after the next change.
+Infallible floor functions, constant indexes and constant non-zero divisors
+need nothing.
 
 The compiler rejects any of these that is not covered by one of:
 
@@ -350,6 +351,11 @@ A tick may run about 20 million loop iterations and recursive calls (set
 `CBANG_BUDGET` to change it). Floor calls and `new` are charged by the work
 they do. When the budget runs out, the loop or call returns `OutOfBudget` to
 its caller; a function cannot catch the exhaustion of its own loop.
+
+In `tick`, [`phase(50) simulate();`](PHASES.md) lets the call spend up to half
+the remaining budget. An Error goes to `cbang errors` and the tick continues.
+Use an explicit `protect` list for a small group of globals that must stay
+consistent if the call fails.
 
 ## The floor
 

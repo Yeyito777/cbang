@@ -134,7 +134,7 @@ static void do_perf(Buf *b, const char *arg) {
 }
 
 /* ---------- uncaught Errors ---------- */
-typedef struct { int code; char name[48]; char fn[64]; int line; long count, first_tick, last_tick; char where[8]; } ErrEntry;
+typedef struct { int code; char name[48]; char fn[64]; int line; long count, first_tick, last_tick; char where[80]; } ErrEntry;
 #define ERR_CAP 64
 static ErrEntry errlog[ERR_CAP];
 static int nerrlog;
@@ -172,6 +172,14 @@ static void log_error(int code, const char *where) {
     snprintf(e->fn, sizeof e->fn, "%s", fn);
     snprintf(e->where, sizeof e->where, "%s", where);
     fprintf(stderr, "cbang: %s returned Error %s, raised in %s at line %d (tick %ld)\n", where, e->name, e->fn, e->line, tick_no);
+}
+
+/* Only the holder's tick entry may contain a phase. As for an uncaught
+ * tick Error, copy both names before a swap can unload their library. */
+static void h_phase_error(int32_t code, const char *phase) {
+    char where[80];
+    snprintf(where, sizeof where, "phase %s", phase);
+    log_error(code, where);
 }
 
 /* a path built for one call; the main thread only */
@@ -1747,6 +1755,7 @@ static int prepare(const char *dir) {
     host.par_run = h_par_run;
     host.quit = h_quit;
     host.restart = h_restart;
+    host.phase_error = h_phase_error;
 
     memset(&ctx, 0, sizeof ctx);
     ctx.host = &host;

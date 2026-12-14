@@ -205,6 +205,8 @@ typedef struct CbHost {
     void (*local_time)(CbCtx *, CbSlice dst);
     /* floor level 15 */
     void (*restart)(CbCtx *);
+    /* floor level 17: generated phase boundaries only */
+    void (*phase_error)(int32_t code, const char *phase);
 } CbHost;
 
 struct CbCtx {
@@ -280,6 +282,12 @@ typedef struct CbModule {
 
 static inline void cb_raise(CbCtx *c, int32_t code, const char *fn, int32_t line) {
     c->err_code = code; c->err_fn = fn; c->err_line = line;
+}
+
+/* Split only the budget still available. Quotient first to avoid overflow
+ * even with a very large CBANG_BUDGET. Return unused work at the boundary. */
+static inline int64_t cb_phase_share(int64_t budget, int pct) {
+    return budget <= 0 ? 0 : budget / 100 * pct + budget % 100 * pct / 100;
 }
 
 static inline void *cb_deref(CbCtx *c, int pool, CbHandle h) {

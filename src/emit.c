@@ -363,7 +363,7 @@ static void ee(Expr *e) {
         break;
     }
     case EX_TRY:
-        tgt[ntgt++] = 0;
+        tgt[ntgt++] = tgt[0];    /* propagate to the function or enclosing phase */
         ee(e->a);
         ntgt--;
         break;
@@ -569,7 +569,40 @@ static void emit_parallel(Stmt *s) {
     O("if (__c%d) { __e = __c%d; goto __out; }\n}\n", id, id);
 }
 
+/* A phase is a single call, including evaluation of its arguments. There
+ * can be no user control flow out of this scope before the join. */
+static void emit_phase(Stmt *s) {
+    int id = ++label;
+    O("{ int __e%d = 0; int64_t __share = cb_phase_share(c->budget, %d);\n", id, s->phase_pct);
+    O("if (__share <= %d) { cb_raise(c, CB_E_BUDGET, \"tick\", %d); __e%d = CB_E_BUDGET; } else {\n",
+      s->protect_cost, s->loc.line, id);
+    O("int64_t __reserve = c->budget - __share; c->budget = __share - %d; c->err_code = 0;\n", s->protect_cost);
+    for (int i = 0; i < s->nprotected; i++) {
+        const char *name = s->protected_globals[i]->name;
+        O("unsigned char __backup%d[sizeof st->f_%s]; memcpy(__backup%d, &st->f_%s, sizeof __backup%d);\n",
+          i, name, i, name, i);
+    }
+    /* Even an explicit try inside an argument must rejoin this boundary. */
+    tgt[0] = id;
+    emit_core(s);
+    tgt[0] = 0;
+    O("\n__catch%d: ;\n", id);
+    /* The last operation can cross the limit without another loop check,
+     * or the callee can catch its child's exhaustion and return normally. */
+    O("if (!__e%d && c->budget < 0) { if (c->err_code != CB_E_BUDGET) cb_raise(c, CB_E_BUDGET, \"tick\", %d); __e%d = CB_E_BUDGET; }\n",
+      id, s->loc.line, id);
+    O("c->budget = __reserve + (c->budget > 0 ? c->budget : 0);\n");
+    for (int i = 0; i < s->nprotected; i++)
+        O("if (__e%d) memcpy(&st->f_%s, __backup%d, sizeof __backup%d);\n",
+          id, s->protected_globals[i]->name, i, i);
+    O("}\nif (__e%d) { c->host->phase_error(__e%d, \"%s\");\n", id, id, s->e->fn->name);
+    if (s->catch_var) O("int32_t %s = __e%d; (void)%s;\n", vname(s->catch_var), id, vname(s->catch_var));
+    if (s->catch_block) es(s->catch_block);
+    O("}\n}\n");
+}
+
 static void es(Stmt *s) {
+    if (s->phase_pct) { emit_phase(s); return; }
     if (s->is_parallel) { emit_parallel(s); return; }
     switch (s->kind) {
     case ST_BLOCK:
