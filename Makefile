@@ -31,7 +31,7 @@ LIBS += -framework Metal -framework QuartzCore -framework CoreFoundation -framew
 endif
 endif
 
-SRC = src/main.c src/util.c src/lex.c src/parse.c src/check.c src/emit.c src/compile.c src/holder.c src/floor.c src/assets.c src/gpu.c src/net.c src/effects.c src/keys.c
+SRC = src/main.c src/util.c src/lex.c src/parse.c src/modules.c src/check.c src/emit.c src/compile.c src/holder.c src/floor.c src/assets.c src/gpu.c src/net.c src/effects.c src/keys.c
 HDR = src/cbang.h src/rt.h src/floor.h
 
 # BIN can be pointed elsewhere to build a second copy beside the one in use.

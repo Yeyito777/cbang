@@ -62,6 +62,7 @@ typedef struct EnumDecl EnumDecl;
 typedef struct Func Func;
 typedef struct Var Var;
 typedef struct Program Program;
+typedef struct Module Module;
 
 enum { TY_VOID, TY_INT, TY_FLOAT, TY_BOOL, TY_ERR, TY_ENUM, TY_STRUCT, TY_HANDLE, TY_ARRAY,
        TY_STR, TY_NULL, TY_NAMED, TY_BAD, TY_BYTE, TY_SLICE };
@@ -214,6 +215,8 @@ struct Stmt {
 };
 
 struct Func {
+    Module *module;
+    Func *contract;         /* registry method implemented by this function */
     const char *name;
     Type *ret;
     Var **params;
@@ -239,7 +242,22 @@ struct Func {
     struct Effects *fx;
 };
 
+/* A registry declares methods. Its members are modules implementing them. */
+struct Module {
+    const char *name, *registry;
+    Loc loc;
+    int is_registry, order;
+    NameMap values, functions;  /* short name to qualified name or Func */
+    Func **methods; int nmethods;
+    Module **members; int nmembers;
+};
+
+typedef struct { Module *scope; Expr *expr; } ModuleRef;
+
 struct Program {
+    Module **modules; int nmodules;
+    ModuleRef *refs; int nrefs;
+    NameMap private_names;
     StructDecl **structs; int nstructs;
     EnumDecl **enums; int nenums;
     ErrorDecl **errors; int nerrors;
@@ -258,6 +276,8 @@ struct Program {
 
 /* ---------- compiler passes ---------- */
 void cb_parse(Program *p, const char *file, const char *src);
+void cb_modules(Program *p);
+const char *cb_cname(const char *name);
 void cb_check(Program *p, const char *entry_file);
 void cb_effects(Program *p);
 char *cb_schema_text(Program *p);

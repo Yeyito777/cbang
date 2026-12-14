@@ -811,6 +811,7 @@ static Type *cx(Expr *e, int cov) {
         t = &v_text;        /* a literal is a const view of its bytes */
         break;
     case EX_IDENT: {
+        if (e->ident_kind == ID_ERR) { t = &t_err; break; } /* generated registry failure */
         Var *v = find_var(e->name);
         ConstDecl *cd;
         Field *g;
@@ -986,6 +987,8 @@ static void declare_local(Var *v, Loc loc) {
     if (other) {
         diag(loc, "'%s' is already %s here (line %d); a second '%s' would hide it, so give this one another name", v->name,
              other->is_param ? "a parameter" : "a variable", other->loc.line, v->name);
+    } else if (F && F->module && nmap_get(&F->module->values, v->name)) {
+        diag(loc, "'%s' would hide a member of module %s", v->name, F->module->name);
     } else if (P->state && find_field(P->state, v->name)) {
         diag(loc, "'%s' is a global; a %s with the same name would hide it, so give this one another name", v->name, v->is_param ? "parameter" : "local");
     } else if (find_const(v->name) || find_enum_member(v->name, &ed, &unused)) {
@@ -1526,6 +1529,8 @@ static void check_func(Func *f) {
 }
 
 void cb_check(Program *p, const char *entry_file) {
+    cb_modules(p);
+    if (cb_nerrors) return;
     idx_reset();
     if (p->old) {
         declare_types(p->old);
@@ -1574,6 +1579,18 @@ void cb_check(Program *p, const char *entry_file) {
                 else f->depth_limit = (int)cv.i;
             }
         }
+    }
+    if (cb_nerrors) return;
+
+    /* No implicit conversions across a registry contract. Parameter 0
+     * on the dispatcher is its extra member index. */
+    for (int i = 0; i < p->nfuncs; i++) {
+        Func *impl = p->funcs[i], *f = impl->contract;
+        if (!f) continue;
+        int match = impl->nparams + 1 == f->nparams && type_eq(f->ret, impl->ret);
+        for (int a = 0; match && a < impl->nparams; a++)
+            match = type_eq(f->params[a + 1]->type, impl->params[a]->type);
+        if (!match) diag(impl->loc, "signature of %s must match %s exactly", impl->name, f->name);
     }
     if (cb_nerrors) return;
 
@@ -1691,7 +1708,7 @@ long cb_stack_bound(Program *p, const char *su_text) {
     NameMap by_name = { 0 };
     for (int i = 0; i < p->nfuncs; i++) {
         p->funcs[i]->frame = 0;
-        nmap_put(&by_name, p->funcs[i]->name, p->funcs[i]);
+        nmap_put(&by_name, cb_cname(p->funcs[i]->name), p->funcs[i]);
     }
     const char *line = su_text;
     while (line && *line) {

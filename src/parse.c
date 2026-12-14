@@ -4,6 +4,7 @@ static Token *toks;
 static int pos, ntoks;
 static Program *prog;
 static int panic_stop;
+static Module *scope;
 
 static Token *peek(void) { return &toks[pos]; }
 static Token *peekn(int k) { return &toks[pos + k < ntoks ? pos + k : ntoks - 1]; }
@@ -30,6 +31,18 @@ static const char *expect_ident(const char *what) {
     diag(t->loc, "expected %s but found '%s'", what, t->text);
     panic_stop = 1;
     return "_error_";
+}
+
+static const char *qualified(const char *name) {
+    if (!accept("::")) return name;
+    return xfmt("%s::%s", name, expect_ident("a member name"));
+}
+
+static void remember_use(Expr *e) {
+    if (scope || strchr(e->name, ':')) {
+        ModuleRef ref = { scope, e };
+        PUSH(prog->refs, prog->nrefs, ref);
+    }
 }
 
 static Expr *new_expr(int kind, Loc loc) {
@@ -141,10 +154,10 @@ static Expr *parse_primary(void) {
         return e;
     case T_IDENT:
         advance();
-        if (at("(")) {
-            advance();
-            e = new_expr(EX_CALL, t->loc);
-            e->name = t->text;
+        e = new_expr(EX_IDENT, t->loc);
+        e->name = qualified(t->text);
+        if (accept("(")) {
+            e->kind = EX_CALL;
             if (!at(")")) {
                 do {
                     Expr *a = parse_expr();
@@ -152,10 +165,8 @@ static Expr *parse_primary(void) {
                 } while (!panic_stop && accept(","));
             }
             expect(")");
-            return e;
         }
-        e = new_expr(EX_IDENT, t->loc);
-        e->name = t->text;
+        remember_use(e);
         return e;
     default:
         break;
@@ -182,7 +193,7 @@ static Expr *parse_postfix(void) {
         if (accept(".")) {
             Expr *f = new_expr(EX_FIELD, t->loc);
             f->a = e;
-            f->name = expect_ident("a field name");
+            f->name = qualified(expect_ident("a field name"));
             e = f;
         } else if (accept("[")) {
             Expr *ix = new_expr(EX_INDEX, t->loc);
@@ -228,7 +239,7 @@ static Expr *parse_unary(void) {
             if (accept(".")) {
                 Expr *f = new_expr(EX_FIELD, d->loc);
                 f->a = e;
-                f->name = expect_ident("a field name");
+                f->name = qualified(expect_ident("a field name"));
                 e = f;
             } else if (accept("[")) {
                 Expr *ix = new_expr(EX_INDEX, d->loc);
@@ -574,8 +585,60 @@ static void parse_enum(void) {
     PUSH(prog->enums, prog->nenums, ed);
 }
 
+static void parse_toplevel(void);
+
+static void parse_module(void) {
+    Module *m = xalloc(sizeof *m);
+    m->is_registry = !strcmp(advance()->text, "registry");
+    m->loc = peek()->loc;
+    m->name = expect_ident("a module or registry name");
+    if (!m->is_registry && accept(":")) {
+        m->registry = expect_ident("a registry name");
+        if (accept("(")) {
+            Token *order = advance();
+            if (order->kind != T_INT || order->ival < 0 || order->ival > INT32_MAX) {
+                diag(order->loc, "registry order must be a nonnegative int literal");
+                panic_stop = 1;
+            } else m->order = (int)order->ival;
+            expect(")");
+        }
+    }
+    PUSH(prog->modules, prog->nmodules, m);
+    expect("{");
+    scope = m;
+    while (!panic_stop && !at("}") && peek()->kind != T_EOF) parse_toplevel();
+    scope = NULL;
+    expect("}");
+}
+
+static const char *member_name(const char *name, Loc loc, int exported, Func *function) {
+    if (!scope) return name;
+    const char *full = xfmt("%s::%s", scope->name, name);
+    if (nmap_get(&scope->values, name) || nmap_get(&scope->functions, name))
+        diag(loc, "member '%s' is defined twice", full);
+    if (function) nmap_put(&scope->functions, name, function);
+    else nmap_put(&scope->values, name, (void *)full);
+    if (!exported && !scope->is_registry) nmap_put(&prog->private_names, full, scope);
+    return full;
+}
+
 static void parse_toplevel(void) {
     Token *t = peek();
+    /* Contextual words keep old types and bindings named module, registry or pub valid. */
+    if (!scope && t->kind == T_IDENT && (!strcmp(t->text, "module") || !strcmp(t->text, "registry"))
+        && peekn(1)->kind == T_IDENT && (is_tok(peekn(2), "{") || is_tok(peekn(2), ":"))) {
+        parse_module();
+        return;
+    }
+    int exported = scope && !scope->is_registry && t->kind == T_IDENT && !strcmp(t->text, "pub");
+    if (exported) advance();
+    if (scope && (at("struct") || at("enum") || at("error") || at("migrate") ||
+                  (scope->is_registry && (at("const") || at("depth"))))) {
+        diag(t->loc, scope->is_registry ? "a registry contains function signatures" :
+             "a module contains globals, constants and functions");
+        panic_stop = 1;
+        return;
+    }
     if (accept("struct")) { parse_struct(); return; }
     if (accept("enum")) { parse_enum(); return; }
     if (accept("error")) {
@@ -592,7 +655,7 @@ static void parse_toplevel(void) {
         ConstDecl *cd = xalloc(sizeof *cd);
         cd->type = parse_type();
         cd->loc = peek()->loc;
-        cd->name = expect_ident("a constant name");
+        cd->name = member_name(expect_ident("a constant name"), cd->loc, exported, NULL);
         expect("=");
         cd->value = parse_expr();
         expect(";");
@@ -641,7 +704,8 @@ static void parse_toplevel(void) {
     if (at("(")) {
         advance();
         Func *f = fn_attr ? fn_attr : xalloc(sizeof *f);
-        f->name = name;
+        f->name = member_name(name, nt->loc, exported, f);
+        f->module = scope;
         f->ret = ty;
         f->loc = nt->loc;
         if (!at(")")) {
@@ -670,6 +734,11 @@ static void parse_toplevel(void) {
         }
         expect(")");
         if (panic_stop) return;
+        if (scope && scope->is_registry) {
+            expect(";");
+            PUSH(scope->methods, scope->nmethods, f);
+            return;
+        }
         f->body = parse_block();
         PUSH(prog->funcs, prog->nfuncs, f);
         return;
@@ -677,7 +746,12 @@ static void parse_toplevel(void) {
     if (fn_attr) diag(nt->loc, "'depth' applies to functions only");
     /* a global: part of the program's state */
     Field *g = xalloc(sizeof *g);
-    g->name = name;
+    if (scope && scope->is_registry) {
+        diag(nt->loc, "a registry contains function signatures");
+        panic_stop = 1;
+        return;
+    }
+    g->name = prog->is_old ? qualified(name) : member_name(name, nt->loc, exported, NULL);
     g->loc = nt->loc;
     g->type = parse_array_suffix(ty, 0);
     if (at("=") && is_tok(peekn(1), "{")) {
