@@ -241,8 +241,16 @@ struct Func {
     struct Effects *fx;
 };
 
+typedef struct {
+    const char *generic, *name;
+    Loc loc;
+    Type **args; int nargs;
+} Instance;
+
 struct Program {
     int use_scheduler;
+    NameMap generics;          /* name to Generic (parse.c) */
+    Instance **instances; int ninstances;
     StructDecl **structs; int nstructs;
     EnumDecl **enums; int nenums;
     ErrorDecl **errors; int nerrors;
@@ -261,6 +269,7 @@ struct Program {
 
 /* ---------- compiler passes ---------- */
 void cb_parse(Program *p, const char *file, const char *src);
+void cb_specialize(Program *p);
 void cb_check(Program *p, const char *entry_file);
 void cb_effects(Program *p);
 char *cb_schema_text(Program *p);

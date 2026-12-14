@@ -93,6 +93,9 @@ between fields); pools together 1 GB (`CBANG_MEM_MB`); the stack 60 MiB (6 MiB o
 Globals the program never writes take no memory. Memory a pool has grown into
 is reused by later objects but not returned.
 
+See [Generic functions and structs](GENERICS.md) for declaring one template
+and giving each concrete specialization a name.
+
 ## Objects
 
 Each struct type has a pool. `new` creates an object in it and returns a

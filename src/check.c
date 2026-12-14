@@ -1526,12 +1526,19 @@ static void check_func(Func *f) {
 }
 
 void cb_check(Program *p, const char *entry_file) {
+    cb_specialize(p);
+    if (cb_nerrors) return;
     idx_reset();
     if (p->old) {
         declare_types(p->old);
         if (cb_nerrors) return;
     }
     declare_types(p);
+    /* Validate even type arguments unused by the body. */
+    for (int i = 0; i < p->ninstances; i++) {
+        Instance *in = p->instances[i];
+        for (int k = 0; k < in->nargs; k++) resolve_type(p, in->args[k], 0);
+    }
     if (cb_nerrors) return;
     P = p;
 
