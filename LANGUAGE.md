@@ -803,8 +803,9 @@ a second and reports whether the new code is returning Errors.
   code; if the code is refused, so are they.
 - **A floor function newer than the running cbang:** refused, by name, with
   nothing changed. The floor is part of the process that holds the game, so a
-  game started before a function existed cannot call it until it is started
-  again. Everything else in the newer cbang still applies to it.
+  game started before a function existed needs a [runtime upgrade](UPGRADE.md)
+  (`cbang upgrade DIR`) or a fresh start to use it. Everything else in the newer
+  cbang still applies to it.
 - **Changed field type:** needs `changeable/migrate.cbang`:
 
 ```c

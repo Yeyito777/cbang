@@ -1462,6 +1462,28 @@ void floor_window_loop(int *quit) {
 }
 
 /* runs after every tick, with or without a window */
+uint32_t *floor_resume(DeviceState *d, int load) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (load) {
+        if (!d->random || d->elapsed_ms < 0 || d->elapsed_ms > INT64_MAX / 1000) return NULL;
+        rng = d->random;
+        t0.tv_sec = now.tv_sec - d->elapsed_ms / 1000;
+        t0.tv_nsec = now.tv_nsec - d->elapsed_ms % 1000 * 1000000;
+        if (t0.tv_nsec < 0) { t0.tv_sec--; t0.tv_nsec += 1000000000; }
+        fb_drawn = d->drawn != 0;
+        f_mouse_capture(NULL, d->capture != 0);
+        f_mouse_show(NULL, d->cursor != 0);
+    } else {
+        d->random = rng;
+        d->elapsed_ms = (now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000;
+        d->drawn = fb_drawn;
+        d->capture = __atomic_load_n(&want_capture, __ATOMIC_RELAXED);
+        d->cursor = __atomic_load_n(&want_cursor, __ATOMIC_RELAXED);
+    }
+    return fb;
+}
+
 void floor_after_tick(int patient) {
     gpu_tick_end(patient);
     floor_audio_tick();

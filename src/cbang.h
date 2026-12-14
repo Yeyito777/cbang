@@ -331,6 +331,8 @@ typedef struct {
 /* macOS: the calling thread joins the game's work interval, if there is one (holder.c); nothing elsewhere */
 void cb_join_game_group(void);
 void cb_leave_game_group(void);         /* before the thread ends */
+int cb_upgrade(const char *dir, int report);
+int cb_restoring(void);
 int cb_run(const char *dir, RunOpts *o);
 int cb_client(const char *dir, const char *cmd, int quiet, char **reply);
 void cb_sock_path(const char *dir, char *out, size_t n);

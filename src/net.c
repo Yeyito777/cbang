@@ -245,6 +245,7 @@ static void *lookup_main(void *arg) {
 /* A numeric address answers at once. A name is looked up in the background:
  * Busy until the answer is in, then the address, or NotFound. */
 static int n_resolve(CbCtx *c, CbSlice name, int32_t port, int32_t *out) {
+    if (cb_restoring()) return CB_E_BUSY;
     net_start();
     int n = cb_textlen(name);
     if (n <= 0 || n > 255) return CB_E_BADNAME;
@@ -338,6 +339,7 @@ static int n_close(CbCtx *c, int32_t sock) {
 
 /* ---- UDP ---- */
 static int u_open(CbCtx *c, int32_t port, int32_t *out) {
+    if (cb_restoring()) return CB_E_BUSY;
     net_start();
     if (port < 0 || port > 65535) return CB_E_BOUNDS;
     c->budget -= 1000;
@@ -411,6 +413,7 @@ static int32_t u_from(CbCtx *c, int32_t sock) {
 
 /* ---- TCP ---- */
 static int t_listen(CbCtx *c, int32_t port, int32_t *out) {
+    if (cb_restoring()) return CB_E_BUSY;
     net_start();
     if (port < 0 || port > 65535) return CB_E_BOUNDS;
     c->budget -= 1000;
@@ -467,6 +470,7 @@ static int t_accept(CbCtx *c, int32_t listener, int32_t *out) {
 
 /* starts connecting and returns at once; tcp_state says when it is open */
 static int t_connect(CbCtx *c, int32_t addr, int32_t *out) {
+    if (cb_restoring()) return CB_E_BUSY;
     net_start();
     Addr *a = get_addr(addr);
     if (!a) return CB_E_BADHANDLE;
@@ -578,6 +582,7 @@ static int local_fd(void) {
 }
 
 static int l_connect(CbCtx *c, CbSlice path, int32_t *out) {
+    if (cb_restoring()) return CB_E_BUSY;
     net_start();
     struct sockaddr_un a;
     if (!local_addr(path, &a)) return CB_E_BADNAME;
@@ -598,6 +603,7 @@ static int l_connect(CbCtx *c, CbSlice path, int32_t *out) {
 }
 
 static int l_listen(CbCtx *c, CbSlice path, int32_t *out) {
+    if (cb_restoring()) return CB_E_BUSY;
     net_start();
     struct sockaddr_un a;
     if (!local_addr(path, &a)) return CB_E_BADNAME;
@@ -645,6 +651,20 @@ static int32_t t_peer(CbCtx *c, int32_t conn) {
     (void)c;
     Sock *s = get_sock(conn, S_CONN);
     return s ? s->from : 0;
+}
+
+int net_resume(DeviceState *d, int load) {
+    for (int i = 1; i < MAX_SOCK; i++) {
+        if (socks[i].kind != S_FREE || d->sockets[i] >= (1u << 19)) return -1;
+        if (load) socks[i].gen = d->sockets[i];
+        else d->sockets[i] = socks[i].gen;
+    }
+    for (int i = 1; i < MAX_ADDR; i++) {
+        if (addrs[i].live || d->addresses[i] >= (1u << 19)) return -1;
+        if (load) addrs[i].gen = d->addresses[i];
+        else d->addresses[i] = addrs[i].gen;
+    }
+    return 0;
 }
 
 void net_stats(Buf *b) {

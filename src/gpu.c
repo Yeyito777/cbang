@@ -106,6 +106,11 @@ int gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) { 
 int gpu_window_shown(void) { return 0; }
 void gpu_picture_size(int show_canvas, int fbw, int fbh, int *w, int *h) { (void)show_canvas; *w = fbw; *h = fbh; }
 void gpu_shutdown(void) { }
+int gpu_resume_devices(DeviceState *d, int load) {
+    if (load && d->gpu) return -1;
+    for (int i = 1; i < 65536; i++) if (d->resources[i]) return -1;
+    return 0;
+}
 void gpu_stats(Buf *b) { buf_puts(b, "no GPU support in this build\n"); }
 
 #else
@@ -2173,6 +2178,32 @@ int gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
     wgpuTextureRelease(st.texture);
     if (shown) __atomic_add_fetch(&presents, 1, __ATOMIC_RELAXED);
     return shown;
+}
+
+/* Leave the old objects on the old device. Seed every slot with its last
+ * generation, including previously freed slots and those from earlier upgrades. */
+int gpu_resume_devices(DeviceState *d, int load) {
+    if (load && d->gpu) {
+        if (!gpu_start()) return -1;
+        if ((canvas_w != (int)d->width || canvas_h != (int)d->height) && g_resize(NULL, d->width, d->height)) return -1;
+        if (d->aa && g_antialias(NULL, 1)) return -1;
+    } else if (!load) {
+        d->gpu = state == 1;
+        d->width = canvas_w;
+        d->height = canvas_h;
+        d->aa = canvas_aa;
+    }
+    int live = 0;
+    for (int i = 1; i < MAX_RES; i++) {
+        if (load) {
+            if (d->resources[i] >= (1u << 15)) return -1;
+            res[i].gen = d->resources[i];
+        } else {
+            d->resources[i] = res[i].gen;
+            live += res[i].kind != R_FREE;
+        }
+    }
+    return live;
 }
 
 void gpu_stats(Buf *b) {
