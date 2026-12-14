@@ -112,7 +112,7 @@ struct EnumDecl {
 };
 
 typedef struct { const char *name; int code; Loc loc; } ErrorDecl;
-typedef struct { const char *name; Type *type; Expr *value; Loc loc; int is_float; int64_t i; double f; int resolved; } ConstDecl;
+typedef struct { const char *name; Type *type; Expr *value; Loc loc; int is_float; int64_t i; double f; int resolved, task_count; } ConstDecl;
 
 struct Var {
     const char *name;

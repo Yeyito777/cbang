@@ -274,6 +274,12 @@ depth(64) int walk(Node@ n) {
 The compiler adds up the worst-case stack from the limits and the real frame
 sizes, and rejects the program if it would not fit.
 
+## Ordered tasks
+
+A [task](TASKS.md) declares named steps for work that spans ticks. Each call
+runs one step or a bounded batch and returns whether all steps are done.
+Progress is ordinary schema data that follows the step names across swaps.
+
 ## Statements and operators
 
 `if / else`, `while`, `for (init; cond; step)`, `for (T@ x in T)`, `break`,

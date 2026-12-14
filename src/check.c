@@ -1382,9 +1382,11 @@ static void declare_types(Program *p) {
     for (int i = 0; i < p->nstructs; i++) p->structs[i]->index = i;
     for (int i = 0; i < p->nenums; i++) p->enums[i]->index = i;
 
-    /* constants, in source order */
-    for (int i = 0; i < p->nconsts; i++) {
+    /* Source constants in order, then task bounds: like a loop body, a
+     * task may refer to constants declared in a later file. */
+    for (int bounds = 0; bounds <= 1; bounds++) for (int i = 0; i < p->nconsts; i++) {
         ConstDecl *cd = p->consts[i];
+        if (cd->task_count != bounds) continue;
         CV cv;
         if (find_const(cd->name) != cd) diag(cd->loc, "constant %s is defined twice", cd->name);
         if (cd->type->kind != TY_INT && cd->type->kind != TY_FLOAT && cd->type->kind != TY_BOOL) {
@@ -1396,6 +1398,7 @@ static void declare_types(Program *p) {
             else if (cd->type->kind == cv.kind) cd->i = cv.i;
             else diag(cd->loc, "constant %s must be %s", cd->name, type_str(cd->type));
         }
+        if (cd->task_count && cd->i < 0) diag(cd->loc, "a task count cannot be negative");
         cd->resolved = 1;
     }
 
