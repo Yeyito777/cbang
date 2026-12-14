@@ -318,16 +318,18 @@ writing it. The message names what is shared. The rules it applies:
 - In `parallel for (T@ x in T)`, a job may write only **its own object, through
   `x`**, and its own locals. Calling `move(x)` is fine if `move` writes only
   through its parameter.
-- In `parallel for (int i ...)`, a job may write only **element `i` of a global
-  array**, written exactly as `a[i]`, and its own locals.
+- In `parallel for (int i ...)`, a job may write only **its own elements of
+  global arrays** and its own locals. For example, each job may write
+  `a[2*i]` and `a[2*i+1]`. See [Parallel array indexes](PARALLEL.md) for the
+  proof, the limits on wrapping arithmetic and how to use helpers.
 - A job may read anything that no job writes. It may not read other objects'
   copies of a field the jobs write (`x.other.health` while writing `x.health`),
-  or other elements of an array the jobs write. Read from one array and write
-  another, then swap.
+  or other jobs' elements of an array the jobs write. Read from one array and
+  write another, then swap.
 - In `parallel { }`, no job may write anything another job reads or writes.
-- A job cannot write a global, create or free objects, call `rand`, draw, or
-  capture or hide the pointer:
-  those are shared by every job. `print` is allowed.
+- A loop job cannot write a shared global, create or free objects, call
+  `rand`, draw, or capture or hide the pointer. These affect resources
+  shared by every job. `print` is allowed.
 - A parallel body cannot assign to locals declared outside it (it gets a copy),
   and cannot `break` or `return`. `continue` and `fail` work.
 

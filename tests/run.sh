@@ -319,7 +319,7 @@ void up(int n) { try down(n); }
 void tick() { parallel for (Body@ b in Body) { try up(3); } }
 X
 par_reject "parallel range: writing a neighbour" "writes the global 'grid'" <<'X'
-void tick() { parallel for (int i = 0; i < 63; i++) { try grid[i + 1] = 1; } }
+void tick() { parallel for (int i = 0; i < 63; i++) { try grid[i] = 0; try grid[i + 1] = 1; } }
 X
 par_reject "parallel range: reading neighbours of what is written" "reads the global 'grid' outside" <<'X'
 void tick() { parallel for (int i = 1; i < 64; i++) { try grid[i] = grid[i - 1]; } }
