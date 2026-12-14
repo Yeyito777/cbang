@@ -124,14 +124,17 @@ static Expr *parse_primary(void) {
     Token *t = peek();
     Expr *e;
     switch (t->kind) {
-    case T_INT:
+    case T_LONG_MIN_MAG:
+        diag(t->loc, "integer literal %s does not fit in long", t->text);
+        /* fall through */
+    case T_LONG: case T_INT:
         advance();
-        e = new_expr(EX_INT, t->loc);
+        e = new_expr(t->kind == T_INT ? EX_INT : EX_LONG, t->loc);
         e->ival = t->ival;
         return e;
-    case T_FLOAT:
+    case T_DOUBLE: case T_FLOAT:
         advance();
-        e = new_expr(EX_FLOAT, t->loc);
+        e = new_expr(t->kind == T_FLOAT ? EX_FLOAT : EX_DOUBLE, t->loc);
         e->fval = t->fval;
         return e;
     case T_STR:
@@ -195,8 +198,25 @@ static Expr *parse_postfix(void) {
     return e;
 }
 
+/* long and double are ordinary identifiers outside type positions. When
+ * (long) could be a parenthesized value followed by subtraction, preserve
+ * that reading. Write (long)(-x) to convert a negative operand. */
+static int wide_cast(Token *name, Token *arg) {
+    if (name->kind != T_IDENT || (strcmp(name->text, "long") && strcmp(name->text, "double"))) return 0;
+    return arg->kind == T_IDENT || arg->kind == T_INT || arg->kind == T_FLOAT ||
+           arg->kind == T_LONG || arg->kind == T_DOUBLE || is_tok(arg, "try") || is_tok(arg, "true") || is_tok(arg, "false") ||
+           is_tok(arg, "(") || is_tok(arg, "~") || is_tok(arg, "!");
+}
+
 static Expr *parse_unary(void) {
     Token *t = peek();
+    if (at("-") && peekn(1)->kind == T_LONG_MIN_MAG) {
+        advance();
+        advance();
+        Expr *e = new_expr(EX_LONG, t->loc);
+        e->ival = INT64_MIN;
+        return e;
+    }
     if (at("-") || at("!") || at("~")) {
         advance();
         Expr *e = new_expr(EX_UNARY, t->loc);
@@ -204,10 +224,12 @@ static Expr *parse_unary(void) {
         e->a = parse_unary();
         return e;
     }
-    if (at("(") && is_type_kw(peekn(1)) && is_tok(peekn(2), ")")) {
+    if (at("(") && is_tok(peekn(2), ")") && (is_type_kw(peekn(1)) || wide_cast(peekn(1), peekn(3)))) {
         advance();
         Expr *e = new_expr(EX_CAST, t->loc);
         e->cast_to = parse_type();
+        if (e->cast_to->kind == TY_NAMED)
+            e->cast_to->kind = !strcmp(e->cast_to->name, "long") ? TY_LONG : TY_DOUBLE;
         expect(")");
         e->a = parse_unary();
         return e;

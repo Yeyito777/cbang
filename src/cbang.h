@@ -48,7 +48,7 @@ void diag_reset(void);
     (a)[(n)++] = (v); } while (0)
 
 /* ---------- lexer ---------- */
-enum { T_EOF, T_IDENT, T_INT, T_FLOAT, T_STR, T_PUNCT, T_KW };
+enum { T_EOF, T_IDENT, T_INT, T_FLOAT, T_STR, T_PUNCT, T_KW, T_LONG, T_DOUBLE, T_LONG_MIN_MAG };
 typedef struct { int kind; Loc loc; const char *text; int64_t ival; double fval; } Token;
 Token *cb_lex(const char *file, const char *src, int *ntok);
 
@@ -64,7 +64,7 @@ typedef struct Var Var;
 typedef struct Program Program;
 
 enum { TY_VOID, TY_INT, TY_FLOAT, TY_BOOL, TY_ERR, TY_ENUM, TY_STRUCT, TY_HANDLE, TY_ARRAY,
-       TY_STR, TY_NULL, TY_NAMED, TY_BAD, TY_BYTE, TY_SLICE };
+       TY_STR, TY_NULL, TY_NAMED, TY_BAD, TY_BYTE, TY_SLICE, TY_LONG, TY_DOUBLE };
 struct Type {
     int kind;
     const char *name;       /* TY_NAMED: unresolved name */
@@ -84,8 +84,8 @@ struct Field {
     Loc loc;
     Expr *def;
     int has_default;
-    int32_t def_i;
-    float def_f;
+    int64_t def_i;
+    double def_f;
     int slot;               /* effects.c: its place in the struct that holds it */
 };
 
@@ -127,7 +127,7 @@ struct Var {
 };
 
 enum { EX_INT, EX_FLOAT, EX_BOOL, EX_NULL, EX_STR, EX_IDENT, EX_FIELD, EX_INDEX, EX_CALL,
-       EX_UNARY, EX_BINARY, EX_CAST, EX_NEW, EX_TRY, EX_CATCH, EX_COND, EX_VIEW };
+       EX_UNARY, EX_BINARY, EX_CAST, EX_NEW, EX_TRY, EX_CATCH, EX_COND, EX_VIEW, EX_LONG, EX_DOUBLE };
 enum { SP_NONE, SP_LEN, SP_COPY, SP_FILL };
 enum { ID_VAR, ID_GLOBAL, ID_CONST, ID_ENUM, ID_ERR, ID_BUILTIN };
 
@@ -139,12 +139,13 @@ typedef struct Builtin {
     const char *host;       /* member of CbHost to call */
     int fallible;
     int level;              /* the floor level that introduced it; 0 = always there */
+    const char *wide_cfmt;  /* math overload compiled into the program */
 } Builtin;
 
 /* The floor only grows. A running game's holder has the floor it was started
  * with, so a program may use a function only if that holder has it. Levels up
  * to 5 predate this scheme. */
-#define CB_FLOOR_LEVEL 15
+#define CB_FLOOR_LEVEL 19
 
 /* A struct, or all globals together, may be at most 1 GB. The layout tables
  * the holder reads (rt.h) hold sizes and offsets in 32 bits, so 4 GB is the
@@ -173,7 +174,7 @@ struct Expr {
     const Builtin *bi;
     StructDecl *sd;         /* EX_NEW target; EX_FIELD: struct that owns the field */
     int via_handle;         /* EX_FIELD through a handle */
-    int static_ok;          /* EX_INDEX / division proven safe at compile time */
+    int static_ok;          /* EX_INDEX proven safe, ival stores its checked index */
     int is_alive;           /* EX_CALL alive(h) */
     int is_print;
     int special;            /* EX_CALL: SP_LEN, SP_COPY, SP_FILL */
@@ -252,6 +253,7 @@ struct Program {
     int is_old;
     int ndepth;
     int nscc;
+    int wide_schema;           /* long or double fields, including arrays */
     int floor_needed;           /* the newest floor level any call needs */
     const char *floor_needed_by;
 };
