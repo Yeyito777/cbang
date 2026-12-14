@@ -146,10 +146,10 @@ static const char *err_name(const CbModule *m, int code) {
     return "Error";
 }
 
-static void log_error(int code, const char *where) {
+static void log_entry_error(CbCtx *c, int code, const char *where) {
     err_total++;
-    const char *fn = ctx.err_fn ? ctx.err_fn : "?";
-    int line = ctx.err_code == code ? ctx.err_line : 0;
+    const char *fn = c->err_fn ? c->err_fn : "?";
+    int line = c->err_code == code ? c->err_line : 0;
     for (int i = 0; i < nerrlog; i++) {
         ErrEntry *e = &errlog[i];
         if (e->code == code && e->line == line && !strcmp(e->fn, fn) && !strcmp(e->where, where)) {
@@ -198,11 +198,11 @@ static void pool_setup(CbPool *p, uint32_t slot_size) {
 }
 
 /* make room for at least n slots; 0 on failure */
-static int pool_reserve(CbPool *p, uint32_t n, int enforce_limit) {
+static int pool_reserve(CbPool *p, uint32_t n, int enforce_limit, size_t *used) {
     uint32_t per = 1u << p->shift;
     while (p->cap < n) {
         size_t bytes = (size_t)per * p->slot_size;
-        if (enforce_limit && mem_used + bytes > mem_limit) return 0;
+        if (enforce_limit && *used + bytes > mem_limit) return 0;
         if (p->cap > UINT32_MAX - per) return 0;
         uint32_t nchunks = p->cap >> p->shift;
         uint8_t **chunks = realloc(p->chunks, sizeof *chunks * (nchunks + 1));
@@ -216,15 +216,15 @@ static int pool_reserve(CbPool *p, uint32_t n, int enforce_limit) {
         memset(p->gens + p->cap, 0, sizeof *gens * per);
         p->chunks[nchunks] = chunk;
         p->cap += per;
-        mem_used += bytes;
+        *used += bytes;
     }
     return 1;
 }
 
-static void pool_destroy(CbPool *p) {
+static void pool_destroy(CbPool *p, size_t *used) {
     uint32_t nchunks = p->cap >> p->shift;
     for (uint32_t i = 0; i < nchunks; i++) free(p->chunks[i]);
-    mem_used -= (size_t)p->cap * p->slot_size <= mem_used ? (size_t)p->cap * p->slot_size : mem_used;
+    *used -= (size_t)p->cap * p->slot_size <= *used ? (size_t)p->cap * p->slot_size : *used;
     free(p->chunks);
     free(p->gens);
     free(p->free_list);
@@ -270,21 +270,25 @@ static void init_value(const CbModule *m, const CbType *t, uint8_t *p) {
     init_fields(m, t, p);
 }
 
-static int h_alloc(CbCtx *c, int pool, CbHandle *out) {
+static int alloc_in(const CbModule *m, CbCtx *c, int pool, CbHandle *out, size_t *used) {
     CbPool *p = &c->pools[pool];
     uint32_t idx;
     if (p->nfree) idx = p->free_list[--p->nfree];
     else {
-        if (p->hi == p->cap && !pool_reserve(p, p->cap + 1, 1)) return CB_E_NOMEM;
+        if (p->hi == p->cap && !pool_reserve(p, p->cap + 1, 1, used)) return CB_E_NOMEM;
         idx = p->hi++;
     }
     p->gens[idx]++;
     p->live++;
     c->budget -= p->slot_size / 64 + 1;
-    init_value(cur.m, &cur.m->types[pool], pool_slot(p, idx));
+    init_value(m, &m->types[pool], pool_slot(p, idx));
     out->idx = idx;
     out->gen = p->gens[idx];
     return 0;
+}
+
+static int h_alloc(CbCtx *c, int pool, CbHandle *out) {
+    return alloc_in(cur.m, c, pool, out, &mem_used);
 }
 
 static int h_free(CbCtx *c, int pool, CbHandle h) {
@@ -720,13 +724,42 @@ static int lib_open(const char *path, Lib *l, Buf *why) {
     return 0;
 }
 
+static void release_memory(const CbModule *m, CbCtx *c, size_t *used) {
+    if (c->pools)
+        for (int i = 0; i < m->ntypes; i++) pool_destroy(&c->pools[i], used);
+    free(c->pools);
+    free(c->state);
+    free(c->depth);
+}
+
+/* the program's memory as a fresh start has it: every global at its default, every pool empty.
+ * The old memory, if any, is let go only once the new is in place. */
+static int reset_memory(const CbModule *m, CbCtx *c, size_t *used) {
+    /* zeroed pages from the system: globals the program never writes take no memory */
+    uint8_t *state = calloc(1, m->types[m->state_type].size ? m->types[m->state_type].size : 1);
+    CbPool *pools = calloc((size_t)m->ntypes, sizeof *pools);
+    uint32_t *depth = calloc((size_t)(m->ndepth ? m->ndepth : 1), sizeof *depth);
+    if (!state || !pools || !depth) { free(state); free(pools); free(depth); return -1; }
+    release_memory(m, c, used);
+    c->state = state;
+    c->pools = pools;
+    c->depth = depth;
+    init_fields(m, &m->types[m->state_type], c->state);
+    for (int i = 0; i < m->ntypes; i++) pool_setup(&c->pools[i], m->types[i].size);
+    return 0;
+}
+
+static int fresh_memory(void) { return reset_memory(cur.m, &ctx, &mem_used); }
+
+#include "islands.h"
+
 static void run_entry(int (*fn)(CbCtx *), const char *where) {
     ctx.budget = tick_budget;
     ctx.err_code = 0;
     ctx.err_fn = NULL;
     if (cur.m->ndepth) memset(ctx.depth, 0, sizeof(uint32_t) * (size_t)cur.m->ndepth);
     int e = fn(&ctx);
-    if (e) log_error(e, where);
+    if (e) log_entry_error(&ctx, e, where);
 }
 
 /* ---------- migration ---------- */
@@ -1009,7 +1042,7 @@ static int migrate_memory(const CbModule *nm, uint32_t *depth, void **out_state,
         if (i == nm->state_type || g.old_of[i] < 0 || g.old_of[i] == cur.m->state_type || g.same[i]) continue;
         const CbType *nt = &nm->types[i];
         CbPool *op = &ctx.pools[g.old_of[i]], *np = &pools[i];
-        if (!pool_reserve(np, op->hi, 0)) { buf_puts(why, "out of memory while migrating"); ok = 0; break; }
+        if (!pool_reserve(np, op->hi, 0, &mem_used)) { buf_puts(why, "out of memory while migrating"); ok = 0; break; }
         np->hi = op->hi;
         np->live = op->live;
         if (op->hi) memcpy(np->gens, op->gens, sizeof(uint32_t) * op->hi);
@@ -1027,7 +1060,7 @@ static int migrate_memory(const CbModule *nm, uint32_t *depth, void **out_state,
         }
     }
     if (!ok) {
-        if (pools) for (int i = 0; i < nm->ntypes; i++) pool_destroy(&pools[i]);
+        if (pools) for (int i = 0; i < nm->ntypes; i++) pool_destroy(&pools[i], &mem_used);
         free(pools);
         free(state);
         mig_free(&g);
@@ -1141,7 +1174,7 @@ static void swap_finish(Lib nl, double load_ms, Buf *reply) {
             buf_printf(reply, "refused: %s; nothing was changed\n", why.p);
             return;
         }
-        for (int i = 0; i < cur.m->ntypes; i++) pool_destroy(&ctx.pools[i]);
+        for (int i = 0; i < cur.m->ntypes; i++) pool_destroy(&ctx.pools[i], &mem_used);
         free(ctx.pools);
         free(ctx.state);
         ctx.state = state;
@@ -1152,7 +1185,7 @@ static void swap_finish(Lib nl, double load_ms, Buf *reply) {
     }
     free(ctx.depth);
     ctx.depth = depth;
-    dlclose(cur.dl);
+    islands_reset(cur.dl);
     cur = nl;
     nerrlog = 0;
     err_total = 0;
@@ -1178,6 +1211,7 @@ static void send_reply(int fd, Buf *reply) {
 
 /* called between ticks: completes a swap whose library has finished loading */
 static void swap_poll(int wait) {
+    islands_poll();
     if (!pend.active) return;
     if (!wait && !__atomic_load_n(&pend.done, __ATOMIC_ACQUIRE)) return;
     if (pend.threaded) pthread_join(pend.thread, NULL);
@@ -1696,33 +1730,12 @@ static void *game_main(void *arg) {
     return NULL;
 }
 
-/* the program's memory as a fresh start has it: every global at its default, every pool empty.
- * The old memory, if any, is let go only once the new is in place. */
-static int fresh_memory(void) {
-    const CbModule *m = cur.m;
-    /* zeroed pages from the system: globals the program never writes take no memory */
-    uint8_t *state = calloc(1, m->types[m->state_type].size ? m->types[m->state_type].size : 1);
-    CbPool *pools = calloc((size_t)m->ntypes, sizeof *pools);
-    uint32_t *depth = calloc((size_t)(m->ndepth ? m->ndepth : 1), sizeof *depth);
-    if (!state || !pools || !depth) { free(state); free(pools); free(depth); return -1; }
-    if (ctx.pools)
-        for (int i = 0; i < m->ntypes; i++) pool_destroy(&ctx.pools[i]);
-    free(ctx.pools);
-    free(ctx.state);
-    free(ctx.depth);
-    ctx.state = state;
-    ctx.pools = pools;
-    ctx.depth = depth;
-    init_fields(m, &m->types[m->state_type], ctx.state);
-    for (int i = 0; i < m->ntypes; i++) pool_setup(&ctx.pools[i], m->types[i].size);
-    return 0;
-}
-
 /* restart(): the program starts again as on a fresh start, with the code it has
  * now: new memory, and everything it held in the floor let go. Between ticks. */
 static void do_restart(void) {
     __atomic_store_n(&want_restart, 0, __ATOMIC_RELAXED);
     if (fresh_memory()) { fprintf(stderr, "cbang: no memory to restart %s in; it carries on as it was\n", prog_dir); return; }
+    islands_reset(NULL);
     net_restart();
     floor_restart();
     fprintf(stderr, "cbang: restarted %s at tick %ld\n", prog_dir, tick_no);
@@ -1775,6 +1788,10 @@ static int prepare(const char *dir) {
     host.par_run = h_par_run;
     host.quit = h_quit;
     host.restart = h_restart;
+    host.island_start = h_island_start;
+    host.island_send = h_island_send;
+    host.island_recv = h_island_recv;
+    host.island_stop = h_island_stop;
 
     memset(&ctx, 0, sizeof ctx);
     ctx.host = &host;

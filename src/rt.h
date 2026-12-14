@@ -205,6 +205,11 @@ typedef struct CbHost {
     void (*local_time)(CbCtx *, CbSlice dst);
     /* floor level 15 */
     void (*restart)(CbCtx *);
+    /* floor level 16 */
+    int (*island_start)(CbCtx *, int32_t id, int (*tick)(CbCtx *), int32_t hz, int32_t *out);
+    int (*island_send)(CbCtx *, int32_t id, CbSlice src);
+    int (*island_recv)(CbCtx *, int32_t id, CbSlice dst, int32_t *out);
+    int (*island_stop)(CbCtx *, int32_t id);
 } CbHost;
 
 struct CbCtx {

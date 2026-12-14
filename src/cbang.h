@@ -235,6 +235,9 @@ struct Func {
     int index;
     Func **callees;
     int ncallees;
+    int island_entry, island_checked;
+    const char *game_only;      /* operation unavailable in a worker */
+    Loc game_only_at;
     int is_migrate;
     const char *impure;      /* first operation that rules out a migration helper */
     int helper_checked;

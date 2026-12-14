@@ -197,6 +197,10 @@ static const Builtin builtins[] = {
     { "quit", "v", NULL, "quit", 0, 14 },
     { "local_time", "vJ", NULL, "local_time", 0, 14 },
     { "restart", "v", NULL, "restart", 0, 15 },
+    { "island_start", "iiWi", NULL, "island_start", 1, 16 },
+    { "island_send", "viI", NULL, "island_send", 1, 16 },
+    { "island_recv", "iiJ", NULL, "island_recv", 1, 16 },
+    { "island_stop", "vi", NULL, "island_stop", 1, 16 },
     { NULL, NULL, NULL }
 };
 
@@ -671,10 +675,25 @@ static Program *pool_schema(void) {
     return P;
 }
 
+/* Worker code has private globals, pools, a clock and a pair of queues.
+ * A new device is game-only unless explicitly admitted here. */
+static void game_only(Loc loc, const char *what) {
+    if (F && !F->game_only) { F->game_only = what; F->game_only_at = loc; }
+}
+
+static void check_island(Func *f) {
+    if (f->island_checked) return;
+    f->island_checked = 1;
+    if (f->game_only)
+        diag(f->game_only_at, "island workers cannot use %s (in %s)", f->game_only, f->name);
+    for (int i = 0; i < f->ncallees; i++) check_island(f->callees[i]);
+}
+
 static Type *check_call(Expr *e, int cov) {
     if (!strcmp(e->name, "print")) {
         if (F && F->is_migrate) diag(e->loc, "migrate cannot call print");
         impure("print");
+        game_only(e->loc, "print");
         e->is_print = 1;
         for (int i = 0; i < e->nargs; i++) {
             Expr *a = e->args[i];
@@ -749,10 +768,25 @@ static Type *check_call(Expr *e, int cov) {
             impure(b->name);
             if (F && F->is_migrate) diag(e->loc, "migrate cannot call %s", b->name);
         }
+        if (!strncmp(b->name, "island_", 7) && F && F->is_migrate)
+            diag(e->loc, "migrate cannot access islands");
+        if (!(b->cfmt && !strstr(b->cfmt, "c->host")) && !(b->host && !strncmp(b->host, "cb_", 3))
+            && strcmp(b->name, "time_ms") && strcmp(b->name, "tick_us") && strcmp(b->name, "tick_rate")
+            && strcmp(b->name, "island_send") && strcmp(b->name, "island_recv"))
+            game_only(e->loc, b->name);
         if (b->level > P->floor_needed) { P->floor_needed = b->level; P->floor_needed_by = b->name; }
         if (b->fallible) need(cov, e->loc, xfmt("%s", b->name));
         if (e->nargs != np) diag(e->loc, "%s takes %d argument%s, not %d", e->name, np, np == 1 ? "" : "s", e->nargs);
         for (int k = 0; k < e->nargs; k++) {
+            if (k < np && b->sig[k + 1] == 'W') {
+                /* A bare function name, never a value or a call on this stack. */
+                Expr *a = e->args[k];
+                Func *worker = a->kind == EX_IDENT ? find_func(a->name) : NULL;
+                if (!worker || worker->ret->kind != TY_VOID || worker->nparams)
+                    diag(a->loc, "island_start needs the name of a void function taking no arguments");
+                else { a->fn = worker; worker->island_entry = 1; }
+                continue;
+            }
             cx(e->args[k], cov);
             if (k < np && !coerce(&e->args[k], sig_type(b->sig[k + 1])))
                 diag(e->args[k]->loc, "argument %d of %s must be %s, not %s", k + 1, e->name,
@@ -1066,6 +1100,7 @@ static Var *root_local(Expr *e) {
 
 static void enter_parallel(Stmt *s) {
     impure("parallel");
+    game_only(s->loc, "parallel");
     if (F && F->is_migrate) diag(s->loc, "'parallel' cannot be used inside migrate");
     if (par_level == 16) { diag(s->loc, "parallel bodies are nested too deeply"); return; }
     par_stack[par_level++] = s;
@@ -1743,6 +1778,10 @@ void cb_check(Program *p, const char *entry_file) {
         if (entry[i]->ret->kind != TY_VOID || entry[i]->nparams) diag(entry[i]->loc, "%s must be `void %s()`", names[i], names[i]);
         if (entry_file && strcmp(entry[i]->loc.file, entry_file)) diag(entry[i]->loc, "%s must be defined in main.cbang", names[i]);
     }
+    if (cb_nerrors) return;
+
+    for (int i = 0; i < p->nfuncs; i++)
+        if (p->funcs[i]->island_entry) check_island(p->funcs[i]);
     if (cb_nerrors) return;
 
     tcounter = 0;
