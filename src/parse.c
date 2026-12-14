@@ -479,7 +479,8 @@ static Stmt *parse_handled(int need_semi) {
             expect("(");
             do {
                 Expr *g = new_expr(EX_IDENT, peek()->loc);
-                g->name = expect_ident("a global to protect");
+                g->name = qualified(expect_ident("a global to protect"));
+                remember_use(g);
                 PUSH(s->protected_globals, s->nprotected, g);
             } while (!panic_stop && accept(","));
             expect(")");

@@ -222,7 +222,7 @@ static void emit_call(Expr *e) {
     buf_puts(&args, "");
     for (int i = 0; i < e->nargs; i++) {
         if (e->bi && e->bi->sig[i + 1] == 'W') {
-            buf_printf(&args, ", fn_%s", e->args[i]->fn->name);
+            buf_printf(&args, ", fn_%s", cb_cname(e->args[i]->fn->name));
             continue;
         }
         O("%s __a%d_%d = ", ctype(e->args[i]->type), id, i);
@@ -636,7 +636,7 @@ static void emit_phase(Stmt *s) {
       s->protect_cost, s->loc.line, id);
     O("int64_t __reserve = c->budget - __share; c->budget = __share - %d; c->err_code = 0;\n", s->protect_cost);
     for (int i = 0; i < s->nprotected; i++) {
-        const char *name = s->protected_globals[i]->name;
+        const char *name = cb_cname(s->protected_globals[i]->name);
         O("unsigned char __backup%d[sizeof st->f_%s]; memcpy(__backup%d, &st->f_%s, sizeof __backup%d);\n",
           i, name, i, name, i);
     }
@@ -652,7 +652,7 @@ static void emit_phase(Stmt *s) {
     O("c->budget = __reserve + (c->budget > 0 ? c->budget : 0);\n");
     for (int i = 0; i < s->nprotected; i++)
         O("if (__e%d) memcpy(&st->f_%s, __backup%d, sizeof __backup%d);\n",
-          id, s->protected_globals[i]->name, i, i);
+          id, cb_cname(s->protected_globals[i]->name), i, i);
     O("}\nif (__e%d) { c->host->phase_error(__e%d, \"%s\");\n", id, id, s->e->fn->name);
     if (s->catch_var) O("int32_t %s = __e%d; (void)%s;\n", vname(s->catch_var), id, vname(s->catch_var));
     if (s->catch_block) es(s->catch_block);

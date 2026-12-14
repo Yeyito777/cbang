@@ -209,6 +209,7 @@ static const Builtin builtins[] = {
     { "env_read", "isS", NULL, "env_read", 0, 9 },
     { "gpu_texture_3d", "iiiiii", NULL, "gpu_texture_3d", 1, 10 },
     { "gpu_busy", "b", NULL, "gpu_busy", 0, 11 },
+    { "budget_left", "i", "(c->budget <= 0 ? 0 : c->budget > INT32_MAX ? INT32_MAX : (int32_t)c->budget)" },
     { "tick_us", "i", NULL, "tick_us", 0, 12 },
     { "gpu_show", "b", NULL, "gpu_show", 0, 13 },
     { "ticks_behind", "i", NULL, "ticks_behind", 0, 13 },
@@ -1209,6 +1210,7 @@ static int64_t cb_type_bytes(Type *t);
 static void check_phase(Stmt *s) {
     if (strcmp(F->name, "tick") || F->is_migrate || par_level || loop_depth || for_header_depth)
         diag(s->loc, "a phase belongs in tick, outside loops and parallel jobs");
+    game_only(s->loc, "a tick phase");
     F->has_phase = 1;
     if (!s->e->fn || s->e->type->kind != TY_VOID)
         diag(s->loc, "a phase needs a call to a user-defined void function");
@@ -1220,6 +1222,10 @@ static void check_phase(Stmt *s) {
     for (int i = 0; i < s->nprotected; i++) {
         Expr *g = s->protected_globals[i];
         Type *t = cx(g, 0);
+        if (t->kind == TY_VECTOR) {
+            diag(g->loc, "protect cannot snapshot a growable array; protect fixed-size values");
+            continue;
+        }
         if (g->ident_kind != ID_GLOBAL) {
             diag(g->loc, "protect needs a global variable");
             continue;
