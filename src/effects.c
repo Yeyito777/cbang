@@ -11,8 +11,8 @@
  * `parallel for (Zombie@ z in Zombie)` writes only the job's own zombie. */
 #include "cbang.h"
 
-enum { DEV_SCREEN, DEV_RNG, DEV_AUDIO, DEV_GPU, DEV_FILES, DEV_WINDOW, DEV_NET, DEV_SOURCE, DEV_ISLAND, NDEV };
-static const char *dev_names[NDEV] = { "the screen", "the random number generator", "the sound queue", "the GPU", "the data files", "the window", "the network", "the program's source", "an island queue" };
+enum { DEV_SCREEN, DEV_RNG, DEV_AUDIO, DEV_GPU, DEV_FILES, DEV_WINDOW, DEV_NET, DEV_SOURCE, DEV_ISLAND, DEV_RESIZE, NDEV };
+static const char *dev_names[NDEV] = { "the screen", "the random number generator", "the sound queue", "the GPU", "the data files", "the window", "the network", "the program's source", "an island queue", "a growable array's length" };
 
 typedef struct { uint64_t *w; } Set;
 struct Effects { Set r, w; Set *pr, *pw; int has_parallel; };
@@ -301,7 +301,17 @@ static void fx_call(Expr *e) {
         if (e->args[0]->type && e->args[0]->type->kind == TY_HANDLE) record(pool_region(e->args[0]->type->sd), 0, ABS, NULL, e->loc);
         return;
     }
-    if (e->special == SP_LEN) { fx_path(e->args[0]); return; }
+    if (e->special == SP_PUSH || e->special == SP_RESIZE) {
+        fx_expr(e->args[1]);
+        touch(e->args[0], 1);
+        record(reg_dev0 + DEV_RESIZE, 1, ABS, NULL, e->loc);
+        return;
+    }
+    if (e->special == SP_LEN) {
+        if (e->args[0]->type->kind == TY_VECTOR) touch(e->args[0], 0);
+        else fx_path(e->args[0]);
+        return;
+    }
     if (e->special == SP_COPY) { touch(e->args[1], 0); touch(e->args[0], 1); return; }
     if (e->special == SP_FILL) { fx_expr(e->args[1]); touch(e->args[0], 1); return; }
     if (e->sd && !e->fn && !e->bi) { record(pool_region(e->sd), 0, ABS, NULL, e->loc); return; }       /* count(T) */
@@ -406,6 +416,8 @@ static void fx_stmt(Stmt *s) {
                 c->job_w[i] = set_new();
                 c->job = i;
                 fx_stmt(s->body[i]);
+                if (report && set_has(c->job_w[i], reg_dev0 + DEV_RESIZE))
+                    diag(s->body[i]->loc, "a parallel job cannot push or resize a growable array");
             }
             npars--;
             for (int i = 0; report && i < s->nbody; i++)
