@@ -24,8 +24,12 @@ void tick() {
     if (try schedule_batch(30000, 0, 10) != 0) { return; }
     if (try schedule_yield() || try schedule_round(1)) { return; }
     try schedule_end();
+    int remaining = budget_left();
+    if (try schedule_next(order, 0) < 0) { return; }
+    for (int u = 0; u < remaining / 2 + 1; u++) {}
+    if (try schedule_next(order, 1) >= 0) { return; }
     print("pass", try schedule_lane(order, 0));
 }
 CB
-"$cb" "$d" --headless --ticks 4 --fps 60 >"$d/log" 2>&1 || { cat "$d/log"; exit 1; }
+CBANG_BUDGET=10000 "$cb" "$d" --headless --ticks 4 --fps 60 >"$d/log" 2>&1 || { cat "$d/log"; exit 1; }
 test "$(grep 'pass' "$d/log" | sed 's/^.*pass[^0-9]*\([0-9]\).*$/\1/' | tr -d '\n')" = 1020 || { cat "$d/log"; exit 1; }

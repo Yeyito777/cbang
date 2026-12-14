@@ -5,6 +5,8 @@ int schedule_cutoff;
 int schedule_turn;
 bool schedule_busy;
 int schedule_overruns;
+int schedule_before;
+int schedule_peak;
 
 void schedule_begin(int percent, int reserve_us) {
     int hz = tick_rate();
@@ -17,6 +19,8 @@ void schedule_begin(int percent, int reserve_us) {
     if (schedule_cutoff < 1) { schedule_cutoff = 1; }
     schedule_turn = (schedule_turn + 1) & 0x7fffffff;
     schedule_busy = false;
+    schedule_peak = 0;
+    schedule_before = budget_left();
 }
 
 // Give one lane priority, then visit all others in declaration order.
@@ -25,6 +29,20 @@ int schedule_lane(const int[] rotation, int slot) {
     int first = try rotation[schedule_turn % len(rotation)];
     if (slot == 0) { return first; }
     return slot <= first ? slot - 1 : slot;
+}
+
+// Admit another lane only if there is room for the largest one seen
+// this frame. This also bounds headless catch-up, where time stands still.
+// The first lane rotates and always has its opportunity to make progress.
+int schedule_next(const int[] rotation, int slot) {
+    int left = budget_left();
+    if (slot > 0) {
+        int cost = schedule_before - left;
+        if (cost > schedule_peak) { schedule_peak = cost; }
+        if (left <= schedule_peak || try schedule_yield()) { return -1; }
+    }
+    schedule_before = left;
+    return try schedule_lane(rotation, slot);
 }
 
 bool schedule_yield() { return tick_us() >= schedule_cutoff; }
