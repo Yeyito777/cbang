@@ -50,6 +50,7 @@ static int key_code(const char *s) {
     return *s && !*end && v >= 0 && v < CBK_COUNT ? (int)v : -1;
 }
 
+static int running_migration_v2;
 static int running_floor = 5;       /* what the running game's holder offers; holders older than level 6 do not say */
 
 static int running_version(const char *dir, char source[17], char schema[17], char assets[17]) {
@@ -57,6 +58,7 @@ static int running_version(const char *dir, char source[17], char schema[17], ch
     if (cb_client(dir, "status", 1, &reply)) return 0;
     char *c = strstr(reply, "source="), *s = strstr(reply, "schema="), *a = strstr(reply, "assets="), *f = strstr(reply, "floor=");
     if (!c || !s || !a) return 0;
+    running_migration_v2 = strstr(reply, " migration=2") != NULL;
     running_floor = f ? atoi(f + 6) : 5;
     snprintf(source, 17, "%.16s", c + 7);
     snprintf(schema, 17, "%.16s", s + 7);
@@ -159,6 +161,10 @@ static int cmd_apply(const char *dir, int check_only, int quick) {
     if (cb_compile(dir, running ? schema : NULL, layout, running ? running_floor : 0, &res)) {
         fputs(cb_diag.p ? cb_diag.p : "", stderr);
         fprintf(stderr, running && !check_only ? "cbang: not applied; the running program is unchanged\n" : "cbang: does not compile\n");
+        return 1;
+    }
+    if (running && res.migration_v2 && !running_migration_v2) {
+        fprintf(stderr, "cbang: renames, graph access and recursive migration helpers require a newer holder; the running program is unchanged\n");
         return 1;
     }
     char *migrate_path = xfmt("%s/changeable/migrate.cbang", dir);

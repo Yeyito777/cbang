@@ -177,6 +177,8 @@ static Program *load_program(const char *dir, const char *from_text, char **main
         cb_parse(p, name, src);
     }
     *src_hash = h;
+    if (p->nmigrates || p->nrenames)
+        diag(none, "put one-shot migrations in changeable/migrate.cbang");
     if (cb_nerrors) return NULL;
 
     if (from_text) {
@@ -246,16 +248,23 @@ int cb_compile(const char *dir, const char *from_schema, const char *from_text, 
     /* The schema is needed before the migrate file can be judged, so check once
      * without it; if the layout changed, parse it and check again. */
     int with_migrate = 0;
+    /* The game must also compile after the one-shot helpers disappear.
+     * Defer comparison with the running schema to the second pass. */
+    if (migrate_src) p->old = NULL;
     cb_check(p, main_path);
-    char *schema = cb_nerrors && !p->state ? NULL : cb_schema_text(p);
+    if (cb_nerrors) return -1;
+    char *schema = cb_schema_text(p);
     char schema_hash[17] = "";
     if (schema) hash_hex(fnv1a(schema, strlen(schema), FNV_SEED), schema_hash);
     int changed = from_schema && schema && strcmp(schema_hash, from_schema);
     if (changed && migrate_src) {
         diag_reset();
         p = load_program(dir, from_text, &main_path, &migrate_src, &h);
-        if (!p) return -1;
+        if (!p || !migrate_src) { diag(none, "migration source changed during compilation; retry"); return -1; }
+        int globals = p->nglobals, structs = p->nstructs, enums = p->nenums;
         cb_parse(p, xfmt("%s/changeable/migrate.cbang", dir), migrate_src);
+        if (globals != p->nglobals || structs != p->nstructs || enums != p->nenums)
+            diag(none, "migrate.cbang cannot add globals or types: it is removed after the swap");
         if (cb_nerrors) return -1;
         cb_check(p, main_path);
         with_migrate = 1;
@@ -280,7 +289,8 @@ int cb_compile(const char *dir, const char *from_schema, const char *from_text, 
     hash_hex(h, res->code_hash);
     strcpy(res->schema_hash, schema_hash);
     res->schema_changed = changed;
-    res->used_migrate = with_migrate && p->nmigrates > 0;
+    res->used_migrate = with_migrate && (p->nmigrates || p->nrenames);
+    res->migration_v2 = p->migration_v2;
 
     char *bin = xfmt("%s/binary", dir);
     mkdir(bin, 0755);

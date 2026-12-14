@@ -254,6 +254,11 @@ typedef struct CbMigrate {
 typedef struct CbOldSize { const char *type; uint32_t size; } CbOldSize;
 typedef struct CbErrName { int32_t code; const char *name; } CbErrName;
 
+/* Only modules with this prefix use the tail of CbModule. Earlier holders
+ * safely refuse those swaps on the from-schema comparison, before any call. */
+#define CB_MIG_V2 "m2:"
+typedef struct { int type, field; const char *from; } CbRename; /* new indices, -1 for type rename */
+
 typedef struct CbModule {
     int abi;
     const char *code_hash;          /* this binary */
@@ -274,6 +279,7 @@ typedef struct CbModule {
     const CbMigrate *migrate;
     int nold;
     const CbOldSize *old_sizes;
+    const CbRename *renames;      /* CB_MIG_V2 only, terminated by NULL from */
 } CbModule;
 
 /* ---- helpers used by generated code; all have defined behaviour ---- */

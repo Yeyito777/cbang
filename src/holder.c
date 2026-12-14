@@ -757,9 +757,20 @@ static const CbMigrate *migrate_for(const CbModule *m, const char *type) {
     return NULL;
 }
 
+static int migration_v2(const CbModule *m) {
+    return !strncmp(m->from_schema_hash, CB_MIG_V2, sizeof CB_MIG_V2 - 1);
+}
+
+static const char *old_name(const CbModule *m, int type, int field, const char *name) {
+    if (migration_v2(m))
+        for (const CbRename *r = m->renames; r->from; r++)
+            if (r->type == type && r->field == field) return r->from;
+    return name;
+}
+
 static int field_compat(Mig *g, const CbField *of, const CbField *nf) {
     if ((of->count == 0) != (nf->count == 0) || of->kind != nf->kind) return 0;
-    if (of->kind == CB_K_STRUCT || of->kind == CB_K_HANDLE) return !strcmp(g->om->types[of->ref].name, g->nm->types[nf->ref].name);
+    if (of->kind == CB_K_STRUCT || of->kind == CB_K_HANDLE) return g->old_of[nf->ref] == of->ref;
     if (of->kind == CB_K_ENUM) return !strcmp(g->om->enums[of->ref].name, g->nm->enums[nf->ref].name);
     return 1;
 }
@@ -787,7 +798,7 @@ static int type_same(Mig *g, int ni) {
     if (ot->size != nt->size || ot->nfields != nt->nfields) return 0;
     for (int k = 0; k < nt->nfields; k++) {
         const CbField *of = &ot->fields[k], *nf = &nt->fields[k];
-        if (strcmp(of->name, nf->name) || !field_compat(g, of, nf) || of->offset != nf->offset || of->count != nf->count ||
+        if (g->from[ni][k] != of || of->offset != nf->offset || of->count != nf->count ||
             of->elem_size != nf->elem_size)
             return 0;
         if (nf->kind == CB_K_STRUCT && !type_same(g, nf->ref)) return 0;
@@ -837,8 +848,12 @@ static int mig_plan(Mig *g) {
         }
     }
     for (int i = 0; i < nt; i++) {
-        const CbType *t = &g->nm->types[i], *ot = type_named(g->om, t->name);
+        const char *name = old_name(g->nm, i, -1, g->nm->types[i].name);
+        const CbType *ot = type_named(g->om, name);
         g->old_of[i] = ot ? (int)(ot - g->om->types) : -1;
+    }
+    for (int i = 0; i < nt; i++) {
+        const CbType *t = &g->nm->types[i], *ot = g->old_of[i] < 0 ? NULL : &g->om->types[g->old_of[i]];
         g->fn[i] = migrate_for(g->nm, t->name);
         g->same[i] = -1;
         if (!(g->from[i] = calloc((size_t)(t->nfields ? t->nfields : 1), sizeof **g->from))) return -1;
@@ -850,7 +865,9 @@ static int mig_plan(Mig *g) {
         for (int k = 0; k < ot->nfields; k++) by[k] = &ot->fields[k];
         qsort(by, (size_t)ot->nfields, sizeof *by, cmp_field_name);
         for (int k = 0; k < t->nfields; k++) {
-            const CbField *key = &t->fields[k], **hit = bsearch(&key, by, (size_t)ot->nfields, sizeof *by, cmp_field_name);
+            const CbField *key = &t->fields[k];
+            CbField lookup = { .name = old_name(g->nm, i, k, key->name) };
+            const CbField *needle = &lookup, **hit = bsearch(&needle, by, (size_t)ot->nfields, sizeof *by, cmp_field_name);
             if (!hit) continue;
             g->named[i][k] = *hit;
             if (field_compat(g, *hit, key)) g->from[i][k] = *hit;
@@ -924,6 +941,7 @@ static int conv_struct(Mig *g, int ni, const uint8_t *op, uint8_t *np) {
     const CbMigrate *mf = g->fn[ni];
     if (mf) {
         int e = mf->fn(&g->mctx, op, np);
+        if (!e && g->mctx.budget < 0) e = CB_E_BUDGET;
         if (e) {
             buf_printf(g->why, "migrate %s returned Error %s at line %d", nt->name, err_name(g->nm, e), g->mctx.err_line);
             return e;
@@ -935,7 +953,8 @@ static int conv_struct(Mig *g, int ni, const uint8_t *op, uint8_t *np) {
 static int mig_validate(Mig *g) {
     for (int i = 0; i < g->nm->nold; i++) {
         const CbType *ot = type_named(g->om, g->nm->old_sizes[i].type);
-        if (!ot || ot->size != g->nm->old_sizes[i].size) {
+        if (!ot || ot->size != g->nm->old_sizes[i].size ||
+            (migration_v2(g->nm) && ot - g->om->types != i)) {
             buf_printf(g->why, "the new code's idea of the old %s does not match the running program", g->nm->old_sizes[i].type);
             return -1;
         }
@@ -957,13 +976,15 @@ static int mig_validate(Mig *g) {
  * everything has succeeded, so a failed migration changes nothing. A pool
  * whose type is laid out as before is not copied: it moves to the new memory
  * once nothing can fail any more. */
-static int migrate_memory(const CbModule *nm, void **out_state, CbPool **out_pools, Buf *why) {
+static int migrate_memory(const CbModule *nm, uint32_t *depth, void **out_state, CbPool **out_pools, Buf *why) {
     Mig g;
     memset(&g, 0, sizeof g);
     g.om = cur.m;
     g.nm = nm;
     g.why = why;
-    g.mctx.budget = tick_budget * 50;
+    g.mctx.budget = tick_budget > INT64_MAX / 50 ? INT64_MAX : tick_budget * 50;
+    g.mctx.depth = depth;
+    if (migration_v2(nm)) g.mctx.pools = ctx.pools;  /* checked read-only in migrate bodies */
     g.mctx.host = &host;
     if (mig_plan(&g)) { mig_free(&g); buf_puts(why, "out of memory while migrating"); return -1; }
     if (mig_validate(&g)) { mig_free(&g); return -1; }
@@ -1099,7 +1120,9 @@ static void swap_finish(Lib nl, double load_ms, Buf *reply) {
     if (!strcmp(nl.m->schema_hash, cur.m->schema_hash)) {
         buf_printf(reply, "ok: code swapped at tick %ld, memory untouched\n", tick_no);
     } else {
-        if (strcmp(nl.m->from_schema_hash, cur.m->schema_hash)) {
+        const char *from = nl.m->from_schema_hash;
+        if (migration_v2(nl.m)) from += sizeof CB_MIG_V2 - 1;
+        if (strcmp(from, cur.m->schema_hash)) {
             dlclose(nl.dl);
             free(depth);
             buf_puts(reply, "refused: this build was made against a different running version; run cbang apply again\n");
@@ -1107,7 +1130,7 @@ static void swap_finish(Lib nl, double load_ms, Buf *reply) {
         }
         void *state;
         CbPool *pools;
-        if (migrate_memory(nl.m, &state, &pools, &why)) {
+        if (migrate_memory(nl.m, depth, &state, &pools, &why)) {
             dlclose(nl.dl);
             free(depth);
             buf_printf(reply, "refused: %s; nothing was changed\n", why.p);
@@ -1366,7 +1389,7 @@ static int handle_command(char *line, Buf *reply) {
     char *arg = strchr(line, ' ');
     if (arg) *arg++ = 0;
     if (!strcmp(line, "status")) {
-        buf_printf(reply, "running code=%s source=%s schema=%s assets=%s tick=%ld errors=%ld floor=%d\n", cur.m->code_hash, cur.m->source_hash,
+        buf_printf(reply, "running code=%s source=%s schema=%s assets=%s tick=%ld errors=%ld floor=%d migration=2\n", cur.m->code_hash, cur.m->source_hash,
                    cur.m->schema_hash, assets ? assets->id : "none", tick_no, err_total, floor_level());
     } else if (!strcmp(line, "swap") && arg) {
         return swap_begin(arg, reply);

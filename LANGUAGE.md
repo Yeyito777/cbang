@@ -818,10 +818,12 @@ migrate state(old, new) {               // the globals
 ```
 
 `old` is the value in the running layout and is read-only; `new` already holds
-everything that carried over by name. A migrate body may read `old` and write
-`new`; it cannot call functions, follow handles, or create and free objects.
-It runs once per live object. If any run fails, the swap is refused and
-nothing changes. After a successful apply the file is moved into `binary/`.
+everything that carried over by name. A migration can use checked pure
+helpers and follow handles in the read-only old graph. An explicit rename
+such as `migrate state.points to score;` preserves a compatible value.
+[MIGRATIONS.md](MIGRATIONS.md) covers renaming whole pools, changing edges
+and converting embedded values. If any conversion fails, the swap is refused
+and nothing changes. A successful apply moves the file into `binary/`.
 
 A change that moves the memory's layout runs a build made for migrating from
 the old layout. A fresh start of the same source loads another build, so after
