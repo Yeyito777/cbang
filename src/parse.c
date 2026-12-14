@@ -694,6 +694,19 @@ static void parse_toplevel(void) {
         Token *nt = peek();
         if (nt->kind == T_IDENT) { advance(); f->mig_type = nt->text; }
         else { diag(nt->loc, "expected a struct name (or 'state') after 'migrate'"); panic_stop = 1; return; }
+        if (at(".") || (peek()->kind == T_IDENT && !strcmp(peek()->text, "to"))) {
+            Rename *r = xalloc(sizeof *r);
+            r->loc = t->loc;
+            if (accept(".")) {
+                r->owner = f->mig_type;
+                r->from = expect_ident("the old field name");
+            } else r->from = f->mig_type;
+            if (strcmp(expect_ident("'to'"), "to")) { diag(t->loc, "expected 'to' in rename"); panic_stop = 1; return; }
+            r->to = expect_ident("the new name");
+            expect(";");
+            PUSH(prog->renames, prog->nrenames, r);
+            return;
+        }
         f->name = xfmt("migrate %s", f->mig_type);
         expect("(");
         f->mig_old = expect_ident("a name for the old value");

@@ -863,7 +863,7 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     }
     for (int i = 0; i < p->nstructs; i++) emit_struct(p->structs[i]);
     emit_struct(p->state);
-    if (p->old && p->nmigrates) {
+    if (p->old && (p->nmigrates || p->nrenames)) {
         for (int i = 0; i < p->old->nstructs; i++) emit_struct(p->old->structs[i]);
         emit_struct(p->old->state);
     }
@@ -885,7 +885,7 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
         outlined.n = 0;
         if (outlined.p) outlined.p[0] = 0;
         out = &body;
-        calls_from = i < p->nfuncs ? i : -1;
+        calls_from = i;
         emit_func(i < p->nfuncs ? p->funcs[i] : p->migrates[i - p->nfuncs]);
         calls_from = -1;
         buf_puts(&texts[i], "");
@@ -976,12 +976,24 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     for (int i = 0; i < p->nmigrates; i++) O("    { \"%s\", mig_%s },\n", p->migrates[i]->mig_type, p->migrates[i]->mig_type);
     O("    { 0, 0 }\n};\n");
     O("static const CbOldSize cb_old_sizes[] = {\n");
-    for (int i = 0; i < p->nmigrates; i++)
-        O("    { \"%s\", sizeof(%s) },\n", p->migrates[i]->mig_type, sname(p->migrates[i]->mig_old_sd));
+    /* Traversal can read types without a migrate body, by old pool index. */
+    int nold = p->migration_v2 ? p->old->nstructs + 1 : p->nmigrates;
+    for (int i = 0; i < nold; i++) {
+        StructDecl *sd = !p->migration_v2 ? p->migrates[i]->mig_old_sd :
+                         i < p->old->nstructs ? p->old->structs[i] : p->old->state;
+        O("    { \"%s\", sizeof(%s) },\n", sd->name, sname(sd));
+    }
     O("    { 0, 0 }\n};\n");
+    O("static const CbRename cb_renames[] = {\n");
+    for (int i = 0; i < p->nrenames; i++) {
+        Rename *r = p->renames[i];
+        O("    { %d, %d, \"%s\" },\n", r->type_index, r->field_index, r->from);
+    }
+    O("    { 0, 0, NULL }\n};\n");
     O("static int cb_init_entry(CbCtx *c) { return fn_init(c); }\n");
     O("static int cb_tick_entry(CbCtx *c) { return fn_tick(c); }\n");
     O("static const CbModule cb_module = {\n");
+    if (p->migration_v2) from_hash = xfmt(CB_MIG_V2 "%s", from_hash);
     O("    CB_ABI, \"%s\", \"%s\", \"%s\", \"%s\",\n", code_hash, source_hash, schema_hash, from_hash ? from_hash : "");
     O("    %d, cb_types, %d,\n", p->nstructs + 1, p->nstructs);
     O("    %d, cb_enums,\n", p->nenums);
@@ -989,7 +1001,7 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     O("    %d, cb_errors,\n", 15 + p->nerrors);
     O("    cb_init_entry, cb_tick_entry,\n");
     O("    %d, cb_migrates,\n", p->nmigrates);
-    O("    %d, cb_old_sizes\n};\n", p->nmigrates);
+    O("    %d, cb_old_sizes, cb_renames\n};\n", nold);
     O("const CbModule *cbang_module(void) { return &cb_module; }\n");
     return b.p;
 }

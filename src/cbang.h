@@ -101,6 +101,7 @@ struct StructDecl {
     int index;              /* type index == pool index */
     int visiting, emitted;
     Func *migrate;
+    StructDecl *renamed_from;
     NameMap fmap;           /* check.c: fields by name, for the first fmap_n fields */
     int fmap_n;
 };
@@ -142,6 +143,7 @@ typedef struct Builtin {
     const char *host;       /* member of CbHost to call */
     int fallible;
     int level;              /* the floor level that introduced it; 0 = always there */
+    int pure;               /* safe during migration: uses only its arguments */
 } Builtin;
 
 /* The floor only grows. A running game's holder has the floor it was started
@@ -234,6 +236,8 @@ struct Func {
     Func **callees;
     int ncallees;
     int is_migrate;
+    const char *impure;      /* first operation that rules out a migration helper */
+    int helper_checked;
     const char *mig_type, *mig_old, *mig_new;
     StructDecl *mig_sd, *mig_old_sd;
     /* Tarjan */
@@ -261,6 +265,12 @@ typedef struct {
     Loc loc;
     Type **args; int nargs;
 } Instance;
+typedef struct {
+    Loc loc;
+    const char *owner;       /* new struct name, NULL for a struct rename */
+    const char *from, *to;
+    int type_index, field_index;
+} Rename;
 
 struct Program {
     int use_scheduler;
@@ -275,6 +285,8 @@ struct Program {
     ConstDecl **consts; int nconsts;
     Func **funcs; int nfuncs;
     Func **migrates; int nmigrates;
+    Rename **renames; int nrenames;
+    int migration_v2;        /* renames, graph access or recursive helpers */
     Field **globals; int nglobals;
     StructDecl *state;
     Program *old;
@@ -312,7 +324,7 @@ typedef struct {
     char schema_hash[17];
     char lib_path[1200];
     int cached;
-    int used_migrate;
+    int used_migrate, migration_v2;
     int schema_changed;
     long stack_bound;
 } CompileResult;

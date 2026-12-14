@@ -78,34 +78,34 @@ static const Builtin builtins[] = {
     { "window_focused", "b", "(c->host->window_focused(c) != 0)" },
     { "time_ms", "i", "c->host->time_ms(c)" },
     { "rand", "i", "c->host->rand(c)" },
-    { "sqrt", "ff", "sqrtf(%s)" },
-    { "sin", "ff", "sinf(%s)" },
-    { "cos", "ff", "cosf(%s)" },
-    { "atan2", "fff", "atan2f(%s)" },
-    { "floor", "ff", "floorf(%s)" },
-    { "fabs", "ff", "fabsf(%s)" },
-    { "abs", "ii", "cb_iabs(%s)" },
-    { "tan", "ff", "tanf(%s)" },
-    { "asin", "ff", "asinf(%s)" },
-    { "acos", "ff", "acosf(%s)" },
-    { "atan", "ff", "atanf(%s)" },
-    { "pow", "fff", "powf(%s)" },
-    { "exp", "ff", "expf(%s)" },
-    { "log", "ff", "logf(%s)" },
-    { "log2", "ff", "log2f(%s)" },
-    { "fmod", "fff", "fmodf(%s)" },
-    { "ceil", "ff", "ceilf(%s)" },
-    { "round", "ff", "roundf(%s)" },
-    { "fmin", "fff", "fminf(%s)" },
-    { "fmax", "fff", "fmaxf(%s)" },
-    { "float_bits", "if", "cb_float_bits(%s)" },
-    { "bits_float", "fi", "cb_bits_float(%s)" },
-    { "put_int", "vSii", NULL, "cb_put_int", 1 },
-    { "get_int", "isi", NULL, "cb_get_int", 1 },
-    { "put_short", "vSii", NULL, "cb_put_short", 1 },
-    { "get_short", "isi", NULL, "cb_get_short", 1 },
-    { "put_float", "vSif", NULL, "cb_put_float", 1 },
-    { "get_float", "fsi", NULL, "cb_get_float", 1 },
+    { "sqrt", "ff", "sqrtf(%s)", .pure = 1 },
+    { "sin", "ff", "sinf(%s)", .pure = 1 },
+    { "cos", "ff", "cosf(%s)", .pure = 1 },
+    { "atan2", "fff", "atan2f(%s)", .pure = 1 },
+    { "floor", "ff", "floorf(%s)", .pure = 1 },
+    { "fabs", "ff", "fabsf(%s)", .pure = 1 },
+    { "abs", "ii", "cb_iabs(%s)", .pure = 1 },
+    { "tan", "ff", "tanf(%s)", .pure = 1 },
+    { "asin", "ff", "asinf(%s)", .pure = 1 },
+    { "acos", "ff", "acosf(%s)", .pure = 1 },
+    { "atan", "ff", "atanf(%s)", .pure = 1 },
+    { "pow", "fff", "powf(%s)", .pure = 1 },
+    { "exp", "ff", "expf(%s)", .pure = 1 },
+    { "log", "ff", "logf(%s)", .pure = 1 },
+    { "log2", "ff", "log2f(%s)", .pure = 1 },
+    { "fmod", "fff", "fmodf(%s)", .pure = 1 },
+    { "ceil", "ff", "ceilf(%s)", .pure = 1 },
+    { "round", "ff", "roundf(%s)", .pure = 1 },
+    { "fmin", "fff", "fminf(%s)", .pure = 1 },
+    { "fmax", "fff", "fmaxf(%s)", .pure = 1 },
+    { "float_bits", "if", "cb_float_bits(%s)", .pure = 1 },
+    { "bits_float", "fi", "cb_bits_float(%s)", .pure = 1 },
+    { "put_int", "vSii", NULL, "cb_put_int", 1, .pure = 1 },
+    { "get_int", "isi", NULL, "cb_get_int", 1, .pure = 1 },
+    { "put_short", "vSii", NULL, "cb_put_short", 1, .pure = 1 },
+    { "get_short", "isi", NULL, "cb_get_short", 1, .pure = 1 },
+    { "put_float", "vSif", NULL, "cb_put_float", 1, .pure = 1 },
+    { "get_float", "fsi", NULL, "cb_get_float", 1, .pure = 1 },
     { "blit", "vIiiii", NULL, "blit", 1 },
     { "file_read", "isS", NULL, "file_read", 1 },
     { "file_write", "vssi", NULL, "file_write", 1 },
@@ -550,6 +550,10 @@ static int coerce_view(Expr **pe, Type *want, int report) {
     return 1;
 }
 
+static const char *old_name(StructDecl *sd) {
+    return sd->renamed_from ? sd->renamed_from->name : sd->name;
+}
+
 /* make *pe usable where `want` is expected; returns 0 on mismatch */
 static int coerce(Expr **pe, Type *want) {
     Expr *e = *pe;
@@ -570,7 +574,7 @@ static int coerce(Expr **pe, Type *want) {
     if (want->kind == TY_SLICE) return coerce_view(pe, want, 1);
     if (want->kind == TY_HANDLE && have->kind == TY_NULL) { e->type = want; return 1; }
     if (want->kind == TY_HANDLE && have->kind == TY_HANDLE && have->sd->is_old &&
-        !strcmp(have->sd->name, want->sd->name)) return 1;
+        !strcmp(have->sd->name, old_name(want->sd))) return 1;
     return 0;
 }
 
@@ -602,7 +606,11 @@ static int is_lvalue(Expr *e, int report) {
         }
         break;
     case EX_FIELD:
-        if (e->via_handle) return 1;
+        if (e->via_handle) {
+            if (!e->sd->is_old) return 1;
+            if (report) diag(e->loc, "objects in the running program are read-only");
+            return 0;
+        }
         return is_lvalue(e->a, report);
     case EX_INDEX:
         if (e->a->type && e->a->type->kind == TY_SLICE) {
@@ -639,8 +647,34 @@ static Type *sig_type(char c) {
     }
 }
 
+/* A helper runs in the ordinary (new) type universe. Only the migration
+ * body itself may inspect old pools. Mark effects during checking, then walk
+ * the resolved call graph once, including recursive components. */
+static void impure(const char *what) {
+    if (F && !F->impure) F->impure = what;
+}
+
+static void check_helper(Func *f) {
+    if (f->helper_checked) return;
+    f->helper_checked = 1;
+    if (f->recursive) P->migration_v2 = 1;
+    if (!f->is_migrate && f->impure) diag(f->loc, "migration helper '%s' is not pure: uses %s", f->name, f->impure);
+    for (int i = 0; i < f->ncallees; i++) check_helper(f->callees[i]);
+}
+
+static Program *pool_schema(void) {
+    if (F && F->is_migrate) {
+        P->migration_v2 = 1;
+        return P->old;
+    }
+    impure("a pool");
+    return P;
+}
+
 static Type *check_call(Expr *e, int cov) {
     if (!strcmp(e->name, "print")) {
+        if (F && F->is_migrate) diag(e->loc, "migrate cannot call print");
+        impure("print");
         e->is_print = 1;
         for (int i = 0; i < e->nargs; i++) {
             Expr *a = e->args[i];
@@ -691,16 +725,18 @@ static Type *check_call(Expr *e, int cov) {
         if (e->nargs != 1) { diag(e->loc, "alive takes one handle"); return &t_bool; }
         Type *t = cx(e->args[0], cov);
         if (t->kind != TY_HANDLE && t->kind != TY_BAD) diag(e->loc, "alive takes a handle, not %s", type_str(t));
-        else if (t->kind == TY_HANDLE && t->sd->is_old) diag(e->loc, "handles cannot be followed inside migrate");
+        else if (t->kind == TY_HANDLE && !t->sd->is_old && F && F->is_migrate)
+            diag(e->loc, "migrate can only inspect old handles");
+        pool_schema();
         return &t_bool;
     }
     if (!strcmp(e->name, "count")) {
-        if (e->nargs != 1 || e->args[0]->kind != EX_IDENT || !(e->sd = find_struct(P, e->args[0]->name)) ||
-            e->sd == P->state) {
+        Program *p = pool_schema();
+        if (e->nargs != 1 || e->args[0]->kind != EX_IDENT || !(e->sd = find_struct(p, e->args[0]->name)) ||
+            e->sd == p->state) {
             diag(e->loc, "count takes a struct name and returns how many are alive");
             return &t_int;
         }
-        if (F && F->is_migrate) diag(e->loc, "pools cannot be read inside migrate");
         return &t_int;
     }
     for (int i = 0; builtins[i].name; i++) {
@@ -709,6 +745,10 @@ static Type *check_call(Expr *e, int cov) {
         int np = (int)strlen(b->sig) - 1;
         e->bi = b;
         if (find_func(e->name)) break;   /* a user function with the same name wins */
+        if (!b->pure) {
+            impure(b->name);
+            if (F && F->is_migrate) diag(e->loc, "migrate cannot call %s", b->name);
+        }
         if (b->level > P->floor_needed) { P->floor_needed = b->level; P->floor_needed_by = b->name; }
         if (b->fallible) need(cov, e->loc, xfmt("%s", b->name));
         if (e->nargs != np) diag(e->loc, "%s takes %d argument%s, not %d", e->name, np, np == 1 ? "" : "s", e->nargs);
@@ -727,7 +767,6 @@ static Type *check_call(Expr *e, int cov) {
         for (int k = 0; k < e->nargs; k++) cx(e->args[k], 1);
         return &t_bad;
     }
-    if (F && F->is_migrate) diag(e->loc, "migrate cannot call functions; it may only read 'old' and write 'new'");
     e->fn = fn;
     need(cov, e->loc, xfmt("the call to %s", fn->name));
     add_callee(fn);
@@ -833,6 +872,7 @@ static Type *cx(Expr *e, int cov) {
         }
         if (P->state && (g = find_field(P->state, e->name))) {
             if (F && F->is_migrate) { diag(e->loc, "migrate cannot read globals directly; use migrate state(old, new)"); break; }
+            impure("a global");
             e->ident_kind = ID_GLOBAL;
             e->field = g;
             t = g->type;
@@ -865,7 +905,8 @@ static Type *cx(Expr *e, int cov) {
         e->sd = ta->sd;
         if (ta->kind == TY_HANDLE) {
             e->via_handle = 1;
-            if (F && F->is_migrate) diag(e->loc, "handles cannot be followed inside migrate");
+            pool_schema();
+            if (F && F->is_migrate && !ta->sd->is_old) diag(e->loc, "migrate can only follow old handles");
             need(cov, e->loc, xfmt("reading through a %s@ (it may be stale)", ta->sd->name));
         }
         t = f->type;
@@ -923,6 +964,7 @@ static Type *cx(Expr *e, int cov) {
     case EX_NEW: {
         StructDecl *sd = find_struct(P, e->name);
         if (!sd || sd == P->state) { diag(e->loc, "unknown struct '%s'", e->name); break; }
+        impure("new");
         if (F && F->is_migrate) diag(e->loc, "migrate cannot create objects");
         e->sd = sd;
         need(cov, e->loc, "'new' (memory may run out)");
@@ -1023,6 +1065,7 @@ static Var *root_local(Expr *e) {
 }
 
 static void enter_parallel(Stmt *s) {
+    impure("parallel");
     if (F && F->is_migrate) diag(s->loc, "'parallel' cannot be used inside migrate");
     if (par_level == 16) { diag(s->loc, "parallel bodies are nested too deeply"); return; }
     par_stack[par_level++] = s;
@@ -1165,10 +1208,10 @@ static void cs(Stmt *s) {
     }
     case ST_FOREACH: {
         int mark = nscope;
-        Type *ty = resolve_type(P, s->decl_type, 0);
-        StructDecl *sd = find_struct(P, s->pool_name);
-        if (F && F->is_migrate) diag(s->loc, "pools cannot be read inside migrate");
-        if (!sd || sd == P->state) diag(s->loc, "unknown struct '%s'", s->pool_name);
+        Program *p = pool_schema();
+        Type *ty = resolve_type(p, s->decl_type, 0);
+        StructDecl *sd = find_struct(p, s->pool_name);
+        if (!sd || sd == p->state) diag(s->loc, "unknown struct '%s'", s->pool_name);
         else if (ty->kind != TY_HANDLE || ty->sd != sd)
             diag(s->loc, "the loop variable must be %s@ to visit every live %s", sd->name, sd->name);
         s->pool_sd = sd;
@@ -1211,6 +1254,7 @@ static void cs(Stmt *s) {
     case ST_FREE: {
         Type *t = cx(s->e, cov);
         if (t->kind != TY_HANDLE && t->kind != TY_BAD) diag(s->loc, "'free' takes a handle, not %s", type_str(t));
+        impure("free");
         if (F && F->is_migrate) diag(s->loc, "migrate cannot free objects");
         need(cov, s->loc, "'free' (the handle may be stale)");
         break;
@@ -1488,9 +1532,58 @@ static int compat(Type *o, Type *n) {
     }
     if (o->kind != n->kind) return 0;
     switch (o->kind) {
-    case TY_STRUCT: case TY_HANDLE: return !strcmp(o->sd->name, n->sd->name);
+    case TY_STRUCT: case TY_HANDLE: return !strcmp(o->sd->name, old_name(n->sd));
     case TY_ENUM: return !strcmp(o->ed->name, n->ed->name);
     default: return 1;
+    }
+}
+
+/* Renaming pairs a removed name with an added name. Neither may already
+ * have a partner, even implicitly: a pool must never be transferred twice.
+ * Resolve types first so field checks also see renamed handle targets. */
+static void check_renames(Program *p) {
+    if (!p->nrenames) return;
+    if (!p->old) { diag(p->renames[0]->loc, "renames require a running program"); return; }
+    p->migration_v2 = 1;
+    for (int i = 0; i < p->nrenames; i++) {
+        Rename *r = p->renames[i];
+        if (r->owner) continue;
+        StructDecl *od = find_struct(p->old, r->from), *sd = find_struct(p, r->to);
+        if (!od || !sd || find_struct(p, r->from) || find_struct(p->old, r->to)) {
+            diag(r->loc, "rename needs a removed struct '%s' and an added struct '%s'", r->from, r->to);
+            continue;
+        }
+        for (int j = 0; j < i; j++) {
+            Rename *prev = p->renames[j];
+            if (!prev->owner && (!strcmp(r->from, prev->from) || !strcmp(r->to, prev->to)))
+                diag(r->loc, "a struct can only be renamed once");
+        }
+        sd->renamed_from = od;
+        r->type_index = sd->index;
+        r->field_index = -1;
+    }
+    for (int i = 0; i < p->nrenames; i++) {
+        Rename *r = p->renames[i];
+        if (!r->owner) continue;
+        StructDecl *sd = find_struct(p, r->owner);
+        StructDecl *od = sd ? find_struct(p->old, old_name(sd)) : NULL;
+        if (!od) { diag(r->loc, "no matching struct for rename in '%s'", r->owner); continue; }
+        Field *of = find_field(od, r->from), *nf = find_field(sd, r->to);
+        if (!of || !nf || find_field(sd, r->from) || find_field(od, r->to)) {
+            diag(r->loc, "rename in %s needs a removed field '%s' and an added field '%s'", r->owner, r->from, r->to);
+            continue;
+        }
+        if (!compat(of->type, nf->type))
+            diag(r->loc, "rename from %s to %s changes type: use a migrate body", r->from, r->to);
+        for (int j = 0; j < i; j++) {
+            Rename *prev = p->renames[j];
+            if (prev->owner && !strcmp(prev->owner, r->owner) &&
+                (!strcmp(r->from, prev->from) || !strcmp(r->to, prev->to)))
+                diag(r->loc, "a field can only be renamed once in %s", r->owner);
+        }
+        r->type_index = sd->index;
+        for (int k = 0; k < sd->nfields; k++)
+            if (sd->fields[k] == nf) r->field_index = k;
     }
 }
 
@@ -1498,7 +1591,7 @@ static void check_against_old(Program *p) {
     Program *old = p->old;
     for (int i = 0; i <= p->nstructs; i++) {
         StructDecl *sd = i < p->nstructs ? p->structs[i] : p->state;
-        StructDecl *od = find_struct(old, sd->name);
+        StructDecl *od = find_struct(old, old_name(sd));
         if (!od) continue;
         for (int k = 0; k < sd->nfields; k++) {
             Field *f = sd->fields[k];
@@ -1522,6 +1615,7 @@ static void check_func(Func *f) {
     for (int i = 0; i < f->nparams; i++) {
         for (int j = 0; j < i; j++)
             if (!strcmp(f->params[j]->name, f->params[i]->name)) diag(f->params[i]->loc, "parameter '%s' is defined twice", f->params[i]->name);
+        if (f->params[i]->type->kind == TY_SLICE && !f->params[i]->type->readonly) impure("a mutable view parameter");
         f->params[i]->is_param = i + 1;
         declare_local(f->params[i], f->params[i]->loc);
     }
@@ -1603,11 +1697,12 @@ void cb_check(Program *p, const char *entry_file) {
     }
     if (cb_nerrors) return;
 
+    check_renames(p);
     /* migrate functions */
     for (int i = 0; i < p->nmigrates; i++) {
         Func *f = p->migrates[i];
         StructDecl *sd = find_struct(p, f->mig_type);
-        StructDecl *od = p->old ? find_struct(p->old, f->mig_type) : NULL;
+        StructDecl *od = p->old && sd ? find_struct(p->old, old_name(sd)) : NULL;
         if (!sd) { diag(f->loc, "migrate %s: there is no struct %s in the new program", f->mig_type, f->mig_type); continue; }
         if (!od) { diag(f->loc, "migrate %s: the running program has no %s to migrate from", f->mig_type, f->mig_type); continue; }
         if (sd->migrate) { diag(f->loc, "migrate %s is defined twice", f->mig_type); continue; }
@@ -1660,6 +1755,7 @@ void cb_check(Program *p, const char *entry_file) {
     for (int i = 0; i < p->nfuncs; i++)
         if (p->funcs[i]->recursive) p->funcs[i]->depth_slot = p->ndepth++;
 
+    for (int i = 0; i < p->nmigrates; i++) check_helper(p->migrates[i]);
     if (p->old) check_against_old(p);
     if (!cb_nerrors) cb_effects(p);
 }
