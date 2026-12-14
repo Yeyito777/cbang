@@ -64,17 +64,19 @@ typedef struct Var Var;
 typedef struct Program Program;
 
 enum { TY_VOID, TY_INT, TY_FLOAT, TY_BOOL, TY_ERR, TY_ENUM, TY_STRUCT, TY_HANDLE, TY_ARRAY,
-       TY_STR, TY_NULL, TY_NAMED, TY_BAD, TY_BYTE, TY_SLICE };
+       TY_STR, TY_NULL, TY_NAMED, TY_BAD, TY_BYTE, TY_SLICE, TY_VECTOR };
 struct Type {
     int kind;
     const char *name;       /* TY_NAMED: unresolved name */
     int is_handle;          /* TY_NAMED with '@' */
     StructDecl *sd;         /* TY_STRUCT, TY_HANDLE */
     EnumDecl *ed;           /* TY_ENUM */
-    Type *elem;             /* TY_ARRAY, TY_SLICE */
+    Type *elem;             /* TY_ARRAY, TY_SLICE, TY_VECTOR */
     int readonly;           /* TY_SLICE declared const */
     int count;
     Expr *count_expr;
+    int storage;            /* schema index of a row or a growable array's pool */
+    const char *storage_name;
     Loc loc;
 };
 
@@ -128,7 +130,7 @@ struct Var {
 
 enum { EX_INT, EX_FLOAT, EX_BOOL, EX_NULL, EX_STR, EX_IDENT, EX_FIELD, EX_INDEX, EX_CALL,
        EX_UNARY, EX_BINARY, EX_CAST, EX_NEW, EX_TRY, EX_CATCH, EX_COND, EX_VIEW };
-enum { SP_NONE, SP_LEN, SP_COPY, SP_FILL };
+enum { SP_NONE, SP_LEN, SP_COPY, SP_FILL, SP_PUSH, SP_RESIZE };
 enum { ID_VAR, ID_GLOBAL, ID_CONST, ID_ENUM, ID_ERR, ID_BUILTIN };
 
 typedef struct Builtin {
@@ -248,6 +250,7 @@ struct Program {
     Func **migrates; int nmigrates;
     Field **globals; int nglobals;
     StructDecl *state;
+    Type **storage; int nstorage;    /* schema-only types after state */
     Program *old;
     int is_old;
     int ndepth;

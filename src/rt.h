@@ -292,6 +292,34 @@ static inline int32_t cb_alive(CbCtx *c, int pool, CbHandle h) {
     return cb_deref(c, pool, h) != 0;
 }
 
+/* A growable global owns a private pool with no handles and no holes.
+ * Chunks never move, even when a call has a view into an element. The live
+ * prefix doubles as the length. Truncation retains capacity, and each
+ * subsequent allocation resets the slot to its schema defaults. */
+static inline void *cb_vec_at(CbPool *p, uint32_t i) {
+    if (i >= p->hi) return NULL;
+    return p->chunks[i >> p->shift] + (size_t)(i & ((1u << p->shift) - 1u)) * p->slot_size;
+}
+
+static inline int cb_vec_resize(CbCtx *c, int pool, int64_t n) {
+    CbPool *p = &c->pools[pool];
+    if (n < 0 || n > INT32_MAX) return CB_E_BOUNDS;
+    uint32_t start = p->hi;
+    while (p->hi < (uint32_t)n) {
+        CbHandle h;
+        int err = c->budget < (int64_t)(p->slot_size / 64 + 1) ? CB_E_BUDGET : c->host->alloc(c, pool, &h);
+        if (err) {
+            p->hi = p->live = start;
+            return err;
+        }
+        /* The holder migrates odd generations. No handle into this pool
+         * can exist, so a reused slot always has generation one. */
+        p->gens[h.idx] = 1;
+    }
+    p->hi = p->live = (uint32_t)n;
+    return 0;
+}
+
 static inline int32_t cb_add(int32_t a, int32_t b) { return (int32_t)((uint32_t)a + (uint32_t)b); }
 static inline int32_t cb_sub(int32_t a, int32_t b) { return (int32_t)((uint32_t)a - (uint32_t)b); }
 static inline int32_t cb_mul(int32_t a, int32_t b) { return (int32_t)((uint32_t)a * (uint32_t)b); }

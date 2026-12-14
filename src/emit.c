@@ -40,7 +40,7 @@ static const char *ctype(Type *t) {
 }
 
 static const char *cdecl(Type *t, const char *name) {
-    if (t->kind == TY_ARRAY) return xfmt("%s %s[%d]", ctype(t->elem), name, t->count);
+    if (t->kind == TY_ARRAY) return cdecl(t->elem, xfmt("%s[%d]", name, t->count));
     return xfmt("%s %s", ctype(t), name);
 }
 
@@ -159,7 +159,27 @@ static void emit_call(Expr *e) {
         O("((int32_t)c->pools[%d].live)", e->sd->index);
         return;
     }
+    if (e->special == SP_PUSH || e->special == SP_RESIZE) {
+        Type *t = e->args[0]->type;
+        int pool = t->storage;
+        const char *et = ctype(e->args[1]->type);
+        O("({ %s __v%d = ", et, id);
+        ee(e->args[1]);
+        O("; int __c%d = cb_vec_resize(c, %d, ", id, pool);
+        if (e->special == SP_PUSH) O("(int64_t)c->pools[%d].hi + 1", pool);
+        else O("__v%d", id);
+        O("); if (__c%d) { cb_raise(c, __c%d, \"%s\", %d); ", id, id, fname(), e->loc.line);
+        jump(xfmt("__c%d", id));
+        O(" } ");
+        if (e->special == SP_PUSH)
+            O("*(%s *)cb_vec_at(&c->pools[%d], c->pools[%d].hi - 1) = __v%d; ", et, pool, pool, id);
+        O("(void)0; })");
+        return;
+    }
     if (e->special == SP_LEN) {
+        Type *t = e->args[0]->type;
+        if (t->kind == TY_VECTOR) { O("((int32_t)c->pools[%d].hi)", t->storage); return; }
+        if (t->kind == TY_ARRAY) { O("((void)("); ee(e->args[0]); O("), %d)", t->count); return; }
         O("((int32_t)(");
         ee(e->args[0]);
         O(").n)");
@@ -314,6 +334,15 @@ static void ee(Expr *e) {
         }
         break;
     case EX_INDEX:
+        if (e->a->type->kind == TY_VECTOR) {
+            int id = ++label;
+            O("(*({ int32_t __i%d = ", id);
+            ee(e->b);
+            O("; void *__p%d = cb_vec_at(&c->pools[%d], (uint32_t)__i%d); if (!__p%d) ", id, e->a->type->storage, id, id);
+            raise("CB_E_BOUNDS", e->loc.line);
+            O(" (%s)__p%d; }))", cdecl(e->type, "(*)"), id);
+            break;
+        }
         if (e->a->type->kind == TY_SLICE) {
             /* the view is a parameter, so naming it twice evaluates nothing twice */
             int id = ++label;
@@ -394,14 +423,15 @@ static void ee(Expr *e) {
 static void es(Stmt *s);
 
 static int has_init(Type *t) {
-    if (t->kind == TY_ARRAY) t = t->elem;
+    while (t->kind == TY_ARRAY) t = t->elem;
     return t->kind == TY_STRUCT;
 }
 
 static void emit_default_init(Type *t, const char *lv) {
     if (t->kind == TY_ARRAY) {
-        if (t->elem->kind == TY_STRUCT)
-            O("for (int __k = 0; __k < %d; __k++) init_%s_%s(&%s[__k]); ", t->count, t->elem->sd->is_old ? "O" : "S", t->elem->sd->name, lv);
+        int id = ++label;
+        O("for (int __row%d = 0; __row%d < %d; __row%d++) ", id, id, t->count, id);
+        emit_default_init(t->elem, xfmt("%s[__row%d]", lv, id));
     } else if (t->kind == TY_STRUCT) {
         O("init_%s_%s(&%s); ", t->sd->is_old ? "O" : "S", t->sd->name, lv);
     }
@@ -673,7 +703,7 @@ static void emit_struct(StructDecl *sd) {
     sd->emitted = 1;
     for (int i = 0; i < sd->nfields; i++) {
         Type *t = sd->fields[i]->type;
-        if (t->kind == TY_ARRAY) t = t->elem;
+        while (t->kind == TY_ARRAY) t = t->elem;
         if (t->kind == TY_STRUCT) emit_struct(t->sd);
     }
     O("%s {\n", sname(sd));
@@ -703,6 +733,7 @@ static void emit_struct(StructDecl *sd) {
 static void field_kind(Type *t, const char **kind, int *ref) {
     *ref = -1;
     switch (t->kind) {
+    case TY_ARRAY: *kind = "CB_K_STRUCT"; *ref = t->storage; break;
     case TY_INT: *kind = "CB_K_INT"; break;
     case TY_FLOAT: *kind = "CB_K_FLOAT"; break;
     case TY_BOOL: *kind = "CB_K_BOOL"; break;
@@ -738,16 +769,31 @@ static void emit_tables(void) {
             int ref;
             field_kind(base, &kind, &ref);
             O("    { \"%s\", %s, %d, offsetof(%s, f_%s), %d, sizeof(%s), %d, ", f->name, kind, ref, sname(sd), f->name,
-              t->kind == TY_ARRAY ? t->count : 0, ctype(base), f->has_default);
+              t->kind == TY_ARRAY ? t->count : 0, cdecl(base, ""), f->has_default);
             if (f->has_default && f->type->kind == TY_FLOAT) { O("{ .f = "); emit_float(f->def_f); O(" } },\n"); }
             else O("{ .i = %d } },\n", f->has_default ? f->def_i : 0);
         }
         O("    { 0 }\n};\n");
     }
+    /* The holder sees a row as a value containing one array at offset
+     * zero, and a vector as a pool of values containing one element. */
+    for (int i = 0; i < P->nstorage; i++) {
+        Type *t = P->storage[i];
+        const char *kind;
+        int ref;
+        field_kind(t->elem, &kind, &ref);
+        O("static const CbField cb_fields_%d[] = { { \"value\", %s, %d, 0, %d, sizeof(%s), 0, { 0 } } };\n",
+          t->storage, kind, ref, t->count, cdecl(t->elem, ""));
+    }
     O("static const CbType cb_types[] = {\n");
     for (int i = 0; i <= P->nstructs; i++) {
         StructDecl *sd = i < P->nstructs ? P->structs[i] : P->state;
         O("    { \"%s\", sizeof(%s), %d, cb_fields_%d },\n", sd->name, sname(sd), sd->nfields, i);
+    }
+    for (int i = 0; i < P->nstorage; i++) {
+        Type *t = P->storage[i];
+        O("    { \"%s\", sizeof(%s), 1, cb_fields_%d },\n", t->storage_name,
+          cdecl(t->kind == TY_VECTOR ? t->elem : t, ""), t->storage);
     }
     O("};\n");
 }
@@ -983,7 +1029,7 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     O("static int cb_tick_entry(CbCtx *c) { return fn_tick(c); }\n");
     O("static const CbModule cb_module = {\n");
     O("    CB_ABI, \"%s\", \"%s\", \"%s\", \"%s\",\n", code_hash, source_hash, schema_hash, from_hash ? from_hash : "");
-    O("    %d, cb_types, %d,\n", p->nstructs + 1, p->nstructs);
+    O("    %d, cb_types, %d,\n", p->nstructs + 1 + p->nstorage, p->nstructs);
     O("    %d, cb_enums,\n", p->nenums);
     O("    %d,\n", p->ndepth);
     O("    %d, cb_errors,\n", 15 + p->nerrors);

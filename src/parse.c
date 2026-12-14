@@ -95,19 +95,27 @@ static int reject_view_here(Type *ty) {
     return 1;
 }
 
-/* wraps a type in an array if a '[n]' suffix follows the declared name */
-static Type *parse_array_suffix(Type *base, int may_infer) {
-    if (!at("[")) return base;
-    Loc loc = advance()->loc;
-    Type *arr = xalloc(sizeof *arr);
-    arr->kind = TY_ARRAY;
-    arr->elem = base;
-    arr->loc = loc;
-    if (at("]") && may_infer) arr->count = -1;      /* int a[] = { ... }: as long as its values */
-    else arr->count_expr = parse_ternary();
-    expect("]");
-    if (at("[")) { diag(peek()->loc, "arrays have one dimension; index a flat array as [y * w + x]"); panic_stop = 1; }
-    return arr;
+/* In a[H][W], the first suffix is the outermost array. Only a global
+ * may have a growable outer dimension. */
+static Type *parse_array_suffix(Type *base, int local, int global) {
+    Type *result = base, **next = &result;
+    int rank = 0;
+    while (!panic_stop && at("[")) {
+        if (++rank > 16) { diag(peek()->loc, "at most 16 array dimensions"); panic_stop = 1; break; }
+        Type *arr = xalloc(sizeof *arr);
+        arr->loc = advance()->loc;
+        arr->kind = TY_ARRAY;
+        if (accept("*")) {
+            if (!global || rank != 1) diag(arr->loc, "[*] is only for the first dimension of a global");
+            arr->kind = TY_VECTOR;
+        } else if (at("]") && local && rank == 1) arr->count = -1;
+        else arr->count_expr = parse_ternary();
+        expect("]");
+        *next = arr;
+        next = &arr->elem;
+    }
+    *next = base;
+    return result;
 }
 
 static int starts_decl(void) {
@@ -353,7 +361,7 @@ static Stmt *parse_simple(void) {
         if (reject_view_here(ty)) return s;
         Token *nt = peek();
         const char *name = expect_ident("a variable name");
-        ty = parse_array_suffix(ty, 1);
+        ty = parse_array_suffix(ty, 1, 0);
         s->decl_type = ty;
         s->var = new_var(name, ty, nt->loc);
         if (accept("=")) {
@@ -547,7 +555,7 @@ static void parse_struct(void) {
         if (reject_view_here(ty)) break;
         f->loc = peek()->loc;
         f->name = expect_ident("a field name");
-        f->type = parse_array_suffix(ty, 0);
+        f->type = parse_array_suffix(ty, 0, 0);
         if (at("=") && is_tok(peekn(1), "{")) { diag(peek()->loc, "a field's array cannot be given values here; fill it after `new`"); panic_stop = 1; break; }
         if (accept("=")) f->def = parse_expr();
         expect(";");
@@ -679,7 +687,7 @@ static void parse_toplevel(void) {
     Field *g = xalloc(sizeof *g);
     g->name = name;
     g->loc = nt->loc;
-    g->type = parse_array_suffix(ty, 0);
+    g->type = parse_array_suffix(ty, 0, 1);
     if (at("=") && is_tok(peekn(1), "{")) {
         diag(peek()->loc, "only a local array can be given its values where it is declared; fill a global array in init, or copy() a local one into it");
         panic_stop = 1;
@@ -690,12 +698,61 @@ static void parse_toplevel(void) {
     PUSH(prog->globals, prog->nglobals, g);
 }
 
+/* The holder prints the physical schema. Reassemble its private, single-field
+ * row types and dense pools before checking a migration against the logical
+ * layout. Their ! prefix can never be part of a source identifier. */
+static void unpack_storage(Program *p) {
+    NameMap rows = { 0 };
+    int keep = 0;
+    for (int i = 0; i < p->nstructs; i++) {
+        StructDecl *sd = p->structs[i];
+        if (sd->name[0] != '!') { p->structs[keep++] = sd; continue; }
+        if (sd->nfields != 1) { diag(sd->loc, "invalid storage schema"); return; }
+        nmap_put(&rows, sd->name, sd->fields[0]->type);
+    }
+    p->nstructs = keep;
+    for (int i = 0; i <= keep; i++) {
+        int n = i == keep ? p->nglobals : p->structs[i]->nfields;
+        Field **fields = i == keep ? p->globals : p->structs[i]->fields;
+        for (int k = 0; k < n; k++) {
+            Field *f = fields[k];
+            Type **slot = &f->type;
+            if (i == keep) {
+                Type *elem = nmap_get(&rows, xfmt("!vec_%s", f->name));
+                if (elem) { (*slot)->kind = TY_VECTOR; (*slot)->elem = elem; }
+            }
+            for (int depth = 0; (*slot)->kind == TY_ARRAY || (*slot)->kind == TY_VECTOR; depth++) {
+                if (depth >= 16) { diag(f->loc, "invalid storage rank"); return; }
+                slot = &(*slot)->elem;
+                if ((*slot)->kind == TY_NAMED && (*slot)->name[0] == '!') {
+                    Type *row = nmap_get(&rows, (*slot)->name);
+                    if (!row) { diag(f->loc, "missing storage row"); return; }
+                    *slot = row;
+                }
+            }
+        }
+    }
+    nmap_clear(&rows);
+}
+
 void cb_parse(Program *p, const char *file, const char *src) {
     int before = cb_nerrors;
     toks = cb_lex(file, src, &ntoks);
     if (cb_nerrors != before) return;
+    if (p->is_old) {
+        int n = 0;
+        for (int i = 0; i < ntoks; i++) {
+            if (is_tok(&toks[i], "!") && i + 1 < ntoks && toks[i+1].kind == T_IDENT) {
+                i++;
+                toks[i].text = xfmt("!%s", toks[i].text);
+            }
+            toks[n++] = toks[i];
+        }
+        ntoks = n;
+    }
     pos = 0;
     prog = p;
     panic_stop = 0;
     while (peek()->kind != T_EOF && !panic_stop) parse_toplevel();
+    if (p->is_old && !panic_stop) unpack_storage(p);
 }

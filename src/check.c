@@ -25,6 +25,16 @@ Type *ty_prim(int kind) {
     }
 }
 
+static const char *array_suffix(Type **base) {
+    Buf b = { 0 };
+    while ((*base)->kind == TY_ARRAY || (*base)->kind == TY_VECTOR) {
+        if ((*base)->kind == TY_VECTOR) buf_puts(&b, "[*]");
+        else buf_printf(&b, "[%d]", (*base)->count);
+        *base = (*base)->elem;
+    }
+    return b.p;
+}
+
 const char *type_str(Type *t) {
     if (!t) return "?";
     switch (t->kind) {
@@ -38,7 +48,10 @@ const char *type_str(Type *t) {
     case TY_ENUM: return t->ed->name;
     case TY_STRUCT: return t->sd->name;
     case TY_HANDLE: return xfmt("%s@", t->sd->name);
-    case TY_ARRAY: return xfmt("%s[%d]", type_str(t->elem), t->count);
+    case TY_ARRAY: case TY_VECTOR: {
+        const char *suffix = array_suffix(&t);
+        return xfmt("%s%s", type_str(t), suffix);
+    }
     case TY_BYTE: return "byte";
     case TY_SLICE: return xfmt("%s%s[]", t->readonly ? "const " : "", type_str(t->elem));
     case TY_NAMED: return t->name;
@@ -463,9 +476,11 @@ static Type *resolve_type(Program *p, Type *t, int allow_void) {
         } else { diag(t->loc, "unknown type '%s'", t->name); t->kind = TY_BAD; }
         return t;
     }
+    case TY_VECTOR:
+        resolve_type(p, t->elem, 0);
+        return t;
     case TY_ARRAY: {
         resolve_type(p, t->elem, 0);
-        if (t->elem->kind == TY_ARRAY) diag(t->loc, "arrays have one dimension");
         CV cv;
         if (t->count_expr && t->count == 0) {
             Program *save = P;
@@ -477,6 +492,14 @@ static Type *resolve_type(Program *p, Type *t, int allow_void) {
                 } else t->count = (int)cv.i;
             } else t->count = MAX_ARRAY;
             P = save;
+        }
+        int product = 1;
+        for (Type *d = t; d->kind == TY_ARRAY && d->count > 0; d = d->elem) {
+            if (product > MAX_ARRAY / d->count) {
+                diag(t->loc, "an array can have at most %d elements in all dimensions together", MAX_ARRAY);
+                break;
+            }
+            product *= d->count;
         }
         return t;
     }
@@ -650,15 +673,36 @@ static Type *check_call(Expr *e, int cov) {
                 coerce_view(&e->args[i], &v_text, 1);      /* bytes print as text */
                 continue;
             }
-            if (t->kind == TY_STRUCT || t->kind == TY_ARRAY || t->kind == TY_SLICE || t->kind == TY_VOID || t->kind == TY_NULL)
+            if (t->kind == TY_STRUCT || t->kind == TY_ARRAY || t->kind == TY_VECTOR || t->kind == TY_SLICE || t->kind == TY_VOID || t->kind == TY_NULL)
                 diag(a->loc, "print takes strings, numbers, bools, enums, Errors, handles and byte arrays, not %s", type_str(t));
         }
+        return &t_void;
+    }
+    if ((!strcmp(e->name, "push") || !strcmp(e->name, "resize")) && !find_func(e->name)) {
+        if (e->nargs != 2) { diag(e->loc, "%s takes a growable array and a second argument", e->name); return &t_void; }
+        Type *t = cx(e->args[0], cov);
+        Type *value = cx(e->args[1], cov);
+        if (t->kind != TY_VECTOR || e->args[0]->kind != EX_IDENT) {
+            diag(e->loc, "%s needs a growable global array", e->name);
+            return &t_void;
+        }
+        e->special = !strcmp(e->name, "push") ? SP_PUSH : SP_RESIZE;
+        Type *want = e->special == SP_PUSH ? t->elem : &t_int;
+        if (want->kind == TY_ARRAY) diag(e->loc, "use resize and write the new row's elements");
+        else if (!coerce(&e->args[1], want))
+            diag(e->loc, "%s needs %s, not %s", e->name, type_str(want), type_str(value));
+        need(cov, e->loc, e->name);
         return &t_void;
     }
     if (!strcmp(e->name, "len") && !find_func("len")) {
         if (e->nargs != 1) { diag(e->loc, "len takes one array or view"); return &t_int; }
         Type *t = cx(e->args[0], cov);
-        if (t->kind == TY_ARRAY) {
+        if (t->kind == TY_VECTOR) {
+            if (e->args[0]->kind != EX_IDENT) diag(e->loc, "len needs the name of a growable array");
+            e->special = SP_LEN;
+        } else if (t->kind == TY_ARRAY && e->args[0]->kind != EX_IDENT) {
+            e->special = SP_LEN;   /* check the outer index even when the row length is known */
+        } else if (t->kind == TY_ARRAY) {
             e->kind = EX_INT;
             e->ival = t->count;
         } else if (t->kind == TY_SLICE) {
@@ -672,6 +716,7 @@ static Type *check_call(Expr *e, int cov) {
         Type *td = cx(e->args[0], cov), *ts = cx(e->args[1], cov);
         if (td->kind == TY_BAD || ts->kind == TY_BAD) return &t_int;
         if (td->kind != TY_ARRAY && td->kind != TY_SLICE) { diag(e->args[0]->loc, "the destination must be an array or a view, not %s", type_str(td)); return &t_int; }
+        if (td->elem->kind == TY_ARRAY) { diag(e->loc, "pass a single row to %s", e->name); return &t_int; }
         Type *dst = xalloc(sizeof *dst), *src = xalloc(sizeof *src);
         dst->kind = src->kind = TY_SLICE;
         dst->elem = src->elem = td->elem;
@@ -868,6 +913,7 @@ static Type *cx(Expr *e, int cov) {
             need(cov, e->loc, xfmt("reading through a %s@ (it may be stale)", ta->sd->name));
         }
         t = f->type;
+        if (t->kind == TY_VECTOR) diag(e->loc, "migrate cannot access a growable array directly; migrate its element struct");
         break;
     }
     case EX_INDEX: {
@@ -876,7 +922,8 @@ static Type *cx(Expr *e, int cov) {
         Type *tb = promote(&e->b);
         if (tb->kind != TY_INT && tb->kind != TY_BAD) diag(e->b->loc, "an index must be int, not %s", type_str(tb));
         if (ta->kind == TY_BAD) break;
-        if (ta->kind == TY_SLICE) {
+        if (ta->kind == TY_SLICE || ta->kind == TY_VECTOR) {
+            if (ta->kind == TY_VECTOR && e->a->kind != EX_IDENT) diag(e->loc, "index a growable array by its global name");
             need(cov, e->loc, "indexing");
             t = ta->elem;
             break;
@@ -939,6 +986,7 @@ static Type *cx(Expr *e, int cov) {
         Type *tb = cx(e->b, cov);
         t = ta;
         if (ta->kind == TY_BAD || tb->kind == TY_BAD) break;
+        if (ta->kind == TY_VECTOR || ta->kind == TY_ARRAY) { diag(e->loc, "a whole array cannot be used as a value"); break; }
         if (ta->kind == TY_VOID) { diag(e->loc, "this has no value, so 'catch' needs a { block } instead of a fallback value"); break; }
         if (ta->kind == TY_NULL && tb->kind == TY_HANDLE) { e->a->type = tb; t = tb; break; }
         if (ta->kind == TY_INT && tb->kind == TY_FLOAT) { coerce(&e->a, &t_float); t = &t_float; break; }
@@ -951,6 +999,7 @@ static Type *cx(Expr *e, int cov) {
         if (tc->kind != TY_BOOL && tc->kind != TY_BAD) diag(e->a->loc, "a condition must be bool, not %s", type_str(tc));
         t = ta;
         if (ta->kind == TY_BAD || tb->kind == TY_BAD) break;
+        if (ta->kind == TY_VECTOR) { diag(e->loc, "a whole array cannot be used as a value"); break; }
         if (ta->kind == TY_NULL && tb->kind == TY_HANDLE) { e->b->type = tb; t = tb; break; }
         if (ta->kind == TY_INT && tb->kind == TY_FLOAT) { coerce(&e->b, &t_float); t = &t_float; break; }
         if (!coerce(&e->c, ta)) diag(e->loc, "both branches must have one type, not %s and %s", type_str(ta), type_str(tb));
@@ -1056,6 +1105,7 @@ static void cs(Stmt *s) {
         Type *ty = resolve_type(P, s->decl_type, 0);
         if (s->has_inits) {
             if (ty->kind != TY_ARRAY) diag(s->loc, "only an array takes a { } list of values");
+            else if (ty->elem->kind == TY_ARRAY) diag(s->loc, "initialise a multidimensional array one row at a time");
             else {
                 if (s->ninits > ty->count) diag(s->loc, "%d values for an array of %d", s->ninits, ty->count);
                 for (int i = 0; i < s->ninits; i++) {
@@ -1089,7 +1139,7 @@ static void cs(Stmt *s) {
                 break;
             }
         }
-        if (tl->kind == TY_ARRAY) { diag(s->loc, "a whole array cannot be assigned; use copy(dst, src) or assign its elements"); break; }
+        if (tl->kind == TY_ARRAY || tl->kind == TY_VECTOR) { diag(s->loc, "a whole array cannot be assigned; use copy(dst, src) or assign its elements"); break; }
         if (!strcmp(s->op, "=")) {
             if (!coerce(&s->e, tl)) diag(s->e->loc, "cannot assign %s to %s", type_str(tr), type_str(tl));
             break;
@@ -1348,10 +1398,32 @@ static void check_value_cycle(StructDecl *sd) {
     sd->visiting = 1;
     for (int i = 0; i < sd->nfields; i++) {
         Type *t = sd->fields[i]->type;
-        if (t->kind == TY_ARRAY) t = t->elem;
+        while (t->kind == TY_ARRAY) t = t->elem;
         if (t->kind == TY_STRUCT) check_value_cycle(t->sd);
     }
     sd->visiting = 2;
+}
+
+/* A fixed row is a single-field value in the existing schema format.
+ * Its name includes the rank and leaf type, but deliberately not the
+ * lengths, so the holder migrates the overlapping part on every axis.
+ * Each vector gets a private dense pool named for its global. */
+static void storage_types(Program *p, StructDecl *sd, Field *f) {
+    Type *t = f->type;
+    if (t->kind != TY_ARRAY && t->kind != TY_VECTOR) return;
+    if (t->kind == TY_VECTOR && cb_type_bytes(t->elem) < 0)
+        diag(f->loc, "a growable array element exceeds the type size limit");
+    Type *base = t->elem;
+    int rank = 0;
+    while (base->kind == TY_ARRAY) { rank++; base = base->elem; }
+    const char *leaf = base->kind == TY_HANDLE ? base->sd->name : type_str(base);
+    for (Type *d = t; d->kind == TY_ARRAY || d->kind == TY_VECTOR; d = d->elem) {
+        if (d == t && d->kind == TY_ARRAY) continue;
+        d->storage = p->nstructs + 1 + p->nstorage;
+        d->storage_name = d->kind == TY_VECTOR ? xfmt("!vec_%s", f->name)
+            : xfmt("!row%d_%d_%zu_%s_%zu_%s_%s", rank--, base->kind, strlen(leaf), leaf, strlen(sd->name), sd->name, f->name);
+        PUSH(p->storage, p->nstorage, d);
+    }
 }
 
 static void declare_types(Program *p) {
@@ -1428,6 +1500,7 @@ static void declare_types(Program *p) {
     if (cb_nerrors) return;
     for (int i = 0; i <= p->nstructs; i++) {
         StructDecl *sd = i < p->nstructs ? p->structs[i] : st;
+        for (int k = 0; k < sd->nfields; k++) storage_types(p, sd, sd->fields[k]);
         Type whole = { TY_STRUCT };
         whole.sd = sd;
         if (cb_type_bytes(&whole) < 0) {
@@ -1435,6 +1508,8 @@ static void declare_types(Program *p) {
             else diag(sd->loc, "struct %s is larger than %lld MB", sd->name, (long long)(MAX_TYPE_BYTES >> 20));
         }
     }
+    if (p->nstructs + p->nstorage > INT16_MAX || p->nenums > INT16_MAX)
+        diag((Loc){ 0 }, "too many types for the schema");
     if (cb_nerrors) return;
     for (int i = 0; i < p->nstructs; i++)
         for (int k = 0; k < p->structs[i]->nfields; k++) check_default(p->structs[i]->fields[k], p->structs[i]->name);
@@ -1476,7 +1551,7 @@ static void tarjan(Func *f) {
 
 /* ---------- compatibility with the running version ---------- */
 static int compat(Type *o, Type *n) {
-    if (o->kind == TY_ARRAY || n->kind == TY_ARRAY) {
+    if (o->kind == TY_ARRAY || n->kind == TY_ARRAY || o->kind == TY_VECTOR || n->kind == TY_VECTOR) {
         if (o->kind != n->kind) return 0;
         return compat(o->elem, n->elem);
     }
@@ -1497,7 +1572,12 @@ static void check_against_old(Program *p) {
         for (int k = 0; k < sd->nfields; k++) {
             Field *f = sd->fields[k];
             Field *of = find_field(od, f->name);
-            if (!of || compat(of->type, f->type) || sd->migrate) continue;
+            if (!of || compat(of->type, f->type)) continue;
+            if (of->type->kind == TY_VECTOR || f->type->kind == TY_VECTOR) {
+                diag(f->loc, "growable array '%s' changed type; migrate the element struct or use a new global name", f->name);
+                continue;
+            }
+            if (sd->migrate) continue;
             if (sd == p->state)
                 diag(f->loc, "global '%s' changed type from %s to %s while the program is running: add `migrate state(old, new) { ... }` to migrate.cbang to say how to convert it",
                      f->name, type_str(of->type), type_str(f->type));
@@ -1655,7 +1735,10 @@ char *cb_schema_text(Program *p) {
             Field *f = sd->fields[k];
             Type *t = f->type;
             const char *sep = i < p->nstructs ? " " : "";
-            if (t->kind == TY_ARRAY) buf_printf(&b, "%s%s %s[%d];", sep, type_str(t->elem), f->name, t->count);
+            if (t->kind == TY_ARRAY || t->kind == TY_VECTOR) {
+                const char *suffix = array_suffix(&t);
+                buf_printf(&b, "%s%s %s%s;", sep, type_str(t), f->name, suffix);
+            }
             else buf_printf(&b, "%s%s %s;", sep, type_str(t), f->name);
             if (i == p->nstructs) buf_puts(&b, "\n");
         }

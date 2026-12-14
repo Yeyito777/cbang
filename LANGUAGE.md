@@ -58,10 +58,13 @@ first frame came. With `--headless` there is no window and no boot picture.
 | `enum Name { A, B }` | members are global names; convert with `(int)` |
 | `struct Name { ... }` | a value; copied on assignment and when passed |
 | `Name@` | a handle: a checked reference to a pooled `Name`, or `null` |
-| `T name[N]` | fixed one-dimensional array; `N` is a constant |
+| `T name[N]` | fixed array with a constant length |
+| `T grid[H][W]` | fixed array of rows |
+| `T items[*]` | growable global array |
 
-There are no pointers, function values, growable arrays or multi-dimensional
-arrays. Index a grid as `cells[y * W + x]`. Text is bytes: see below.
+There are no pointers or function values. See [arrays with dimensions and
+growth](COLLECTIONS.md) for indexing, row views, `push`, `resize` and swaps.
+Text is bytes, described below.
 
 ```c
 const int W = 320;                  // compile-time constant, not memory
@@ -79,14 +82,14 @@ struct Monster {
 
 int score;                          // every top-level variable is program memory
 Monster@ boss;
-int cells[W * 240];
+int cells[240][W];
 ```
 
 Everything starts zeroed unless it has a default. Only `int`, `float`, `bool`,
 `byte`, enum and `Error` fields can have defaults; arrays and structs have no
 initialiser syntax, so fill them in `init`.
 
-Limits: an array has at most 16,777,216 elements; a struct, or all globals
+Limits: a fixed array has at most 16,777,216 elements; a struct, or all globals
 together, at most 1 GB, counted as laid out (a `byte` or `bool` is one byte,
 an `int`, `float`, enum or `Error` four, a handle eight, with the padding
 between fields); pools together 1 GB (`CBANG_MEM_MB`); the stack 6 MB.
@@ -137,7 +140,7 @@ A view exists only as a parameter. It cannot be stored in a struct, a global
 or a local, or returned, so memory never holds a reference into other memory.
 Indexing a view always needs `try` or `catch`.
 
-Three built-ins work on arrays and views of any element type:
+Three built-ins work on one-dimensional fixed arrays and views of any element type:
 
 ```c
 int n = len(xs);                    // number of elements

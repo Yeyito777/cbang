@@ -950,6 +950,23 @@ static int mig_validate(Mig *g) {
             }
         }
     }
+    /* Check the final pool footprint before allocating anything. A large
+     * element added to a populated vector can multiply its size manyfold.
+     * Count transferred pools once and round rebuilt pools to whole chunks. */
+    uint64_t remaining = mem_limit;
+    for (int i = 0; i < g->nm->ntypes; i++) {
+        int oi = g->old_of[i];
+        if (i == g->nm->state_type || oi < 0 || oi == g->om->state_type) continue;
+        CbPool *old = &ctx.pools[oi];
+        uint32_t size = g->nm->types[i].size;
+        uint64_t per = 1u << pool_shift(size);
+        uint64_t slots = g->same[i] ? old->cap : (old->hi + per - 1) / per * per;
+        if (slots * size > remaining) {
+            buf_puts(g->why, "migrated pools exceed the memory limit");
+            return -1;
+        }
+        remaining -= slots * size;
+    }
     return 0;
 }
 
@@ -1221,10 +1238,11 @@ static void dump_value(Buf *b, const CbModule *m, const CbField *f, const uint8_
     }
     case CB_K_STRUCT: {
         const CbType *t = &m->types[f->ref];
-        buf_puts(b, "{ ");
+        int row = !strncmp(t->name, "!row", 4);
+        if (!row) buf_puts(b, "{ ");
         for (int i = 0; i < t->nfields; i++) {
             const CbField *sf = &t->fields[i];
-            buf_printf(b, "%s%s = ", i ? ", " : "", sf->name);
+            if (!row) buf_printf(b, "%s%s = ", i ? ", " : "", sf->name);
             if (sf->count && dump_text(b, sf, q + sf->offset)) {
             } else if (sf->count) {
                 buf_puts(b, "[");
@@ -1236,7 +1254,7 @@ static void dump_value(Buf *b, const CbModule *m, const CbField *f, const uint8_
                 buf_puts(b, "]");
             } else dump_value(b, m, sf, q + sf->offset);
         }
-        buf_puts(b, " }");
+        if (!row) buf_puts(b, " }");
         break;
     }
     default: buf_puts(b, "?"); break;
@@ -1247,7 +1265,21 @@ static void dump_fields(Buf *b, const CbModule *m, const CbType *t, const uint8_
     for (int i = 0; i < t->nfields; i++) {
         const CbField *f = &t->fields[i];
         buf_printf(b, "%s%s = ", i ? sep : indent, f->name);
-        if (f->count && dump_text(b, f, p + f->offset)) {
+        int vec = -1;
+        if (t == &m->types[m->state_type]) {
+            for (int j = m->state_type + 1; j < m->ntypes; j++)
+                if (!strncmp(m->types[j].name, "!vec_", 5) && !strcmp(m->types[j].name + 5, f->name)) { vec = j; break; }
+        }
+        if (vec >= 0) {
+            CbPool *pool = &ctx.pools[vec];
+            buf_puts(b, "[");
+            for (uint32_t k = 0; k < pool->hi && k < 16; k++) {
+                if (k) buf_puts(b, ", ");
+                dump_value(b, m, m->types[vec].fields, pool_slot(pool, k));
+            }
+            if (pool->hi > 16) buf_printf(b, ", ... (%u total)", pool->hi);
+            buf_puts(b, "]");
+        } else if (f->count && dump_text(b, f, p + f->offset)) {
         } else if (f->count) {
             buf_puts(b, "[");
             for (uint32_t k = 0; k < f->count && k < 16; k++) {
@@ -1267,7 +1299,7 @@ static void do_dump(Buf *b) {
     dump_fields(b, m, &m->types[m->state_type], ctx.state, "\n  ", "  ");
     if (m->types[m->state_type].nfields) buf_puts(b, "\n");
     for (int i = 0; i < m->ntypes; i++) {
-        if (i == m->state_type) continue;
+        if (i == m->state_type || m->types[i].name[0] == '!') continue;
         CbPool *p = &ctx.pools[i];
         buf_printf(b, "%s: %u alive\n", m->types[i].name, p->live);
         uint32_t shown = 0;
