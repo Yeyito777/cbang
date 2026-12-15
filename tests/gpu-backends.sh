@@ -3,13 +3,19 @@
 set -eu
 cb=${CBANG:-$PWD/cbang}
 d=$(mktemp -d "${TMPDIR:-/tmp}/cbang-api.XXXXXXXX")
-trap 'rm -rf "$d"' EXIT
+pid=
+cleanup() {
+    "$cb" quit "$d" >/dev/null 2>&1 || :
+    if [ -n "$pid" ]; then wait "$pid" || :; fi
+    rm -rf "$d"
+}
+trap cleanup EXIT
 mkdir "$d/changeable"
 cat >"$d/changeable/main.cbang" <<'GAME'
 int output;
 int result[5];
 bool reported;
-void init() {
+void launch() {
     print("backend", gpu_backend(), gpu_vendor());
     if (!gpu_ok()) { print("no device"); return; }
     int sh = try gpu_shader("@group(0) @binding(0) var<storage,read_write> a:array<u32>; @compute @workgroup_size(8) fn cs_main(@builtin(global_invocation_id) id:vec3u) { let i = id.x; if (i < arrayLength(&a)) { a[i] = a[i]*3u+i; } }");
@@ -22,6 +28,13 @@ void init() {
     try gpu_run(p,b,1,1,1);
     try gpu_read_request(output);
     try gpu_free(b); try gpu_free(p); try gpu_free(sh);
+}
+void init() { try launch(); }
+bool cbang_restore() {
+    int old = output;
+    try launch();
+    if (old == 0 || old == output) { fail BadHandle; }
+    return true;
 }
 void tick() {
     if (!gpu_ok()) { return; }
@@ -63,4 +76,24 @@ for b in auto metal vulkan webgpu; do
         echo "$b GPU frame timestamps available"
     fi
     echo "$b compute readback passed"
+
+    # Resume with the first read still outstanding. The new holder must
+    # bind the same driver that advanced the old handle generations.
+    case "$b" in metal|vulkan) ;; *) continue ;; esac
+    CBANG_GPU=$b "$cb" "$d" --headless --paused --fps 120 >"$d/log" 2>&1 &
+    pid=$!
+    i=0
+    until "$cb" status "$d" >/dev/null 2>&1; do
+        i=$((i+1))
+        if [ "$i" -gt 500 ] || ! kill -0 "$pid"; then cat "$d/log"; exit 1; fi
+        sleep .02
+    done
+    CBANG_GPU=$b "$cb" upgrade "$d" || { cat "$d"/binary/upgrade-*; exit 1; }
+    wait "$pid"
+    pid=
+    "$cb" step "$d" 5
+    "$cb" gpu "$d" | grep -q "graphics backend: $b"
+    "$cb" quit "$d"
+    grep -q 'words 3 13 29 51 79' "$d"/binary/upgrade-* || { cat "$d"/binary/upgrade-*; exit 1; }
+    echo "$b upgrade readback passed"
 done

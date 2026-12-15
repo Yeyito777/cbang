@@ -215,7 +215,11 @@ static int restore_devices(Restore restore) {
         int e = restore(&ctx, &done);
         gpu_tick_end(0);
         if (e || quitting() || __atomic_load_n(&want_restart, __ATOMIC_RELAXED)) {
-            if (e) fprintf(stderr, "cbang: cbang_restore returned %s\n", err_name(cur.m, e));
+            if (e) {
+                fprintf(stderr, "cbang: cbang_restore returned %s on call %d", err_name(cur.m, e), i + 1);
+                if (ctx.err_fn) fprintf(stderr, " in %s at line %d", ctx.err_fn, ctx.err_line);
+                fputc('\n', stderr);
+            }
             return -1;
         }
         if (done) { restoring = 0; return 0; }
@@ -313,7 +317,9 @@ int cb_upgrade(const char *dir, int report) {
     tick_budget = budget;
     prog_dir = dir;
     cb_sock_path(dir, sock_path, sizeof sock_path);
-    if (prepare(dir)) return 1;
+    /* prepare installs driver-specific function pointers. They must
+     * belong to the same driver that restores the handle generations. */
+    if (gpu_configure() || prepare(dir)) return 1;
     if (strcmp(schema, cur.m->schema_hash) || layout_id() != layout || strcmp(aid, assets->id)) {
         fprintf(stderr, "cbang: upgrade requires matching schema, layout and assets (apply edits separately)\n");
         return 1;

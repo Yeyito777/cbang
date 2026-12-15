@@ -1918,7 +1918,7 @@ static int start_game_thread(pthread_t *game, void *(*entry)(void *)) {
 }
 
 int cb_run(const char *dir, RunOpts *o) {
-    if (gpu_configure()) return 1;
+    if (report_fd < 0 && gpu_configure()) return 1;
     prog_dir = dir;
     const char *env;
     if (report_fd < 0 && (env = getenv("CBANG_BUDGET")) && atoll(env) > 0) tick_budget = atoll(env);
