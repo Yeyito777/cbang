@@ -1,4 +1,4 @@
-/* Native Vulkan floor. One game queue, one submission per tick or gpu_show.
+/* Native Vulkan floor. One game queue. Frames submit at tick end or gpu_show.
  * Uploads and compute go into the primary command buffer. Draws go into a
  * secondary buffer so writes during a pass precede the entire pass, and a
  * pass abandoned by the program can simply be left out of the submission.
@@ -299,6 +299,8 @@ typedef struct {
     VkCommandBuffer cmd;
     VkFence fence;
     Chunk *chunks;
+    VkDeviceSize stage_bytes;
+    unsigned joined_ticks;
     Res *retired, *reads;
     int frame, capture;
 } Batch;
@@ -431,6 +433,7 @@ static int stage(const void *src, size_t n, VkBuffer *buffer, VkDeviceSize *offs
         }
         k->next = active->chunks;
         active->chunks = k;
+        active->stage_bytes += k->size;
     }
     *buffer = k->staging.buffer;
     *offset = k->used;
@@ -1766,6 +1769,21 @@ static int32_t g_show(CbCtx *c) {
 void gpu_tick_end(int patient) {
     if (state != 1 || lost) return;
     if (in_pass) end_pass(0);
+    /* A slow pipeline build can be followed by dozens of catch-up ticks.
+     * They upload data but draw no frame. Submitting a fence per tick fills
+     * the ring before the first frame retires, losing valid uploads. Append
+     * them in order to the open command buffer while the queue is backed
+     * up. Bound both retention and latency, and flush frames and manual
+     * steps immediately. A capture also submits the open batch itself. */
+    if (!patient && !tick_drew && pending >= 2) {
+        pump();
+        if (lost) return;
+        if (pending >= 2 && active && active->stage_bytes < 16 * 1024 * 1024 &&
+            active->joined_ticks < 32) {
+            active->joined_ticks++;
+            return;
+        }
+    }
     frame_over();
     if (patient && pending) vkWaitForFences(dev, 1, &batches[(head + pending - 1) % MAX_BATCHES].fence, VK_TRUE, 500000000);
     pump();
