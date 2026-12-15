@@ -149,7 +149,7 @@ static void vk_present_shutdown(void) {
     surface_ok = 0;
 }
 
-int ngpu_window_attach(int kind, void *a, void *b) {
+int gpu_window_attach(int kind, void *a, void *b) {
     if (surface_ok || (kind != 2 && kind != 3) || !a || !b || !gpu_start() || !swapchain_ok ||
         !present_queue || present_queue == queue ||
         !wsi_blit_format(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ||
@@ -175,7 +175,7 @@ fail:
     return 0;
 }
 
-int ngpu_window_shown(void) { return surface_ok; }
+int gpu_window_shown(void) { return surface_ok; }
 
 static int wsi_upload(const uint32_t *fb, int w, int h) {
     if (!fb || w < 1 || h < 1 || w > MAX_CANVAS || h > MAX_CANVAS) return 0;
@@ -254,7 +254,7 @@ static int wsi_blit(uint32_t index, int pw, int ph, int canvas_frame) {
     return wsi.submitted;
 }
 
-int ngpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
+int gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
     if (!surface_ok || lost) return 0;
     int w = __atomic_load_n(&window_w, __ATOMIC_RELAXED), h = __atomic_load_n(&window_h, __ATOMIC_RELAXED);
     if (w < 1 || h < 1) goto skip;

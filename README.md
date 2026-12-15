@@ -12,7 +12,6 @@ compiler and the process that holds a running program.
 ## Build
 
 ```
-make deps       # optional WebGPU compatibility driver
 make            # needs a C compiler; SDL2 is optional and gives the window
 make test       # end-to-end checks, headless
 ```

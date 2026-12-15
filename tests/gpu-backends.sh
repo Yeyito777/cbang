@@ -17,6 +17,13 @@ int result[5];
 bool reported;
 void launch() {
     print("backend", gpu_backend(), gpu_vendor());
+    if (gpu_backend() == 0) {
+        if (gpu_ok()) { fail GpuError; }
+        int missing = gpu_buffer(4,GPU_STORAGE) catch (e) {
+            if (e == NoGpu) { print("no device"); return; }
+        }
+        fail GpuError;
+    }
     if (!gpu_ok()) { print("no device"); return; }
     int sh = try gpu_shader("@group(0) @binding(0) var<storage,read_write> a:array<u32>; @compute @workgroup_size(8) fn cs_main(@builtin(global_invocation_id) id:vec3u) { let i = id.x; if (i < arrayLength(&a)) { a[i] = a[i]*3u+i; } }");
     int p = try gpu_compute(sh);
@@ -57,22 +64,21 @@ GAME
 "$cb" build "$d"
 if CBANG_GPU=invalid "$cb" "$d" --headless --ticks 1 >"$d/log" 2>&1; then echo "unexpected backend accepted"; exit 1; fi
 grep -q "backend 'invalid' is unavailable" "$d/log"
-for b in auto metal vulkan webgpu; do
+for b in auto native metal vulkan; do
     if ! CBANG_GPU=$b "$cb" "$d" --headless --ticks 32 --fps 120 >"$d/log" 2>&1; then
         if [ "$b" != auto ] && grep -q "backend '$b' is unavailable" "$d/log"; then continue; fi
         cat "$d/log"; exit 1
     fi
     case "$b" in
-        auto) expected='[0123]';;
+        auto) expected='[023]';;
+        native) expected='[23]';;
         metal) expected=2;;
         vulkan) expected=3;;
-        webgpu) expected=1;;
     esac
     grep -q "backend $expected " "$d/log" || { cat "$d/log"; exit 1; }
     if grep -q 'no device' "$d/log"; then echo "$b unavailable on this host"; continue; fi
     grep -q 'words 3 13 29 51 79' "$d/log" || { cat "$d/log"; exit 1; }
     if grep -q 'timed ' "$d/log"; then
-        test "$b" != webgpu
         echo "$b GPU frame timestamps available"
     fi
     echo "$b compute readback passed"

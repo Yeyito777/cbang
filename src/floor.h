@@ -50,7 +50,7 @@ void net_stats(Buf *b);
 void net_shutdown(void);
 void net_restart(void);
 
-/* gpu.c */
+/* Graphics driver and CUDA */
 int gpu_configure(void);
 void gpu_fill_host(CbHost *h);
 void gpu_set_default_size(int w, int h);

@@ -31,23 +31,15 @@ queue and compatible surface. SDL can display a copied frame otherwise.
 
 - `make NATIVE=1` requires the native build. By default, make detects
   its toolchain and Vulkan headers where applicable.
-- `make deps` fetches the optional WebGPU library. Run `make` again
-  to link it alongside the native driver. `make NATIVE=0` skips native
-  graphics and the custom CUDA translator.
-- `CBANG_GPU=auto` selects native graphics when built, otherwise WebGPU
-  when built. It selects by build capabilities, so call `gpu_ok()` to test
-  the device. An explicit unavailable build choice fails at startup.
-- `CBANG_GPU=native`, `metal`, `vulkan`, `webgpu` or `wgpu` pins a driver.
-  A running holder keeps its driver across game code swaps.
+- `make NATIVE=0` builds without graphics or custom CUDA kernels. This
+  build needs no Rust toolchain. Built-in CUDA operations on Linux can
+  still use the NVIDIA driver.
+- Each build links one graphics driver or the no-GPU stubs. The default
+  `CBANG_GPU=auto` accepts either. Set `CBANG_GPU=native`, `metal` or
+  `vulkan` to require that support at startup. Call `gpu_ok()` to check
+  for a usable device.
 - `CBANG_PRESENT=copy` requests the SDL presentation path.
   `CBANG_METAL_MATH=precise` requests precise math for Metal shaders.
-
-For example, compare a fixed scene in two otherwise identical launches.
-
-```sh
-CBANG_GPU=native ./cbang examples/galaxy --fps 120
-CBANG_GPU=webgpu ./cbang examples/galaxy --fps 120
-```
 
 ## Measure
 
@@ -55,9 +47,9 @@ Floor level 20 adds three infallible queries.
 
 | Call | Result |
 | --- | --- |
-| `gpu_backend()` | `GPU_METAL`, `GPU_VULKAN`, `GPU_WEBGPU` or zero for a build without graphics |
-| `gpu_vendor()` | PCI vendor such as `GPU_APPLE`, `GPU_AMD`, `GPU_INTEL` or `GPU_NVIDIA`. Zero for an unknown vendor or WebGPU |
-| `gpu_frame_us()` | GPU elapsed microseconds for the most recent completed screen frame. Zero until timing is available, including on WebGPU |
+| `gpu_backend()` | `GPU_METAL`, `GPU_VULKAN` or zero for a build without graphics |
+| `gpu_vendor()` | PCI vendor such as `GPU_APPLE`, `GPU_AMD`, `GPU_INTEL` or `GPU_NVIDIA`. Zero for an unknown vendor |
+| `gpu_frame_us()` | GPU elapsed microseconds for the most recent completed screen frame. Zero until timing is available |
 
 Timing queries never wait. Metal measures the interval across overlapping
 command buffers. Vulkan reads timestamp pairs after the submission fence

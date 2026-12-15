@@ -114,11 +114,10 @@ below exists to keep the two cleanly separable.
 - So nothing the window system does can stall the game or its sound: a window
   manager rearranging windows, a drag, a menu, a display that stops taking
   frames.
-- The GPU library waits for the display while holding a lock the game's own
-  GPU work needs. A hidden window would stop the game through it. So the
-  presenter first waits for the display itself, holding nothing, and only then
-  asks the library, which then answers at once. On macOS it does this by
-  taking the window's next image and giving it straight back.
+- The presenter acquires a drawable or swapchain image outside game
+  locks. Vulkan uses a separate presentation queue for direct display.
+  Waiting on the display while holding the game queue or canvas lock
+  could stop a hidden game.
 - The main thread must never wait anywhere but the event loop. An app that
   waits for the display there answers the OS once per frame, and every
   accessibility client (window managers, screen readers) feels it.
@@ -150,8 +149,7 @@ below exists to keep the two cleanly separable.
 - Shaders are WGSL data handed to a validating floor. A wrong shader or
   draw is an Error with a message. The direct drivers validate with Naga
   and translate to MSL for Metal or SPIR-V for Vulkan. Reflection supplies
-  the stage layouts the floor checks before encoding work. WebGPU is an
-  optional compatibility driver.
+  the stage layouts the floor checks before encoding work.
 - CUDA uses a separate bounded queue with checked handles. Only built-in
   operations and the [checked WGSL subset](native-shader/CUDA.md) can
   reach the driver. Generated PTX guards every storage access. The game
@@ -184,26 +182,6 @@ below exists to keep the two cleanly separable.
   retired objects and collects readbacks behind signalled submission fences.
   Both drivers invalidate a freed handle immediately. Completed frame
   timestamps can inform later ticks without waiting on the device.
-- The WebGPU compatibility library reports most mistakes as errors, but a few it answers by
-  aborting the process: anything wrong with work at the moment it is handed
-  over (a buffer or texture in it that was destroyed, work whose recording
-  failed), closing an error scope that is not open, and setting up a window
-  surface larger than the largest texture. Each is made unreachable rather
-  than checked for:
-  - The floor never destroys a buffer or texture. It lets go of it, and the
-    library frees it once nothing else holds it. A binding set made from a
-    freed texture is therefore stale, never fatal; using it is an Error
-    (`BadHandle`), because drawing with something freed is a mistake the
-    program should hear about.
-  - Work is handed over in one place, and only after the error scope it was
-    recorded in came out clean.
-  - The device has one stack of error scopes for all threads. Whoever opens a
-    scope holds a lock until it closes it: the game thread for the length of
-    a pass, the presenter while it draws a frame. Neither waits for the
-    display while holding it.
-  - The window surface is never asked to be larger than the largest texture.
-  What remains is the device being lost under a running game (a GPU reset),
-  which the floor cannot prevent.
 - Rules of the underlying API that a program could trip over without being
   wrong are absorbed by the floor. A pipeline with no depth test can draw in a
   pass that has depth: the floor builds the copy the GPU wants, and the copy

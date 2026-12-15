@@ -7,5 +7,12 @@ publish = false
 [lib]
 crate-type = ["staticlib"]
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
+naga = { version = "29", features = ["wgsl-in", "spv-out"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+naga = { version = "29", features = ["wgsl-in", "msl-out"] }
+
+# Exercise both writers through the C API on either host.
+[dev-dependencies]
 naga = { version = "29", features = ["wgsl-in", "spv-out", "msl-out"] }

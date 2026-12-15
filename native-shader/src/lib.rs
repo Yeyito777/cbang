@@ -1,6 +1,7 @@
 //! Cbang's WGSL front end for the two native graphics devices. See src/gpu_shader.h.
+#![cfg(any(test, target_os = "linux", target_os = "macos"))]
+
 use naga::{
-    back::{msl, spv},
     proc::{BoundsCheckPolicies, BoundsCheckPolicy},
     valid::{Capabilities, ModuleInfo, ValidationFlags, Validator},
     AddressSpace, Binding, ImageClass, ImageDimension, Module, ScalarKind, ShaderStage,
@@ -99,7 +100,10 @@ fn bounds() -> BoundsCheckPolicies {
     }
 }
 
+#[cfg(any(test, target_os = "linux"))]
 fn spirv(module: &Module, info: &ModuleInfo, points: bool) -> Result<Vec<u32>> {
+    use naga::back::spv;
+
     let ep = &module.entry_points[0];
     let mut options = spv::Options {
         bounds_check_policies: bounds(),
@@ -134,16 +138,41 @@ fn spirv(module: &Module, info: &ModuleInfo, points: bool) -> Result<Vec<u32>> {
     spv::write_vec(module, info, &options, Some(&pipe)).map_err(|e| e.to_string())
 }
 
+#[cfg(any(test, target_os = "macos"))]
 fn metal(
     module: &Module,
     info: &ModuleInfo,
-    resources: msl::EntryPointResources,
+    bindings: &[Resource],
     points: bool,
 ) -> Result<(String, String)> {
+    use naga::back::msl;
+
+    let mut map = msl::EntryPointResources {
+        sizes_buffer: Some(MSL_SIZES),
+        ..Default::default()
+    };
+    for rec in bindings {
+        let key = naga::ResourceBinding {
+            group: 0,
+            binding: rec.binding,
+        };
+        let mut slot = msl::BindTarget::default();
+        let index = rec.slot as u8;
+        match rec.kind {
+            UNIFORM | STORAGE | STORAGE_RW => {
+                slot.buffer = Some(index);
+                slot.mutable = rec.kind == STORAGE_RW;
+            }
+            TEXTURE => slot.texture = Some(index),
+            SAMPLER | COMPARISON => slot.sampler = Some(msl::BindSamplerTarget::Resource(index)),
+            _ => unreachable!(),
+        }
+        map.resources.insert(key, slot);
+    }
     let ep = &module.entry_points[0];
     let options = msl::Options {
         lang_version: (2, 4),
-        per_entry_point_map: [(ep.name.clone(), resources)].into(),
+        per_entry_point_map: [(ep.name.clone(), map)].into(),
         fake_missing_bindings: false,
         bounds_check_policies: bounds(),
         force_loop_bounding: true,
@@ -166,17 +195,8 @@ fn metal(
     Ok((source, name))
 }
 
-fn resources(
-    module: &Module,
-    info: &ModuleInfo,
-    target: c_int,
-    out: &mut CbShader,
-) -> Result<msl::EntryPointResources> {
+fn resources(module: &Module, info: &ModuleInfo, target: c_int, out: &mut CbShader) -> Result<()> {
     let usage = info.get_entry_point(0);
-    let mut map = msl::EntryPointResources {
-        sizes_buffer: Some(MSL_SIZES),
-        ..Default::default()
-    };
     let (mut buffers, mut textures, mut samplers) = (0, 0, 0);
     let mut shared = 0u64;
     for (handle, var) in module.global_variables.iter() {
@@ -209,7 +229,6 @@ fn resources(
             size_index,
             ..Default::default()
         };
-        let mut slot = msl::BindTarget::default();
         match var.space {
             AddressSpace::Uniform | AddressSpace::Storage { .. } => {
                 rec.kind = match var.space {
@@ -217,7 +236,6 @@ fn resources(
                         if module.entry_points[0].stage == ShaderStage::Vertex {
                             return Err("a vertex shader cannot bind writable storage".into());
                         }
-                        slot.mutable = true;
                         STORAGE_RW
                     }
                     AddressSpace::Storage { .. } => STORAGE,
@@ -227,7 +245,6 @@ fn resources(
                 // require this lower bound before restricting dynamic indices.
                 rec.min_bytes = ty.size(module.to_ctx());
                 rec.slot = buffers;
-                slot.buffer = Some(buffers as u8);
                 buffers += 1;
             }
             AddressSpace::Handle => match *ty {
@@ -253,13 +270,11 @@ fn resources(
                         _ => return Err("expected a 2D, 2D array, 3D or cube texture".into()),
                     };
                     rec.slot = textures;
-                    slot.texture = Some(textures as u8);
                     textures += 1;
                 }
                 TypeInner::Sampler { comparison } => {
                     rec.kind = if comparison { COMPARISON } else { SAMPLER };
                     rec.slot = samplers;
-                    slot.sampler = Some(msl::BindSamplerTarget::Resource(samplers as u8));
                     samplers += 1;
                 }
                 _ => return Err("unsupported GPU binding".into()),
@@ -272,12 +287,11 @@ fn resources(
         if target == SPV {
             rec.slot = rec.binding;
         }
-        map.resources.insert(key, slot);
         out.bindings[out.nbindings as usize] = rec;
         out.nbindings += 1;
     }
     out.bindings[..out.nbindings as usize].sort_unstable_by_key(|b| b.binding);
-    Ok(map)
+    Ok(())
 }
 
 // WGSL permits locations either directly on the parameters/result or
@@ -398,16 +412,20 @@ fn translate(source: &str, target: c_int, stage: c_int, out: &mut CbShader) -> R
         }
         out.workgroup = [x, y, z];
     }
-    let map = resources(&module, &info, target, out)?;
     let points = stage == POINT_VERTEX;
     match target {
+        #[cfg(any(test, target_os = "linux"))]
         SPV => {
+            resources(&module, &info, SPV, out)?;
             let words = spirv(&module, &info, points)?;
             out.entry[..name.len()].copy_from_slice(name.as_bytes());
             copy_data(out, &words)?;
         }
+        #[cfg(any(test, target_os = "macos"))]
         MSL => {
-            let (source, name) = metal(&module, &info, map, points)?;
+            resources(&module, &info, MSL, out)?;
+            let bindings = &out.bindings[..out.nbindings as usize];
+            let (source, name) = metal(&module, &info, bindings, points)?;
             if name.len() >= out.entry.len() {
                 return Err("Metal entry point name is too long".into());
             }
@@ -513,8 +531,10 @@ pub unsafe extern "C" fn cb_shader_translate(
     })
 }
 
+#[cfg(any(test, target_os = "linux"))]
 mod ptx;
 
+#[cfg(any(test, target_os = "linux"))]
 /// # Safety
 /// Same input, output and error buffers as cb_shader_translate.
 #[no_mangle]

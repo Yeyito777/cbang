@@ -3,5 +3,4 @@ build/
 *.dSYM/
 binary/
 data/
-deps/
 .DS_Store

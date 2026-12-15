@@ -477,9 +477,9 @@ plays silence.
 
 The [GPU guide](GPU.md) covers driver selection, build requirements and
 the CUDA interface. Graphics and compute run directly on Metal on macOS
-or Vulkan on Linux when built. WebGPU remains available as an optional driver.
+or Vulkan on Linux when built.
 
-`gpu_backend()` returns `GPU_METAL`, `GPU_VULKAN`, `GPU_WEBGPU` or 0.
+`gpu_backend()` returns `GPU_METAL`, `GPU_VULKAN` or 0.
 `gpu_vendor()` returns the PCI vendor ID, such as `GPU_APPLE`, `GPU_AMD`,
 `GPU_INTEL` or `GPU_NVIDIA`, or 0 when unknown. `gpu_frame_us()` returns
 the last completed GPU frame duration in microseconds, excluding window

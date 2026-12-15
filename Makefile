@@ -4,35 +4,23 @@ CFLAGS ?= -O2 -g -Wall -Wextra -Wno-format-nonliteral -Wno-missing-field-initial
 # Optional parts are found at build time. FEATURES is kept apart from CFLAGS so
 # that overriding CFLAGS (as test-sanitize does) keeps them.
 UNAME_S := $(shell uname -s)
-UNAME_M := $(shell uname -m)
 FEATURES =
 LIBS = -lm -ldl -lpthread
 ifeq ($(UNAME_S),Darwin)
-LIBS += -framework Foundation -framework CoreVideo -framework AudioToolbox
+LIBS += -framework Foundation -framework CoreFoundation -framework AudioToolbox
 endif
 
 SDL_LIBS := $(shell sdl2-config --libs 2>/dev/null)
 ifneq ($(SDL_LIBS),)
 FEATURES += -DCB_SDL $(shell sdl2-config --cflags 2>/dev/null)
 LIBS += $(SDL_LIBS)
-endif
-
-# Optional WebGPU compatibility driver: wgpu-native, fetched by `make deps` into deps/wgpu/<platform>
 ifeq ($(UNAME_S),Darwin)
-WGPU_DIR = deps/wgpu/macos-$(subst arm64,aarch64,$(UNAME_M))
-else
-WGPU_DIR = deps/wgpu/linux-$(UNAME_M)
-endif
-ifneq ($(wildcard $(WGPU_DIR)/lib/libwgpu_native.a),)
-FEATURES += -DCB_GPU -I$(WGPU_DIR)/include
-LIBS += $(WGPU_DIR)/lib/libwgpu_native.a
-ifeq ($(UNAME_S),Darwin)
-LIBS += -framework Metal -framework QuartzCore -framework CoreFoundation -framework CoreGraphics -framework IOKit
+LIBS += -framework CoreVideo
 endif
 endif
 
-SRC = src/main.c src/util.c src/lex.c src/parse.c src/modules.c src/check.c src/emit.c src/compile.c src/holder.c src/floor.c src/assets.c src/gpu.c src/gpu_cuda.c src/net.c src/effects.c src/keys.c
-HDR = src/upgrade.h src/islands.h src/generic.inc src/cbang.h src/rt.h src/floor.h src/gpu_cuda.h src/gpu_dispatch.h
+SRC = src/main.c src/util.c src/lex.c src/parse.c src/modules.c src/check.c src/emit.c src/compile.c src/holder.c src/floor.c src/assets.c src/gpu_cuda.c src/net.c src/effects.c src/keys.c
+HDR = src/upgrade.h src/islands.h src/generic.inc src/cbang.h src/rt.h src/floor.h src/gpu_cuda.h src/gpu_host.h
 
 # The direct graphics drivers share Naga for validated WGSL translation.
 # CUDA compute uses the dynamically loaded driver API and needs no SDK.
@@ -47,19 +35,21 @@ endif
 endif
 ifneq ($(filter 1 yes,$(ENABLED)),)
 FEATURES += -DCB_NATIVE_GPU
-HDR += src/gpu_native.h src/gpu_shader.h
-SHADER_LIB = build/native-shader.o
+HDR += src/gpu_shader.h
+SHADER_LIB = build/translator/release/libcbshader.a
 LIBS := $(SHADER_LIB) $(LIBS)
 ifeq ($(UNAME_S),Darwin)
 SRC += src/gpu_metal.m
 FEATURES += -fblocks
-LIBS += -framework Metal -framework QuartzCore -framework CoreFoundation -framework CoreGraphics -framework Security
+LIBS += -framework Metal -framework QuartzCore -framework CoreGraphics
 else
 SRC += src/gpu_vulkan.c
 HDR += src/gpu_present_vk.h
 FEATURES += $(shell pkg-config --cflags vulkan)
 LIBS += -lvulkan
 endif
+else
+SRC += src/gpu.c
 endif
 
 # BIN can be pointed elsewhere to build a second copy beside the one in use.
@@ -70,7 +60,7 @@ $(BIN): $(SRC) $(HDR) build/rt_h.c $(SHADER_LIB) Makefile build/gpu-config
 	$(CC) $(CFLAGS) $(FEATURES) -o $@.new $(SRC) build/rt_h.c $(LIBS)
 	mv $@.new $@
 
-# Re-link when a driver is enabled or disabled, including after make deps.
+# Re-link when a driver is enabled or disabled.
 build/gpu-config: FORCE
 	mkdir -p build
 	@printf '%s\n' '$(FEATURES)' '$(LIBS)' > $@.$$$$; \
@@ -78,25 +68,8 @@ build/gpu-config: FORCE
 
 FORCE:
 
-# Both static libraries include their own Rust runtime. Keep each runtime
-# private, exporting only the translator entry points to the C linker.
-build/native-shader.o: build/translator/release/libcbshader.a Makefile
-ifeq ($(UNAME_S),Darwin)
-	xcrun ld -r -arch $(UNAME_M) -platform_version macos 13.0 $$(xcrun --sdk macosx --show-sdk-version) \
-	    -u _cb_shader_validate -u _cb_shader_translate -u _cb_shader_free -u _cb_shader_ptx \
-	    -exported_symbol _cb_shader_validate -exported_symbol _cb_shader_translate -exported_symbol _cb_shader_free -exported_symbol _cb_shader_ptx \
-	    -o $@.new $<
-else
-	$(LD) -r --force-group-allocation -u cb_shader_validate -u cb_shader_translate -u cb_shader_free -u cb_shader_ptx -o $@.new $<
-	objcopy -G cb_shader_validate -G cb_shader_translate -G cb_shader_free -G cb_shader_ptx $@.new
-endif
-	mv $@.new $@
-
 build/translator/release/libcbshader.a: native-shader/Cargo.toml native-shader/Cargo.lock $(wildcard native-shader/src/*.rs) scripts/native-cargo.sh
 	sh scripts/native-cargo.sh build --release
-
-deps:
-	sh scripts/fetch-wgpu.sh
 
 # rt.h is embedded so the generated C can include it wherever cbang is installed
 build/rt_h.c: src/rt.h lib/scheduler.cbang
@@ -127,4 +100,4 @@ test-sanitize: build/rt_h.c
 clean:
 	rm -rf cbang build cbang.dSYM
 
-.PHONY: FORCE test test-sanitize clean deps
+.PHONY: FORCE test test-sanitize clean

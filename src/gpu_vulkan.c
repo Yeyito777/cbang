@@ -6,7 +6,7 @@
 #include "cbang.h"
 #include "rt.h"
 #include "floor.h"
-#include "gpu_native.h"
+#include "gpu_shader.h"
 #if __has_include(<X11/Xlib.h>)
 #define VK_USE_PLATFORM_XLIB_KHR
 #endif
@@ -30,21 +30,7 @@ static int fail(int code, const char *why) {
     return code;
 }
 
-/* copies the text of the last GPU error into dst; returns its length */
-static int32_t g_message(CbCtx *c, CbSlice dst) {
-    (void)c;
-    size_t n = strlen(gpu_msg);
-    if (n > dst.n) n = dst.n;
-    memcpy(dst.p, gpu_msg, n);
-    if (n < dst.n) memset((uint8_t *)dst.p + n, 0, dst.n - n);
-    return (int32_t)n;
-}
-
 static int window_w, window_h;      /* the window in physical pixels, told to us by the floor */
-void ngpu_window_size(int w, int h) {
-    __atomic_store_n(&window_w, w, __ATOMIC_RELAXED);
-    __atomic_store_n(&window_h, h, __ATOMIC_RELAXED);
-}
 
 #define MAX_RES 65536
 #define MAX_CANVAS 8192
@@ -93,7 +79,7 @@ static pthread_mutex_t queue_mu = PTHREAD_MUTEX_INITIALIZER, canvas_mu = PTHREAD
 static uint64_t presents, present_skips, present_errors;
 static int front_ready, carry, canvas_aa, made_aa;
 static int canvas_w = 960, canvas_h = 720, default_w = 960, default_h = 720;
-void ngpu_set_default_size(int w, int h) {
+void gpu_set_default_size(int w, int h) {
     if (state || w < 1 || h < 1 || w > MAX_CANVAS || h > MAX_CANVAS) return;
     canvas_w = default_w = w;
     canvas_h = default_h = h;
@@ -322,7 +308,7 @@ static VkQueryPool timestamps;
 static uint64_t timestamp_mask;
 static int frame_us;
 
-int ngpu_frame_us(void) { return frame_us; }
+static int32_t g_frame_us(CbCtx *c) { (void)c; return frame_us; }
 static uint32_t head, pending;
 static Buffer readback;
 static int readback_w, readback_h, capture_state;
@@ -596,7 +582,7 @@ static int gpu_start(void) {
     return 0;
 }
 
-int ngpu_vendor(void) { return gpu_start() ? (int)props.vendorID : 0; }
+static int32_t g_vendor(CbCtx *c) { (void)c; return gpu_start() ? (int)props.vendorID : 0; }
 
 #define NEED_GPU() do { if (!gpu_start()) return gpu_msg[0] ? CB_E_NOGPU : fail(CB_E_NOGPU, "no GPU is available"); } while (0)
 
@@ -1129,7 +1115,7 @@ static void remember(const char *hash, const PipeDesc *d) {
 /* The swap thread only needs the device, which Vulkan allows it to use
  * concurrently. No game objects or command pools cross this boundary. */
 static pthread_mutex_t warm_mu = PTHREAD_MUTEX_INITIALIZER;
-void ngpu_warm(const char *old_hash, const char *new_hash, const void *text, size_t n) {
+void gpu_warm(const char *old_hash, const char *new_hash, const void *text, size_t n) {
     if (state != 1 || lost || !n || n > 1024 * 1024) return;
     pthread_mutex_lock(&warm_mu);
     if (state != 1) { pthread_mutex_unlock(&warm_mu); return; }
@@ -1758,7 +1744,7 @@ static void frame_over(void) {
     frames_sent++;
 }
 
-uint64_t ngpu_frame_count(void) { return frames_sent; }
+uint64_t gpu_frame_count(void) { return frames_sent; }
 
 /* gpu_show(): the tick's frame goes to the window now, not at the tick's end,
  * so that what the tick still has to do cannot make it late. Only where the
@@ -1777,7 +1763,7 @@ static int32_t g_show(CbCtx *c) {
  * has finished is noticed. `patient` waits for the GPU to catch up, which is
  * what stepping by hand wants: the same steps then always give the same
  * result. A running game never waits. */
-void ngpu_tick_end(int patient) {
+void gpu_tick_end(int patient) {
     if (state != 1 || lost) return;
     if (in_pass) end_pass(0);
     frame_over();
@@ -1785,7 +1771,7 @@ void ngpu_tick_end(int patient) {
     pump();
 }
 
-const uint8_t *ngpu_capture(int *w, int *h, int wait_ms) {
+const uint8_t *gpu_capture(int *w, int *h, int wait_ms) {
     if (state != 1 || lost || in_pass || !frames_sent) return NULL;
     pump();
     if (!capture_state) {
@@ -1821,7 +1807,7 @@ const uint8_t *ngpu_capture(int *w, int *h, int wait_ms) {
 
 #include "gpu_present_vk.h"
 
-void ngpu_picture_size(int show_canvas, int fbw, int fbh, int *w, int *h) {
+void gpu_picture_size(int show_canvas, int fbw, int fbh, int *w, int *h) {
     pthread_mutex_lock(&canvas_mu);
     *w = show_canvas && surface_ok ? canvas_w : fbw;
     *h = show_canvas && surface_ok ? canvas_h : fbh;
@@ -1830,7 +1816,7 @@ void ngpu_picture_size(int show_canvas, int fbw, int fbh, int *w, int *h) {
 
 /* Leave the old objects on the old device. Seed every slot with its last
  * generation, including previously freed slots and those from earlier upgrades. */
-int ngpu_resume_devices(DeviceState *d, int load) {
+static int g_resume_devices(DeviceState *d, int load) {
     if (load && d->gpu) {
         if (!gpu_start()) return -1;
         if ((canvas_w != (int)d->width || canvas_h != (int)d->height) && g_resize(NULL, d->width, d->height)) return -1;
@@ -1854,7 +1840,7 @@ int ngpu_resume_devices(DeviceState *d, int load) {
     return live;
 }
 
-void ngpu_stats(Buf *b) {
+static void g_stats(Buf *b) {
     if (state != 1) { buf_printf(b, "GPU: %s\n", state ? (gpu_msg[0] ? gpu_msg : "unavailable") : "not used yet"); return; }
     int live = 0;
     for (uint32_t i = 1; i < res_top; i++) live += res[i].kind != R_FREE;
@@ -1880,7 +1866,7 @@ void ngpu_stats(Buf *b) {
                        (unsigned long long)build_n[k], build_sum[k] / (double)build_n[k], build_max[k], build_last[k]);
 }
 
-void ngpu_restart(void) {
+static void g_restart(void) {
     if (state != 1 || lost) return;
     if (in_pass) end_pass(0);
     for (uint32_t i = 1; i < res_top; i++) if (res[i].obj) drop(res[i].obj);
@@ -1892,7 +1878,7 @@ void ngpu_restart(void) {
     pump();
 }
 
-void ngpu_shutdown(void) {
+static void g_shutdown(void) {
     state = -1;
     pthread_mutex_lock(&warm_mu);
     if (dev) {
@@ -1925,65 +1911,6 @@ void ngpu_shutdown(void) {
     pthread_mutex_unlock(&warm_mu);
 }
 
-static int32_t g_window_width(CbCtx *c) {
-    (void)c;
-    int w = __atomic_load_n(&window_w, __ATOMIC_RELAXED);
-    return w > 0 ? w : g_width(c);
-}
-
-static int32_t g_window_height(CbCtx *c) {
-    (void)c;
-    int h = __atomic_load_n(&window_h, __ATOMIC_RELAXED);
-    return h > 0 ? h : g_height(c);
-}
-
-void ngpu_fill_host(CbHost *h) {
-    h->gpu_ok = g_ok;
-    h->gpu_width = g_width;
-    h->gpu_height = g_height;
-    h->gpu_message = g_message;
-    h->gpu_resize = g_resize;
-    h->gpu_shader = g_shader;
-    h->gpu_buffer = g_buffer;
-    h->gpu_write_floats = g_write;
-    h->gpu_write_ints = g_write;
-    h->gpu_texture = g_texture;
-    h->gpu_texture_write = g_texture_write;
-    h->gpu_pipeline = g_pipeline;
-    h->gpu_bind = g_bind;
-    h->gpu_begin = g_begin;
-    h->gpu_resume = g_resume;
-    h->gpu_draw = g_draw;
-    h->gpu_draw_indexed = g_draw_indexed;
-    h->gpu_end = g_end;
-    h->gpu_free = g_free;
-    h->gpu_pipeline_with = g_pipeline_with;
-    h->gpu_texture_with = g_texture_with;
-    h->gpu_texture_write_rect = g_texture_write_rect;
-    h->gpu_texture_write_bytes = g_texture_write_bytes;
-    h->gpu_texture_write_floats = g_texture_write_floats;
-    h->gpu_begin_depth = g_begin_depth;
-    h->gpu_resume_depth = g_resume_depth;
-    h->gpu_begin_targets = g_begin_targets;
-    h->gpu_draw_instanced = g_draw_instanced;
-    h->gpu_draw_indexed_instanced = g_draw_indexed_instanced;
-    h->gpu_scissor = g_scissor;
-    h->gpu_viewport = g_viewport;
-    h->gpu_antialias = g_antialias;
-    h->gpu_draw_from = g_draw_from;
-    h->gpu_draw_indexed_from = g_draw_indexed_from;
-    h->gpu_draw_list = g_draw_list;
-    h->gpu_draw_indexed_list = g_draw_indexed_list;
-    h->gpu_texture_array = g_texture_array;
-    h->gpu_texture_3d = g_texture_3d;
-    h->gpu_busy = g_busy;
-    h->gpu_show = g_show;
-    h->gpu_texture_write_layer = g_texture_write_layer;
-    h->gpu_compute = g_compute;
-    h->gpu_run = g_run;
-    h->gpu_read_request = g_read_request;
-    h->gpu_read_floats = g_read;
-    h->gpu_read_ints = g_read;
-    h->window_width = g_window_width;
-    h->window_height = g_window_height;
-}
+#define GPU_NAME "vulkan"
+#define GPU_CODE 3
+#include "gpu_host.h"

@@ -252,7 +252,8 @@ static const struct { const char *name; int value; } builtin_consts[] = {
     { "GPU_VERTEX", 1 }, { "GPU_INDEX", 2 }, { "GPU_UNIFORM", 3 }, { "GPU_NEAREST", 0 }, { "GPU_LINEAR", 1 },
     { "GPU_BLEND_NONE", 0 }, { "GPU_BLEND_ALPHA", 1 }, { "GPU_BLEND_ADD", 2 },
     { "GPU_TRIANGLES", 0 }, { "GPU_LINES", 16 }, { "GPU_POINTS", 32 }, { "GPU_TRIANGLE_STRIP", 48 }, { "GPU_LINE_STRIP", 64 },
-    { "GPU_WEBGPU", 1 }, { "GPU_METAL", 2 }, { "GPU_VULKAN", 3 },
+    /* Backend 1 is retired. */
+    { "GPU_METAL", 2 }, { "GPU_VULKAN", 3 },
     { "GPU_APPLE", 0x106b }, { "GPU_AMD", 0x1002 }, { "GPU_INTEL", 0x8086 }, { "GPU_NVIDIA", 0x10de },
     { "CUDA_ADD_I32", 1 }, { "CUDA_MUL_I32", 2 }, { "CUDA_ADD_F32", 3 }, { "CUDA_MUL_F32", 4 },
     { "CUDA_SCAN_U32", 5 }, { "CUDA_SORT_U32", 6 }, { "CUDA_COMPACT_U32", 7 }, { "CUDA_FRUSTUM_F32", 8 },

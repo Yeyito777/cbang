@@ -53,6 +53,8 @@ fn unsized_buffers() {
     assert_eq!(s.workgroup, [8, 2, 1]);
     assert_eq!((s.nbindings, s.nsizes), (3, 2));
     let [uni, src, dst, ..] = s.bindings;
+    // Metal slots follow declaration order even after sorting by binding.
+    assert_eq!((uni.slot, src.slot, dst.slot), (2, 1, 0));
     assert_eq!((uni.kind, uni.min_bytes, uni.size_index), (UNIFORM, 4, -1));
     assert_eq!(
         (src.binding, src.kind, src.min_bytes, src.size_index),
@@ -67,7 +69,12 @@ fn unsized_buffers() {
     assert!(text.contains("metal::min") && text.contains("loop_bound"));
     let (s, code) = compile(COMPUTE_SHADER, SPV, COMPUTE).unwrap();
     assert_eq!(s.nsizes, 0);
-    assert_eq!(s.bindings[2].slot, 3);
+    let [uni, src, dst, ..] = s.bindings;
+    assert_eq!((uni.slot, src.slot, dst.slot), (0, 1, 3));
+    assert_eq!(
+        (uni.size_index, src.size_index, dst.size_index),
+        (-1, -1, -1)
+    );
     assert_eq!(&code[..4], &0x07230203u32.to_ne_bytes());
 }
 
@@ -106,6 +113,8 @@ fn entry_points() {
         );
         if target == MSL {
             assert_eq!((tex.slot, sampler.slot), (0, 0));
+        } else {
+            assert_eq!((tex.slot, sampler.slot), (20, 21));
         }
     }
 }

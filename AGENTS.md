@@ -39,14 +39,10 @@ describes the language as implemented; keep it in step with the compiler.
 - The compiler passes are `src/lex.c`, `parse.c`, `check.c`, `emit.c`;
   `effects.c` is the read/write analysis behind `parallel`;
   `src/rt.h` is the ABI shared with generated code; `src/holder.c` owns a
-  running program's memory and performs swaps; `src/floor.c`, `src/gpu.c` and `src/net.c` are the devices.
-- In `src/gpu.c`, some wgpu-native calls abort the process on error instead
-  of reporting it: `wgpuQueueSubmit`, `wgpuDevicePopErrorScope` on an empty
-  stack, `wgpuSurfaceConfigure`, `wgpuSurfaceGetCurrentTexture`,
-  `wgpuBufferGetConstMappedRange`, and any call given a NULL object. Keep to
-  the rules in DESIGN.md ("GPU"): never call a `Destroy` function, hand work
-  over only through `hand_over()` after a clean scope, open scopes only with
-  `scope_begin` / `scope_push`. Before using a wgpu-native call that is new to
-  this file, read its body in wgpu-native's `src/lib.rs` for `panic!`,
-  `expect` and `handle_error_fatal`.
+  running program's memory and performs swaps. The devices are in
+  `src/floor.c`, `src/net.c`, `src/gpu_metal.m`, `src/gpu_vulkan.c` and
+  `src/gpu_cuda.c`. Builds without graphics use `src/gpu.c`.
+- The graphics drivers share `src/gpu_host.h`. Validate handles and resource
+  types before encoding. Metal command buffers retain resources. On Vulkan,
+  release resources after the submission fence signals. See DESIGN.md, "GPU".
 - Generated C must never rely on C undefined behaviour.

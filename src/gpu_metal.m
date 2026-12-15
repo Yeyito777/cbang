@@ -4,7 +4,7 @@
 #include "cbang.h"
 #include "rt.h"
 #include "floor.h"
-#include "gpu_native.h"
+#include "gpu_shader.h"
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <math.h>
@@ -24,21 +24,7 @@ static int fail(int code, const char *why) {
     return code;
 }
 
-/* copies the text of the last GPU error into dst; returns its length */
-static int32_t g_message(CbCtx *c, CbSlice dst) {
-    (void)c;
-    size_t n = strlen(gpu_msg);
-    if (n > dst.n) n = dst.n;
-    memcpy(dst.p, gpu_msg, n);
-    if (n < dst.n) memset((uint8_t *)dst.p + n, 0, dst.n - n);
-    return (int32_t)n;
-}
-
 static int window_w, window_h;      /* the window in physical pixels, told to us by the floor */
-void ngpu_window_size(int w, int h) {
-    __atomic_store_n(&window_w, w, __ATOMIC_RELAXED);
-    __atomic_store_n(&window_h, h, __ATOMIC_RELAXED);
-}
 
 #define MAX_RES 65536
 #define MAX_CANVAS 8192
@@ -136,7 +122,7 @@ static int surface_ok;
 static int canvas_w = 960, canvas_h = 720, canvas_made_w, canvas_made_h;
 static int default_w = 960, default_h = 720;    /* the canvas a program starts with */
 
-void ngpu_set_default_size(int w, int h) {
+void gpu_set_default_size(int w, int h) {
     if (state || w < 1 || h < 1 || w > MAX_CANVAS || h > MAX_CANVAS) return;
     canvas_w = default_w = w;
     canvas_h = default_h = h;
@@ -265,7 +251,7 @@ typedef struct {
 } FrameTime;
 static FrameTime *timing;
 
-int ngpu_frame_us(void) { return __atomic_load_n(&frame_us, __ATOMIC_ACQUIRE); }
+static int32_t g_frame_us(CbCtx *c) { (void)c; return __atomic_load_n(&frame_us, __ATOMIC_ACQUIRE); }
 
 static void release_timing(FrameTime *t) {
     if (!t || __atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL)) return;
@@ -1042,7 +1028,7 @@ static int g_compute(CbCtx *c, int32_t shader, int32_t *out) {
 
 /* On the swap worker compile the previous layout, or infer a layout from
  * reflection on the first edit. Only the driver cache is shared. */
-void ngpu_warm(const char *old_hash, const char *new_hash, const void *text, size_t n) {
+void gpu_warm(const char *old_hash, const char *new_hash, const void *text, size_t n) {
     if (state != 1 || !n || n > 1024*1024) return;
     double t0 = ms_now();
     Recipe todo[16];
@@ -1644,7 +1630,7 @@ static void frame_over(void) {
     }
 }
 
-uint64_t ngpu_frame_count(void) { return frames_sent; }
+uint64_t gpu_frame_count(void) { return frames_sent; }
 
 /* gpu_show(): the tick's frame goes to the window now, not at the tick's end,
  * so that what the tick still has to do cannot make it late. Only where the
@@ -1663,7 +1649,7 @@ static int32_t g_show(CbCtx *c) {
  * has finished is noticed. `patient` waits for the GPU to catch up, which is
  * what stepping by hand wants: the same steps then always give the same
  * result. A running game never waits. */
-void ngpu_tick_end(int patient) {
+void gpu_tick_end(int patient) {
     if (state != 1) return;
     if (in_pass) end_pass(0);
     frame_over();
@@ -1685,7 +1671,7 @@ static id<MTLCommandBuffer> capture;
 static uint8_t *frame_px;
 static int readback_w, readback_h;
 
-const uint8_t *ngpu_capture(int *w, int *h, int wait_ms) {
+const uint8_t *gpu_capture(int *w, int *h, int wait_ms) {
     if (state != 1 || in_pass || !frames_sent) return NULL;
     if (!capture) {
         size_t row = (canvas_w*4 + 255) & ~255;
@@ -1735,7 +1721,7 @@ static id<MTLRenderPipelineState> presenter_pipe;
 static id<MTLSamplerState> nearest, linear;
 static id<MTLTexture> framebuffer;
 
-int ngpu_window_attach(int kind, void *a, void *b) {
+int gpu_window_attach(int kind, void *a, void *b) {
     (void)b;
     if (state || kind != 1 || !a) return 0;
     @autoreleasepool {
@@ -1762,10 +1748,10 @@ int ngpu_window_attach(int kind, void *a, void *b) {
     }
 }
 
-int ngpu_window_shown(void) { return surface_ok; }
+int gpu_window_shown(void) { return surface_ok; }
 
 /* the size of the picture being shown, for placing the pointer */
-void ngpu_picture_size(int show_canvas, int fbw, int fbh, int *w, int *h) {
+void gpu_picture_size(int show_canvas, int fbw, int fbh, int *w, int *h) {
     pthread_mutex_lock(&canvas_mu);
     *w = show_canvas && surface_ok ? canvas_w : fbw;
     *h = show_canvas && surface_ok ? canvas_h : fbh;
@@ -1844,7 +1830,7 @@ static int present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
     return 1;
 }
 
-int ngpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
+int gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
     @autoreleasepool {
         int ok = present(fb,fbw,fbh,show_canvas);
         __atomic_add_fetch(ok ? &presents : &present_skips,1,__ATOMIC_RELAXED);
@@ -1852,7 +1838,7 @@ int ngpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
     }
 }
 
-int ngpu_resume_devices(DeviceState *d, int load) {
+static int g_resume_devices(DeviceState *d, int load) {
     if (load && d->gpu) {
         if (!gpu_start()) return -1;
         if ((canvas_w != (int)d->width || canvas_h != (int)d->height) && g_resize(NULL, d->width, d->height)) return -1;
@@ -1876,7 +1862,7 @@ int ngpu_resume_devices(DeviceState *d, int load) {
     return live;
 }
 
-void ngpu_stats(Buf *b) {
+static void g_stats(Buf *b) {
     if (state != 1) { buf_printf(b, "GPU: %s\n", state ? (gpu_msg[0] ? gpu_msg : "unavailable") : "not used yet"); return; }
     int live = 0;
     for (uint32_t i = 1; i < res_top; i++) live += res[i].kind != R_FREE;
@@ -1908,7 +1894,8 @@ void ngpu_stats(Buf *b) {
                        (unsigned long long)build_n[k], build_sum[k] / (double)build_n[k], build_max[k], build_last[k]);
 }
 
-int ngpu_vendor(void) {
+static int32_t g_vendor(CbCtx *c) {
+    (void)c;
 #if defined(__arm64__)
     return 0x106b;
 #else
@@ -1936,14 +1923,14 @@ static void reset(void) {
     for (uint32_t i = 1; i < res_top; i++) if (res[i].kind != R_FREE) drop(&res[i]);
 }
 
-void ngpu_restart(void) {
+static void g_restart(void) {
     if (state != 1) return;
     reset();
     canvas_aa = 0;
     make_canvas(default_w,default_h);
 }
 
-void ngpu_shutdown(void) {
+static void g_shutdown(void) {
     if (state == -2) return;
     state = -2;
     reset();
@@ -1954,65 +1941,6 @@ void ngpu_shutdown(void) {
     [queue release]; [dev release];
 }
 
-static int32_t g_window_width(CbCtx *c) {
-    (void)c;
-    int w = __atomic_load_n(&window_w, __ATOMIC_RELAXED);
-    return w > 0 ? w : g_width(c);
-}
-
-static int32_t g_window_height(CbCtx *c) {
-    (void)c;
-    int h = __atomic_load_n(&window_h, __ATOMIC_RELAXED);
-    return h > 0 ? h : g_height(c);
-}
-
-void ngpu_fill_host(CbHost *h) {
-    h->gpu_ok = g_ok;
-    h->gpu_width = g_width;
-    h->gpu_height = g_height;
-    h->gpu_message = g_message;
-    h->gpu_resize = g_resize;
-    h->gpu_shader = g_shader;
-    h->gpu_buffer = g_buffer;
-    h->gpu_write_floats = g_write;
-    h->gpu_write_ints = g_write;
-    h->gpu_texture = g_texture;
-    h->gpu_texture_write = g_texture_write;
-    h->gpu_pipeline = g_pipeline;
-    h->gpu_bind = g_bind;
-    h->gpu_begin = g_begin;
-    h->gpu_resume = g_resume;
-    h->gpu_draw = g_draw;
-    h->gpu_draw_indexed = g_draw_indexed;
-    h->gpu_end = g_end;
-    h->gpu_free = g_free;
-    h->gpu_pipeline_with = g_pipeline_with;
-    h->gpu_texture_with = g_texture_with;
-    h->gpu_texture_write_rect = g_texture_write_rect;
-    h->gpu_texture_write_bytes = g_texture_write_bytes;
-    h->gpu_texture_write_floats = g_texture_write_floats;
-    h->gpu_begin_depth = g_begin_depth;
-    h->gpu_resume_depth = g_resume_depth;
-    h->gpu_begin_targets = g_begin_targets;
-    h->gpu_draw_instanced = g_draw_instanced;
-    h->gpu_draw_indexed_instanced = g_draw_indexed_instanced;
-    h->gpu_scissor = g_scissor;
-    h->gpu_viewport = g_viewport;
-    h->gpu_antialias = g_antialias;
-    h->gpu_draw_from = g_draw_from;
-    h->gpu_draw_indexed_from = g_draw_indexed_from;
-    h->gpu_draw_list = g_draw_list;
-    h->gpu_draw_indexed_list = g_draw_indexed_list;
-    h->gpu_texture_array = g_texture_array;
-    h->gpu_texture_3d = g_texture_3d;
-    h->gpu_busy = g_busy;
-    h->gpu_show = g_show;
-    h->gpu_texture_write_layer = g_texture_write_layer;
-    h->gpu_compute = g_compute;
-    h->gpu_run = g_run;
-    h->gpu_read_request = g_read_request;
-    h->gpu_read_floats = g_read;
-    h->gpu_read_ints = g_read;
-    h->window_width = g_window_width;
-    h->window_height = g_window_height;
-}
+#define GPU_NAME "metal"
+#define GPU_CODE 2
+#include "gpu_host.h"
