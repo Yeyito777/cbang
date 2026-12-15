@@ -36,8 +36,10 @@ void init() {
     v.amount += 1L;
     try push(Data::rows, v);
 }
+int completed;
 void tick() {
-    int created = try island_start(1, Data::worker, 30);
+    int created = island_start(1, Data::worker, 30) catch (e) { if (e == Busy) { return; } fail e; }
+    completed += 1;
     phase(25) Data::step() protect(Data::keep);
     if (try setup()) { print("result", Data::keep, len(Data::rows), Data::grid[0][1], Data::grid[1][1]); }
 }
@@ -58,7 +60,14 @@ migrate state.Data::rows to Data::list;
 migrate state.Data::grid to Data::table;
 CB
 "$cb" apply "$d" --quick
-"$cb" step "$d" 1
+# The previous layout's worker may still be retiring. Advance only until
+# the next successful task iteration, keeping the saved task position.
+i=0
+until "$cb" dump "$d" | grep -q '^  completed = 2$'; do
+    i=$((i+1))
+    if [ "$i" -gt 50 ]; then cat "$d/log"; exit 1; fi
+    "$cb" step "$d" 1
+done
 "$cb" upgrade "$d"
 wait "$pid"
 pid=

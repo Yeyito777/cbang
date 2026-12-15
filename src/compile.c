@@ -324,7 +324,7 @@ int cb_compile(const char *dir, const char *from_schema, const char *from_text, 
     }
 
     size_t unit_min;
-    int jobs = cc_jobs(&unit_min), over_stack;
+    int jobs = cc_jobs(&unit_min), retry_whole;
     /* Compiled in pieces, a function inlined in one file can be left out of line
      * (it is called from another piece), and the stack bound counts its frame
      * again; in a recursion, times its depth limit (AnyCraft, Nov 2026, Apple
@@ -332,7 +332,7 @@ int cb_compile(const char *dir, const char *from_schema, const char *from_text, 
      * build in pieces over the limit is made again in one file, as cbang
      * always built, so what built before still builds. */
 again:
-    over_stack = 0;
+    retry_whole = 0;
     char *c_src = cb_emit_units(p, res->code_hash, res->source_hash, schema_hash, changed ? from_schema : "", jobs, unit_min);
     /* the compiler's own files are this process's: two builds of one version at once (a start and
      * `cbang build`) each make their own, and the library is moved into place whole */
@@ -395,11 +395,16 @@ again:
         }
         res->stack_bound = have_su ? cb_stack_bound(p, su.p) : -1;
         free(su.p);
-        if (!have_su || !su.n) {
+        if (nunits && (!have_su || !su.n)) {
+            /* Clang can eliminate a whole split unit and omit its .su.
+             * Retry as one unit and require a complete report there. */
+            retry_whole = 1;
+            bad = 1;
+        } else if (!have_su || !su.n) {
             diag(none, "the C compiler did not report stack usage; cannot check this build");
             bad = 1;
         } else if (res->stack_bound > stack_limit(holder_level) && nunits) {
-            over_stack = 1;
+            retry_whole = 1;
             bad = 1;
         } else if (res->stack_bound > stack_limit(holder_level)) {
             diag(none, "this program can need up to %ld KB of stack, more than the %ld KB available: lower a `depth(...)` limit or move large locals into globals or pooled structs",
@@ -417,7 +422,7 @@ again:
     if (nunits) unlink(head_path);
     unlink(err_path);
     unlink(tmp_lib);
-    if (over_stack && jobs > 1) {
+    if (retry_whole && jobs > 1) {
         jobs = 1;
         goto again;
     }

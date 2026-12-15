@@ -217,6 +217,23 @@ typedef struct CbHost {
     int (*island_stop)(CbCtx *, int32_t id);
     /* floor level 17: generated phase boundaries only */
     void (*phase_error)(int32_t code, const char *phase);
+    /* floor level 20: GPU backend identity and CUDA compute queue */
+    int32_t (*gpu_backend)(CbCtx *);
+    int32_t (*gpu_vendor)(CbCtx *);
+    int32_t (*cuda_ok)(CbCtx *);
+    int32_t (*cuda_busy)(CbCtx *);
+    int32_t (*cuda_message)(CbCtx *, CbSlice dst);
+    int (*cuda_buffer)(CbCtx *, int32_t bytes, int32_t *out);
+    int (*cuda_free)(CbCtx *, int32_t buffer);
+    int (*cuda_write_ints)(CbCtx *, int32_t buffer, int32_t offset, CbSlice data);
+    int (*cuda_write_floats)(CbCtx *, int32_t buffer, int32_t offset, CbSlice data);
+    int (*cuda_run)(CbCtx *, int32_t op, int32_t dst, int32_t src, int32_t aux, int32_t count);
+    int (*cuda_read_request)(CbCtx *, int32_t buffer);
+    int32_t (*cuda_read_ints)(CbCtx *, int32_t buffer, int32_t offset, CbSlice dst);
+    int32_t (*cuda_read_floats)(CbCtx *, int32_t buffer, int32_t offset, CbSlice dst);
+    int (*cuda_kernel)(CbCtx *, CbSlice wgsl, int32_t *out);
+    int (*cuda_dispatch)(CbCtx *, int32_t kernel, CbSlice buffers, int32_t count);
+    int32_t (*gpu_frame_us)(CbCtx *);
 } CbHost;
 
 struct CbCtx {

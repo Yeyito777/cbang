@@ -147,9 +147,15 @@ below exists to keep the two cleanly separable.
 
 ## GPU
 
-- Shaders are data handed to a validating floor (wgpu-native, the WebGPU
-  implementation browsers use). A wrong shader or draw is an Error with a
-  message.
+- Shaders are WGSL data handed to a validating floor. A wrong shader or
+  draw is an Error with a message. The direct drivers validate with Naga
+  and translate to MSL for Metal or SPIR-V for Vulkan. Reflection supplies
+  the stage layouts the floor checks before encoding work. WebGPU is an
+  optional compatibility driver.
+- CUDA uses a separate bounded queue with checked handles. Only built-in
+  operations and the [checked WGSL subset](native-shader/CUDA.md) can
+  reach the driver. Generated PTX guards every storage access. The game
+  never supplies device pointers or executable code.
 - GPU objects are integer handles checked on every use, held in the floor, so
   they survive swaps.
 - A tick never waits for the GPU. A frame still in progress makes the next one
@@ -174,7 +180,11 @@ below exists to keep the two cleanly separable.
   float and depth textures, compute shaders, and buffers a compute shader
   writes and a draw reads. What stays out is what C! can do itself (matrices,
   meshes, cameras, text).
-- The GPU library reports most mistakes as errors, but a few it answers by
+- Metal command buffers retain the objects they reference. Vulkan frees
+  retired objects and collects readbacks behind signalled submission fences.
+  Both drivers invalidate a freed handle immediately. Completed frame
+  timestamps can inform later ticks without waiting on the device.
+- The WebGPU compatibility library reports most mistakes as errors, but a few it answers by
   aborting the process: anything wrong with work at the moment it is handed
   over (a buffer or texture in it that was destroyed, work whose recording
   failed), closing an error scope that is not open, and setting up a window

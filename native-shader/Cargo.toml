@@ -1,0 +1,11 @@
+[package]
+name = "cbshader"
+edition = "2021"
+version = "0.1.0"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+naga = { version = "29", features = ["wgsl-in", "spv-out", "msl-out"] }

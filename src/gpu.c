@@ -1,4 +1,5 @@
-/* gpu.c: the GPU as a floor device.
+/* gpu.c: the GPU as a floor device. See gpu_dispatch.h for device selection.
+ * This translation unit also supplies the optional WebGPU backend.
  *
  * A program gets shaders (WGSL text), buffers, textures, render and compute
  * pipelines, and draw calls. Everything is named by integer handles that are
@@ -43,7 +44,7 @@ static int32_t g_message(CbCtx *c, CbSlice dst) {
 }
 
 static int window_w, window_h;      /* the window in physical pixels, told to us by the floor */
-void gpu_window_size(int w, int h) {
+static void compat_gpu_window_size(int w, int h) {
     __atomic_store_n(&window_w, w, __ATOMIC_RELAXED);
     __atomic_store_n(&window_h, h, __ATOMIC_RELAXED);
 }
@@ -88,7 +89,7 @@ static int g_free(CbCtx *c, int32_t h) { (void)c; (void)h; return no_gpu(); }
 static int g_antialias(CbCtx *c, int32_t on) { (void)c; (void)on; return no_gpu(); }
 static int32_t g_busy(CbCtx *c) { (void)c; return 0; }
 static int32_t g_show(CbCtx *c) { (void)c; return 0; }
-uint64_t gpu_frame_count(void) { return 0; }
+static uint64_t compat_gpu_frame_count(void) { return 0; }
 static int g_draw_from(CbCtx *c, int32_t p, int32_t b, int32_t v, int32_t i, int32_t f, int32_t n, int32_t fi, int32_t k) { (void)c; (void)p; (void)b; (void)v; (void)i; (void)f; (void)n; (void)fi; (void)k; return no_gpu(); }
 static int g_draw_indexed_from(CbCtx *c, int32_t p, int32_t b, int32_t v, int32_t i, int32_t x, int32_t f, int32_t n, int32_t bv, int32_t fi, int32_t k) { (void)c; (void)p; (void)b; (void)v; (void)i; (void)x; (void)f; (void)n; (void)bv; (void)fi; (void)k; return no_gpu(); }
 static int g_draw_list(CbCtx *c, int32_t p, int32_t b, int32_t v, int32_t i, CbSlice l, int32_t n) { (void)c; (void)p; (void)b; (void)v; (void)i; (void)l; (void)n; return no_gpu(); }
@@ -96,22 +97,22 @@ static int g_draw_indexed_list(CbCtx *c, int32_t p, int32_t b, int32_t v, int32_
 static int g_texture_array(CbCtx *c, int32_t w, int32_t h, int32_t l, int32_t f, int32_t *o) { (void)c; (void)w; (void)h; (void)l; (void)f; (void)o; return no_gpu(); }
 static int g_texture_3d(CbCtx *c, int32_t w, int32_t h, int32_t d, int32_t f, int32_t fl, int32_t *o) { (void)c; (void)w; (void)h; (void)d; (void)f; (void)fl; (void)o; return no_gpu(); }
 static int g_texture_write_layer(CbCtx *c, int32_t t, int32_t l, CbSlice d) { (void)c; (void)t; (void)l; (void)d; return no_gpu(); }
-void gpu_tick_end(int patient) { (void)patient; }
-void gpu_restart(void) { }
-void gpu_warm(const char *old_hash, const char *new_hash, const void *text, size_t n) { (void)old_hash; (void)new_hash; (void)text; (void)n; }
-void gpu_set_default_size(int w, int h) { (void)w; (void)h; }
-const uint8_t *gpu_capture(int *w, int *h, int wait_ms) { (void)w; (void)h; (void)wait_ms; return NULL; }
-int gpu_window_attach(int kind, void *a, void *b) { (void)kind; (void)a; (void)b; return 0; }
-int gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) { (void)fb; (void)fbw; (void)fbh; (void)show_canvas; return 0; }
-int gpu_window_shown(void) { return 0; }
-void gpu_picture_size(int show_canvas, int fbw, int fbh, int *w, int *h) { (void)show_canvas; *w = fbw; *h = fbh; }
-void gpu_shutdown(void) { }
-int gpu_resume_devices(DeviceState *d, int load) {
+static void compat_gpu_tick_end(int patient) { (void)patient; }
+static void compat_gpu_restart(void) { }
+static void compat_gpu_warm(const char *old_hash, const char *new_hash, const void *text, size_t n) { (void)old_hash; (void)new_hash; (void)text; (void)n; }
+static void compat_gpu_set_default_size(int w, int h) { (void)w; (void)h; }
+static const uint8_t *compat_gpu_capture(int *w, int *h, int wait_ms) { (void)w; (void)h; (void)wait_ms; return NULL; }
+static int compat_gpu_window_attach(int kind, void *a, void *b) { (void)kind; (void)a; (void)b; return 0; }
+static int compat_gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) { (void)fb; (void)fbw; (void)fbh; (void)show_canvas; return 0; }
+static int compat_gpu_window_shown(void) { return 0; }
+static void compat_gpu_picture_size(int show_canvas, int fbw, int fbh, int *w, int *h) { (void)show_canvas; *w = fbw; *h = fbh; }
+static void compat_gpu_shutdown(void) { }
+static int compat_gpu_resume_devices(DeviceState *d, int load) {
     if (load && d->gpu) return -1;
     for (int i = 1; i < 65536; i++) if (d->resources[i]) return -1;
     return 0;
 }
-void gpu_stats(Buf *b) { buf_puts(b, "no GPU support in this build\n"); }
+static void compat_gpu_stats(Buf *b) { buf_puts(b, "no GPU support in this build\n"); }
 
 #else
 
@@ -219,7 +220,7 @@ static int canvas_w = 960, canvas_h = 720, canvas_made_w, canvas_made_h;
 static int default_w = 960, default_h = 720;    /* the canvas a program starts with */
 static uint32_t canvas_serial;          /* changes whenever the canvas texture is replaced */
 
-void gpu_set_default_size(int w, int h) {
+static void compat_gpu_set_default_size(int w, int h) {
     if (state || w < 1 || h < 1 || w > MAX_CANVAS || h > MAX_CANVAS) return;
     canvas_w = default_w = w;
     canvas_h = default_h = h;
@@ -691,7 +692,7 @@ static void on_scratch(WGPURequestDeviceStatus st, WGPUDevice d, WGPUStringView 
 /* Runs on the swap's background thread. old_hash is the content the file had
  * (NULL for a new file), new_hash and text what it has now. Touches only the
  * scratch device. */
-void gpu_warm(const char *old_hash, const char *new_hash, const void *text, size_t n) {
+static void compat_gpu_warm(const char *old_hash, const char *new_hash, const void *text, size_t n) {
     if (state != 1 || lost || n == 0 || n > 1024 * 1024) return;
     size_t len = strnlen(text, n);
     static Recipe todo[16];
@@ -1827,7 +1828,7 @@ static void frame_over(void) {
     wgpuQueueOnSubmittedWorkDone(queue, wi);
 }
 
-uint64_t gpu_frame_count(void) { return frames_sent; }
+static uint64_t compat_gpu_frame_count(void) { return frames_sent; }
 
 /* gpu_show(): the tick's frame goes to the window now, not at the tick's end,
  * so that what the tick still has to do cannot make it late. Only where the
@@ -1846,7 +1847,7 @@ static int32_t g_show(CbCtx *c) {
  * has finished is noticed. `patient` waits for the GPU to catch up, which is
  * what stepping by hand wants: the same steps then always give the same
  * result. A running game never waits. */
-void gpu_tick_end(int patient) {
+static void compat_gpu_tick_end(int patient) {
     if (state != 1) return;
     if (in_pass) end_pass(0);
     frame_over();
@@ -1874,7 +1875,7 @@ static void on_capture(WGPUMapAsyncStatus st, WGPUStringView msg, void *u1, void
 }
 static int capture_now(void) { return __atomic_load_n(&capture_state, __ATOMIC_ACQUIRE); }
 
-const uint8_t *gpu_capture(int *w, int *h, int wait_ms) {
+static const uint8_t *compat_gpu_capture(int *w, int *h, int wait_ms) {
     if (state != 1 || in_pass || !frames_sent) return NULL;
     uint32_t row = ((uint32_t)canvas_w * 4 + 255u) & ~255u;
     if (capture_now() == 0) {
@@ -1963,7 +1964,7 @@ static const char *blit_wgsl =
 
 /* kind: 1 a Metal layer (a), 2 an X11 window (a display, b window id), 3 a Wayland surface (a display, b surface).
  * Called once, on the main thread, before anything else uses the GPU. Returns 1 if frames will be shown by the GPU. */
-int gpu_window_attach(int kind, void *a, void *b) {
+static int compat_gpu_window_attach(int kind, void *a, void *b) {
     if (state) return 0;
     wgpuSetLogCallback(on_log, NULL);
     wgpuSetLogLevel(WGPULogLevel_Off);
@@ -2019,10 +2020,10 @@ int gpu_window_attach(int kind, void *a, void *b) {
     return 1;
 }
 
-int gpu_window_shown(void) { return surface_ok; }
+static int compat_gpu_window_shown(void) { return surface_ok; }
 
 /* the size of the picture being shown, for placing the pointer */
-void gpu_picture_size(int show_canvas, int fbw, int fbh, int *w, int *h) {
+static void compat_gpu_picture_size(int show_canvas, int fbw, int fbh, int *w, int *h) {
     pthread_mutex_lock(&canvas_mu);
     *w = show_canvas && surface_ok ? canvas_w : fbw;
     *h = show_canvas && surface_ok ? canvas_h : fbh;
@@ -2060,7 +2061,7 @@ static void on_present_scope(WGPUPopErrorScopeStatus st, WGPUErrorType type, WGP
 /* Shows one frame: the last finished GPU frame if show_canvas, else the
  * fbw x fbh pixel buffer `fb` (0xAARRGGBB). Runs on the presenter thread and
  * may wait for the display. Returns 1 if a frame was shown. */
-int gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
+static int compat_gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
     if (!surface_ok || lost) return 0;
     if (!have_presenter) { presenter = pthread_self(); __atomic_store_n(&have_presenter, 1, __ATOMIC_RELEASE); }
     int ww = __atomic_load_n(&window_w, __ATOMIC_RELAXED), wh = __atomic_load_n(&window_h, __ATOMIC_RELAXED);
@@ -2182,7 +2183,7 @@ int gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
 
 /* Leave the old objects on the old device. Seed every slot with its last
  * generation, including previously freed slots and those from earlier upgrades. */
-int gpu_resume_devices(DeviceState *d, int load) {
+static int compat_gpu_resume_devices(DeviceState *d, int load) {
     if (load && d->gpu) {
         if (!gpu_start()) return -1;
         if ((canvas_w != (int)d->width || canvas_h != (int)d->height) && g_resize(NULL, d->width, d->height)) return -1;
@@ -2206,7 +2207,7 @@ int gpu_resume_devices(DeviceState *d, int load) {
     return live;
 }
 
-void gpu_stats(Buf *b) {
+static void compat_gpu_stats(Buf *b) {
     if (state != 1) { buf_printf(b, "GPU: %s\n", state ? (gpu_msg[0] ? gpu_msg : "unavailable") : "not used yet"); return; }
     int live = 0;
     for (uint32_t i = 1; i < res_top; i++) live += res[i].kind != R_FREE;
@@ -2283,7 +2284,7 @@ static void gpu_shutdown_objects(void) {
 /* The program starts again (restart()): every object it made is let go, as
  * gpu_free would, and the canvas is as a fresh start finds it. The finished
  * frame stays on the window until the program draws a new one. */
-void gpu_restart(void) {
+static void compat_gpu_restart(void) {
     if (state != 1) return;
     if (in_pass) end_pass(0);
     for (uint32_t i = 1; i < res_top; i++)
@@ -2295,7 +2296,7 @@ void gpu_restart(void) {
     }
 }
 
-void gpu_shutdown(void) {
+static void compat_gpu_shutdown(void) {
     if (state != 1) return;
     state = -1;
     gpu_shutdown_objects();
@@ -2315,7 +2316,7 @@ static int32_t g_window_height(CbCtx *c) {
     return h > 0 ? h : g_height(c);
 }
 
-void gpu_fill_host(CbHost *h) {
+static void compat_gpu_fill_host(CbHost *h) {
     h->gpu_ok = g_ok;
     h->gpu_width = g_width;
     h->gpu_height = g_height;
@@ -2365,3 +2366,5 @@ void gpu_fill_host(CbHost *h) {
     h->window_width = g_window_width;
     h->window_height = g_window_height;
 }
+
+#include "gpu_dispatch.h"

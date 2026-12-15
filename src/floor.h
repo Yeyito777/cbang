@@ -51,6 +51,7 @@ void net_shutdown(void);
 void net_restart(void);
 
 /* gpu.c */
+int gpu_configure(void);
 void gpu_fill_host(CbHost *h);
 void gpu_set_default_size(int w, int h);
 void gpu_tick_end(int patient);

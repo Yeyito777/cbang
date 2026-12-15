@@ -6,18 +6,25 @@ compiler and the process that holds a running program.
 
 - [DESIGN.md](DESIGN.md): the goals and rules, and the ideas already rejected.
 - [LANGUAGE.md](LANGUAGE.md): the language as implemented.
+- [GPU.md](GPU.md) covers native drivers, CUDA, frame timing and profiling.
 - [LIVE.md](LIVE.md): how to change a game while someone is playing it.
 
 ## Build
 
 ```
-make deps       # optional: fetches wgpu-native (about 15 MB) for the GPU device
+make deps       # optional WebGPU compatibility driver
 make            # needs a C compiler; SDL2 is optional and gives the window
 make test       # end-to-end checks, headless
 ```
 
 `cc` must also be available at runtime: cbang compiles C! to C and calls it.
 Tested on macOS (arm64, clang) and Linux (x86-64, gcc).
+
+With Rust 1.87+ and Cargo, make builds the Metal driver on macOS and the
+Vulkan driver on Linux with Vulkan 1.3 development files installed. Use
+`make NATIVE=1` to require native graphics or `make NATIVE=0` to skip it.
+Linux also supports checked CUDA compute through the NVIDIA driver.
+Run `cbang gpu DIR` to inspect a running game's backend.
 
 ## Use
 
@@ -100,10 +107,7 @@ For automation there is `--headless --paused` with `cbang step DIR N`,
 - GPU: stencil, drawing into a cube's faces or a 3D texture, many draws from
   one GPU-side list. Shader files are
   compiled ahead of a swap; a shader written as text inside the code still
-  costs a few frames the first time it is built. On Linux, frames reach the
-  window through SDL unless `CBANG_PRESENT=gpu` is set: drawing straight onto
-  an X11 or Wayland window is written but has not been tried on a real
-  display.
+  costs a few frames the first time it is built.
 - Game controllers, sound input.
 - A project's own `floor/` directory.
 - General-purpose disk snapshots of running memory. Games can write their own save files.

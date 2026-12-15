@@ -1,0 +1,548 @@
+//! Cbang's WGSL front end for the two native graphics devices. See src/gpu_shader.h.
+use naga::{
+    back::{msl, spv},
+    proc::{BoundsCheckPolicies, BoundsCheckPolicy},
+    valid::{Capabilities, ModuleInfo, ValidationFlags, Validator},
+    AddressSpace, Binding, ImageClass, ImageDimension, Module, ScalarKind, ShaderStage,
+    StorageAccess, TypeInner,
+};
+
+use std::ffi::{c_char, c_int, c_void};
+use std::{panic, ptr, slice, str};
+
+// Keep in sync with src/gpu_shader.h.
+const SPV: c_int = 1;
+const MSL: c_int = 2;
+const VERTEX: c_int = 1;
+const FRAGMENT: c_int = 2;
+const COMPUTE: c_int = 4;
+const POINT_VERTEX: c_int = 8;
+const UNIFORM: u32 = 1;
+const STORAGE: u32 = 2;
+const STORAGE_RW: u32 = 3;
+const TEXTURE: u32 = 4;
+const SAMPLER: u32 = 5;
+const COMPARISON: u32 = 6;
+const MSL_SIZES: u8 = 28;
+
+#[derive(Default, Clone, Copy)]
+#[repr(C)]
+struct Resource {
+    binding: u32,
+    kind: u32,
+    min_bytes: u32,
+    dimension: u32,
+    depth: u32,
+    slot: u32,
+    size_index: i32,
+}
+
+#[repr(C)]
+pub struct CbShader {
+    data: *mut c_void,
+    bytes: usize,
+    entry: [u8; 128],
+    workgroup: [u32; 3],
+    nbindings: u32,
+    nsizes: u32,
+    bindings: [Resource; 64],
+    inputs: [u32; 16],
+    outputs: u32,
+    writes_depth: u32,
+}
+
+type Result<T> = std::result::Result<T, String>;
+
+struct Shader {
+    module: Module,
+    info: ModuleInfo,
+}
+
+fn parse(source: &str) -> Result<Shader> {
+    let module = naga::front::wgsl::parse_str(source).map_err(|e| e.emit_to_string(source))?;
+    // Naga's validator indexes a bit set by @location. Reject impossible
+    // locations before making it allocate that set from untrusted input.
+    let check = |binding: &Option<Binding>| {
+        if let Some(Binding::Location { location: 16.., .. }) = binding {
+            return Err("shader location exceeds the GPU limit".to_string());
+        }
+        Ok(())
+    };
+    for (_, ty) in module.types.iter() {
+        if let TypeInner::Struct { members, .. } = &ty.inner {
+            for member in members {
+                check(&member.binding)?;
+            }
+        }
+    }
+    for ep in &module.entry_points {
+        for arg in &ep.function.arguments {
+            check(&arg.binding)?;
+        }
+        if let Some(output) = &ep.function.result {
+            check(&output.binding)?;
+        }
+    }
+    let info = Validator::new(ValidationFlags::all(), Capabilities::default())
+        .validate(&module)
+        .map_err(|e| e.emit_to_string(source))?;
+    Ok(Shader { module, info })
+}
+
+fn bounds() -> BoundsCheckPolicies {
+    use BoundsCheckPolicy::Restrict;
+    BoundsCheckPolicies {
+        index: Restrict,
+        buffer: Restrict,
+        image_load: Restrict,
+        binding_array: Restrict,
+    }
+}
+
+fn spirv(module: &Module, info: &ModuleInfo, points: bool) -> Result<Vec<u32>> {
+    let ep = &module.entry_points[0];
+    let mut options = spv::Options {
+        bounds_check_policies: bounds(),
+        force_loop_bounding: true,
+        fake_missing_bindings: false,
+        ..Default::default()
+    };
+    // WGSL, like Metal, has Y up in clip space. Vulkan uses a positive
+    // viewport and the vertex shader flips Y.
+    options
+        .flags
+        .insert(spv::WriterFlags::ADJUST_COORDINATE_SPACE);
+    options
+        .flags
+        .set(spv::WriterFlags::FORCE_POINT_SIZE, points);
+    for (_, var) in module.global_variables.iter() {
+        if let Some(key) = var.binding {
+            options.binding_map.insert(
+                key,
+                spv::BindingInfo {
+                    descriptor_set: key.group,
+                    binding: key.binding,
+                    binding_array_size: None,
+                },
+            );
+        }
+    }
+    let pipe = spv::PipelineOptions {
+        shader_stage: ep.stage,
+        entry_point: ep.name.clone(),
+    };
+    spv::write_vec(module, info, &options, Some(&pipe)).map_err(|e| e.to_string())
+}
+
+fn metal(
+    module: &Module,
+    info: &ModuleInfo,
+    resources: msl::EntryPointResources,
+    points: bool,
+) -> Result<(String, String)> {
+    let ep = &module.entry_points[0];
+    let options = msl::Options {
+        lang_version: (2, 4),
+        per_entry_point_map: [(ep.name.clone(), resources)].into(),
+        fake_missing_bindings: false,
+        bounds_check_policies: bounds(),
+        force_loop_bounding: true,
+        ..Default::default()
+    };
+    let pipe = msl::PipelineOptions {
+        entry_point: Some((ep.stage, ep.name.clone())),
+        allow_and_force_point_size: points,
+        vertex_pulling_transform: false,
+        vertex_buffer_mappings: Vec::new(),
+    };
+    let (source, names) =
+        msl::write_string(module, info, &options, &pipe).map_err(|e| e.to_string())?;
+    let name = names
+        .entry_point_names
+        .into_iter()
+        .next()
+        .ok_or("missing Metal entry point")?
+        .map_err(|e| e.to_string())?;
+    Ok((source, name))
+}
+
+fn resources(
+    module: &Module,
+    info: &ModuleInfo,
+    target: c_int,
+    out: &mut CbShader,
+) -> Result<msl::EntryPointResources> {
+    let usage = info.get_entry_point(0);
+    let mut map = msl::EntryPointResources {
+        sizes_buffer: Some(MSL_SIZES),
+        ..Default::default()
+    };
+    let (mut buffers, mut textures, mut samplers) = (0, 0, 0);
+    let mut shared = 0u64;
+    for (handle, var) in module.global_variables.iter() {
+        let ty = &module.types[var.ty].inner;
+        // Naga writes one uint per unsized global (even unused declarations)
+        // in module order into _mslBufferSizes. Slots are independent of this.
+        let mut size_index = -1;
+        if target == MSL && ty.is_dynamically_sized(&module.types) {
+            if out.nsizes >= 64 {
+                return Err("too many runtime array sizes".into());
+            }
+            size_index = out.nsizes as i32;
+            out.nsizes += 1;
+        }
+        if usage[handle].is_empty() {
+            continue;
+        }
+        if var.space == AddressSpace::WorkGroup {
+            shared += u64::from(ty.size(module.to_ctx())).next_multiple_of(16);
+            if shared > 16384 {
+                return Err("compute shader needs more than 16 KiB of workgroup storage".into());
+            }
+        }
+        let Some(key) = var.binding else { continue };
+        if key.group != 0 || key.binding >= 64 {
+            return Err("GPU bindings must be in group 0 with a binding number below 64".into());
+        }
+        let mut rec = Resource {
+            binding: key.binding,
+            size_index,
+            ..Default::default()
+        };
+        let mut slot = msl::BindTarget::default();
+        match var.space {
+            AddressSpace::Uniform | AddressSpace::Storage { .. } => {
+                rec.kind = match var.space {
+                    AddressSpace::Storage { access } if access.contains(StorageAccess::STORE) => {
+                        if module.entry_points[0].stage == ShaderStage::Vertex {
+                            return Err("a vertex shader cannot bind writable storage".into());
+                        }
+                        slot.mutable = true;
+                        STORAGE_RW
+                    }
+                    AddressSpace::Storage { .. } => STORAGE,
+                    _ => UNIFORM,
+                };
+                // Includes one element of any runtime array. Both backends
+                // require this lower bound before restricting dynamic indices.
+                rec.min_bytes = ty.size(module.to_ctx());
+                rec.slot = buffers;
+                slot.buffer = Some(buffers as u8);
+                buffers += 1;
+            }
+            AddressSpace::Handle => match *ty {
+                TypeInner::Image {
+                    dim,
+                    arrayed,
+                    class,
+                } => {
+                    rec.kind = TEXTURE;
+                    rec.depth = match class {
+                        ImageClass::Sampled {
+                            kind: ScalarKind::Float,
+                            multi: false,
+                        } => 0,
+                        ImageClass::Depth { multi: false } => 1,
+                        _ => return Err("expected a sampled float or depth texture".into()),
+                    };
+                    rec.dimension = match (dim, arrayed) {
+                        (ImageDimension::D2, false) => 1,
+                        (ImageDimension::D2, true) => 2,
+                        (ImageDimension::D3, false) => 3,
+                        (ImageDimension::Cube, false) => 4,
+                        _ => return Err("expected a 2D, 2D array, 3D or cube texture".into()),
+                    };
+                    rec.slot = textures;
+                    slot.texture = Some(textures as u8);
+                    textures += 1;
+                }
+                TypeInner::Sampler { comparison } => {
+                    rec.kind = if comparison { COMPARISON } else { SAMPLER };
+                    rec.slot = samplers;
+                    slot.sampler = Some(msl::BindSamplerTarget::Resource(samplers as u8));
+                    samplers += 1;
+                }
+                _ => return Err("unsupported GPU binding".into()),
+            },
+            _ => return Err("unsupported GPU address space".into()),
+        }
+        if buffers > MSL_SIZES.into() || textures > 16 || samplers > 16 {
+            return Err("too many resources in one shader stage".into());
+        }
+        if target == SPV {
+            rec.slot = rec.binding;
+        }
+        map.resources.insert(key, slot);
+        out.bindings[out.nbindings as usize] = rec;
+        out.nbindings += 1;
+    }
+    out.bindings[..out.nbindings as usize].sort_unstable_by_key(|b| b.binding);
+    Ok(map)
+}
+
+// WGSL permits locations either directly on the parameters/result or
+// on members of an interface struct.
+fn interface<'a>(
+    module: &'a Module,
+    ep: &'a naga::EntryPoint,
+    input: bool,
+) -> Vec<(&'a Binding, &'a TypeInner)> {
+    let mut fields = Vec::new();
+    let mut add = |binding: &'a Option<Binding>, ty: naga::Handle<naga::Type>| {
+        let inner = &module.types[ty].inner;
+        if let Some(binding) = binding {
+            fields.push((binding, inner));
+        } else if let TypeInner::Struct { members, .. } = inner {
+            for member in members {
+                if let Some(binding) = &member.binding {
+                    fields.push((binding, &module.types[member.ty].inner));
+                }
+            }
+        }
+    };
+    if input {
+        for arg in &ep.function.arguments {
+            add(&arg.binding, arg.ty);
+        }
+    } else if let Some(result) = &ep.function.result {
+        add(&result.binding, result.ty);
+    }
+    fields
+}
+
+fn entry<'a>(module: &'a Module, stage: ShaderStage, name: &str) -> Result<&'a naga::EntryPoint> {
+    module
+        .entry_points
+        .iter()
+        .find(|ep| ep.stage == stage && ep.name == name)
+        .ok_or_else(|| format!("shader has no {stage:?} entry point named {name}"))
+}
+
+fn check_io(module: &Module, ep: &naga::EntryPoint, out: &mut CbShader) -> Result<()> {
+    if ep.stage == ShaderStage::Vertex {
+        for (binding, ty) in interface(module, ep, true) {
+            if let Binding::Location { location, .. } = *binding {
+                let attr = out
+                    .inputs
+                    .get_mut(location as usize)
+                    .ok_or("vertex attribute location too high")?;
+                *attr = match ty {
+                    TypeInner::Scalar(s) if *s == naga::Scalar::F32 => 1,
+                    TypeInner::Scalar(s) if *s == naga::Scalar::U32 => 11,
+                    TypeInner::Scalar(s) if *s == naga::Scalar::I32 => 12,
+                    TypeInner::Vector { size, scalar } if *scalar == naga::Scalar::F32 => {
+                        *size as u32
+                    }
+                    _ => {
+                        return Err(format!(
+                            "unsupported vertex attribute type at location {location}"
+                        ))
+                    }
+                };
+            }
+        }
+    } else if ep.stage == ShaderStage::Fragment {
+        let vertex = entry(module, ShaderStage::Vertex, "vs_main")?;
+        let outputs = interface(module, vertex, false);
+        for (binding, ty) in interface(module, ep, true) {
+            if let Binding::Location { location, .. } = *binding {
+                if !outputs.contains(&(binding, ty)) {
+                    return Err(format!(
+                        "fragment input at location {location} does not match vs_main"
+                    ));
+                }
+            }
+        }
+        for (binding, ty) in interface(module, ep, false) {
+            match *binding {
+                Binding::BuiltIn(naga::BuiltIn::FragDepth) => out.writes_depth = 1,
+                Binding::Location { location, .. } => {
+                    if !matches!(ty, TypeInner::Scalar(s) | TypeInner::Vector {scalar:s,..} if *s == naga::Scalar::F32)
+                    {
+                        return Err("fragment color outputs must be floats or float vectors".into());
+                    }
+                    out.outputs |= 1u32
+                        .checked_shl(location)
+                        .ok_or("fragment output location too high")?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn translate(source: &str, target: c_int, stage: c_int, out: &mut CbShader) -> Result<()> {
+    let (kind, name) = match stage {
+        VERTEX | POINT_VERTEX => (ShaderStage::Vertex, "vs_main"),
+        FRAGMENT => (ShaderStage::Fragment, "fs_main"),
+        COMPUTE => (ShaderStage::Compute, "cs_main"),
+        _ => return Err("invalid shader stage".into()),
+    };
+    let shader = parse(source)?;
+    let ep = entry(&shader.module, kind, name)?;
+    check_io(&shader.module, ep, out)?;
+    let (module, info) = naga::back::pipeline_constants::process_overrides(
+        &shader.module,
+        &shader.info,
+        Some((kind, name)),
+        &Default::default(),
+    )
+    .map_err(|e| e.to_string())?;
+    if kind == ShaderStage::Compute {
+        let [x, y, z] = module.entry_points[0].workgroup_size;
+        if x == 0 || y == 0 || z == 0 || x > 256 || y > 256 || z > 64 || x * y * z > 256 {
+            return Err(
+                "compute workgroup exceeds GPU limits (256 threads, at most 64 in Z)".into(),
+            );
+        }
+        out.workgroup = [x, y, z];
+    }
+    let map = resources(&module, &info, target, out)?;
+    let points = stage == POINT_VERTEX;
+    match target {
+        SPV => {
+            let words = spirv(&module, &info, points)?;
+            out.entry[..name.len()].copy_from_slice(name.as_bytes());
+            copy_data(out, &words)?;
+        }
+        MSL => {
+            let (source, name) = metal(&module, &info, map, points)?;
+            if name.len() >= out.entry.len() {
+                return Err("Metal entry point name is too long".into());
+            }
+            out.entry[..name.len()].copy_from_slice(name.as_bytes());
+            copy_data(out, source.as_bytes())?;
+        }
+        _ => return Err("unknown shader target".into()),
+    }
+    Ok(())
+}
+
+// One allocation format for either target. malloc gives Vulkan word
+// alignment and allows free to work without knowing the shader stage.
+extern "C" {
+    fn malloc(size: usize) -> *mut c_void;
+    fn free(p: *mut c_void);
+}
+
+fn copy_data<T: Copy>(out: &mut CbShader, data: &[T]) -> Result<()> {
+    let bytes = std::mem::size_of_val(data);
+    unsafe {
+        let dst = malloc(bytes + 1).cast::<u8>();
+        if dst.is_null() {
+            return Err("out of memory for shader code".into());
+        }
+        ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), dst, bytes);
+        dst.add(bytes).write(0);
+        out.bytes = bytes;
+        out.data = dst.cast();
+        Ok(())
+    }
+}
+
+// Pointers and lengths belong to the floor. Neither a malformed shader nor
+// an unwinding compiler panic may escape into its C caller.
+unsafe fn checked(
+    wgsl: *const u8,
+    bytes: usize,
+    err: *mut c_char,
+    cap: usize,
+    run: impl FnOnce(&str) -> Result<()>,
+) -> c_int {
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        if wgsl.is_null() || !(1..=1024 * 1024).contains(&bytes) {
+            return Err("shader text must be between 1 byte and 1 MB".into());
+        }
+        // Like cb_textlen, accept fixed-size Cbang byte arrays padded with zeros.
+        let text = slice::from_raw_parts(wgsl, bytes);
+        let source = str::from_utf8(text.split(|&b| b == 0).next().unwrap_or_default())
+            .map_err(|_| "shader text must be UTF-8")?;
+        run(source)
+    }));
+    let message = match &result {
+        Ok(Ok(())) => "",
+        Ok(Err(message)) => message.as_str(),
+        Err(_) => "internal shader compiler error",
+    };
+    if !err.is_null() && cap > 0 {
+        let mut n = message.len().min(cap - 1);
+        while !message.is_char_boundary(n) {
+            n -= 1;
+        }
+        ptr::copy_nonoverlapping(message.as_ptr(), err.cast(), n);
+        err.add(n).write(0);
+    }
+    matches!(result, Ok(Ok(()))) as c_int
+}
+
+/// # Safety
+/// wgsl must be readable for bytes; err must be null or writable for cap.
+#[no_mangle]
+pub unsafe extern "C" fn cb_shader_validate(
+    wgsl: *const u8,
+    bytes: usize,
+    err: *mut c_char,
+    cap: usize,
+) -> c_int {
+    checked(wgsl, bytes, err, cap, |source| parse(source).map(|_| ()))
+}
+
+/// # Safety
+/// Same buffers as cb_shader_validate, plus a fresh output struct.
+#[no_mangle]
+pub unsafe extern "C" fn cb_shader_translate(
+    wgsl: *const u8,
+    bytes: usize,
+    target: c_int,
+    stage: c_int,
+    out: *mut CbShader,
+    err: *mut c_char,
+    cap: usize,
+) -> c_int {
+    if !out.is_null() {
+        out.write_bytes(0, 1);
+    }
+    checked(wgsl, bytes, err, cap, |source| {
+        translate(
+            source,
+            target,
+            stage,
+            out.as_mut().ok_or("missing shader output")?,
+        )
+    })
+}
+
+mod ptx;
+
+/// # Safety
+/// Same input, output and error buffers as cb_shader_translate.
+#[no_mangle]
+pub unsafe extern "C" fn cb_shader_ptx(
+    wgsl: *const u8,
+    bytes: usize,
+    out: *mut CbShader,
+    err: *mut c_char,
+    cap: usize,
+) -> c_int {
+    if !out.is_null() {
+        out.write_bytes(0, 1);
+    }
+    checked(wgsl, bytes, err, cap, |source| {
+        ptx::compile(source, out.as_mut().ok_or("missing shader output")?)
+    })
+}
+
+/// # Safety
+/// out must be null or the unmodified result of cb_shader_translate.
+#[no_mangle]
+pub unsafe extern "C" fn cb_shader_free(out: *mut CbShader) {
+    if let Some(shader) = out.as_mut() {
+        free(shader.data);
+        shader.data = ptr::null_mut();
+        shader.bytes = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests;

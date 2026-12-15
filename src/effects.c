@@ -253,6 +253,7 @@ static int device_of(const char *name, int *write) {
     if (!strncmp(name, "net_", 4) || !strncmp(name, "udp_", 4) || !strncmp(name, "tcp_", 4) || !strcmp(name, "local_connect") || !strcmp(name, "local_listen")) return DEV_NET;
     if (!strncmp(name, "island_", 7)) return DEV_ISLAND;
     if (!strncmp(name, "source_", 7)) return DEV_SOURCE;
+    if (!strncmp(name, "cuda_", 5)) return DEV_GPU;
     if (!strncmp(name, "gpu_", 4) && strcmp(name, "gpu_ok") && strcmp(name, "gpu_width") && strcmp(name, "gpu_height")) return DEV_GPU;
     return -1;
 }

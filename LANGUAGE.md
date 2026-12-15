@@ -453,7 +453,7 @@ this tick was due to begin (the display's refresh it belongs to), for work
 that must fit in what is left of the tick: a tick that begins late, because
 the one before it ran long, finds that much of its time already gone (0 in a
 game with no window, whose ticks are not timed, so the same steps always give
-the same result); `ticks_behind()` is how many more ticks run straight after
+the same result, unless `CBANG_PROFILE_CLOCK=1` enables real elapsed timing in headless runs). `ticks_behind()` is how many more ticks run straight after
 this one because the game is catching up (0 almost always: a tick that is not
 the last of them need draw no frame, as only the last one's is seen); `rand()` is a non-negative
 random int. `local_time(dst)` writes the wall clock in the machine's time
@@ -475,7 +475,26 @@ plays silence.
 
 **GPU**
 
-Shaders are WGSL text; everything else is a number. A GPU object is an `int`
+The [GPU guide](GPU.md) covers driver selection, build requirements and
+the CUDA interface. Graphics and compute run directly on Metal on macOS
+or Vulkan on Linux when built. WebGPU remains available as an optional driver.
+
+`gpu_backend()` returns `GPU_METAL`, `GPU_VULKAN`, `GPU_WEBGPU` or 0.
+`gpu_vendor()` returns the PCI vendor ID, such as `GPU_APPLE`, `GPU_AMD`,
+`GPU_INTEL` or `GPU_NVIDIA`, or 0 when unknown. `gpu_frame_us()` returns
+the last completed GPU frame duration in microseconds, excluding window
+presentation, or 0 without a sample. These queries cannot fail.
+
+For independent NVIDIA compute jobs on Linux, `cuda_ok()` probes the driver.
+Allocate with `cuda_buffer`, upload with `cuda_write_ints` or
+`cuda_write_floats`, and launch a built-in with `cuda_run` or a WGSL
+`cuda_kernel` with `cuda_dispatch`. Queue a snapshot with `cuda_read_request`
+and copy the latest one with `cuda_read_ints` or `cuda_read_floats`.
+`cuda_busy` reports pending work, `cuda_message` copies the latest
+diagnostic, and `cuda_free` retires a kernel or buffer. See the
+[operation table and example](GPU.md#cuda-in-c) for the call signatures.
+
+Shaders are WGSL text. A GPU object is an `int`
 handle: keep it in a global, and it stays valid across swaps. Every call below
 *can fail* except `gpu_ok`, `gpu_busy`, `gpu_width`, `gpu_height`, `gpu_message`,
 `gpu_read_floats`, `gpu_read_ints`, `window_width` and `window_height`.

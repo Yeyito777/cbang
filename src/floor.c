@@ -38,6 +38,7 @@ static uint32_t *fb;
 static int fbw, fbh, fbscale;
 static int headless;
 static uint32_t rng = 0x9E3779B9u;
+static int profile_clock;
 static int64_t virtual_ms = -1;
 static struct timespec t0;
 static struct timespec tick_t0;         /* when the ticks being run were due to begin */
@@ -526,10 +527,10 @@ void floor_add_text(const char *text) {
  * one before it ran long, finds that much of its time already gone, and so
  * the game is back in step a tick later. 0 where ticks are not timed (no
  * window: the clock stands still within a tick there, so the same steps
- * always give the same result). */
+ * always give the same result, unless CBANG_PROFILE_CLOCK is set to 1). */
 static int32_t f_tick_us(CbCtx *c) {
     (void)c;
-    if (virtual_ms >= 0 || !tick_t0.tv_sec) return 0;
+    if ((virtual_ms >= 0 && !profile_clock) || !tick_t0.tv_sec) return 0;
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     int64_t us = (int64_t)(now.tv_sec - tick_t0.tv_sec) * 1000000 + (now.tv_nsec - tick_t0.tv_nsec) / 1000;
@@ -710,6 +711,8 @@ int floor_init(RunOpts *o, const char *title) {
     fbh = o->height;
     fbscale = o->scale;
     headless = o->headless;
+    const char *profile = getenv("CBANG_PROFILE_CLOCK");
+    profile_clock = headless && profile && !strcmp(profile,"1");
     fb = calloc((size_t)fbw * (size_t)fbh, sizeof *fb);
     au_keep = calloc((size_t)AU_KEEP * 2, sizeof *au_keep);
     if (!fb) return -1;
@@ -1311,7 +1314,6 @@ static void *present_main(void *arg) {
     cb_leave_game_group();
     return NULL;
 }
-#endif
 
 /* the boot picture through SDL's renderer, covering the window; frames are copied to the window (no GPU drawing onto it) */
 static void boot_render(void) {
@@ -1335,6 +1337,7 @@ static void boot_render(void) {
     src.y = (boot_h - src.h) / 2;
     SDL_RenderCopy(ren, t, &src, NULL);
 }
+#endif
 
 /* The main thread's whole job while a game runs: wait in the OS event loop,
  * take input, and show each frame the game hands over (or, when the GPU
