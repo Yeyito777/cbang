@@ -12,6 +12,7 @@
 #include <pthread/qos.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <sys/event.h>
 #include <os/workgroup.h>
 #include <AudioToolbox/AudioWorkInterval.h>
 #endif
@@ -1673,6 +1674,30 @@ void cb_leave_game_group(void) {
     if (game_joined) { os_workgroup_leave(game_group, &game_token); game_joined = 0; }
 }
 
+/* Without a display clock, coalesced timers can wake several milliseconds
+ * late on macOS. At high refresh rates the following tick then has little
+ * time left. Ask for a precise timer on the same grid, without spinning.
+ * This queue belongs to the game thread and is opened only on demand. */
+enum { TIMER_UNOPENED = -1, TIMER_FALLBACK = -2 };
+
+static int wait_tick(int fd, double deadline) {
+    if (fd == TIMER_UNOPENED) {
+        fd = kqueue();
+        if (fd < 0) return TIMER_FALLBACK;
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) { close(fd); return TIMER_FALLBACK; }
+    }
+    double ms = deadline - now_ms();
+    if (ms <= 0) return fd;
+    struct kevent set, event;
+    EV_SET(&set, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS | NOTE_CRITICAL,
+           (intptr_t)(ms * 1e6) + 1, NULL);
+    int ready = kevent(fd, &set, 1, &event, 1, NULL);
+    if (ready == 1 && !(event.flags & EV_ERROR)) return fd;
+    int interrupted = ready < 0 && errno == EINTR;
+    close(fd);
+    return interrupted ? TIMER_UNOPENED : TIMER_FALLBACK;
+}
+
 static void game_tick_begins(void) {
     if (!game_group) return;
     uint64_t now = mach_absolute_time();
@@ -1695,6 +1720,7 @@ static void *game_main(void *arg) {
     (void)arg;
     RunOpts *o = run_opts;
 #ifdef __APPLE__
+    int tick_timer = TIMER_UNOPENED;
     if (!o->headless) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     cb_join_game_group();
 #endif
@@ -1787,12 +1813,23 @@ static void *game_main(void *arg) {
         grid += G;
         if (grid < n - G || grid > n + 2 * G) grid = n + G;     /* lost the grid: restart it from here */
         if (grid > n) {
-            double want = grid - n;
-            struct timespec d = { (time_t)(want / 1000.0), (long)(fmod(want, 1000.0) * 1e6) };
-            nanosleep(&d, NULL);
-            stat_add(&st_oversleep, now_ms() - n - want, 2.0);
+#ifdef __APPLE__
+            if (!paused && G < 1000.0 / 60 && tick_timer != TIMER_FALLBACK) {
+                tick_timer = wait_tick(tick_timer, grid);
+                n = now_ms();
+            }
+#endif
+            if (grid > n) {
+                double want = grid - n;
+                struct timespec d = { (time_t)(want / 1000.0), (long)(fmod(want, 1000.0) * 1e6) };
+                nanosleep(&d, NULL);
+            }
+            stat_add(&st_oversleep, now_ms() - grid, 2.0);
         }
     }
+#ifdef __APPLE__
+    if (tick_timer >= 0) close(tick_timer);
+#endif
     set_quit();
     floor_wake();
     cb_leave_game_group();
