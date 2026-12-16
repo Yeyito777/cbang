@@ -65,9 +65,19 @@ typedef struct {
     CbShader info;
 } Stage;
 
+/* Only the CPU writes uniforms. A binding set retains the current name,
+ * while Metal retains the exact buffer version recorded by each encoder. */
+typedef struct {
+    id<MTLBuffer> buffer;
+    uint64_t bound;             /* frames_sent + 1 at last bind, zero while CPU-writable */
+    unsigned size, refs;
+    uint8_t bytes[];
+} Uniform;
+
 typedef struct {
     id object;
     uint32_t size;
+    Uniform *uniform;
 } Entry;
 
 typedef struct {
@@ -80,6 +90,7 @@ typedef struct {
     int required;
     char text_hash[33];     /* which text a shader was made from */
     id<MTLBuffer> buffer, staging, cpu;
+    Uniform *uniform;
     id<MTLCommandBuffer> read;
     int usage, pending;
     uint32_t *indices, index_max;
@@ -386,6 +397,18 @@ static int take_slot(int kind, Res **out, int32_t *handle) {
 static uint16_t pending[MAX_RES];
 static int reads_pending;
 
+/* Cap CPU mirrors and the new buffers created between two screen frames.
+ * Allow at least one 16 KiB page per allocation, even for tiny uniforms. */
+enum { UNIFORM_LIMIT = 16 * 1024 * 1024 };
+static unsigned uniform_bytes, uniform_upload;
+
+static void release_uniform(Uniform *u) {
+    if (!u || --u->refs) return;
+    uniform_bytes -= u->size;
+    [u->buffer release];
+    free(u);
+}
+
 static void drop(Res *r) {
     free(r->source);
     free(r->indices);
@@ -398,12 +421,17 @@ static void drop(Res *r) {
         pending[i] = pending[--reads_pending];
         res[pending[i]].pending = i + 1;
     }
-    [r->buffer release]; [r->staging release]; [r->cpu release]; [r->read release];
+    if (r->uniform) release_uniform(r->uniform);
+    else [r->buffer release];
+    [r->staging release]; [r->cpu release]; [r->read release];
     [r->texture release]; [r->smooth release]; [r->sampler release];
     for (int i = 0; i < 4; i++) [r->variant[i] release];
     [r->compute release];
     free(r->desc);
-    for (int i = 0; i < r->nentries; i++) [r->entries[i].object release];
+    for (int i = 0; i < r->nentries; i++) {
+        [r->entries[i].object release];
+        release_uniform(r->entries[i].uniform);
+    }
     free(r->entries);
     total_bytes -= r->bytes;
     uint32_t gen = r->gen;
@@ -459,6 +487,20 @@ static int g_buffer(CbCtx *c, int32_t bytes, int32_t usage, int32_t *out) {
         return fail(CB_E_NOMEM, "could not allocate index validation data");
     }
     if (!r->buffer) { drop(r); return fail(CB_E_NOMEM, "could not allocate Metal buffer"); }
+    if (usage == 3 && size <= 65536 && uniform_bytes + size <= UNIFORM_LIMIT) {
+        Uniform *u = NULL;
+        if (@available(macOS 10.15,*)) {
+            if (dev.hasUnifiedMemory) u = calloc(1, sizeof *u + size);
+        }
+        if (u) {
+            u->refs = 1;
+            u->size = size;
+            u->buffer = r->buffer;
+            u->bound = frames_sent + 1;    /* first frame uses the original private buffer */
+            r->uniform = u;
+            uniform_bytes += size;
+        }
+    }
     r->bytes = size;
     total_bytes += size;
     return 0;
@@ -480,6 +522,30 @@ static int valid_indices(IndexRange range) {
     return 1;
 }
 
+/* Until the first bind a fresh version can accept multiple partial writes.
+ * After a bind use ordered blits for the rest of this frame. In particular,
+ * uploads inside an open pass must still reach already recorded draws.
+ * frames_sent cannot advance during a pass. No in-flight buffer is reused. */
+static int write_uniform(Res *r, int offset, const void *data, size_t n) {
+    Uniform *u = r->uniform;
+    if (u->bound) {
+        unsigned charge = (u->size + 16383u) & ~16383u;
+        if (u->bound == frames_sent + 1 || uniform_upload + charge > UNIFORM_LIMIT) return 0;
+        id<MTLBuffer> fresh = [dev newBufferWithLength:u->size options:MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined];
+        if (!fresh) return 0;
+        uniform_upload += charge;
+        [u->buffer release];
+        u->buffer = r->buffer = fresh;
+        u->bound = 0;
+        memcpy(u->bytes + offset, data, n);
+        memcpy(fresh.contents, u->bytes, u->size);
+    } else {
+        memcpy(u->bytes + offset, data, n);
+        memcpy((uint8_t *)u->buffer.contents + offset, data, n);
+    }
+    return 1;
+}
+
 /* data is 4-byte elements: float or int */
 static int g_write(CbCtx *c, int32_t buffer, int32_t offset, CbSlice data) {
     NEED_GPU();
@@ -490,6 +556,7 @@ static int g_write(CbCtx *c, int32_t buffer, int32_t offset, CbSlice data) {
     c->budget -= n / 64 + 10;
     if (!n) return 0;
     size_t start;
+    if (r->uniform && write_uniform(r,offset,data.p,n)) return 0;
     int e = stage(n, 4, &start);
     if (e) return e;
     if (r->indices) {
@@ -503,6 +570,10 @@ static int g_write(CbCtx *c, int32_t buffer, int32_t offset, CbSlice data) {
         }
         r->index_max = largest;
         if (in_pass && nranges) indices_changed = 1;
+    }
+    if (r->uniform) {
+        r->uniform->bound = frames_sent + 1;
+        memcpy(r->uniform->bytes + offset, data.p, n);
     }
     memcpy((uint8_t *)arena.contents + start, data.p, n);
     [blit copyFromBuffer:arena sourceOffset:start toBuffer:r->buffer destinationOffset:offset size:n];
@@ -1160,7 +1231,10 @@ static int g_bind(CbCtx *c, int32_t pipeline, CbSlice resources, int32_t *out) {
     for (int i = 0; i < n; i++) {
         Res *obj = objects[i];
         id value = kinds[i] <= CB_STORAGE_RW ? (id)obj->buffer : kinds[i] == CB_TEXTURE ? (id)obj->texture : (id)obj->sampler;
-        r->entries[i] = (Entry){ [value retain], (uint32_t)obj->bytes };
+        if (obj->uniform) {
+            obj->uniform->refs++;
+            r->entries[i] = (Entry){ nil, (uint32_t)obj->bytes, obj->uniform };
+        } else r->entries[i] = (Entry){ [value retain], (uint32_t)obj->bytes, NULL };
     }
     built(B_BIND,t0);
     return 0;
@@ -1176,6 +1250,10 @@ static void bind_stage(Stage *stage, Res *bg, int frag, id<MTLComputeCommandEnco
         Entry en = bg->entries[b->binding];
         if (b->size_index >= 0) sizes[b->size_index] = en.size;
         if (b->kind <= CB_STORAGE_RW) {
+            if (en.uniform) {
+                en.uniform->bound = frames_sent + 1;
+                en.object = en.uniform->buffer;
+            }
             if (cp) [cp setBuffer:en.object offset:0 atIndex:b->slot];
             else if (frag) [pass setFragmentBuffer:en.object offset:0 atIndex:b->slot];
             else [pass setVertexBuffer:en.object offset:0 atIndex:b->slot];
@@ -1674,6 +1752,7 @@ static void frame_over(void) {
     /* An earlier presentation request may still be waiting for a drawable.
      * Commit first so it can never sample the new front ahead of its draw. */
     frames_sent++;
+    uniform_upload = 0;
     flush(1);
     close_timing(1);
     if (surface_ok && front && canvas) {
