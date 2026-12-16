@@ -69,7 +69,7 @@ typedef struct {
  * while Metal retains the exact buffer version recorded by each encoder. */
 typedef struct {
     id<MTLBuffer> buffer;
-    uint64_t bound;             /* frames_sent + 1 at last bind, zero while CPU-writable */
+    uint64_t bound;             /* pass at last bind, zero while CPU-writable */
     unsigned size, refs;
     uint8_t bytes[];
 } Uniform;
@@ -296,8 +296,19 @@ static void end_blit(void) {
     blit = nil;
 }
 
-static int begin_blit(void) {
-    if (blit) return 0;
+/* Storage uploads often wait on earlier vertex and compute reads,
+ * while textures are still live in fragments. Avoid giving both types
+ * the union of these dependencies. Group consecutive copies, preserving
+ * their order, and bound the cost of an alternating upload stream. */
+static unsigned blit_splits;
+static int begin_blit(int storage) {
+    static int previous;
+    if (blit) {
+        if (storage == previous || blit_splits >= 32) return 0;
+        end_blit();
+        blit_splits++;
+    }
+    previous = storage;
     if (!batch) batch = new_command();
     if (!batch) return fail(CB_E_BUSY, "Metal command queue is full");
     @autoreleasepool { blit = [[batch blitCommandEncoder] retain]; }
@@ -347,9 +358,9 @@ static void flush(int frame) {
 
 /* Suballocate consecutive writes from shared memory. Never touch the same
  * bytes twice, even when the destination is rewritten several times a tick. */
-static int stage(size_t n, size_t alignment, size_t *offset) {
+static int stage(size_t n, size_t alignment, size_t *offset, int storage) {
     used = (used + alignment - 1) & ~(alignment - 1);
-    int e = begin_blit();
+    int e = begin_blit(storage);
     if (e) return e;
     if (!arena || used + n > arena.length) {
         if (n > dev.maxBufferLength) return fail(CB_E_NOMEM, "upload exceeds the Metal buffer limit");
@@ -401,6 +412,7 @@ static int reads_pending;
  * Allow at least one 16 KiB page per allocation, even for tiny uniforms. */
 enum { UNIFORM_LIMIT = 16 * 1024 * 1024 };
 static unsigned uniform_bytes, uniform_upload;
+static uint64_t uniform_pass = 1;
 
 static void release_uniform(Uniform *u) {
     if (!u || --u->refs) return;
@@ -480,27 +492,31 @@ static int g_buffer(CbCtx *c, int32_t bytes, int32_t usage, int32_t *out) {
     Res *r;
     int e = take_slot(R_BUFFER, &r, out);
     if (e) return e;
-    r->buffer = [dev newBufferWithLength:size options:MTLResourceStorageModePrivate];
     r->usage = usage;
     if (usage == 2 && !(r->indices = calloc(1,size))) {
         drop(r);
         return fail(CB_E_NOMEM, "could not allocate index validation data");
     }
-    if (!r->buffer) { drop(r); return fail(CB_E_NOMEM, "could not allocate Metal buffer"); }
+    /* A small uniform starts with its first CPU-writable version. Do
+     * not create a private buffer only to replace it on the first write. */
     if (usage == 3 && size <= 65536 && uniform_bytes + size <= UNIFORM_LIMIT) {
         Uniform *u = NULL;
         if (@available(macOS 10.15,*)) {
             if (dev.hasUnifiedMemory) u = calloc(1, sizeof *u + size);
         }
         if (u) {
-            u->refs = 1;
-            u->size = size;
-            u->buffer = r->buffer;
-            u->bound = frames_sent + 1;    /* first frame uses the original private buffer */
-            r->uniform = u;
-            uniform_bytes += size;
+            r->buffer = [dev newBufferWithLength:size options:MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined];
+            if (r->buffer) {
+                u->refs = 1;
+                u->size = size;
+                u->buffer = r->buffer;
+                r->uniform = u;
+                uniform_bytes += size;
+            } else free(u);
         }
     }
+    if (!r->buffer) r->buffer = [dev newBufferWithLength:size options:MTLResourceStorageModePrivate];
+    if (!r->buffer) { drop(r); return fail(CB_E_NOMEM, "could not allocate Metal buffer"); }
     r->bytes = size;
     total_bytes += size;
     return 0;
@@ -523,14 +539,14 @@ static int valid_indices(IndexRange range) {
 }
 
 /* Until the first bind a fresh version can accept multiple partial writes.
- * After a bind use ordered blits for the rest of this frame. In particular,
- * uploads inside an open pass must still reach already recorded draws.
- * frames_sent cannot advance during a pass. No in-flight buffer is reused. */
+ * Keep ordered blits for the rest of an open pass once the uniform was
+ * bound. A late write must still reach its already recorded draws. Once
+ * that pass ends, Metal owns the old buffer through command completion. */
 static int write_uniform(Res *r, int offset, const void *data, size_t n) {
     Uniform *u = r->uniform;
     if (u->bound) {
         unsigned charge = (u->size + 16383u) & ~16383u;
-        if (u->bound == frames_sent + 1 || uniform_upload + charge > UNIFORM_LIMIT) return 0;
+        if ((in_pass && u->bound == uniform_pass) || uniform_upload + charge > UNIFORM_LIMIT) return 0;
         id<MTLBuffer> fresh = [dev newBufferWithLength:u->size options:MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined];
         if (!fresh) return 0;
         uniform_upload += charge;
@@ -557,7 +573,7 @@ static int g_write(CbCtx *c, int32_t buffer, int32_t offset, CbSlice data) {
     if (!n) return 0;
     size_t start;
     if (r->uniform && write_uniform(r,offset,data.p,n)) return 0;
-    int e = stage(n, 4, &start);
+    int e = stage(n, 4, &start, r->usage == 4);
     if (e) return e;
     if (r->indices) {
         uint32_t *dst = r->indices + offset/4;
@@ -572,7 +588,7 @@ static int g_write(CbCtx *c, int32_t buffer, int32_t offset, CbSlice data) {
         if (in_pass && nranges) indices_changed = 1;
     }
     if (r->uniform) {
-        r->uniform->bound = frames_sent + 1;
+        r->uniform->bound = uniform_pass;
         memcpy(r->uniform->bytes + offset, data.p, n);
     }
     memcpy((uint8_t *)arena.contents + start, data.p, n);
@@ -680,7 +696,7 @@ static int g_texture(CbCtx *c, int32_t w, int32_t h, int32_t filter, int32_t *ou
 static int upload(Res *r, int layer, int depth, int level, int x, int y, int w, int h, const void *data, int bpp) {
     size_t row = (size_t)w*bpp, pitch = (row + 255) & ~(size_t)255;
     size_t rows = (size_t)h*depth, start;
-    int e = stage(pitch*rows, 256, &start);
+    int e = stage(pitch*rows, 256, &start, 0);
     if (e) return e;
     uint8_t *dst = (uint8_t *)arena.contents + start;
     if (row == pitch) memcpy(dst,data,row*rows);
@@ -1251,7 +1267,7 @@ static void bind_stage(Stage *stage, Res *bg, int frag, id<MTLComputeCommandEnco
         if (b->size_index >= 0) sizes[b->size_index] = en.size;
         if (b->kind <= CB_STORAGE_RW) {
             if (en.uniform) {
-                en.uniform->bound = frames_sent + 1;
+                en.uniform->bound = uniform_pass;
                 en.object = en.uniform->buffer;
             }
             if (cp) [cp setBuffer:en.object offset:0 atIndex:b->slot];
@@ -1332,7 +1348,7 @@ static int begin_pass(const int32_t *targets, int ntargets, int32_t depth, int c
         depth_view = canvas_depth;
     }
     if (!clear && screen && carry) {
-        int e = begin_blit();
+        int e = begin_blit(0);
         if (e) return e;
         [blit copyFromTexture:front sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
                    sourceSize:MTLSizeMake(w,h,1) toTexture:canvas destinationSlice:0 destinationLevel:0
@@ -1363,6 +1379,7 @@ static int begin_pass(const int32_t *targets, int ntargets, int32_t depth, int c
     }
     if (!pass) { [render release]; render = nil; return fail(CB_E_GPU,"could not open a Metal render pass"); }
     [pass setFrontFacingWinding:MTLWindingCounterClockwise];
+    uniform_pass++;
     in_pass = 1;
     pass_count = ntargets;
     pass_bad = clipped = indices_changed = 0;
@@ -1702,7 +1719,7 @@ static int g_read_request(CbCtx *c, int32_t buffer) {
     c->budget -= r->bytes / 64 + 100;
     if (!r->staging) r->staging = [dev newBufferWithLength:r->bytes options:MTLResourceStorageModeShared];
     if (!r->staging) return fail(CB_E_NOMEM,"could not allocate Metal readback buffer");
-    int e = begin_blit();
+    int e = begin_blit(0);
     if (e) return e;
     [blit copyFromBuffer:r->buffer sourceOffset:0 toBuffer:r->staging destinationOffset:0 size:r->bytes];
     r->read = [batch retain];
@@ -1753,6 +1770,7 @@ static void frame_over(void) {
      * Commit first so it can never sample the new front ahead of its draw. */
     frames_sent++;
     uniform_upload = 0;
+    blit_splits = 0;
     flush(1);
     close_timing(1);
     if (surface_ok && front && canvas) {
@@ -1820,7 +1838,7 @@ const uint8_t *gpu_capture(int *w, int *h, int wait_ms) {
             if (!readback) return NULL;
             readback_w = canvas_w; readback_h = canvas_h;
         }
-        if (begin_blit()) return NULL;
+        if (begin_blit(0)) return NULL;
         [blit copyFromTexture:front_ready ? front : canvas sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
                    sourceSize:MTLSizeMake(canvas_w,canvas_h,1) toBuffer:readback destinationOffset:0
        destinationBytesPerRow:row destinationBytesPerImage:0];

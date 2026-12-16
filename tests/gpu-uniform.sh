@@ -46,7 +46,13 @@ void tick() {
         try writeOne(8,7);
         try gpu_end();
         try gpu_run(computePipe,computeBind,1,1,1);
+        // A new pass this tick may change the uniform without changing
+        // what the previous compute saw. The open pass sees late writes.
         try writeOne(12,1);
+        try gpu_begin(tex,0);
+        try gpu_draw(drawPipe,drawBind,0,0,3);
+        try writeOne(4,8);
+        try gpu_end();
         try gpu_run(computePipe,computeBind,1,1,1);
     }
     if (stepNumber == 2) {
@@ -73,5 +79,5 @@ GAME
 "$cb" build "$d"
 "$cb" "$d" --headless --ticks 32 --fps 60 >"$d/log" 2>&1 || { cat "$d/log"; exit 1; }
 if grep -q "uniform unavailable" "$d/log"; then cat "$d/log"; exit 0; fi
-grep -q "uniform 765765 765765 765769" "$d/log" || { cat "$d/log"; exit 1; }
+grep -q "uniform 765765 785785 785789" "$d/log" || { cat "$d/log"; exit 1; }
 echo "uniform visibility passed"
