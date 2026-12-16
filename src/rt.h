@@ -234,6 +234,8 @@ typedef struct CbHost {
     int (*cuda_kernel)(CbCtx *, CbSlice wgsl, int32_t *out);
     int (*cuda_dispatch)(CbCtx *, int32_t kernel, CbSlice buffers, int32_t count);
     int32_t (*gpu_frame_us)(CbCtx *);
+    int (*gpu_draw_counted)(CbCtx *, int32_t pipeline, int32_t bindings, int32_t vertices, int32_t instances,
+                            int32_t first, int32_t count, int32_t max_instances, int32_t storage_count, int32_t byte_offset);
 } CbHost;
 
 struct CbCtx {

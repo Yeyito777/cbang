@@ -236,6 +236,7 @@ static const Builtin builtins[] = {
     { "cuda_read_request", "vi", NULL, "cuda_read_request", 1, 20 },
     { "cuda_read_ints", "iiiJ", NULL, "cuda_read_ints", 0, 20 },
     { "cuda_read_floats", "iiiG", NULL, "cuda_read_floats", 0, 20 },
+    { "gpu_draw_counted", "viiiiiiiii", NULL, "gpu_draw_counted", 1, 21 },
     { NULL, NULL, NULL }
 };
 

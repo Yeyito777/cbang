@@ -1532,6 +1532,18 @@ start "$d" && {
 }
 unset CBANG_TEST_FLOOR
 
+d=$(mkprog countedfloor)
+printf 'void init() {} void tick() {}\n' > "$d/changeable/main.cbang"
+export CBANG_TEST_FLOOR=20
+start "$d" && {
+    unset CBANG_TEST_FLOOR
+    printf 'void init() {} void tick() { try gpu_draw_counted(0,0,0,0,0,3,1,0,0); }\n' > "$d/changeable/main.cbang"
+    out=$("$CB" apply "$d" --quick 2>&1)
+    has "a floor-20 holder refuses counted draws" "$out" "gpu_draw_counted needs a newer cbang"
+    "$CB" quit "$d" >/dev/null
+}
+unset CBANG_TEST_FLOOR
+
 d=$(mkprog gpu3)
 mkdir -p "$d/changeable/assets"
 cat > "$d/changeable/assets/flat.wgsl" <<'X'

@@ -1343,7 +1343,7 @@ static VkRenderingInfo rendering;
 static VkRenderingAttachmentInfo attachments[MAX_TARGETS + 1];
 static VkFormat pass_formats[MAX_TARGETS];
 static Res *pass_objects[MAX_TARGETS + 1];
-static int pass_bad, pass_copy;
+static int pass_bad, pass_copy, clipped;
 static uint64_t pass_id;
 
 /* Vertex input and read-only bindings can alias, but the same buffer may
@@ -1447,7 +1447,7 @@ static int begin_pass(const int32_t *targets, int ntargets, int32_t depth, int c
     vkCmdSetViewport(pass, 0, 1, &(VkViewport){0, 0, w, h, 0, 1});
     vkCmdSetScissor(pass, 0, 1, &rendering.renderArea);
     pass_id++;
-    pass_bad = 0;
+    pass_bad = clipped = 0;
     pass_copy = screen && !clear && carry;
     in_pass = 1;
     set_pipe = NULL;
@@ -1485,26 +1485,10 @@ static int g_begin_targets(CbCtx *c, CbSlice targets, int32_t depth, int32_t col
 }
 
 /* what a draw uses, checked once; the ranges drawn with it are checked one by one */
-typedef struct { Res *p, *vb, *nb, *ib; } DrawSet;
+#include "gpu_draw.h"
 
-static int draw_setup(int32_t pipeline, int32_t bindings, int32_t vertices, int32_t instances, int32_t indices, int indexed, DrawSet *d) {
-    if (!in_pass) return fail(CB_E_BUSY, "no pass is open; call gpu_begin first");
-    Res *p = get(pipeline, R_PIPELINE), *bg = NULL;
-    if (!p) return fail(CB_E_BADHANDLE, "not a live render pipeline");
-    memset(d, 0, sizeof *d);
-    d->p = p;
-    if (p->vstride) {
-        d->vb = get(vertices, R_BUFFER);
-        if (!d->vb || (d->vb->usage != 1 && d->vb->usage != 4)) return fail(CB_E_BADHANDLE, "this pipeline needs a GPU_VERTEX (or GPU_STORAGE) buffer of vertices");
-    }
-    if (p->istride) {
-        d->nb = get(instances, R_BUFFER);
-        if (!d->nb || (d->nb->usage != 1 && d->nb->usage != 4)) return fail(CB_E_BADHANDLE, "this pipeline needs a GPU_VERTEX (or GPU_STORAGE) buffer of instances");
-    }
-    if (indexed) {
-        d->ib = get(indices, R_BUFFER);
-        if (!d->ib || d->ib->usage != 2) return fail(CB_E_BADHANDLE, "an indexed draw needs a GPU_INDEX buffer");
-    }
+static int bind_draw(int32_t pipeline, int32_t bindings, const DrawSet *d) {
+    Res *p = d->p, *bg = NULL;
     if (bindings) {
         bg = get(bindings, R_BIND);
         if (!bg) return fail(CB_E_BADHANDLE, "not a live binding set");
@@ -1553,18 +1537,110 @@ static int draw_setup(int32_t pipeline, int32_t bindings, int32_t vertices, int3
     return 0;
 }
 
-/* one range: `count` vertices (or indices) from `first`, drawn `n` times starting at instance `first_instance`.
- * base: added to every index, so one index buffer can serve many meshes. */
-static int draw_range(CbCtx *c, const DrawSet *d, int32_t first, int32_t count, int32_t base, int32_t first_instance, int32_t n) {
-    if (first < 0 || count < 0 || count > MAX_DRAW_COUNT || n < 1 || n > MAX_DRAW_COUNT || first_instance < 0 || base < 0)
-        return fail(CB_E_BOUNDS, "the draw range is out of bounds");
-    if (d->nb && ((int64_t)first_instance + n) * d->p->istride > d->nb->bytes) return fail(CB_E_BOUNDS, "the draw reads past the end of the instance buffer");
-    if (d->ib) {
-        if (((int64_t)first + count) * 4 > d->ib->bytes) return fail(CB_E_BOUNDS, "the draw reads past the end of the index buffer");
-        if (d->vb && (int64_t)base * d->p->vstride >= d->vb->bytes && count) return fail(CB_E_BOUNDS, "the draw starts past the end of the vertex buffer");
-    } else if (d->vb && ((int64_t)first + count) * d->p->vstride > d->vb->bytes) {
-        return fail(CB_E_BOUNDS, "the draw reads past the end of the vertex buffer");
+/* One private buffer per device. The primary command buffer fills the
+ * inputs and runs the clamp before executing this pass's secondary.
+ * Only the shader below writes the VkDrawIndirectCommand records. */
+typedef struct {
+    uint32_t header[4];
+    struct { uint32_t first, vertices, limit; } requests[COUNT_LIMIT];
+    uint32_t counts[COUNT_LIMIT];
+    VkDrawIndirectCommand args[COUNT_LIMIT];
+} CountWork;
+_Static_assert(COUNT_LIMIT == 128 && sizeof(VkDrawIndirectCommand) == 16 &&
+    offsetof(CountWork, counts) == 16 + 128 * 12 && offsetof(CountWork, args) == 16 + 128 * 16, "count shader layout");
+
+static Pipeline count_pipe;
+static Buffer count_work;
+static VkDescriptorPool count_pool;
+static VkDescriptorSet count_set;
+
+static void free_counts(void) {
+    vkDestroyDescriptorPool(dev, count_pool, NULL);
+    count_pool = VK_NULL_HANDLE;
+    count_set = VK_NULL_HANDLE;
+    free_buffer(&count_work);
+    free_pipeline(&count_pipe);
+    count_pipe = (Pipeline){0};
+}
+
+static int prepare_counts(void) {
+    if (count_set) return 0;
+    static const char shader[] =
+        "struct Request { first: u32, vertices: u32, limit: u32 }"
+        "struct Work { header: vec4u, requests: array<Request,128>, counts: array<u32,128>, args: array<vec4u,128> }"
+        "@group(0) @binding(0) var<storage,read_write> work: Work;"
+        "@compute @workgroup_size(64) fn cs_main(@builtin(global_invocation_id) id: vec3u) {"
+        " let i = id.x; if (i >= work.header.x) { return; }"
+        " let r = work.requests[i]; work.args[i] = vec4u(r.vertices, min(work.counts[i], r.limit), r.first, 0u); }";
+    char err[1024] = {0};
+    if (!compile_pipeline(&count_pipe, shader, sizeof shader - 1, 1, 0, err)) {
+        free_counts();
+        return fail(CB_E_GPU, err);
     }
+    VkDescriptorPoolSize size = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 };
+    VkDescriptorPoolCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &size };
+    VkDescriptorSetAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorSetCount = 1, .pSetLayouts = &count_pipe.set_layout };
+    if (!make_buffer(&count_work, sizeof(CountWork), VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, 0)) goto bad;
+    if (vkCreateDescriptorPool(dev, &pi, NULL, &count_pool)) { count_pool = VK_NULL_HANDLE; goto bad; }
+    ai.descriptorPool = count_pool;
+    if (vkAllocateDescriptorSets(dev, &ai, &count_set)) goto bad;
+    VkDescriptorBufferInfo bi = { count_work.buffer, 0, sizeof(CountWork) };
+    VkWriteDescriptorSet write = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = count_set,
+        .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi };
+    vkUpdateDescriptorSets(dev, 1, &write, 0, NULL);
+    return 0;
+bad:
+    free_counts();
+    return fail(CB_E_GPU, "Vulkan could not allocate counted draw resources");
+}
+
+static void record_counted(const DrawSet *d, unsigned slot) {
+    (void)d;
+    VkDeviceSize offset = offsetof(CountWork, args) + slot * sizeof(VkDrawIndirectCommand);
+    vkCmdDrawIndirect(pass, count_work.buffer, offset, 1, sizeof(VkDrawIndirectCommand));
+}
+
+static void encode_counts(VkCommandBuffer cmd, unsigned n) {
+    CountWork input;
+    memset(input.header, 0, sizeof input.header);
+    input.header[0] = n;
+    for (unsigned i = 0; i < n; i++) {
+        CountRequest r = pending_counts[i].request;
+        input.requests[i].first = r.first;
+        input.requests[i].vertices = r.vertices;
+        input.requests[i].limit = r.limit;
+    }
+    vkCmdUpdateBuffer(cmd, count_work.buffer, 0, sizeof input.header + n * sizeof input.requests[0], &input);
+    /* Gather only the requested words, once per source. Even a source
+     * larger than maxStorageBufferRange works without rebinding. */
+    VkBufferCopy regions[COUNT_LIMIT];
+    for (unsigned i = 0; i < n; i++) {
+        Res *src = pending_counts[i].src;
+        if (!src) continue;
+        unsigned nr = 0;
+        for (unsigned j = i; j < n; j++) if (pending_counts[j].src == src) {
+            regions[nr++] = (VkBufferCopy){ 4 * pending_counts[j].request.word, offsetof(CountWork, counts) + 4 * j, 4 };
+            pending_counts[j].src = NULL;
+        }
+        vkCmdCopyBuffer(cmd, src->buffer.buffer, count_work.buffer, nr, regions);
+    }
+    VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, count_pipe.variant[0]);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, count_pipe.layout, 0, 1, &count_set, 0, NULL);
+    vkCmdDispatch(cmd, (n + 63) / 64, 1, 1);
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+}
+
+static int draw_range(CbCtx *c, const DrawSet *d, int32_t first, int32_t count, int32_t base, int32_t first_instance, int32_t n) {
+    int e = check_range(d, first, count, base, first_instance, n);
+    if (e) return e;
     c->budget -= (int64_t)count * n / 4096 + 20;
     draws++;
     if (pass_bad) return 0;
@@ -1624,6 +1700,7 @@ static int g_scissor(CbCtx *c, int32_t x, int32_t y, int32_t w, int32_t h) {
     if (y1 > pass_h) y1 = pass_h;
     if (x1 < x0) x1 = x0;
     if (y1 < y0) y1 = y0;
+    clipped = x1 == x0 || y1 == y0;
     vkCmdSetScissor(pass, 0, 1, &(VkRect2D){ {x0, y0}, {x1 - x0, y1 - y0} });
     return 0;
 }
@@ -1641,6 +1718,8 @@ static int g_viewport(CbCtx *c, int32_t x, int32_t y, int32_t w, int32_t h) {
 static int end_pass(int submit) {
     if (!in_pass) return fail(CB_E_BUSY, "no pass is open");
     in_pass = 0;
+    unsigned n = ncounts;
+    ncounts = 0;
     if (vkEndCommandBuffer(pass)) return fail(CB_E_GPU, "could not finish a Vulkan render pass");
     if (!submit) return 0;
     if (pass_bad) return fail(CB_E_GPU, "draw missing bindings, sampling its attachment or targeting an incompatible pass");
@@ -1652,6 +1731,9 @@ static int end_pass(int submit) {
         vkCmdCopyImage(cmd, front.image, VK_IMAGE_LAYOUT_GENERAL, canvas.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
         barrier(cmd);
     }
+    /* The pass barrier above also orders prior indirect reads of the
+     * shared scratch and all count writes, including late uploads. */
+    if (n) encode_counts(cmd, n);
     vkCmdBeginRendering(cmd, &rendering);
     vkCmdExecuteCommands(cmd, 1, &pass);
     vkCmdEndRendering(cmd);
@@ -1919,6 +2001,8 @@ static void g_shutdown(void) {
         free_image(&canvas_depth);
         free_image(&front);
         free_buffer(&readback);
+        if (count_set) free_counts();
+        ncounts = 0;
         if (timestamps) vkDestroyQueryPool(dev, timestamps, NULL);
         timestamps = VK_NULL_HANDLE;
         vkDestroyDevice(dev, NULL);

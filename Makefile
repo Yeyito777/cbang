@@ -35,7 +35,7 @@ endif
 endif
 ifneq ($(filter 1 yes,$(ENABLED)),)
 FEATURES += -DCB_NATIVE_GPU
-HDR += src/gpu_shader.h
+HDR += src/gpu_shader.h src/gpu_draw.h
 SHADER_LIB = build/translator/release/libcbshader.a
 LIBS := $(SHADER_LIB) $(LIBS)
 ifeq ($(UNAME_S),Darwin)

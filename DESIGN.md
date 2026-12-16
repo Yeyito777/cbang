@@ -178,6 +178,10 @@ below exists to keep the two cleanly separable.
   float and depth textures, compute shaders, and buffers a compute shader
   writes and a draw reads. What stays out is what C! can do itself (matrices,
   meshes, cameras, text).
+- A counted draw lets a compute shader choose how many instances to draw.
+  The floor validates and charges the maximum up front. After the pass's
+  uploads, a trusted shader clamps the count into private indirect draw
+  arguments. The game cannot change the draw range or the first instance.
 - Metal command buffers retain the objects they reference. Vulkan frees
   retired objects and collects readbacks behind signalled submission fences.
   Both drivers invalidate a freed handle immediately. Completed frame

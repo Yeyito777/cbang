@@ -63,6 +63,7 @@ void gpu_fill_host(CbHost *h) {
     h->gpu_begin = g_begin;
     h->gpu_resume = g_resume;
     h->gpu_draw = g_draw;
+    h->gpu_draw_counted = g_draw_counted;
     h->gpu_draw_indexed = g_draw_indexed;
     h->gpu_end = g_end;
     h->gpu_free = g_free;

@@ -562,6 +562,7 @@ Options for `gpu_pipeline_with`, in any order:
 | `gpu_draw(pipeline, bindings, vertices, first, count)` | `bindings` and `vertices` are 0 if the shader needs none |
 | `gpu_draw_indexed(pipeline, bindings, vertices, indices, first, count)` | |
 | `gpu_draw_instanced(pipeline, bindings, vertices, instances, first, count, n)` | draw the same `count` vertices `n` times; `instances` is the buffer the `GPU_INSTANCE_ATTRS` are read from, one record per copy |
+| `gpu_draw_counted(pipeline, bindings, vertices, instances, first, count, max_instances, storage_count, byte_offset)` | Like `gpu_draw_instanced` with the instance count read on the GPU. Uses the lesser of `max_instances` and one unsigned 32-bit word in a live `GPU_STORAGE` buffer. Starts at instance zero. A zero word draws nothing |
 | `gpu_draw_indexed_instanced(pipeline, bindings, vertices, instances, indices, first, count, n)` | |
 | `gpu_draw_from(pipeline, bindings, vertices, instances, first, count, first_instance, n)` | as `gpu_draw_instanced`, but the copies start at record `first_instance` of the instance buffer. With `n` 1 this picks one record: per-mesh data (where it stands, its tint) for a mesh that shares its buffers with others |
 | `gpu_draw_indexed_from(pipeline, bindings, vertices, instances, indices, first, count, base_vertex, first_instance, n)` | the same, indexed; `base_vertex` is added to every index, so one index buffer serves every mesh of the same shape |
@@ -631,6 +632,31 @@ stepBinds = try gpu_bind(step, r);
 try gpu_run(step, stepBinds, (COUNT + 63) / 64, 1, 1);                  // every tick
 try gpu_draw_instanced(pipe, 0, square, things, 0, 6, COUNT);           // drawn straight from that memory
 ```
+
+A compute shader can pack a variable number of records into an instance
+buffer and write the count into a second buffer. The draw reads that count
+on the GPU, so the CPU can continue without waiting for a readback.
+
+```c
+// The compute step writes up to CAPACITY records and saves the count at byte 0.
+try gpu_run(pack, packBinds, groups, 1, 1);
+try gpu_begin(GPU_SCREEN, 0);
+try gpu_draw_counted(pipe, 0, square, instances, 0, 6, CAPACITY, counts, 0);
+try gpu_end();
+```
+
+`byte_offset` must be a multiple of four with room for the whole word.
+Several draws can read different offsets in the same buffer. All read
+the counts just before the pass, after any uploads made before `gpu_end`,
+including those made after the draw call. Keep the source alive through
+`gpu_end`. The floor checks the vertex and instance buffers and charges
+the tick budget for the full positive `max_instances`, even if the GPU
+draws fewer. A pass accepts up to 128 counted draws (`TooMany` beyond
+that). An empty scissor or zero vertex count uses no slot. The GPU
+reads the count as unsigned, so a word containing all ones draws the
+maximum. A fragment shader writing the count in this pass can affect
+only later passes. A failed `gpu_end` discards the draw, including when
+the driver cannot prepare the private arguments.
 
 Thousands of separate meshes (the chunks of a world) should not each have
 their own buffer and their own draw call. Keep them all in one large vertex

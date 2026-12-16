@@ -1322,26 +1322,10 @@ static int g_begin_targets(CbCtx *c, CbSlice targets, int32_t depth, int32_t col
 }
 
 /* what a draw uses, checked once; the ranges drawn with it are checked one by one */
-typedef struct { Res *p, *vb, *nb, *ib; } DrawSet;
+#include "gpu_draw.h"
 
-static int draw_setup(int32_t pipeline, int32_t bindings, int32_t vertices, int32_t instances, int32_t indices, int indexed, DrawSet *d) {
-    if (!in_pass) return fail(CB_E_BUSY, "no pass is open; call gpu_begin first");
-    Res *p = get(pipeline, R_PIPELINE), *bg = NULL;
-    if (!p) return fail(CB_E_BADHANDLE, "not a live render pipeline");
-    memset(d, 0, sizeof *d);
-    d->p = p;
-    if (p->vstride) {
-        d->vb = get(vertices, R_BUFFER);
-        if (!d->vb || (d->vb->usage != 1 && d->vb->usage != 4)) return fail(CB_E_BADHANDLE, "this pipeline needs a GPU_VERTEX (or GPU_STORAGE) buffer of vertices");
-    }
-    if (p->istride) {
-        d->nb = get(instances, R_BUFFER);
-        if (!d->nb || (d->nb->usage != 1 && d->nb->usage != 4)) return fail(CB_E_BADHANDLE, "this pipeline needs a GPU_VERTEX (or GPU_STORAGE) buffer of instances");
-    }
-    if (indexed) {
-        d->ib = get(indices, R_BUFFER);
-        if (!d->ib || d->ib->usage != 2) return fail(CB_E_BADHANDLE, "an indexed draw needs a GPU_INDEX buffer");
-    }
+static int bind_draw(int32_t pipeline, int32_t bindings, const DrawSet *d) {
+    Res *p = d->p, *bg = NULL;
     if (bindings) {
         bg = get(bindings, R_BIND);
         if (!bg) return fail(CB_E_BADHANDLE, "not a live binding set");
@@ -1395,18 +1379,87 @@ static int draw_setup(int32_t pipeline, int32_t bindings, int32_t vertices, int3
     return 0;
 }
 
-/* one range: `count` vertices (or indices) from `first`, drawn `n` times starting at instance `first_instance`.
- * base: added to every index, so one index buffer can serve many meshes. */
-static int draw_range(CbCtx *c, const DrawSet *d, int32_t first, int32_t count, int32_t base, int32_t first_instance, int32_t n) {
-    if (first < 0 || count < 0 || count > MAX_DRAW_COUNT || n < 1 || n > MAX_DRAW_COUNT || first_instance < 0 || base < 0)
-        return fail(CB_E_BOUNDS, "the draw range is out of bounds");
-    if (d->nb && ((int64_t)first_instance + n) * d->p->istride > d->nb->bytes) return fail(CB_E_BOUNDS, "the draw reads past the end of the instance buffer");
-    if (d->ib) {
-        if (((int64_t)first + count) * 4 > d->ib->bytes) return fail(CB_E_BOUNDS, "the draw reads past the end of the index buffer");
-        if (d->vb && (int64_t)base * d->p->vstride >= d->vb->bytes && count) return fail(CB_E_BOUNDS, "the draw starts past the end of the vertex buffer");
-    } else if (d->vb && ((int64_t)first + count) * d->p->vstride > d->vb->bytes) {
-        return fail(CB_E_BOUNDS, "the draw reads past the end of the vertex buffer");
+static const MTLPrimitiveType draw_types[] = { MTLPrimitiveTypeTriangle, MTLPrimitiveTypeLine, MTLPrimitiveTypePoint,
+                                                MTLPrimitiveTypeTriangleStrip, MTLPrimitiveTypeLineStrip };
+
+/* Only the count is GPU-controlled. The render encoder refers to fresh,
+ * floor-owned records that no game handle can access. Clamping runs after
+ * all pass uploads and before rendering, including for late count writes. */
+_Static_assert(sizeof(CountRequest) == 20, "MSL request layout");
+_Static_assert(sizeof(CountRequest) * COUNT_LIMIT < 4096, "Metal setBytes limit");
+_Static_assert(sizeof(MTLDrawPrimitivesIndirectArguments) == 16, "Metal indirect layout");
+
+static id<MTLComputePipelineState> count_pipe;
+static id<MTLBuffer> count_args;
+
+static int prepare_counts(void) {
+    @autoreleasepool {
+        if (!count_pipe) {
+            NSString *text = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                "struct Request { uint first, vertices, limit, word, slot; };\n"
+                "kernel void cb_counts(device const uint *src [[buffer(0)]],"
+                " device uint4 *args [[buffer(1)]], constant Request *items [[buffer(2)]],"
+                " uint i [[thread_position_in_grid]]) {"
+                " Request r = items[i];"
+                " args[r.slot] = uint4(r.vertices, min(src[r.word], r.limit), r.first, 0u); }";
+            NSError *err = nil;
+            id<MTLLibrary> lib = [dev newLibraryWithSource:text options:nil error:&err];
+            if (!lib) return metal_error(err,"could not compile counted draw shader");
+            id<MTLFunction> fn = [lib newFunctionWithName:@"cb_counts"];
+            [lib release];
+            if (!fn) return fail(CB_E_GPU,"missing counted draw shader");
+            count_pipe = [dev newComputePipelineStateWithFunction:fn error:&err];
+            [fn release];
+            if (!count_pipe) return metal_error(err,"could not build counted draw pipeline");
+        }
+        if (count_pipe.maxTotalThreadsPerThreadgroup < COUNT_LIMIT)
+            return fail(CB_E_GPU,"counted draw workgroup exceeds device limit");
+        /* A failed earlier command must leave a zero draw, never stale
+         * arguments. The CPU touches only this new allocation, once. */
+        count_args = [dev newBufferWithLength:COUNT_LIMIT * 16 options:MTLResourceStorageModeShared];
+        if (!count_args) return fail(CB_E_NOMEM,"out of counted draw memory");
+        memset(count_args.contents, 0, COUNT_LIMIT * 16);
+        return 0;
     }
+}
+
+/* Source handles stay live until the pass ends (g_free). Both command
+ * buffers retain their resources after encoding. One dispatch covers all
+ * offsets of the same source, even for interleaved draws. */
+static int encode_counts(void) {
+    end_blit();
+    if (!batch) batch = new_command();
+    if (!batch) return fail(CB_E_BUSY,"Metal command queue is full");
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> cp = [batch computeCommandEncoder];
+        if (!cp) return fail(CB_E_GPU,"could not encode counted draws");
+        [cp setComputePipelineState:count_pipe];
+        [cp setBuffer:count_args offset:0 atIndex:1];
+        CountRequest items[COUNT_LIMIT];
+        for (unsigned i = 0; i < ncounts; i++) {
+            Res *src = pending_counts[i].src;
+            if (!src) continue;
+            unsigned n = 0;
+            for (unsigned j = i; j < ncounts; j++) if (pending_counts[j].src == src) {
+                items[n++] = pending_counts[j].request;
+                pending_counts[j].src = NULL;
+            }
+            [cp setBuffer:src->buffer offset:0 atIndex:0];
+            [cp setBytes:items length:n * sizeof *items atIndex:2];
+            [cp dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(n,1,1)];
+        }
+        [cp endEncoding];
+        return 0;
+    }
+}
+
+static void record_counted(const DrawSet *d, unsigned slot) {
+    [pass drawPrimitives:draw_types[d->p->desc->topo] indirectBuffer:count_args indirectBufferOffset:slot * 16];
+}
+
+static int draw_range(CbCtx *c, const DrawSet *d, int32_t first, int32_t count, int32_t base, int32_t first_instance, int32_t n) {
+    int e = check_range(d, first, count, base, first_instance, n);
+    if (e) return e;
     c->budget -= (int64_t)count * n / 4096 + 20;
     draws++;
     if (clipped || !count) return 0;
@@ -1423,9 +1476,7 @@ static int draw_range(CbCtx *c, const DrawSet *d, int32_t first, int32_t count, 
         }
         ranges[nranges++] = range;
     }
-    static const MTLPrimitiveType types[] = { MTLPrimitiveTypeTriangle, MTLPrimitiveTypeLine, MTLPrimitiveTypePoint,
-                                              MTLPrimitiveTypeTriangleStrip, MTLPrimitiveTypeLineStrip };
-    MTLPrimitiveType type = types[d->p->desc->topo];
+    MTLPrimitiveType type = draw_types[d->p->desc->topo];
     if (d->ib) [pass drawIndexedPrimitives:type indexCount:count indexType:MTLIndexTypeUInt32
                                indexBuffer:d->ib->buffer indexBufferOffset:(size_t)first*4
                              instanceCount:n baseVertex:base baseInstance:first_instance];
@@ -1505,10 +1556,16 @@ static int end_pass(int submit) {
     [pass endEncoding];
     [pass release]; pass = nil;
     /* An upload made after a draw in the same pass still precedes it. */
+    int e = 0;
     if (submit && indices_changed) for (size_t i = 0; i < nranges; i++) if (!valid_indices(ranges[i])) {
-        [render release]; render = nil;
-        return fail(CB_E_BOUNDS,"an updated index points outside the vertex buffer");
+        e = fail(CB_E_BOUNDS,"an updated index points outside the vertex buffer");
+        break;
     }
+    if (ncounts) {
+        if (!e && submit && !pass_bad) e = encode_counts();
+        [count_args release]; count_args = nil; ncounts = 0;
+    }
+    if (e) { [render release]; render = nil; return e; }
     if (submit && !pass_bad) {
         /* Writes, including those made while recording, precede the pass.
          * Keep this command open for subsequent copies or compute encoders. */
@@ -1938,6 +1995,7 @@ static void g_shutdown(void) {
     [framebuffer release]; [presenter_pipe release]; [nearest release]; [linear release]; [layer release];
     [canvas release]; [front release]; [canvas_depth release]; [canvas_smooth release];
     for (int i = 0; i < 4; i++) [depths[i] release];
+    [count_pipe release]; count_pipe = nil;
     [queue release]; [dev release];
 }
 

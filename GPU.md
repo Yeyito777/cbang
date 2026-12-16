@@ -12,11 +12,14 @@ canvas, draw calls, compute passes, readbacks, live swaps and recovery hooks.
 | Linux with NVIDIA | Vulkan, with WGSL translated to SPIR-V | CUDA via the driver API, including checked WGSL translated to PTX |
 
 Use `gpu_compute` and `gpu_run` for work whose results become draw inputs.
-They operate on the same device buffers as graphics. CUDA has a separate
-queue and address space. It is useful for independent jobs, for example
-building and sorting a list for the simulation. Getting data from CUDA into
-a draw requires readback and upload. A game that only uses the graphics
-calls will never create a CUDA context.
+They operate on the same device buffers as graphics. A compute shader can
+write an instance count for [`gpu_draw_counted`](LANGUAGE.md#the-floor).
+The holder validates the maximum draw and clamps the count on the device.
+
+CUDA has a separate queue and address space. It is useful for independent
+jobs, for example building and sorting a list for the simulation. Getting
+data from CUDA into a draw requires readback and upload. A game that only
+uses the graphics calls will never create a CUDA context.
 
 ## Build and select a backend
 
