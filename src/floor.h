@@ -32,7 +32,9 @@ void floor_add_wheel(float dx, float dy);
 void floor_add_text(const char *text);
 void floor_input_tick(void);
 void floor_set_virtual_ms(int64_t ms);
-int floor_shot(const char *path);
+/* The callback owns the reply socket and may run on a worker. */
+typedef void (*ShotReply)(int fd, const char *path, int failed);
+void floor_shot(const char *path, int fd, ShotReply reply);
 double floor_refresh_ms(void);
 void floor_ticks_begin(int by_display);
 void floor_set_behind(int n);
@@ -59,6 +61,10 @@ void gpu_prepare_begin(void);
 int gpu_prepare_pipeline(const char *text, size_t len, const CbSlice *options);
 void gpu_warm(const char *old_hash, const char *new_hash, const void *text, size_t n);
 const uint8_t *gpu_capture(int *w, int *h, int wait_ms);
+#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
+/* On success, call back once on a worker with RGBA rows (NULL on GPU failure). */
+int gpu_capture_async(void (^done)(const uint8_t *, int, int, size_t));
+#endif
 int gpu_window_attach(int kind, void *a, void *b);
 int gpu_window_shown(void);
 uint64_t gpu_frame_count(void);

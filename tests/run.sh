@@ -1171,6 +1171,24 @@ start "$d" && {
         has "triangle corner is red" "$(pixel "$d/s.ppm" 30 710)" "245 6 3"
         has "textured quad takes the uniform tint" "$(pixel "$d/s.ppm" 864 72)" "255 255 0"
         has "gpu report" "$("$CB" gpu "$d")" "5 frames drawn, 0 refused as busy"
+        if [ "$(uname -s)" = Darwin ]; then
+            # Leave a 2 MB shot blocked on a pipe. A new frame must finish
+            # before we drain the pipe, and the original image must survive.
+            mkfifo "$d/slow"
+            timeout 10 "$CB" shot "$d" "$d/slow" >/dev/null &
+            shot=$!
+            timeout 8 sh -c '
+                exec <"$2/slow"
+                dd bs=1 count=1 2>/dev/null
+                timeout 4 "$1" step "$2" 1 </dev/null >/dev/null
+                stepped=$?
+                cat
+                exit "$stepped"
+            ' sh "$CB" "$d" >"$d/slow.ppm" && ok || bad "a slow Metal screenshot held up the next tick"
+            wait "$shot" && cmp -s "$d/s.ppm" "$d/slow.ppm" && ok || bad "the pending screenshot changed"
+            if "$CB" shot "$d" "$d/missing/frame.ppm" >/dev/null; then bad "failed screenshot reported success"; else ok; fi
+            "$CB" shot "$d" "$d/retry.ppm" >/dev/null && ok || bad "screenshot after a failed write"
+        fi
     else
         echo "    (no GPU on this machine or in this build: GPU checks skipped)"
         has "without a GPU the program still runs" "$("$CB" status "$d")" "tick=6"

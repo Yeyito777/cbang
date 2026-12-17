@@ -1491,6 +1491,12 @@ static int server_start(void) {
 static int prepare(const char *dir);
 #include "upgrade.h"
 
+static void shot_reply(int fd, const char *path, int failed) {
+    Buf reply = { 0 };
+    buf_printf(&reply, failed ? "failed: cannot write %s\n" : "ok: wrote %s\n", path);
+    send_reply(fd, &reply);
+}
+
 /* returns 1 if the answer is deferred and the connection must stay open */
 static int handle_command(char *line, Buf *reply) {
     char *arg = strchr(line, ' ');
@@ -1521,9 +1527,6 @@ static int handle_command(char *line, Buf *reply) {
         else buf_printf(reply, "ok: wrote %s\n", arg);
     } else if (!strcmp(line, "errors")) {
         do_errors(reply);
-    } else if (!strcmp(line, "shot") && arg) {
-        if (floor_shot(arg)) buf_printf(reply, "failed: cannot write %s\n", arg);
-        else buf_printf(reply, "ok: wrote %s\n", arg);
     } else if (!strcmp(line, "window") && arg) {
         if (floor_window_show(!strcmp(arg, "show"))) buf_puts(reply, "failed: there is no window\n");
         else buf_puts(reply, "ok\n");
@@ -1575,6 +1578,12 @@ static void server_poll(void) {
             n++;
         }
         line[n] = 0;
+        if (!strncmp(line, "shot ", 5)) {
+            double start = now_ms();
+            floor_shot(line + 5, fd, shot_reply);
+            stat_add(&st_command, now_ms() - start, 2.0);
+            continue;  /* shot_reply closes fd, independently of any pending swap */
+        }
         Buf reply = { 0 };
         buf_puts(&reply, "");
         int stepping = !strncmp(line, "step ", 5);

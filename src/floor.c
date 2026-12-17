@@ -1531,23 +1531,56 @@ void floor_restart(void) {
 
 void floor_set_virtual_ms(int64_t ms) { virtual_ms = ms; }
 
-/* writes the pixel buffer as a binary PPM */
-int floor_shot(const char *path) {
+/* Pack RGB a row at a time. Metal supplies padded RGBA rows. Software
+ * frames are 0xAARRGGBB words and are only read on the game thread. */
+static int write_ppm(const char *path, int w, int h, const uint8_t *rgba, size_t stride, const uint32_t *words) {
     FILE *f = fopen(path, "wb");
     if (!f) return -1;
-    int gw = 0, gh = 0;
-    const uint8_t *g = show_gpu ? gpu_capture(&gw, &gh, 2000) : NULL;
-    if (g) {
-        fprintf(f, "P6\n%d %d\n255\n", gw, gh);
-        for (int i = 0; i < gw * gh; i++) fwrite(g + (size_t)i * 4, 1, 3, f);
-        fclose(f);
-        return 0;
+    size_t bytes = (size_t)w * 3;
+    uint8_t *row = malloc(bytes);
+    int bad = !row || fprintf(f, "P6\n%d %d\n255\n", w, h) < 0;
+    for (int y = 0; !bad && y < h; y++) {
+        if (rgba) {
+            const uint8_t *src = rgba + y * stride;
+            for (int x = 0; x < w; x++) memcpy(row + x*3, src + x*4, 3);
+        } else {
+            for (int x = 0; x < w; x++) {
+                uint32_t c = *words++;
+                row[x*3] = c >> 16;
+                row[x*3+1] = c >> 8;
+                row[x*3+2] = c;
+            }
+        }
+        bad = fwrite(row, 1, bytes, f) != bytes;
     }
-    fprintf(f, "P6\n%d %d\n255\n", fbw, fbh);
-    for (int i = 0; i < fbw * fbh; i++) {
-        unsigned char rgb[3] = { (unsigned char)(fb[i] >> 16), (unsigned char)(fb[i] >> 8), (unsigned char)fb[i] };
-        fwrite(rgb, 1, 3, f);
+    free(row);
+    return fclose(f) || bad;
+}
+
+void floor_shot(const char *path, int fd, ShotReply reply) {
+#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
+    if (show_gpu) {
+        /* One full canvas at most, even if a client writes to a slow pipe.
+         * Copy the path out of the command buffer before returning. */
+        static _Atomic int busy;
+        if (busy) { reply(fd, path, 1); return; }
+        busy = 1;
+        char *file = xstrdup(path);
+        if (gpu_capture_async(^(const uint8_t *px, int w, int h, size_t stride) {
+            int failed = !px || write_ppm(file, w, h, px, stride, NULL);
+            busy = 0;
+            reply(fd, file, failed);
+            free(file);
+        })) return;
+        free(file);
+        busy = 0;
+        reply(fd, path, 1);
+        return;
     }
-    fclose(f);
-    return 0;
+#endif
+    int w = 0, h = 0;
+    const uint8_t *g = show_gpu ? gpu_capture(&w, &h, 2000) : NULL;
+    int failed = g ? write_ppm(path, w, h, g, (size_t)w * 4, NULL)
+                   : write_ppm(path, fbw, fbh, NULL, 0, fb);
+    reply(fd, path, failed);
 }

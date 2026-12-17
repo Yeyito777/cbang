@@ -6,6 +6,7 @@
 #include "floor.h"
 #include "gpu_shader.h"
 #import <Metal/Metal.h>
+#import <dispatch/dispatch.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <math.h>
 #include <pthread.h>
@@ -1931,6 +1932,36 @@ void gpu_tick_end(int patient) {
         fail(CB_E_GPU,"a Metal command failed during execution");
 }
 
+static int copy_canvas(id<MTLBuffer> pixels, size_t row) {
+    if (begin_blit(0)) return 0;
+    [blit copyFromTexture:front_ready ? front : canvas sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+               sourceSize:MTLSizeMake(canvas_w,canvas_h,1) toBuffer:pixels destinationOffset:0
+   destinationBytesPerRow:row destinationBytesPerImage:0];
+    return 1;
+}
+
+/* Queue the snapshot between frames, before the game can reuse the front
+ * texture. The blocks retain their own buffer and dimensions across resizes
+ * and restarts. Never do file I/O on Metal's completion thread. */
+int gpu_capture_async(void (^done)(const uint8_t *, int, int, size_t)) {
+    if (state != 1 || in_pass || !frames_sent) return 0;
+    int w = canvas_w, h = canvas_h;
+    size_t row = (w*4 + 255) & ~255;
+    id<MTLBuffer> pixels = [dev newBufferWithLength:row*h options:MTLResourceStorageModeShared];
+    if (!pixels) return 0;
+    if (!copy_canvas(pixels, row)) { [pixels release]; return 0; }
+    [batch addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        int ok = cb.status == MTLCommandBufferStatusCompleted;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            done(ok ? pixels.contents : NULL, w, h, row);
+        });
+    }];
+    [pixels release];
+    flush(0);
+    close_timing(0);   /* exclude the shot and idle gap from the next frame's GPU time */
+    return 1;
+}
+
 static id<MTLBuffer> readback;
 static id<MTLCommandBuffer> capture;
 static uint8_t *frame_px;
@@ -1949,10 +1980,7 @@ const uint8_t *gpu_capture(int *w, int *h, int wait_ms) {
             if (!readback) return NULL;
             readback_w = canvas_w; readback_h = canvas_h;
         }
-        if (begin_blit(0)) return NULL;
-        [blit copyFromTexture:front_ready ? front : canvas sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
-                   sourceSize:MTLSizeMake(canvas_w,canvas_h,1) toBuffer:readback destinationOffset:0
-       destinationBytesPerRow:row destinationBytesPerImage:0];
+        if (!copy_canvas(readback, row)) return NULL;
         capture = [batch retain];
         flush(0);
     }
