@@ -20,7 +20,7 @@ static int64_t audio_cursor;
 static int movie_w, movie_h, movie_frames;
 static const int movie_rate = 60;
 
-static uint64_t movie_now(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
+static uint64_t movie_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 
 /* SDL drains 512 stereo frames at a time, including silence. Copy only
  * into free slots. The audio thread never allocates or waits for a lock. */
@@ -46,28 +46,49 @@ void movie_audio(const float *samples, uint32_t frames) {
     }
 }
 
-static void movie_sound(void) {
+static int movie_pcm(const float *samples, uint32_t frames) {
+    size_t bytes = frames * 2 * sizeof(float);
+    CMBlockBufferRef data = NULL;
+    CMSampleBufferRef audio = NULL;
+    if (CMBlockBufferCreateWithMemoryBlock(NULL, NULL, bytes, NULL, NULL, 0, bytes, 0, &data)) return 0;
+    int ok = 0;
+    if (!CMBlockBufferReplaceDataBytes(samples, data, 0, bytes) &&
+        !CMAudioSampleBufferCreateReadyWithPacketDescriptions(NULL, data, audio_format,
+            frames, CMTimeMake(audio_cursor, 48000), NULL, &audio)) {
+        ok = [audio_input appendSampleBuffer:audio];
+        CFRelease(audio);
+    }
+    CFRelease(data);
+    if (ok) audio_cursor += frames;
+    return ok;
+}
+
+/* AAC joins consecutive PCM buffers even across timestamp jumps. Supply
+ * real silence for gaps (menus before the sound device opens, late device
+ * callbacks, a full ring) so sound after a gap stays with its picture. */
+static int movie_silence(int64_t until) {
+    static const float zero[4096 * 2];
+    while (audio_cursor < until) {
+        if (!audio_input.readyForMoreMediaData ||
+            !movie_pcm(zero, MIN(4096, until - audio_cursor))) return 0;
+    }
+    return 1;
+}
+
+static void movie_sound(uint64_t now, int final) {
     unsigned end = sound_in;
+    const int slack = 960; /* absorb 20 ms of callback jitter */
     while (sound_out != end && audio_input.readyForMoreMediaData) {
         MovieSound *s = &sounds[sound_out % AUDIO_SLOTS];
         if (s->time < movie_start_ns) { sound_out++; continue; }
         int64_t pos = (s->time - movie_start_ns) * 48000 / NSEC_PER_SEC;
-        /* Pace by sample count. Re-anchor after a gap in device playback. */
-        if (!audio_cursor || pos > audio_cursor + 2400) audio_cursor = pos;
-        size_t bytes = s->frames * 2 * sizeof(float);
-        CMBlockBufferRef data = NULL;
-        CMSampleBufferRef audio = NULL;
-        if (!CMBlockBufferCreateWithMemoryBlock(NULL, NULL, bytes, NULL, NULL, 0, bytes, 0, &data)) {
-            if (!CMBlockBufferReplaceDataBytes(s->samples, data, 0, bytes) &&
-                !CMAudioSampleBufferCreateReadyWithPacketDescriptions(NULL, data, audio_format,
-                    s->frames, CMTimeMake(audio_cursor, 48000), NULL, &audio)) {
-                [audio_input appendSampleBuffer:audio];
-                CFRelease(audio);
-            }
-            CFRelease(data);
-        }
-        audio_cursor += s->frames;
+        if (pos > audio_cursor + slack && !movie_silence(pos)) return;
+        if (pos + slack >= audio_cursor && !movie_pcm(s->samples, s->frames)) return;
         sound_out++;
+    }
+    if (sound_out == end) {
+        int64_t target = (now - movie_start_ns) * 48000 / NSEC_PER_SEC;
+        movie_silence(final ? target : target - slack);
     }
 }
 
@@ -194,7 +215,7 @@ static void movie_frame(void) {
         [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
             dispatch_async(movie_queue, ^{
                 @autoreleasepool {
-                    movie_sound();
+                    movie_sound(movie_now(), 0);
                     if (done.status == MTLCommandBufferStatusCompleted && video_input.readyForMoreMediaData) {
                         CMTime pts = CMTimeMake(movie_frames ? slot : 0, movie_rate);
                         if ([adaptor appendPixelBuffer:movie_pixels withPresentationTime:pts]) movie_frames++;
@@ -219,7 +240,7 @@ void movie_stop(int fd, ShotReply reply) {
     uint64_t end = movie_now();
     dispatch_group_notify(movie_pending, movie_queue, ^{
         @autoreleasepool {
-            movie_sound();
+            movie_sound(end, 1);
             if (movie_frames && writer.status == AVAssetWriterStatusWriting) {
                 [writer endSessionAtSourceTime:CMTimeMake(end - movie_start_ns, NSEC_PER_SEC)];
                 [video_input markAsFinished]; [audio_input markAsFinished];

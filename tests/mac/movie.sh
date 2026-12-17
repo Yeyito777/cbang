@@ -17,7 +17,7 @@ void init() {
     }
 }
 void tick() {
-    if (audio_queued() < 1920) { audio_push(tone); }
+    if (i > 100 && audio_queued() < 1920) { audio_push(tone); }
     i++;
     if (key_pressed(KEY_R)) { try gpu_resize(888,720); }
     if (!gpu_busy()) {
@@ -46,6 +46,7 @@ advance() {
         sleep .05
     done
 }
+advance 30
 file="$dir/test clip.mp4"
 "$cb" record "$dir" "$file"
 if "$cb" record "$dir" "$dir/other.mp4"; then exit 1; fi
