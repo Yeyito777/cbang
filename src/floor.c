@@ -255,6 +255,9 @@ static void au_callback(void *user, Uint8 *stream, int len) {
         out[i * 2 + 1] = au_ring[at * 2 + 1];
     }
     memset(out + n * 2, 0, (frames - n) * 2 * sizeof(float));
+#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
+    movie_audio(out, frames);
+#endif
     if (n < frames && w) __atomic_add_fetch(&au_underruns, 1, __ATOMIC_RELAXED);
     __atomic_store_n(&au_r, r + n, __ATOMIC_RELEASE);
 }
@@ -1493,6 +1496,9 @@ void floor_after_tick(int patient) {
 }
 
 void floor_shutdown(void) {
+#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
+    movie_shutdown();
+#endif
     gpu_shutdown();
 #ifdef CB_SDL
     if (au_dev) SDL_CloseAudioDevice(au_dev);

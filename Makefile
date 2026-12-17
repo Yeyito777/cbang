@@ -40,6 +40,8 @@ SHADER_LIB = build/translator/release/libcbshader.a
 LIBS := $(SHADER_LIB) $(LIBS)
 ifeq ($(UNAME_S),Darwin)
 SRC += src/gpu_metal.m
+HDR += src/movie.h
+LIBS += -framework AVFoundation -framework CoreMedia -framework CoreVideo
 FEATURES += -fblocks
 LIBS += -framework Metal -framework QuartzCore -framework CoreGraphics
 else

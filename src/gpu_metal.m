@@ -1874,6 +1874,8 @@ static int g_free(CbCtx *c, int32_t h) {
     return 0;
 }
 
+static void movie_frame(void);
+
 /* The frame drawn on the screen this tick is finished: it is set aside for the window. */
 static void frame_over(void) {
     if (!tick_drew) return;
@@ -1892,6 +1894,7 @@ static void frame_over(void) {
         front = t;
         front_ready = 1;
         pthread_mutex_unlock(&canvas_mu);
+        movie_frame();
         carry = !canvas_aa;     /* antialiased passes write every pixel of the canvas from their own picture */
     }
 }
@@ -2007,7 +2010,9 @@ static NSString *const presenter_source =
      "vertex V show_vertex(uint i [[vertex_id]]) {"
      "  float2 p = float2(i==1?3.0:-1.0,i==2?3.0:-1.0);"
      "  return {float4(p,0,1),float2(p.x,-p.y)*0.5+0.5}; }"
-     "fragment float4 show_fragment(V v [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {"
+     "fragment float4 show_fragment(V v [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float &dotX [[buffer(0)]]) {"
+     "  if (dotX > 0) { float r = distance(v.pos.xy,float2(dotX,26));"
+     "    if (r < 10) return r < 8 ? float4(1,0.18,0.14,1) : float4(0.16,0.05,0.04,1); }"
      "  return float4(t.sample(s,v.uv).rgb,1); }";
 
 static id<MTLRenderPipelineState> presenter_pipe;
@@ -2050,6 +2055,8 @@ void gpu_picture_size(int show_canvas, int fbw, int fbh, int *w, int *h) {
     *h = show_canvas && surface_ok ? canvas_h : fbh;
     pthread_mutex_unlock(&canvas_mu);
 }
+
+#include "movie.h"
 
 static int present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
     int ww = MIN(MAX_CANVAS,__atomic_load_n(&window_w,__ATOMIC_RELAXED));
@@ -2102,6 +2109,8 @@ static int present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
     if (!rp) return 0;
     [rp setViewport:(MTLViewport){floor((ww-vw)*0.5),floor((wh-vh)*0.5),vw,vh,0,1}];
     [rp setRenderPipelineState:presenter_pipe];
+    float dotX = movie_active ? (ww + vw)*0.5 - 26 : 0;
+    [rp setFragmentBytes:&dotX length:sizeof dotX atIndex:0];
     [rp setFragmentTexture:src atIndex:0];
     [rp setFragmentSamplerState:show_canvas && fabs(scale-round(scale)) > 0.001 ? linear : nearest atIndex:0];
     [rp drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];

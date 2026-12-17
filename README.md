@@ -57,6 +57,13 @@ are at the top of `changeable/main.cbang`.
 For automation there is `--headless --paused` with `cbang step DIR N`,
 `cbang key DIR CODE 0|1` and `cbang shot DIR FILE`. Run `./cbang --help`.
 
+On a Mac with a Metal window, `cbang record DIR FILE.mp4` starts recording
+the canvas and stereo output. `cbang record-stop DIR` waits for the MP4 to
+finish. A red dot appears on the display alone. The H.264 picture fits
+within 1920×1200 (1200×1920 in portrait) at up to 60 fps. A resize keeps
+the same video dimensions and centres the new picture. Normal exit also
+finishes the file. The recorder never reads the desktop or microphone.
+
 ## What exists
 
 - Structs, enums, checked handles, [64-bit numbers](NUMBERS.md),

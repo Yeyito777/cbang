@@ -1497,6 +1497,14 @@ static void shot_reply(int fd, const char *path, int failed) {
     send_reply(fd, &reply);
 }
 
+#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
+static void movie_reply(int fd, const char *path, int failed) {
+    Buf reply = { 0 };
+    buf_printf(&reply, failed ? "failed: cannot record %s\n" : "ok: %s\n", path);
+    send_reply(fd, &reply);
+}
+#endif
+
 /* returns 1 if the answer is deferred and the connection must stay open */
 static int handle_command(char *line, Buf *reply) {
     char *arg = strchr(line, ' ');
@@ -1578,6 +1586,10 @@ static void server_poll(void) {
             n++;
         }
         line[n] = 0;
+#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
+        if (!strncmp(line, "record ", 7)) { movie_start(line + 7, fd, movie_reply); continue; }
+        if (!strcmp(line, "record-stop")) { movie_stop(fd, movie_reply); continue; }
+#endif
         if (!strncmp(line, "shot ", 5)) {
             double start = now_ms();
             floor_shot(line + 5, fd, shot_reply);

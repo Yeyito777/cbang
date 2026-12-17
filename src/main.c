@@ -28,6 +28,10 @@ static void usage(void) {
         "  cbang perf DIR [reset] how long ticks, frames and swaps take\n"
         "  cbang step DIR N       run N ticks (with --paused)\n"
         "  cbang shot DIR FILE    write the pixel buffer to FILE as PPM\n"
+#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
+        "  cbang record DIR FILE  start a Metal canvas and stereo sound recording (MP4)\n"
+        "  cbang record-stop DIR  finish the current recording\n"
+#endif
         "  cbang audio DIR        how much sound was pushed, its peak and rms\n"
         "  cbang gpu DIR          the GPU canvas, frames, draws and live objects\n"
         "  cbang net DIR          sockets, connections and traffic\n"
@@ -251,7 +255,13 @@ int main(int argc, char **argv) {
         fputs(c, stdout);
         return 0;
     }
-    if (!strcmp(cmd, "step") || !strcmp(cmd, "shot") || !strcmp(cmd, "wav")) {
+    if (!strcmp(cmd, "record-stop")) {
+        if (argc != 3) { usage(); return 1; }
+        char *reply = NULL;
+        if (cb_client(argv[2], cmd, 0, &reply)) { fprintf(stderr, "cbang: %s is not running\n", argv[2]); return 1; }
+        return strncmp(reply, "ok", 2) != 0;
+    }
+    if (!strcmp(cmd, "step") || !strcmp(cmd, "shot") || !strcmp(cmd, "wav") || !strcmp(cmd, "record")) {
         if (argc != 4) { usage(); return 1; }
         const char *arg = argv[3];
         char abs[4096];
