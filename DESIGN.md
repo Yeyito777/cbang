@@ -162,7 +162,10 @@ below exists to keep the two cleanly separable.
   that builds the pipeline. For shader files that arrive with a change, the
   swap's background thread builds them first on a scratch device (the driver
   remembers the result), reading a new file's vertex layout from the shader
-  itself. The program's own calls and their Errors are unchanged.
+  itself. On Metal the program can also describe generated variants by
+  running its builders in private memory on the loader. The driver keeps
+  validated stages and pipeline objects for an exact source and layout
+  match. The program's own calls and their Errors are unchanged.
 - A program draws into the canvas, a texture of the size it chose. With a
   window there are two, taking turns: when a tick that drew ends, the finished
   one goes to the presenter, which draws it onto the window, and the next

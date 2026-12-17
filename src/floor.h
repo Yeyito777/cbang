@@ -55,6 +55,8 @@ int gpu_configure(void);
 void gpu_fill_host(CbHost *h);
 void gpu_set_default_size(int w, int h);
 void gpu_tick_end(int patient);
+void gpu_prepare_begin(void);
+int gpu_prepare_pipeline(const char *text, size_t len, const CbSlice *options);
 void gpu_warm(const char *old_hash, const char *new_hash, const void *text, size_t n);
 const uint8_t *gpu_capture(int *w, int *h, int wait_ms);
 int gpu_window_attach(int kind, void *a, void *b);

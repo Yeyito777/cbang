@@ -91,7 +91,9 @@ text in the code.
 - They switch on the same tick as the code.
 - A shader file is compiled in the background before the swap, so the player
   feels nothing. Shader text inside the code is compiled in the tick that first
-  uses it, which can cost several frames.
+  uses it, which can cost several frames. For Metal variants assembled from
+  several files or constants, share the builders with the optional
+  [`cbang_prewarm` entry](LANGUAGE.md#gpu).
 - Load by version, and keep the old one until the new one works:
 
 ```c

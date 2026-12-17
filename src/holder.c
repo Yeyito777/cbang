@@ -1130,6 +1130,11 @@ typedef struct {
 } Pending;
 static Pending pend;
 
+static int start_game_thread(pthread_t *game, void *(*entry)(void *), void *arg);
+#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
+#include "prewarm.h"
+#endif
+
 static void *loader_main(void *arg) {
     (void)arg;
     if (pend.assets_id[0]) {
@@ -1149,6 +1154,10 @@ static void *loader_main(void *arg) {
         }
     }
     if (!pend.failed && pend.has_lib) pend.failed = lib_open(pend.path, &pend.lib, &pend.why);
+#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
+    if (!pend.failed && pend.man && assets && pend.threaded)
+        run_warm(pend.has_lib ? pend.lib : cur, prog_dir, assets, pend.man);
+#endif
     if (pend.failed && pend.man) { cb_manifest_free(pend.man); pend.man = NULL; }
     pend.load_ms = now_ms() - pend.t0;
     __atomic_store_n(&pend.done, 1, __ATOMIC_RELEASE);
@@ -1175,8 +1184,11 @@ static int swap_begin(char *arg, Buf *reply) {
     pend.t0 = now_ms();
     pend.fd = -1;
     pend.active = 1;
-    if (pthread_create(&pend.thread, NULL, loader_main, NULL) == 0) pend.threaded = 1;
-    else loader_main(NULL);
+    pend.threaded = 1;
+    if (start_game_thread(&pend.thread, loader_main, NULL)) {
+        pend.threaded = 0;
+        loader_main(NULL);
+    }
     return 1;
 }
 
@@ -1484,7 +1496,11 @@ static int handle_command(char *line, Buf *reply) {
     char *arg = strchr(line, ' ');
     if (arg) *arg++ = 0;
     if (!strcmp(line, "status")) {
-        buf_printf(reply, "running code=%s source=%s schema=%s assets=%s tick=%ld errors=%ld floor=%d migration=2\n", cur.m->code_hash, cur.m->source_hash,
+        buf_printf(reply, "running code=%s source=%s schema=%s assets=%s tick=%ld errors=%ld floor=%d migration=2"
+#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
+                   " prewarm=1"
+#endif
+                   "\n", cur.m->code_hash, cur.m->source_hash,
                    cur.m->schema_hash, assets ? assets->id : "none", tick_no, err_total, floor_level());
     } else if (!strcmp(line, "swap") && arg) {
         return swap_begin(arg, reply);
@@ -1945,11 +1961,11 @@ static void boot_end(void) {
 
 /* Headless and windowed programs must have the same checked capacity.
  * Reserve address space once so even a much larger swap needs no restart. */
-static int start_game_thread(pthread_t *game, void *(*entry)(void *)) {
+static int start_game_thread(pthread_t *game, void *(*entry)(void *), void *arg) {
     pthread_attr_t attr;
     if (pthread_attr_init(&attr)) return -1;
     int rc = pthread_attr_setstacksize(&attr, CB_THREAD_STACK);
-    if (!rc) rc = pthread_create(game, &attr, entry, NULL);
+    if (!rc) rc = pthread_create(game, &attr, entry, arg);
     pthread_attr_destroy(&attr);
     return rc;
 }
@@ -1974,7 +1990,7 @@ int cb_run(const char *dir, RunOpts *o) {
         floor_set_virtual_ms(0);
         fprintf(stderr, "cbang: running %s (code %s)%s\n", dir, cur.m->code_hash, paused ? ", paused: advance with `cbang step`" : "");
         pthread_t game;
-        if (start_game_thread(&game, game_main)) {
+        if (start_game_thread(&game, game_main, NULL)) {
             fprintf(stderr, "cbang: cannot start the game thread\n");
             close(srv);
             unlink(sock_path);
@@ -1988,7 +2004,7 @@ int cb_run(const char *dir, RunOpts *o) {
 #ifdef __APPLE__
         if (o->fps > 0) game_group_make(1000.0 / o->fps);      /* before any of the threads that join it */
 #endif
-        if (start_game_thread(&game, boot_main)) { fprintf(stderr, "cbang: cannot start the game thread\n"); if (report_fd < 0 && !retired) unlink(sock_path); return 1; }
+        if (start_game_thread(&game, boot_main, NULL)) { fprintf(stderr, "cbang: cannot start the game thread\n"); if (report_fd < 0 && !retired) unlink(sock_path); return 1; }
         floor_window_loop(&want_quit);
         set_quit();
         boot_end();

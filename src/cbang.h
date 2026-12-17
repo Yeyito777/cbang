@@ -8,7 +8,7 @@
 #include <stdarg.h>
 #include <sys/types.h>
 
-#define CB_VERSION "cbang-0.2.1"
+#define CB_VERSION "cbang-0.2.2"
 #define CB_THREAD_STACK (64u * 1024 * 1024)
 #define CB_LARGE_STACK_LEVEL 18
 
@@ -245,6 +245,8 @@ struct Func {
     Func **callees;
     int ncallees;
     int island_entry, island_checked;
+    int warm_checked;
+    const char *warm_forbidden;
     const char *game_only;      /* operation unavailable in a worker */
     Loc game_only_at;
     int is_migrate;
@@ -389,6 +391,9 @@ typedef struct {
 /* macOS: the calling thread joins the game's work interval, if there is one (holder.c); nothing elsewhere */
 void cb_join_game_group(void);
 void cb_leave_game_group(void);         /* before the thread ends */
+int cb_finish_snapshot(const char *dir, char id[17]);
+int cb_add_warm_asset(const char *dir, int index, const char *text);
+void cb_prewarm_legacy(const char *dir, const char *path, char id[17]);
 int cb_upgrade(const char *dir, int report);
 int cb_restoring(void);
 int cb_run(const char *dir, RunOpts *o);

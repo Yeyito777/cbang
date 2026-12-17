@@ -80,6 +80,27 @@ int cb_snapshot_assets(const char *dir, char id[17]) {
     int before = cb_nerrors;
     walk(xfmt("%s/changeable/assets", dir), "", store);
     if (cb_nerrors != before) return -1;
+    return cb_finish_snapshot(dir, id);
+}
+
+/* Only in the apply client, after snapshotting normal assets. Dot names
+ * cannot collide with user files: walk() skips them at every level. */
+int cb_add_warm_asset(const char *dir, int index, const char *text) {
+    Entry e = { .name = xfmt(".cbang/prewarm/%d.wgsl", index), .size = (long)strlen(text) };
+    cb_content_hash(text, e.size, e.hash);
+    for (int i = 0; i < nentries; i++)
+        if (!strcmp(entries[i].hash, e.hash)) return 0;
+    char *dest = xfmt("%s/binary/assets/%s", dir, e.hash);
+    if (!file_exists(dest)) {
+        char *tmp = xfmt("%s.tmp%d", dest, (int)getpid());
+        if (write_file(tmp, text, e.size) || rename(tmp, dest)) return -1;
+    }
+    PUSH(entries, nentries, e);
+    return 0;
+}
+
+int cb_finish_snapshot(const char *dir, char id[17]) {
+    char *bin = xfmt("%s/binary", dir);
     if (nentries > 1) qsort(entries, (size_t)nentries, sizeof *entries, cmp_entry);
     Buf b = { 0 };
     buf_puts(&b, "");

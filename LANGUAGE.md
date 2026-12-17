@@ -494,6 +494,25 @@ and copy the latest one with `cuda_read_ints` or `cuda_read_floats`.
 diagnostic, and `cuda_free` retires a kernel or buffer. See the
 [operation table and example](GPU.md#cuda-in-c) for the call signatures.
 
+On Metal, an optional `void cbang_prewarm()` can build shaders made from
+several assets or specialized at runtime. On an asset swap the loader calls
+it with fresh default globals and empty pools. In this entry only,
+`asset_version(name)` is zero for unchanged assets. Read the incoming
+snapshot with `asset_read` and `asset_size` and call the same `gpu_shader`,
+`gpu_pipeline_with` and `gpu_compute` helpers that the game uses. Diagnostics
+(`print`, `gpu_message`) and `gpu_free` are allowed. Other devices,
+parallel work and tick phases are unavailable.
+
+The entry is a hint and may be skipped. Its handles are private, its
+memory is discarded and a failure leaves ordinary shader construction
+available. Up to 256 shader and 256 pipeline requests are accepted per
+entry. A tick can reuse a prepared pipeline once when all source bytes
+and the layout match. `cbang gpu DIR` reports the reuse count.
+With older Metal holders, `apply` runs the entry over all assets to
+include generated WGSL under `.cbang/prewarm/` in the swap snapshot only.
+The first apply establishes the source hashes for matching live layouts
+on subsequent edits. Such holders still translate shaders in ticks.
+
 Shaders are WGSL text. A GPU object is an `int`
 handle: keep it in a global, and it stays valid across swaps. Every call below
 *can fail* except `gpu_ok`, `gpu_busy`, `gpu_width`, `gpu_height`, `gpu_message`,

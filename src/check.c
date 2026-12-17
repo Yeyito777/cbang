@@ -765,6 +765,18 @@ static Program *pool_schema(void) {
     return P;
 }
 
+static void warm_forbid(const char *what) {
+    if (F && !F->warm_forbidden) F->warm_forbidden = what;
+}
+
+static void check_warm(Func *f) {
+    if (f->warm_checked) return;
+    f->warm_checked = 1;
+    if (f->warm_forbidden)
+        diag(f->loc, "cbang_prewarm cannot use %s (in %s)", f->warm_forbidden, f->name);
+    for (int i = 0; i < f->ncallees; i++) check_warm(f->callees[i]);
+}
+
 /* Worker code has private globals, pools, a clock and a pair of queues.
  * A new device is game-only unless explicitly admitted here. */
 static void game_only(Loc loc, const char *what) {
@@ -886,6 +898,13 @@ static Type *check_call(Expr *e, int cov) {
             && strcmp(b->name, "time_ms") && strcmp(b->name, "tick_us") && strcmp(b->name, "tick_rate")
             && strcmp(b->name, "island_send") && strcmp(b->name, "island_recv"))
             game_only(e->loc, b->name);
+        /* The prewarm entry has a private host. Admit only inline operations,
+         * asset reads and pipeline construction, including through helpers. */
+        if (!(b->cfmt && !strstr(b->cfmt, "c->host")) && !(b->host && !strncmp(b->host, "cb_", 3))
+            && strcmp(b->name, "asset_read") && strcmp(b->name, "asset_size") && strcmp(b->name, "asset_version")
+            && strcmp(b->name, "gpu_shader") && strcmp(b->name, "gpu_pipeline_with") && strcmp(b->name, "gpu_compute")
+            && strcmp(b->name, "gpu_message") && strcmp(b->name, "gpu_free"))
+            warm_forbid(b->name);
         if (b->level > P->floor_needed) { P->floor_needed = b->level; P->floor_needed_by = b->name; }
         if (b->fallible) need(cov, e->loc, xfmt("%s", b->name));
         if (e->nargs != np) diag(e->loc, "%s takes %d argument%s, not %d", e->name, np, np == 1 ? "" : "s", e->nargs);
@@ -1216,6 +1235,7 @@ static Var *root_local(Expr *e) {
 static void enter_parallel(Stmt *s) {
     impure("parallel");
     game_only(s->loc, "parallel");
+    warm_forbid("parallel");
     if (F && F->is_migrate) diag(s->loc, "'parallel' cannot be used inside migrate");
     if (par_level == 16) { diag(s->loc, "parallel bodies are nested too deeply"); return; }
     par_stack[par_level++] = s;
@@ -1233,6 +1253,7 @@ static void check_phase(Stmt *s) {
     if (strcmp(F->name, "tick") || F->is_migrate || par_level || loop_depth || for_header_depth)
         diag(s->loc, "a phase belongs in tick, outside loops and parallel jobs");
     game_only(s->loc, "a tick phase");
+    warm_forbid("a tick phase");
     F->has_phase = 1;
     if (!s->e->fn || s->e->type->kind != TY_VOID)
         diag(s->loc, "a phase needs a call to a user-defined void function");
@@ -2002,6 +2023,8 @@ void cb_check(Program *p, const char *entry_file) {
         F = NULL;
     }
 
+    Func *warm = find_func("cbang_prewarm");
+    if (warm && !warm->nparams && warm->ret->kind == TY_VOID) check_warm(warm);
     Func *init = find_func("init"), *tick = find_func("tick");
     Func *entry[2] = { init, tick };
     const char *names[2] = { "init", "tick" };

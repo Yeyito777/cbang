@@ -53,6 +53,35 @@ void init() { }
 void tick() { }
 X
 
+accept "prewarm entry can share shader helpers" <<'X'
+void init() {}
+void tick() {}
+int build(const byte[] src) {
+    int opt[] = { GPU_BLEND, GPU_BLEND_ALPHA };
+    int s = try gpu_shader(src);
+    int p = try gpu_pipeline_with(s, opt);
+    try gpu_free(s);
+    return p;
+}
+void cbang_prewarm() {
+    byte src[1024];
+    if (asset_version("draw.wgsl") != 0) { try asset_read("draw.wgsl",src); try build(src); }
+}
+X
+
+reject "prewarm helpers have no game devices" "cbang_prewarm cannot use file_write" <<'X'
+void init() {}
+void tick() {}
+void write_data() { try file_write("data","changed",7); }
+void cbang_prewarm() { try write_data(); }
+X
+
+reject "prewarm cannot dispatch jobs" "cbang_prewarm cannot use parallel" <<'X'
+void init() {}
+void tick() {}
+void cbang_prewarm() { parallel for (int i = 0; i < 4; i++) {} }
+X
+
 reject "missing tick" "must define .void tick" <<'X'
 void init() { }
 X
@@ -2105,6 +2134,53 @@ start "$d" && {
     fi
     "$CB" quit "$d" >/dev/null
 }
+
+# A shader assembled from assets has no file whose hash is the program's
+# source hash. The Metal loader should still match and transfer its pipeline.
+if [ "$(uname -s)" = Darwin ]; then
+    d=$(mkprog generatedshader)
+    mkdir -p "$d/changeable/assets"
+    printf '%s\n' '@compute @workgroup_size(1) fn main() {}' >"$d/changeable/assets/body"
+    cat >"$d/changeable/main.cbang" <<'X'
+int seen; int builds; int pipe;
+byte source[512];
+void build() {
+    fill(source, 0);
+    int n = try asset_read("body", source);
+    try source[n] = 32;
+    int s = try gpu_shader(source);
+    int p = try gpu_compute(s);
+    try gpu_free(s);
+    gpu_free(pipe) catch {}
+    pipe = p;
+    builds += 1;
+}
+void cbang_prewarm() {
+    builds = 999;
+    if (asset_version("body") != 0) { try build(); }
+}
+void init() {}
+void tick() {
+    if (gpu_ok() && seen != asset_version("body")) {
+        seen = asset_version("body");
+        try build();
+    }
+}
+X
+    start "$d" && {
+        "$CB" step "$d" 1 >/dev/null
+        if "$CB" dump "$d" | grep -q "builds = 1"; then
+            printf '%s\n' '@compute @workgroup_size(2) fn main() {}' >"$d/changeable/assets/body"
+            has "generated shader applies" "$("$CB" apply "$d" --quick)" "assets updated"
+            "$CB" step "$d" 1 >/dev/null
+            has "prewarm uses private memory" "$("$CB" dump "$d")" "builds = 2"
+            has "reuse generated pipeline" "$("$CB" gpu "$d")" "1 prepared pipelines reused"
+            has "repeat shader apply" "$("$CB" apply "$d")" "nothing changed"
+            has "only the initial pipeline compiled in a tick" "$("$CB" gpu "$d")" "pipelines *built 1 times"
+        fi
+        "$CB" quit "$d" >/dev/null
+    }
+fi
 
 echo "== numbers, network, a program's own source"
 

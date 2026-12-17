@@ -51,7 +51,7 @@ static int key_code(const char *s) {
     return *s && !*end && v >= 0 && v < CBK_COUNT ? (int)v : -1;
 }
 
-static int running_migration_v2;
+static int running_migration_v2, running_prewarm;
 static int running_floor = 5;       /* what the running game's holder offers; holders older than level 6 do not say */
 
 static int running_version(const char *dir, char source[17], char schema[17], char assets[17]) {
@@ -59,6 +59,7 @@ static int running_version(const char *dir, char source[17], char schema[17], ch
     if (cb_client(dir, "status", 1, &reply)) return 0;
     char *c = strstr(reply, "source="), *s = strstr(reply, "schema="), *a = strstr(reply, "assets="), *f = strstr(reply, "floor=");
     if (!c || !s || !a) return 0;
+    running_prewarm = strstr(reply, " prewarm=1") != NULL;
     running_migration_v2 = strstr(reply, " migration=2") != NULL;
     running_floor = f ? atoi(f + 6) : 5;
     snprintf(source, 17, "%.16s", c + 7);
@@ -179,6 +180,10 @@ static int cmd_apply(const char *dir, int check_only, int quick) {
         fprintf(stderr, "cbang: not applied; the running program is unchanged\n");
         return 1;
     }
+#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
+    if (!running_prewarm && (strcmp(res.source_hash, code) || strcmp(assets_new, assets_now)))
+        cb_prewarm_legacy(dir, res.lib_path, assets_new);
+#endif
     if (!strcmp(res.source_hash, code) && !strcmp(assets_new, assets_now)) {
         printf("ok: nothing changed\n");
         return 0;

@@ -839,6 +839,7 @@ static int g_texture_write_floats(CbCtx *c, int32_t texture, CbSlice data) {
     return e;
 }
 
+static int prepared_shader(const void *text, size_t len);
 static int g_shader(CbCtx *c, CbSlice text, int32_t *out) {
     NEED_GPU();
     if (text.n == 0 || text.n > 1024 * 1024) return fail(CB_E_BOUNDS, "shader text must be between 1 byte and 1 MB");
@@ -849,7 +850,7 @@ static int g_shader(CbCtx *c, CbSlice text, int32_t *out) {
     double t0 = ms_now();
     r->len = (size_t)cb_textlen(text);
     char error[sizeof gpu_msg];
-    int bad = !cb_shader_validate(text.p,r->len,error,sizeof error);
+    int bad = !prepared_shader(text.p, r->len) && !cb_shader_validate(text.p,r->len,error,sizeof error);
     built(B_SHADER, t0);
     if (bad) { drop(r); return fail(CB_E_GPU,error); }
     r->source = malloc(r->len + 1);
@@ -1021,6 +1022,81 @@ static int make_pipeline(Res *r, const PipeDesc *p, int variant) {
     }
 }
 
+/* Only the loader produces entries. A tick takes ownership of an exact
+ * match, preserving the generation of its newly allocated slot. No driver
+ * calls, frees or allocations under the lock. */
+typedef struct Prepared {
+    struct Prepared *next;
+    Res r;
+} Prepared;
+static pthread_mutex_t prepared_mu = PTHREAD_MUTEX_INITIALIZER;
+static Prepared *prepared;
+static uint64_t reused;
+
+static void free_prepared(Prepared *p) {
+    Res *r = &p->r;
+    [r->compute release];
+    [r->variant[0] release];
+    for (int i = 0; i < 2; i++) if (r->stages[i]) {
+        [r->stages[i]->function release];
+        free(r->stages[i]);
+    }
+    free(r->desc);
+    free(r->source);
+    free(p);
+}
+
+void gpu_prepare_begin(void) {
+    pthread_mutex_lock(&prepared_mu);
+    Prepared *p = prepared;
+    prepared = NULL;
+    pthread_mutex_unlock(&prepared_mu);
+    while (p) {
+        Prepared *next = p->next;
+        free_prepared(p);
+        p = next;
+    }
+}
+
+static int prepared_shader(const void *text, size_t len) {
+    pthread_mutex_lock(&prepared_mu);
+    Prepared *p = prepared;
+    while (p && (p->r.len != len || memcmp(p->r.source, text, len))) p = p->next;
+    int found = p != NULL;
+    pthread_mutex_unlock(&prepared_mu);
+    return found;
+}
+
+static int take_prepared(Res *r, const Res *s, const PipeDesc *pd) {
+    pthread_mutex_lock(&prepared_mu);
+    Prepared **link = &prepared;
+    while (*link) {
+        Res *x = &(*link)->r;
+        if (x->len == s->len && (!!pd == !!x->desc) && (!pd || !memcmp(pd,x->desc,sizeof *pd))
+            && !memcmp(x->source,s->source,s->len)) break;
+        link = &(*link)->next;
+    }
+    Prepared *p = *link;
+    if (p) *link = p->next;
+    pthread_mutex_unlock(&prepared_mu);
+    if (!p) return 0;
+    p->r.gen = r->gen;
+    p->r.kind = r->kind;
+    *r = p->r;
+    free(r->source);
+    r->source = NULL;
+    free(p);
+    reused++;
+    return 1;
+}
+
+static int compile_draw(Res *r, const void *text, size_t len, const PipeDesc *pd) {
+    int e = compile_stage(r,text,len,pd->topo == 2 ? CB_POINT_VERTEX : CB_VERTEX);
+    if (!e && pd->ntargets) e = compile_stage(r,text,len,CB_FRAGMENT);
+    if (!e) e = make_pipeline(r,pd,0);
+    return e;
+}
+
 static int build_pipeline(CbCtx *c, int32_t shader, const PipeDesc *pd, int32_t *out) {
     Res *s = get(shader, R_SHADER);
     if (!s) return fail(CB_E_BADHANDLE, "not a live GPU shader");
@@ -1030,10 +1106,9 @@ static int build_pipeline(CbCtx *c, int32_t shader, const PipeDesc *pd, int32_t 
     Res *r;
     int e = take_slot(R_PIPELINE, &r, out);
     if (e) return e;
+    if (take_prepared(r,s,pd)) { remember(s->text_hash,pd); return 0; }
     double t0 = ms_now();
-    e = compile_stage(r,s->source,s->len,pd->topo == 2 ? CB_POINT_VERTEX : CB_VERTEX);
-    if (!e && pd->ntargets) e = compile_stage(r,s->source,s->len,CB_FRAGMENT);
-    if (!e) e = make_pipeline(r,pd,0);
+    e = compile_draw(r,s->source,s->len,pd);
     built(B_PIPELINE,t0);
     if (e) { drop(r); return e; }
     r->desc = malloc(sizeof *pd);
@@ -1064,8 +1139,7 @@ static int g_pipeline(CbCtx *c, int32_t shader, CbSlice attrs, int32_t flags, in
 /* options: a list of keys, each followed by its value or values. Zeros between
  * entries are skipped, so a longer array than needed is fine. */
 enum { K_ATTRS = 1001, K_INSTANCE_ATTRS, K_BLEND, K_TOPOLOGY, K_DEPTH, K_CULL, K_TARGETS, K_DEPTH_BIAS };
-static int g_pipeline_with(CbCtx *c, int32_t shader, CbSlice options, int32_t *out) {
-    NEED_GPU();
+static int parse_options(CbSlice options, PipeDesc *out) {
     PipeDesc pd;
     memset(&pd, 0, sizeof pd);
     const int32_t *o = options.p;
@@ -1094,7 +1168,43 @@ static int g_pipeline_with(CbCtx *c, int32_t shader, CbSlice options, int32_t *o
     }
     if (!pd.ntargets) { pd.ntargets = 1; pd.targets[0] = F_RGBA8; }
     if (pd.ntargets == 1 && pd.targets[0] == -2) pd.ntargets = 0;      /* GPU_NONE */
-    return build_pipeline(c, shader, &pd, out);
+    *out = pd;
+    return 0;
+}
+
+static int g_pipeline_with(CbCtx *c, int32_t shader, CbSlice options, int32_t *out) {
+    NEED_GPU();
+    PipeDesc pd;
+    int e = parse_options(options, &pd);
+    return e ? e : build_pipeline(c, shader, &pd, out);
+}
+
+int gpu_prepare_pipeline(const char *text, size_t len, const CbSlice *options) {
+    if (state != 1 || lost) return CB_E_NOGPU;
+    char why[sizeof gpu_msg];
+    if (!cb_shader_validate(text,len,why,sizeof why)) return fail(CB_E_GPU,why);
+    Prepared *p = calloc(1,sizeof *p);
+    if (!p) return CB_E_NOMEM;
+    Res *r = &p->r;
+    r->len = len;
+    r->source = strdup(text);
+    if (!r->source) { free_prepared(p); return CB_E_NOMEM; }
+    int e;
+    if (options) {
+        r->desc = malloc(sizeof *r->desc);
+        e = r->desc ? parse_options(*options,r->desc) : CB_E_NOMEM;
+        if (!e && desc_problem(r->desc)) e = CB_E_BOUNDS;
+        if (!e) e = compile_draw(r,text,len,r->desc);
+    } else {
+        e = compile_stage(r,text,len,CB_COMPUTE);
+        if (!e) e = make_compute(r);
+    }
+    if (e) { free_prepared(p); return e; }
+    pthread_mutex_lock(&prepared_mu);
+    p->next = prepared;
+    prepared = p;
+    pthread_mutex_unlock(&prepared_mu);
+    return 0;
 }
 
 static int g_compute(CbCtx *c, int32_t shader, int32_t *out) {
@@ -1105,6 +1215,7 @@ static int g_compute(CbCtx *c, int32_t shader, int32_t *out) {
     Res *r;
     int e = take_slot(R_COMPUTE, &r, out);
     if (e) return e;
+    if (take_prepared(r,s,NULL)) return 0;
     double t0 = ms_now();
     e = compile_stage(r,s->source,s->len,CB_COMPUTE);
     if (!e) e = make_compute(r);
@@ -2040,6 +2151,7 @@ static void g_stats(Buf *b) {
         buf_printf(b, "  Metal time: %llu us in %llu frames (%.3f ms average)\n",
                    (unsigned long long)us,(unsigned long long)samples,us / (1000.0 * samples));
     }
+    if (reused) buf_printf(b, "  %llu prepared pipelines reused in ticks\n", (unsigned long long)reused);
     if (ahead) buf_printf(b, "  %llu changed shader files were compiled ahead of their swap, in the background (%.0f ms in all)\n", (unsigned long long)ahead, ahead_ms);
     static const char *names[3] = { "shaders", "pipelines", "binding sets" };
     for (int k = 0; k < 3; k++)
@@ -2087,6 +2199,7 @@ static void g_restart(void) {
 static void g_shutdown(void) {
     if (state == -2) return;
     state = -2;
+    gpu_prepare_begin();
     reset();
     surface_ok = 0;
     [framebuffer release]; [presenter_pipe release]; [nearest release]; [linear release]; [layer release];
