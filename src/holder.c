@@ -767,6 +767,24 @@ static int reset_memory(const CbModule *m, CbCtx *c, size_t *used) {
 static int fresh_memory(void) { return reset_memory(cur.m, &ctx, &mem_used); }
 
 #include "islands.h"
+static void send_reply(int fd, Buf *reply);
+#include "dump.h"
+
+/* Between ticks only. Each retired module still in use has at least one
+ * island or dump slot. The current one either needs no pin or has a slot
+ * that cannot belong to a retired module, so there is always room. */
+static void retire_module(void *dl) {
+    static Pin pins[ISLANDS + DUMP_SLOTS + 1];
+    Pin *pin = pins;
+    while (pin->refs) pin++;
+    pin->dl = dl;
+    islands_reset(pin);
+    for (int i = 0; i < DUMP_SLOTS; i++) {
+        Dump *d = &dumps[i];
+        if (d->module && !d->pin) { d->pin = pin; pin->refs++; }
+    }
+    if (!pin->refs) dlclose(dl);
+}
 
 static void run_entry(int (*fn)(CbCtx *), const char *where) {
     ctx.budget = tick_budget;
@@ -1230,7 +1248,7 @@ static void swap_finish(Lib nl, double load_ms, Buf *reply) {
     }
     free(ctx.depth);
     ctx.depth = depth;
-    islands_reset(cur.dl);
+    retire_module(cur.dl);
     cur = nl;
     nerrlog = 0;
     err_total = 0;
@@ -1257,6 +1275,7 @@ static void send_reply(int fd, Buf *reply) {
 /* called between ticks: completes a swap whose library has finished loading */
 static void swap_poll(int wait) {
     islands_poll();
+    dump_poll();
     if (!pend.active) return;
     if (!wait && !__atomic_load_n(&pend.done, __ATOMIC_ACQUIRE)) return;
     if (pend.threaded) pthread_join(pend.thread, NULL);
@@ -1278,131 +1297,6 @@ static void swap_poll(int wait) {
     send_reply(pend.fd, &reply);
     free(pend.why.p);
     pend.active = 0;
-}
-
-/* ---------- dump ---------- */
-/* a byte array holding printable text is shown as that text */
-static int dump_text(Buf *b, const CbField *f, const uint8_t *q) {
-    if (f->kind != CB_K_BYTE) return 0;
-    uint32_t n = 0;
-    while (n < f->count && q[n]) {
-        if (q[n] < 32 || q[n] > 126 || q[n] == '"') return 0;
-        n++;
-    }
-    if (!n) return 0;
-    for (uint32_t k = n; k < f->count; k++)
-        if (q[k]) return 0;
-    buf_printf(b, "\"%.*s\"", (int)n, (const char *)q);
-    return 1;
-}
-
-static void dump_value(Buf *b, const CbModule *m, const CbField *f, const uint8_t *q) {
-    switch (f->kind) {
-    case CB_K_INT: { int32_t v; memcpy(&v, q, 4); buf_printf(b, "%d", v); break; }
-    case CB_K_LONG: { int64_t v; memcpy(&v, q, 8); buf_printf(b, "%lld", (long long)v); break; }
-    case CB_K_DOUBLE: { double v; memcpy(&v, q, 8); buf_printf(b, "%.17g", v); break; }
-    case CB_K_FLOAT: {
-        float v;
-        char tmp[48];
-        memcpy(&v, q, 4);
-        snprintf(tmp, sizeof tmp, "%g", (double)v);
-        if (!strpbrk(tmp, ".einf")) strcat(tmp, ".0");
-        buf_puts(b, tmp);
-        break;
-    }
-    case CB_K_BOOL: buf_puts(b, *q ? "true" : "false"); break;
-    case CB_K_BYTE: buf_printf(b, "%u", *q); break;
-    case CB_K_ERR: { int32_t v; memcpy(&v, q, 4); buf_puts(b, v ? err_name(m, v) : "none"); break; }
-    case CB_K_ENUM: {
-        int32_t v;
-        memcpy(&v, q, 4);
-        const CbEnum *e = &m->enums[f->ref];
-        if (v >= 0 && v < e->n) buf_puts(b, e->members[v]);
-        else buf_printf(b, "%d", v);
-        break;
-    }
-    case CB_K_HANDLE: {
-        CbHandle h;
-        memcpy(&h, q, sizeof h);
-        if (!h.gen && !h.idx) buf_puts(b, "null");
-        else buf_printf(b, "%s#%u%s", m->types[f->ref].name, h.idx, cb_deref(&ctx, f->ref, h) ? "" : "(stale)");
-        break;
-    }
-    case CB_K_STRUCT: {
-        const CbType *t = &m->types[f->ref];
-        int row = !strncmp(t->name, "!row", 4);
-        if (!row) buf_puts(b, "{ ");
-        for (int i = 0; i < t->nfields; i++) {
-            const CbField *sf = &t->fields[i];
-            if (!row) buf_printf(b, "%s%s = ", i ? ", " : "", sf->name);
-            if (sf->count && dump_text(b, sf, q + sf->offset)) {
-            } else if (sf->count) {
-                buf_puts(b, "[");
-                for (uint32_t k = 0; k < sf->count && k < 16; k++) {
-                    if (k) buf_puts(b, ", ");
-                    dump_value(b, m, sf, q + sf->offset + (size_t)k * sf->elem_size);
-                }
-                if (sf->count > 16) buf_printf(b, ", ... (%u total)", sf->count);
-                buf_puts(b, "]");
-            } else dump_value(b, m, sf, q + sf->offset);
-        }
-        if (!row) buf_puts(b, " }");
-        break;
-    }
-    default: buf_puts(b, "?"); break;
-    }
-}
-
-static void dump_fields(Buf *b, const CbModule *m, const CbType *t, const uint8_t *p, const char *sep, const char *indent) {
-    for (int i = 0; i < t->nfields; i++) {
-        const CbField *f = &t->fields[i];
-        buf_printf(b, "%s%s = ", i ? sep : indent, f->name);
-        int vec = -1;
-        if (t == &m->types[m->state_type]) {
-            for (int j = m->state_type + 1; j < m->ntypes; j++)
-                if (!strncmp(m->types[j].name, "!vec_", 5) && !strcmp(m->types[j].name + 5, f->name)) { vec = j; break; }
-        }
-        if (vec >= 0) {
-            CbPool *pool = &ctx.pools[vec];
-            buf_puts(b, "[");
-            for (uint32_t k = 0; k < pool->hi && k < 16; k++) {
-                if (k) buf_puts(b, ", ");
-                dump_value(b, m, m->types[vec].fields, pool_slot(pool, k));
-            }
-            if (pool->hi > 16) buf_printf(b, ", ... (%u total)", pool->hi);
-            buf_puts(b, "]");
-        } else if (f->count && dump_text(b, f, p + f->offset)) {
-        } else if (f->count) {
-            buf_puts(b, "[");
-            for (uint32_t k = 0; k < f->count && k < 16; k++) {
-                if (k) buf_puts(b, ", ");
-                dump_value(b, m, f, p + f->offset + (size_t)k * f->elem_size);
-            }
-            if (f->count > 16) buf_printf(b, ", ... (%u total)", f->count);
-            buf_puts(b, "]");
-        } else dump_value(b, m, f, p + f->offset);
-    }
-}
-
-static void do_dump(Buf *b) {
-    const CbModule *m = cur.m;
-    buf_printf(b, "tick %ld, code %s, memory %zu KB in pools\n", tick_no, m->code_hash, mem_used / 1024);
-    buf_puts(b, "globals:\n");
-    dump_fields(b, m, &m->types[m->state_type], ctx.state, "\n  ", "  ");
-    if (m->types[m->state_type].nfields) buf_puts(b, "\n");
-    for (int i = 0; i < m->ntypes; i++) {
-        if (i == m->state_type || m->types[i].name[0] == '!') continue;
-        CbPool *p = &ctx.pools[i];
-        buf_printf(b, "%s: %u alive\n", m->types[i].name, p->live);
-        uint32_t shown = 0;
-        for (uint32_t s = 0; s < p->hi; s++) {
-            if (!(p->gens[s] & 1u)) continue;
-            if (shown++ == 100) { buf_printf(b, "  ... and %u more\n", p->live - 100); break; }
-            buf_printf(b, "  #%u: ", s);
-            dump_fields(b, m, &m->types[i], pool_slot(p, s), ", ", "");
-            buf_puts(b, "\n");
-        }
-    }
 }
 
 static const char *kind_name(const CbModule *m, const CbField *f) {
@@ -1518,8 +1412,6 @@ static int handle_command(char *line, Buf *reply) {
                    cur.m->schema_hash, assets ? assets->id : "none", tick_no, err_total, floor_level());
     } else if (!strcmp(line, "swap") && arg) {
         return swap_begin(arg, reply);
-    } else if (!strcmp(line, "dump")) {
-        do_dump(reply);
     } else if (!strcmp(line, "schema")) {
         do_schema(reply);
     } else if (!strcmp(line, "perf")) {
@@ -1590,6 +1482,12 @@ static void server_poll(void) {
         if (!strncmp(line, "record ", 7)) { movie_start(line + 7, fd, movie_reply); continue; }
         if (!strcmp(line, "record-stop")) { movie_stop(fd, movie_reply); continue; }
 #endif
+        if (!strcmp(line, "dump") || !strncmp(line, "globals ", 8)) {
+            double start = now_ms();
+            dump_begin(fd, line[0] == 'g' ? line + 8 : NULL);
+            stat_add(&st_command, now_ms() - start, 2.0);
+            return;  /* at most one snapshot per frame */
+        }
         if (!strncmp(line, "shot ", 5)) {
             double start = now_ms();
             floor_shot(line + 5, fd, shot_reply);

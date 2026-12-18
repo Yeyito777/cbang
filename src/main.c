@@ -23,7 +23,7 @@ static void usage(void) {
         "  cbang check DIR        compile only, report errors\n"
         "  cbang build DIR        build what a fresh start of DIR runs, so that it starts without compiling\n"
         "  cbang status DIR       source and build ids, layout id and tick of the running program\n"
-        "  cbang dump DIR         print the running program's memory\n"
+        "  cbang dump DIR [NAME ...]  print live memory or just the named globals\n"
         "  cbang errors DIR       uncaught Errors since the last swap\n"
         "  cbang perf DIR [reset] how long ticks, frames and swaps take\n"
         "  cbang step DIR N       run N ticks (with --paused)\n"
@@ -226,7 +226,27 @@ int main(int argc, char **argv) {
         if (cb_client(argv[2], "perf reset", 0, NULL)) { fprintf(stderr, "cbang: %s is not running\n", argv[2]); return 1; }
         return 0;
     }
-    static const char *simple[] = { "status", "dump", "errors", "quit", "perf", "audio", "gpu", "net", NULL };
+    if (!strcmp(cmd, "dump")) {
+        if (argc < 3) { usage(); return 1; }
+        Buf request = { 0 };
+        buf_puts(&request, argc == 3 ? "dump" : "globals");
+        for (int i = 3; i < argc; i++) {
+            if (!*argv[i] || strpbrk(argv[i], " \t\n\r") || request.n + 1 + strlen(argv[i]) >= 2047) {
+                fprintf(stderr, "cbang: invalid or too long list of globals\n");
+                return 1;
+            }
+            buf_puts(&request, " ");
+            buf_puts(&request, argv[i]);
+        }
+        char *reply = NULL;
+        if (cb_client(argv[2], request.p, 1, &reply)) { fprintf(stderr, "cbang: %s is not running\n", argv[2]); return 1; }
+        int failed = !reply[0] || !strncmp(reply, "failed:", 7);
+        fputs(reply, failed ? stderr : stdout);
+        free(reply);
+        free(request.p);
+        return failed;
+    }
+    static const char *simple[] = { "status", "errors", "quit", "perf", "audio", "gpu", "net", NULL };
     for (int i = 0; simple[i]; i++) {
         if (strcmp(cmd, simple[i])) continue;
         if (argc != 3) { usage(); return 1; }

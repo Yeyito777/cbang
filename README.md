@@ -31,11 +31,20 @@ Run `cbang gpu DIR` to inspect a running game's backend.
 ./cbang examples/dodge              # run the demo; arrows move, space restarts
 # edit files in examples/dodge/changeable/ while it runs, then:
 ./cbang apply examples/dodge        # swap the running game to the new source
+./cbang dump examples/dodge score best  # inspect two globals at the same tick
 ./cbang dump examples/dodge         # print its live memory
 ./cbang errors examples/dodge       # Errors that reached the top of tick
 ./cbang perf examples/dodge         # tick, frame and swap timings
 ./cbang build examples/dodge        # build what a fresh start loads, so it starts at once
 ```
+
+`cbang dump DIR NAME ...` prints just the requested globals in argument
+order. An unknown name fails the request. Without names the dump includes
+all globals and up to 100 live objects per pool. Both forms show the first
+16 elements of arrays, except printable byte strings. The game thread
+copies the displayed values between ticks. A worker formats the snapshot
+and writes it to the client while play continues. Up to four clients can
+have dumps in flight. Named queries require a holder that supports them.
 
 `cbang status DIR` prints `source` (the version of the source that is
 running), `code` (the build of it, which also depends on what it was migrated

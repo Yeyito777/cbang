@@ -35,11 +35,16 @@ or the player says something is wrong:
 | To see | Run |
 |---|---|
 | Errors reported by phases, islands or `tick` | `cbang errors DIR` |
-| the game's memory | `cbang dump DIR \| grep ...` |
+| selected globals | `cbang dump DIR player score` |
+| globals and pooled objects | `cbang dump DIR` |
 | tick, frame and swap timings | `cbang perf DIR` |
 | sound level, queue, underruns | `cbang audio DIR` |
 | GPU frames, objects, shader builds | `cbang gpu DIR` |
 | the picture | `cbang shot DIR file.ppm` |
+
+When you know the global names, ask for them together in one dump. The
+game copies just those values at one tick boundary. A full dump samples
+each pool too, even if the shell later filters the output with grep.
 
 Do not read back a file you just wrote, and do not re-read the whole source
 for a small change: search for the lines you need.

@@ -12,7 +12,6 @@ typedef struct {
 
 /* Game thread only. Every pinned library has at least one unreaped slot. */
 typedef struct { void *dl; int refs; } Pin;
-static Pin pins[ISLANDS];
 
 typedef struct {
     CbCtx c;                          /* first: worker floor calls receive &c */
@@ -124,21 +123,15 @@ static void islands_poll(void) {
 /* A successful swap retires the workers without ever waiting for a tick.
  * Transfer the old dlopen reference to their slots until the final return.
  * A restart keeps the current library but retires the same queues. */
-static void islands_reset(void *dl) {
-    Pin *pin = NULL;
+static void islands_reset(Pin *pin) {
     for (int i = 0; i < ISLANDS; i++) {
         Island *w = &islands[i];
         if (!w->tick || w->pin) continue;
         __atomic_store_n(&w->stop, 1, __ATOMIC_RELEASE);
-        if (!dl) continue;
-        if (!pin) {
-            for (int k = 0; k < ISLANDS; k++)
-                if (!pins[k].refs) { pin = &pins[k]; pin->dl = dl; break; }
-        }
+        if (!pin) continue;
         w->pin = pin;
         pin->refs++;
     }
-    if (dl && !pin) dlclose(dl);
 }
 
 static int h_island_start(CbCtx *c, int32_t id, int (*tick)(CbCtx *), int32_t hz, int32_t *out) {
