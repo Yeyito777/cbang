@@ -1790,6 +1790,9 @@ static void *game_main(void *arg) {
         if (by_display && (G <= 0 || display_ms < G)) G = display_ms;
 
         server_poll();
+#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
+        movie_poll();
+#endif
         swap_poll(0);                       /* swaps happen here, between ticks, with an empty stack */
         apply_poll();
         if (__atomic_load_n(&want_restart, __ATOMIC_RELAXED) && !quitting()) do_restart();

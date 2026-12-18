@@ -9,6 +9,10 @@ static dispatch_queue_t movie_queue;
 static dispatch_group_t movie_pending, movie_lifetime;
 static atomic_bool movie_busy, movie_active, movie_ready;
 static uint64_t movie_start_ns, movie_next;
+static _Atomic uint64_t movie_badge_ns;
+static ShotReply start_reply;
+static int start_fd;
+static char *start_file;
 static AVAssetWriter *writer;
 static AVAssetWriterInput *video_input, *audio_input;
 static AVAssetWriterInputPixelBufferAdaptor *adaptor;
@@ -21,6 +25,50 @@ static int movie_w, movie_h, movie_frames;
 static const int movie_rate = 60;
 
 static uint64_t movie_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+/* The display and the movie share a full-screen pass. Only the display
+ * gets this 62 x 15 pixel badge. Keep its top clear of the Mac menu bar.
+ * Pack a 5 x 7 font into rows so the fragment shader just tests a bit. */
+typedef struct {
+    float left, top, scale, light;
+    uint32_t rows[7][2];
+} MovieBadge;
+
+static MovieBadge movie_badge(int ww, int wh, double vw, double vh) {
+    MovieBadge b = {0};
+    uint64_t start = movie_badge_ns;
+    if (!start) return b;
+    uint64_t ms = (movie_now() - start) / 1000000;
+    unsigned sec = ms / 1000;
+    int scale = MAX(1, MIN((int)vw / 128, (int)vh / 400 + 1));
+    b.left = floor((ww + vw) * .5) - 72 * scale;
+    b.top = floor((wh - vh) * .5) + MIN((int)vh/8, 21*scale);
+    b.scale = scale;
+    b.light = .84 + .16*cos(ms * .0062831853);
+    static const uint8_t glyph[][7] = {
+        {14,17,19,21,25,17,14}, {4,12,4,4,4,4,14}, {14,17,1,2,4,8,31},
+        {30,1,1,14,1,1,30}, {2,6,10,18,31,2,2}, {31,16,16,30,1,1,30},
+        {14,16,16,30,17,17,14}, {31,1,2,4,8,8,8}, {14,17,17,14,17,17,14},
+        {14,17,17,15,1,1,14}, {30,17,17,30,20,18,17}, {31,16,16,30,16,16,31},
+        {15,16,16,16,16,16,15}, {0,0,4,0,4,0,0}
+    };
+    unsigned text[] = {10,11,12,sec / 600 % 10,sec / 60 % 10,13,sec / 10 % 6,sec % 10};
+    for (int i = 0; i < 8; i++) {
+        int x = 12 + i*6 + (i >= 3 ? 2 : 0) - (i >= 5 ? 1 : 0) - (i >= 6 ? 1 : 0);
+        for (int y = 0; y < 7; y++)
+            for (int j = 0; j < 5; j++)
+                if (glyph[text[i]][y] & (16 >> j)) b.rows[y][(x+j)/32] |= 1u << ((x+j)%32);
+    }
+    return b;
+}
+
+static void movie_started(int failed) {
+    if (!start_reply) return;
+    start_reply(start_fd, start_file, failed);
+    start_reply = NULL;
+    free(start_file);
+    start_file = NULL;
+}
 
 /* SDL drains 512 stereo frames at a time, including silence. Copy only
  * into free slots. The audio thread never allocates or waits for a lock. */
@@ -169,6 +217,9 @@ void movie_start(const char *path, int fd, ShotReply reply) {
             NSString *name = [NSString stringWithUTF8String:file];
             int ok = name && !file_exists(file) && movie_open(name, w, h);
             if (ok) {
+                /* Hold the start acknowledgement until a complete frame is
+                 * in the file, even when stop follows the first press at once. */
+                start_reply = reply; start_fd = fd; start_file = file;
                 movie_frames = 0; audio_cursor = 0; sound_out = sound_in;
                 movie_start_ns = movie_now(); movie_next = 0;
                 movie_ready = 1;
@@ -177,15 +228,22 @@ void movie_start(const char *path, int fd, ShotReply reply) {
                 if (writer.error) NSLog(@"cbang: %@", writer.error);
                 if (writer.status == AVAssetWriterStatusWriting) [writer cancelWriting];
                 movie_close();
+                reply(fd, file, 1);
+                free(file);
             }
-            reply(fd, file, !ok);
-            free(file);
         }
     });
 }
 
-static void movie_frame(void) {
-    if (!movie_active || !movie_ready) return;
+/* Called between ticks, including while paused. A static canvas must
+ * record too, and the CLI must never need a manual step to get its reply. */
+void movie_poll(void) {
+    if (!movie_active) return;
+    if (!movie_badge_ns && movie_now() - movie_start_ns > 3 * NSEC_PER_SEC) {
+        movie_stop(-1, NULL);
+        return;
+    }
+    if (!movie_ready || !front_ready || !front) return;
     /* Choose the first complete picture in each 60 Hz slot. If frames
      * are missed the preceding picture holds for their full duration. */
     uint64_t slot = (movie_now() - movie_start_ns) * movie_rate / NSEC_PER_SEC;
@@ -203,8 +261,8 @@ static void movie_frame(void) {
         double w = canvas_w * scale, h = canvas_h * scale;
         [rp setViewport:(MTLViewport){(movie_w-w)*.5,(movie_h-h)*.5,w,h,0,1}];
         [rp setRenderPipelineState:presenter_pipe];
-        float dotX = 0;    /* the red light is only for the display */
-        [rp setFragmentBytes:&dotX length:sizeof dotX atIndex:0];
+        MovieBadge hidden = {0};
+        [rp setFragmentBytes:&hidden length:sizeof hidden atIndex:0];
         [rp setFragmentTexture:front atIndex:0];
         [rp setFragmentSamplerState:linear atIndex:0];
         [rp drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -218,7 +276,10 @@ static void movie_frame(void) {
                     movie_sound(movie_now(), 0);
                     if (done.status == MTLCommandBufferStatusCompleted && video_input.readyForMoreMediaData) {
                         CMTime pts = CMTimeMake(movie_frames ? slot : 0, movie_rate);
-                        if ([adaptor appendPixelBuffer:movie_pixels withPresentationTime:pts]) movie_frames++;
+                        if ([adaptor appendPixelBuffer:movie_pixels withPresentationTime:pts] && ++movie_frames == 1) {
+                            movie_badge_ns = movie_start_ns;
+                            movie_started(0);
+                        }
                         movie_drop_target();
                         if (!movie_target()) NSLog(@"cbang: no video buffer, %@", writer.error);
                     }
@@ -240,6 +301,7 @@ void movie_stop(int fd, ShotReply reply) {
     uint64_t end = movie_now();
     dispatch_group_notify(movie_pending, movie_queue, ^{
         @autoreleasepool {
+            movie_badge_ns = 0;
             movie_sound(end, 1);
             if (movie_frames && writer.status == AVAssetWriterStatusWriting) {
                 [writer endSessionAtSourceTime:CMTimeMake(end - movie_start_ns, NSEC_PER_SEC)];
@@ -252,6 +314,7 @@ void movie_stop(int fd, ShotReply reply) {
             int failed = writer.status != AVAssetWriterStatusCompleted;
             if (failed) NSLog(@"cbang: recording failed: %@", writer.error);
             NSString *name = [[writer.outputURL.path copy] autorelease];
+            movie_started(1);
             movie_close();
             if (reply) reply(fd, name.fileSystemRepresentation, failed);
         }

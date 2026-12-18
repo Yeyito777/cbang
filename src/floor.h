@@ -65,6 +65,7 @@ const uint8_t *gpu_capture(int *w, int *h, int wait_ms);
 void movie_start(const char *path, int fd, ShotReply reply);
 void movie_stop(int fd, ShotReply reply);
 void movie_audio(const float *samples, uint32_t frames);
+void movie_poll(void);
 void movie_shutdown(void);
 /* On success, call back once on a worker with RGBA rows (NULL on GPU failure). */
 int gpu_capture_async(void (^done)(const uint8_t *, int, int, size_t));

@@ -65,6 +65,6 @@ ffprobe -v error -show_entries stream=duration -of csv=p=0 "$file" | awk '
     END { exit !(v>1 && a>1 && v-a < 0.12 && a-v < 0.12) }'
 ffmpeg -v error -xerror -i "$file" -fps_mode passthrough -f null -
 "$cb" record "$dir" "$dir/again.mp4"
-advance 60
+# The start acknowledgement itself guarantees that the clip has a frame.
 "$cb" record-stop "$dir"
 ffmpeg -v error -xerror -i "$dir/again.mp4" -fps_mode passthrough -f null -
