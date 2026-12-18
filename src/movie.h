@@ -27,7 +27,7 @@ static const int movie_rate = 60;
 static uint64_t movie_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 
 /* The display and the movie share a full-screen pass. Only the display
- * gets this 62 x 15 pixel badge. Keep its top clear of the Mac menu bar.
+ * gets this 62 x 15 pixel badge. Both insets are relative to the game viewport.
  * Pack a 5 x 7 font into rows so the fragment shader just tests a bit. */
 typedef struct {
     float left, top, scale, light;
@@ -41,8 +41,9 @@ static MovieBadge movie_badge(int ww, int wh, double vw, double vh) {
     uint64_t ms = (movie_now() - start) / 1000000;
     unsigned sec = ms / 1000;
     int scale = MAX(1, MIN((int)vw / 128, (int)vh / 400 + 1));
-    b.left = floor((ww + vw) * .5) - 72 * scale;
-    b.top = floor((wh - vh) * .5) + MIN((int)vh/8, 21*scale);
+    int inset = MIN((int)vh / 8, 10 * scale);
+    b.left = floor((ww + vw) * .5) - 62 * scale - inset;
+    b.top = floor((wh - vh) * .5) + inset;
     b.scale = scale;
     b.light = .84 + .16*cos(ms * .0062831853);
     static const uint8_t glyph[][7] = {
