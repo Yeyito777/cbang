@@ -578,6 +578,8 @@ Options for `gpu_pipeline_with`, in any order:
 | `gpu_resume(target)` | start a pass without clearing |
 | `gpu_begin_depth(target, depth, color)`, `gpu_resume_depth(target, depth)` | a pass with depth. `depth` is `GPU_SCREEN_DEPTH` with the screen, or a `GPU_DEPTH` texture the size of the target. `target` may be `GPU_NONE`: the pass then only fills the depth texture, which a later shader can read as `texture_depth_2d` with a `sampler_comparison` (shadows) |
 | `gpu_begin_targets(targets, depth, color)` | draw to up to four textures of one size at once; `depth` is 0 or a `GPU_DEPTH` texture |
+| `gpu_begin_over(targets, depth, color)` | the same, with the colours cleared over the depth an earlier pass left. One pass instead of a clear and a `gpu_resume_depth`, which on a tiled GPU (Apple's) writes the whole picture out and reads it back |
+| `gpu_forget(texture)` | in a pass: a target whose contents nothing reads after it, such as a depth texture only this pass tests against. A tiled GPU then never writes it out |
 | `gpu_draw(pipeline, bindings, vertices, first, count)` | `bindings` and `vertices` are 0 if the shader needs none |
 | `gpu_draw_indexed(pipeline, bindings, vertices, indices, first, count)` | |
 | `gpu_draw_instanced(pipeline, bindings, vertices, instances, first, count, n)` | draw the same `count` vertices `n` times; `instances` is the buffer the `GPU_INSTANCE_ATTRS` are read from, one record per copy |

@@ -75,6 +75,8 @@ void gpu_fill_host(CbHost *h) {
     h->gpu_begin_depth = g_begin_depth;
     h->gpu_resume_depth = g_resume_depth;
     h->gpu_begin_targets = g_begin_targets;
+    h->gpu_begin_over = g_begin_over;
+    h->gpu_forget = g_forget;
     h->gpu_draw_instanced = g_draw_instanced;
     h->gpu_draw_indexed_instanced = g_draw_indexed_instanced;
     h->gpu_scissor = g_scissor;

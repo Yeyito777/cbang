@@ -1362,6 +1362,8 @@ static int screen_busy(void) {
 
 /* targets: 0 for the screen (then alone) or textures; none at all for a pass
  * that only fills a depth texture. depth: 0 none, -1 the screen's own, or a GPU_DEPTH texture. */
+/* What a pass starts from: its colours clear, its depth clear, or both. */
+enum { CLEAR_COLOR = 1, CLEAR_DEPTH = 2, CLEAR_ALL = 3 };
 static int begin_pass(const int32_t *targets, int ntargets, int32_t depth, int clear, int32_t color) {
     NEED_GPU();
     if (in_pass) return fail(CB_E_BUSY, "a pass is already open; call gpu_end first");
@@ -1417,7 +1419,7 @@ static int begin_pass(const int32_t *targets, int ntargets, int32_t depth, int c
     if (!start_batch()) return fail(CB_E_BUSY, "GPU queue full");
     uint32_t v = color;
     VkRenderingAttachmentInfo att = { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-        .loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE };
+        .loadOp = (clear & CLEAR_COLOR) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE };
     for (int i = 0; i < ntargets; i++) {
         attachments[i] = att;
         attachments[i].imageView = views[i];
@@ -1430,6 +1432,7 @@ static int begin_pass(const int32_t *targets, int ntargets, int32_t depth, int c
             { ((v >> 16) & 255) / 255.f, ((v >> 8) & 255) / 255.f, (v & 255) / 255.f, screen ? 1 : (v >> 24) / 255.f } };
     }
     att.imageView = depth_view;
+    att.loadOp = (clear & CLEAR_DEPTH) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
     att.clearValue.depthStencil.depth = 1;
     attachments[MAX_TARGETS] = att;
     rendering = (VkRenderingInfo){ .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT,
@@ -1469,20 +1472,24 @@ static int32_t g_busy(CbCtx *c) {
     return state == 1 && !lost && !in_pass && screen_busy();
 }
 
-static int g_begin(CbCtx *c, int32_t target, int32_t color) { c->budget -= 200; return begin_pass(&target, 1, 0, 1, color); }
+static int g_begin(CbCtx *c, int32_t target, int32_t color) { c->budget -= 200; return begin_pass(&target, 1, 0, CLEAR_ALL, color); }
 static int g_resume(CbCtx *c, int32_t target) { c->budget -= 200; return begin_pass(&target, 1, 0, 0, 0); }
-static int g_begin_depth(CbCtx *c, int32_t target, int32_t depth, int32_t color) { c->budget -= 200; return begin_pass(&target, 1, depth, 1, color); }
+static int g_begin_depth(CbCtx *c, int32_t target, int32_t depth, int32_t color) { c->budget -= 200; return begin_pass(&target, 1, depth, CLEAR_ALL, color); }
 static int g_resume_depth(CbCtx *c, int32_t target, int32_t depth) { c->budget -= 200; return begin_pass(&target, 1, depth, 0, 0); }
 
-static int g_begin_targets(CbCtx *c, CbSlice targets, int32_t depth, int32_t color) {
+static int begin_targets(CbCtx *c, CbSlice targets, int32_t depth, int clear, int32_t color) {
     c->budget -= 200;
     const int32_t *t = targets.p;
     int n = 0;
     while ((uint32_t)n < targets.n && t[n] != 0) n++;
     if (n > MAX_TARGETS) return fail(CB_E_BOUNDS, "a pass draws to at most 4 targets");
-    if (n == 0) return fail(CB_E_BOUNDS, "gpu_begin_targets takes textures; use gpu_begin for the screen");
-    return begin_pass(t, n, depth, 1, color);
+    if (n == 0) return fail(CB_E_BOUNDS, "this takes textures; use gpu_begin for the screen");
+    return begin_pass(t, n, depth, clear, color);
 }
+
+static int g_begin_targets(CbCtx *c, CbSlice t, int32_t depth, int32_t color) { return begin_targets(c, t, depth, CLEAR_ALL, color); }
+/* The colours start clear, over the depth of an earlier pass. */
+static int g_begin_over(CbCtx *c, CbSlice t, int32_t depth, int32_t color) { return begin_targets(c, t, depth, CLEAR_COLOR, color); }
 
 /* what a draw uses, checked once; the ranges drawn with it are checked one by one */
 #include "gpu_draw.h"
@@ -1746,6 +1753,18 @@ static int end_pass(int submit) {
 }
 
 static int g_end(CbCtx *c) { c->budget -= 200; return end_pass(1); }
+
+/* The attachments are read when the pass is recorded, in end_pass. */
+static int g_forget(CbCtx *c, int32_t texture) {
+    c->budget -= 20;
+    if (!in_pass) return fail(CB_E_BUSY, "gpu_forget names a target of the open pass, and none is open");
+    Res *r = get(texture, R_TEXTURE);
+    for (int i = 0; r && i <= MAX_TARGETS; i++) if (pass_objects[i] == r) {
+        if (!pass_smooth) attachments[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        return 0;
+    }
+    return fail(CB_E_BADHANDLE, "gpu_forget names a texture the open pass draws to");
+}
 
 /* ---- compute ---- */
 static int g_run(CbCtx *c, int32_t compute, int32_t bindings, int32_t x, int32_t y, int32_t z) {

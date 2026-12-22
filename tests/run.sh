@@ -1591,6 +1591,80 @@ start "$d" && {
 }
 unset CBANG_TEST_FLOOR
 
+d=$(mkprog gpuover)
+mkdir -p "$d/changeable/assets"
+cat > "$d/changeable/assets/slab.wgsl" <<'X'
+struct V { @builtin(position) p: vec4f, @location(0) c: vec3f };
+@vertex fn vs_main(@location(0) p: vec3f, @location(1) c: vec3f) -> V { return V(vec4f(p, 1.0), c); }
+@fragment fn fs_main(v: V) -> @location(0) vec4f { return vec4f(v.c, 1.0); }
+X
+cat > "$d/changeable/assets/all.wgsl" <<'X'
+@group(0) @binding(0) var t: texture_2d<f32>;
+@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32((i << 1u) & 2u) * 2.0 - 1.0, f32(i & 2u) * 2.0 - 1.0, 0.0, 1.0); }
+@fragment fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f { return textureLoad(t, vec2i(p.xy), 0); }
+X
+cat > "$d/changeable/main.cbang" <<'X'
+int slab; int all; int verts; int pic; int deep; int bind; int refused; int frames;
+byte src[4096];
+int shader(const byte[] name) { fill(src, 0); int n = try asset_read(name, src); return try gpu_shader(src); }
+void put(float[] v, int at, float x0, float x1, float z, float r, float g) {
+    float xs[] = { x0, x1, x0, x1, x1, x0 }; float ys[] = { 1.0, 1.0, -1.0, 1.0, -1.0, -1.0 };
+    for (int i = 0; i < 6; i++) {
+        int k = at + i * 6;
+        try v[k] = try xs[i]; try v[k+1] = try ys[i]; try v[k+2] = z; try v[k+3] = r; try v[k+4] = g; try v[k+5] = 0.0;
+    }
+}
+void init() {
+    if (!gpu_ok()) { return; }
+    int o[] = { GPU_ATTRS, 3, 3, GPU_DEPTH_TEST, GPU_DEPTH_LESS };
+    slab = try gpu_pipeline_with(try shader("slab.wgsl"), o);
+    int plain[] = { GPU_TARGETS, GPU_RGBA8 };
+    all = try gpu_pipeline_with(try shader("all.wgsl"), plain);
+    try gpu_resize(64, 64);
+    float v[72];
+    try put(v, 0, -1.0, 0.0, 0.2, 1.0, 0.0);
+    try put(v, 36, -0.5, 1.0, 0.8, 0.0, 1.0);
+    verts = try gpu_buffer(288, GPU_VERTEX); try gpu_write_floats(verts, 0, v);
+    pic = try gpu_texture_with(64, 64, GPU_RGBA8, 0); deep = try gpu_texture_with(64, 64, GPU_DEPTH, 0);
+    int r[] = { GPU_NO_SAMPLER, pic };
+    bind = try gpu_bind(all, r);
+    gpu_forget(pic) catch (e) { if (e == Busy) { refused += 1; } }
+    int none[1];
+    gpu_begin_over(none, deep, 0) catch (e) { if (e == OutOfBounds) { refused += 1; } }
+}
+void tick() {
+    if (bind == 0) { return; }
+    int to[] = { pic };
+    try gpu_begin_depth(pic, deep, 0);
+    try gpu_draw(slab, 0, verts, 0, 6);
+    try gpu_end();
+    try gpu_begin_over(to, deep, 0xFF0000FF);
+    gpu_forget(verts) catch (e) { if (e == BadHandle && frames == 0) { refused += 1; } }
+    try gpu_draw(slab, 0, verts, 6, 6);
+    try gpu_forget(deep);
+    try gpu_end();
+    gpu_begin(GPU_SCREEN, 0) catch (e) { return; }
+    try gpu_draw(all, bind, 0, 0, 3);
+    try gpu_end();
+    frames += 1;
+}
+X
+start "$d" && {
+    "$CB" step "$d" 3 >/dev/null
+    out=$("$CB" dump "$d")
+    if echo "$out" | grep -q "frames = [1-9]"; then
+        "$CB" shot "$d" "$d/s.ppm" >/dev/null
+        has "gpu_begin_over clears the colours" "$(pixel "$d/s.ppm" 4 32)" "0 0 255"
+        has "and keeps the depth of the pass before" "$(pixel "$d/s.ppm" 24 32)" "0 0 255"
+        has "which hides only what is behind it" "$(pixel "$d/s.ppm" 48 32)" "0 255 0"
+        has "what cannot be forgotten or begun over is an Error" "$out" "refused = 3"
+        has "forgetting the depth raises none" "$("$CB" errors "$d")" "no uncaught Errors"
+    else
+        echo "    (no GPU: gpu_begin_over checks skipped)"
+    fi
+    "$CB" quit "$d" >/dev/null
+}
+
 d=$(mkprog gpu3)
 mkdir -p "$d/changeable/assets"
 cat > "$d/changeable/assets/flat.wgsl" <<'X'

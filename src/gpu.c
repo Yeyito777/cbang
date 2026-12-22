@@ -34,6 +34,8 @@ static int g_resume(CbCtx *c, int32_t t) { (void)c; (void)t; return no_gpu(); }
 static int g_begin_depth(CbCtx *c, int32_t t, int32_t d, int32_t col) { (void)c; (void)t; (void)d; (void)col; return no_gpu(); }
 static int g_resume_depth(CbCtx *c, int32_t t, int32_t d) { (void)c; (void)t; (void)d; return no_gpu(); }
 static int g_begin_targets(CbCtx *c, CbSlice t, int32_t d, int32_t col) { (void)c; (void)t; (void)d; (void)col; return no_gpu(); }
+static int g_begin_over(CbCtx *c, CbSlice t, int32_t d, int32_t col) { (void)c; (void)t; (void)d; (void)col; return no_gpu(); }
+static int g_forget(CbCtx *c, int32_t t) { (void)c; (void)t; return no_gpu(); }
 static int g_draw_counted(CbCtx *c, int32_t p, int32_t b, int32_t v, int32_t i, int32_t first,
                           int32_t count, int32_t limit, int32_t storage, int32_t offset) {
     (void)c; (void)p; (void)b; (void)v; (void)i; (void)first; (void)count; (void)limit; (void)storage; (void)offset;

@@ -150,6 +150,7 @@ static id<MTLCommandBuffer> render, batch;
 static id<MTLBlitCommandEncoder> blit;
 static id<MTLRenderCommandEncoder> pass;
 static int pass_count, pass_bad, clipped;
+static unsigned pass_forgets;             /* one bit per target, the depth after the last colour */
 static int32_t pass_formats[MAX_TARGETS], pass_targets[MAX_TARGETS+1];
 static Res *set_pipe, *set_bind, *set_vb, *set_nb;
 static int in_pass, pass_screen, pass_w, pass_h, pass_depth, pass_smooth;
@@ -1411,6 +1412,8 @@ static int screen_busy(void) {
 
 /* targets: 0 for the screen (then alone) or textures; none at all for a pass
  * that only fills a depth texture. depth: 0 none, -1 the screen's own, or a GPU_DEPTH texture. */
+/* What a pass starts from: its colours clear, its depth clear, or both. */
+enum { CLEAR_COLOR = 1, CLEAR_DEPTH = 2, CLEAR_ALL = 3 };
 static int begin_pass(const int32_t *targets, int ntargets, int32_t depth, int clear, int32_t color) {
     NEED_GPU();
     if (in_pass) return fail(CB_E_BUSY, "a pass is already open; call gpu_end first");
@@ -1476,15 +1479,16 @@ static int begin_pass(const int32_t *targets, int ntargets, int32_t depth, int c
             MTLRenderPassColorAttachmentDescriptor *a = d.colorAttachments[i];
             a.texture = views[i];
             a.resolveTexture = resolves[i];
-            a.loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
-            a.storeAction = smooth ? MTLStoreActionStoreAndMultisampleResolve : MTLStoreActionStore;
+            a.loadAction = (clear & CLEAR_COLOR) ? MTLLoadActionClear : MTLLoadActionLoad;
+            /* Decided when the pass ends, after any gpu_forget. */
+            a.storeAction = smooth ? MTLStoreActionStoreAndMultisampleResolve : MTLStoreActionUnknown;
             a.clearColor = MTLClearColorMake(((v>>16)&255)/255.,((v>>8)&255)/255.,(v&255)/255.,screen ? 1. : (v>>24)/255.);
         }
         pass_targets[ntargets] = depth;
         if (depth_view) {
             d.depthAttachment.texture = depth_view;
-            d.depthAttachment.loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
-            d.depthAttachment.storeAction = MTLStoreActionStore;
+            d.depthAttachment.loadAction = (clear & CLEAR_DEPTH) ? MTLLoadActionClear : MTLLoadActionLoad;
+            d.depthAttachment.storeAction = MTLStoreActionUnknown;
             d.depthAttachment.clearDepth = 1;
         }
         pass = [[render renderCommandEncoderWithDescriptor:d] retain];
@@ -1495,6 +1499,7 @@ static int begin_pass(const int32_t *targets, int ntargets, int32_t depth, int c
     in_pass = 1;
     pass_count = ntargets;
     pass_bad = clipped = indices_changed = 0;
+    pass_forgets = 0;
     nranges = 0;
     set_pipe = set_bind = set_vb = set_nb = NULL;
     pass_smooth = smooth;
@@ -1513,20 +1518,24 @@ static int32_t g_busy(CbCtx *c) {
     return state == 1 && !lost && !in_pass && screen_busy();
 }
 
-static int g_begin(CbCtx *c, int32_t target, int32_t color) { c->budget -= 200; return begin_pass(&target, 1, 0, 1, color); }
+static int g_begin(CbCtx *c, int32_t target, int32_t color) { c->budget -= 200; return begin_pass(&target, 1, 0, CLEAR_ALL, color); }
 static int g_resume(CbCtx *c, int32_t target) { c->budget -= 200; return begin_pass(&target, 1, 0, 0, 0); }
-static int g_begin_depth(CbCtx *c, int32_t target, int32_t depth, int32_t color) { c->budget -= 200; return begin_pass(&target, 1, depth, 1, color); }
+static int g_begin_depth(CbCtx *c, int32_t target, int32_t depth, int32_t color) { c->budget -= 200; return begin_pass(&target, 1, depth, CLEAR_ALL, color); }
 static int g_resume_depth(CbCtx *c, int32_t target, int32_t depth) { c->budget -= 200; return begin_pass(&target, 1, depth, 0, 0); }
 
-static int g_begin_targets(CbCtx *c, CbSlice targets, int32_t depth, int32_t color) {
+static int begin_targets(CbCtx *c, CbSlice targets, int32_t depth, int clear, int32_t color) {
     c->budget -= 200;
     const int32_t *t = targets.p;
     int n = 0;
     while (n <= MAX_TARGETS && (uint32_t)n < targets.n && t[n] != 0) n++;
     if (n > MAX_TARGETS) return fail(CB_E_BOUNDS, "a pass draws to at most 4 targets");
-    if (n == 0) return fail(CB_E_BOUNDS, "gpu_begin_targets takes textures; use gpu_begin for the screen");
-    return begin_pass(t, n, depth, 1, color);
+    if (n == 0) return fail(CB_E_BOUNDS, "this takes textures; use gpu_begin for the screen");
+    return begin_pass(t, n, depth, clear, color);
 }
+
+static int g_begin_targets(CbCtx *c, CbSlice t, int32_t depth, int32_t color) { return begin_targets(c, t, depth, CLEAR_ALL, color); }
+/* The colours start clear, over the depth of an earlier pass. */
+static int g_begin_over(CbCtx *c, CbSlice t, int32_t depth, int32_t color) { return begin_targets(c, t, depth, CLEAR_COLOR, color); }
 
 /* what a draw uses, checked once; the ranges drawn with it are checked one by one */
 #include "gpu_draw.h"
@@ -1760,6 +1769,9 @@ static int g_viewport(CbCtx *c, int32_t x, int32_t y, int32_t w, int32_t h) {
 static int end_pass(int submit) {
     if (!in_pass) return fail(CB_E_BUSY, "no pass is open");
     in_pass = 0;
+    if (!pass_smooth) for (int i = 0; i < pass_count; i++)
+        [pass setColorStoreAction:((pass_forgets >> i) & 1) ? MTLStoreActionDontCare : MTLStoreActionStore atIndex:i];
+    if (pass_depth) [pass setDepthStoreAction:((pass_forgets >> pass_count) & 1) ? MTLStoreActionDontCare : MTLStoreActionStore];
     [pass endEncoding];
     [pass release]; pass = nil;
     /* An upload made after a draw in the same pass still precedes it. */
@@ -1789,6 +1801,14 @@ static int end_pass(int submit) {
 }
 
 static int g_end(CbCtx *c) { c->budget -= 200; return end_pass(1); }
+
+/* A picture that only this pass needs stays in the GPU's tiles. */
+static int g_forget(CbCtx *c, int32_t texture) {
+    c->budget -= 20;
+    if (!in_pass) return fail(CB_E_BUSY, "gpu_forget names a target of the open pass, and none is open");
+    for (int i = 0; i <= pass_count; i++) if (texture > 0 && pass_targets[i] == texture) { pass_forgets |= 1u << i; return 0; }
+    return fail(CB_E_BADHANDLE, "gpu_forget names a texture the open pass draws to");
+}
 
 /* ---- compute ---- */
 static int g_run(CbCtx *c, int32_t compute, int32_t bindings, int32_t x, int32_t y, int32_t z) {
