@@ -265,7 +265,7 @@ static const struct { const char *name; int value; } builtin_consts[] = {
     { "GPU_RGBA8", 1 }, { "GPU_R8", 2 }, { "GPU_RGBA16F", 3 }, { "GPU_RGBA32F", 4 }, { "GPU_R32F", 5 }, { "GPU_DEPTH", 6 },
     { "GPU_ATTRS", 1001 }, { "GPU_INSTANCE_ATTRS", 1002 }, { "GPU_BLEND", 1003 }, { "GPU_TOPOLOGY", 1004 }, { "GPU_DEPTH_TEST", 1005 },
     { "GPU_CULL", 1006 }, { "GPU_TARGETS", 1007 }, { "GPU_U32", 11 }, { "GPU_I32", 12 },
-    { "GPU_DEPTH_OFF", 0 }, { "GPU_DEPTH_LESS", 1 }, { "GPU_DEPTH_READ", 2 }, { "GPU_DEPTH_LEQUAL", 3 },
+    { "GPU_DEPTH_OFF", 0 }, { "GPU_DEPTH_LESS", 1 }, { "GPU_DEPTH_READ", 2 }, { "GPU_DEPTH_LEQUAL", 3 }, { "GPU_DEPTH_EQUAL", 4 },
     { "GPU_CULL_NONE", 0 }, { "GPU_CULL_BACK", 1 }, { "GPU_CULL_FRONT", 2 },
     { "GPU_SCREEN", 0 }, { "GPU_SCREEN_DEPTH", -1 }, { "GPU_NO_SAMPLER", -1 }, { "GPU_NONE", -2 },
     { "GPU_ANTIALIAS", 8 }, { "GPU_CUBE", 16 }, { "GPU_ANISOTROPIC", 32 }, { "GPU_DEPTH_BIAS", 1008 },

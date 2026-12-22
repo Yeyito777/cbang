@@ -548,7 +548,7 @@ Options for `gpu_pipeline_with`, in any order:
 | `GPU_INSTANCE_ATTRS` | the same, for attributes that change once per instance; their locations follow the vertex attributes |
 | `GPU_BLEND` | `GPU_BLEND_NONE`, `GPU_BLEND_ALPHA`, `GPU_BLEND_ADD`, `GPU_BLEND_PREMULTIPLIED`, `GPU_BLEND_MULTIPLY` |
 | `GPU_TOPOLOGY` | `GPU_TRIANGLES`, `GPU_TRIANGLE_STRIP`, `GPU_LINES`, `GPU_LINE_STRIP`, `GPU_POINTS` |
-| `GPU_DEPTH_TEST` | `GPU_DEPTH_OFF`, `GPU_DEPTH_LESS` (nearer wins, and is recorded), `GPU_DEPTH_LEQUAL`, `GPU_DEPTH_READ` (hidden by nearer things but records nothing: glows, smoke) |
+| `GPU_DEPTH_TEST` | `GPU_DEPTH_OFF`, `GPU_DEPTH_LESS` (nearer wins, and is recorded), `GPU_DEPTH_LEQUAL`, `GPU_DEPTH_READ` (hidden by nearer things but records nothing: glows, smoke), `GPU_DEPTH_EQUAL` (only where exactly this depth was recorded, and records nothing: a second look at what an earlier draw marked) |
 | `GPU_CULL` | `GPU_CULL_NONE`, `GPU_CULL_BACK`, `GPU_CULL_FRONT`; the front of a triangle is the side where its corners run anticlockwise |
 | `GPU_DEPTH_BIAS` | a whole number: draw this much further away than it is. A pipeline that fills a shadow map wants about `2`, or surfaces shadow themselves in stripes |
 | `GPU_TARGETS` | the format of each texture the pipeline draws to (default: one `GPU_RGBA8`), or `GPU_NONE` for a pipeline that only writes depth and needs no `fs_main` |

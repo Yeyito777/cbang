@@ -114,7 +114,7 @@ static Res res[MAX_RES];
 static _Atomic int state;           /* 0 not tried, 1 working, -1 unavailable */
 static id<MTLDevice> dev;
 static id<MTLCommandQueue> queue;
-static id<MTLDepthStencilState> depths[4];
+static id<MTLDepthStencilState> depths[5];
 static int64_t total_bytes;
 static const int max_layers = 2048;
 static _Atomic int lost;
@@ -232,8 +232,9 @@ static int gpu_start(void) {
             return 0;
         }
         MTLDepthStencilDescriptor *d = [MTLDepthStencilDescriptor new];
-        for (int i = 0; i < 4; i++) {
-            d.depthCompareFunction = i == 0 ? MTLCompareFunctionAlways : i == 3 ? MTLCompareFunctionLessEqual : MTLCompareFunctionLess;
+        for (int i = 0; i < 5; i++) {
+            d.depthCompareFunction = i == 0 ? MTLCompareFunctionAlways : i == 3 ? MTLCompareFunctionLessEqual :
+                                     i == 4 ? MTLCompareFunctionEqual : MTLCompareFunctionLess;
             d.depthWriteEnabled = i == 1 || i == 3;
             depths[i] = [dev newDepthStencilStateWithDescriptor:d];
             if (!depths[i]) { [d release]; return 0; }
@@ -877,7 +878,7 @@ static const char *desc_problem(const PipeDesc *d) {
     for (int i = 0; i < d->ni; i++) if (!attr_bytes(d->i[i])) return "an instance attribute is 1 to 4 floats, GPU_U32 or GPU_I32";
     if (d->blend < 0 || d->blend > 4) return "unknown blend mode";
     if (d->topo < 0 || d->topo > 4) return "unknown topology";
-    if (d->depth < 0 || d->depth > 3) return "unknown depth mode";
+    if (d->depth < 0 || d->depth > 4) return "unknown depth mode";
     if (d->cull < 0 || d->cull > 2) return "unknown cull mode";
     if (d->bias < -1000 || d->bias > 1000) return "the depth bias must be between -1000 and 1000";
     if (d->ntargets < 0 || d->ntargets > MAX_TARGETS) return "a pipeline draws to at most 4 targets";

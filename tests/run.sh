@@ -1604,7 +1604,7 @@ cat > "$d/changeable/assets/all.wgsl" <<'X'
 @fragment fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f { return textureLoad(t, vec2i(p.xy), 0); }
 X
 cat > "$d/changeable/main.cbang" <<'X'
-int slab; int all; int verts; int pic; int deep; int bind; int refused; int frames;
+int slab; int same; int all; int verts; int pic; int deep; int bind; int refused; int frames;
 byte src[4096];
 int shader(const byte[] name) { fill(src, 0); int n = try asset_read(name, src); return try gpu_shader(src); }
 void put(float[] v, int at, float x0, float x1, float z, float r, float g) {
@@ -1618,13 +1618,16 @@ void init() {
     if (!gpu_ok()) { return; }
     int o[] = { GPU_ATTRS, 3, 3, GPU_DEPTH_TEST, GPU_DEPTH_LESS };
     slab = try gpu_pipeline_with(try shader("slab.wgsl"), o);
+    o[4] = GPU_DEPTH_EQUAL;
+    same = try gpu_pipeline_with(try shader("slab.wgsl"), o);
     int plain[] = { GPU_TARGETS, GPU_RGBA8 };
     all = try gpu_pipeline_with(try shader("all.wgsl"), plain);
     try gpu_resize(64, 64);
-    float v[72];
+    float v[108];
     try put(v, 0, -1.0, 0.0, 0.2, 1.0, 0.0);
     try put(v, 36, -0.5, 1.0, 0.8, 0.0, 1.0);
-    verts = try gpu_buffer(288, GPU_VERTEX); try gpu_write_floats(verts, 0, v);
+    try put(v, 72, -1.0, 0.5, 0.8, 1.0, 1.0);
+    verts = try gpu_buffer(432, GPU_VERTEX); try gpu_write_floats(verts, 0, v);
     pic = try gpu_texture_with(64, 64, GPU_RGBA8, 0); deep = try gpu_texture_with(64, 64, GPU_DEPTH, 0);
     int r[] = { GPU_NO_SAMPLER, pic };
     bind = try gpu_bind(all, r);
@@ -1641,6 +1644,7 @@ void tick() {
     try gpu_begin_over(to, deep, 0xFF0000FF);
     gpu_forget(verts) catch (e) { if (e == BadHandle && frames == 0) { refused += 1; } }
     try gpu_draw(slab, 0, verts, 6, 6);
+    try gpu_draw(same, 0, verts, 12, 6);
     try gpu_forget(deep);
     try gpu_end();
     gpu_begin(GPU_SCREEN, 0) catch (e) { return; }
@@ -1657,6 +1661,7 @@ start "$d" && {
         has "gpu_begin_over clears the colours" "$(pixel "$d/s.ppm" 4 32)" "0 0 255"
         has "and keeps the depth of the pass before" "$(pixel "$d/s.ppm" 24 32)" "0 0 255"
         has "which hides only what is behind it" "$(pixel "$d/s.ppm" 48 32)" "0 255 0"
+        has "GPU_DEPTH_EQUAL draws where the depth is its own" "$(pixel "$d/s.ppm" 40 32)" "255 255 0"
         has "what cannot be forgotten or begun over is an Error" "$out" "refused = 3"
         has "forgetting the depth raises none" "$("$CB" errors "$d")" "no uncaught Errors"
     else

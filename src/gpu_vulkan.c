@@ -597,7 +597,7 @@ static const char *desc_problem(const PipeDesc *d) {
     for (int i = 0; i < d->ni; i++) if (!attr_bytes(d->i[i])) return "an instance attribute is 1 to 4 floats, GPU_U32 or GPU_I32";
     if (d->blend < 0 || d->blend > 4) return "unknown blend mode";
     if (d->topo < 0 || d->topo > 4) return "unknown topology";
-    if (d->depth < 0 || d->depth > 3) return "unknown depth mode";
+    if (d->depth < 0 || d->depth > 4) return "unknown depth mode";
     if (d->cull < 0 || d->cull > 2) return "unknown cull mode";
     if (d->bias < -1000 || d->bias > 1000) return "the depth bias must be between -1000 and 1000";
     if (d->ntargets < 0 || d->ntargets > MAX_TARGETS) return "a pipeline draws to at most 4 targets";
@@ -1031,7 +1031,8 @@ static int graphics(Pipeline *p, int form) {
         .depthBiasEnable = d->bias != 0, .depthBiasConstantFactor = d->bias, .depthBiasSlopeFactor = d->bias };
     VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = form & 2 ? 4 : 1 };
     VkPipelineDepthStencilStateCreateInfo ds = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, .depthTestEnable = !!d->depth,
-        .depthWriteEnable = d->depth && d->depth != 2, .depthCompareOp = d->depth == 3 ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_LESS };
+        .depthWriteEnable = d->depth == 1 || d->depth == 3,
+        .depthCompareOp = d->depth == 3 ? VK_COMPARE_OP_LESS_OR_EQUAL : d->depth == 4 ? VK_COMPARE_OP_EQUAL : VK_COMPARE_OP_LESS };
     VkFormat colors[MAX_TARGETS];
     VkPipelineColorBlendAttachmentState blend[MAX_TARGETS];
     for (int i = 0; i < d->ntargets; i++) {
