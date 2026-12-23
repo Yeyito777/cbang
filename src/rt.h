@@ -296,6 +296,9 @@ typedef struct CbHost {
     int (*decoder_sound)(CbCtx *, int32_t d, CbSlice dst, int32_t *out);
     int (*decoder_drop)(CbCtx *, int32_t d, int32_t n);
     int (*decoder_close)(CbCtx *, int32_t d);
+    /* floor level 26: files outside the program's directory */
+    int (*disk_size)(CbCtx *, CbSlice path, int64_t *out);
+    int (*disk_read)(CbCtx *, CbSlice path, int64_t at, CbSlice dst, int32_t *out);
 } CbHost;
 
 struct CbCtx {

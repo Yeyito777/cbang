@@ -95,6 +95,45 @@ for what in read write resize close; do has "$out" "^$what: BadHandle$"; done
 has "$out" "^scale ok 0$"
 if "$cb" "$d" --headless --allow everything >/dev/null 2>&1; then fail "--allow everything was taken"; fi
 
+# ---- files elsewhere: read, and only when that is allowed
+mkdir "$d/elsewhere"
+printf 'abcdefghij' > "$d/elsewhere/ten"
+mkfifo "$d/elsewhere/pipe"
+cat > "$main" <<'CB'
+void look(const byte[] path, long at, int want) {
+    byte b[8];
+    int n = disk_read(path, at, b) catch (e) { print("read:", e); return; }
+    byte t[16];
+    for (int i = 0; i < n; i++) { try t[i] = try b[i]; }
+    print("read", n, t);
+}
+void init() {
+    byte p[256];
+    int n = try arg_read(0, p);
+    long size = disk_size(p) catch (e) { print("size:", e); size = -1L; }
+    print("size", size);
+    try look(p, 0L, 8);
+    try look(p, 4L, 8);
+    try look(p, 99L, 0);
+    try look(p, -1L, 0);
+    try look("relative", 0L, 0);
+    try look("/", 0L, 0);
+    try look("/no/such/file", 0L, 0);
+    try look("~/ten", 0L, 8);
+    try copy(p, "");
+    n = try arg_read(1, p);
+    try look(p, 0L, 0);
+    quit();
+}
+void tick() { }
+CB
+HOME=$d/elsewhere "$cb" "$d" --headless --allow files -- "$d/elsewhere/ten" "$d/elsewhere/pipe" > "$d/out1" 2> "$d/err1" || fail "files"
+sed -n '/^size/p;/^read/p' "$d/out1" | tr '\n' '|' > "$d/got"
+[ "$(cat "$d/got")" = "size 10|read 8 abcdefgh|read 6 efghij|read 0 |read: OutOfBounds|read: BadName|read: NotFound|read: NotFound|read 8 abcdefgh|read: NotFound|" ] || fail "files: $(cat "$d/got")"
+"$cb" "$d" --headless -- "$d/elsewhere/ten" "$d/elsewhere/pipe" > "$d/out1" 2> "$d/err1" || fail "files, not allowed"
+has "$(cat "$d/out1")" "^size: NotAllowed$"
+[ "$(grep -c '^read: NotAllowed$' "$d/out1")" = 8 ] || fail "a file was read without leave"
+
 # ---- a program in a pty: what it is given, what it says, how it ends
 cat > "$main" <<'CB'
 int p; int stage; long bytes; int lines;

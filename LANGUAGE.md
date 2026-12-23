@@ -888,6 +888,16 @@ void tick() {
 Names use letters, digits, `.`, `_`, `-` and `/` for subdirectories; anything
 that could leave the directory is `BadName`.
 
+Started with `cbang --allow files DIR`, a program can also read any file the
+user can, such as the system's fonts or a document named on the command line.
+Otherwise these fail with `NotAllowed`. `path` begins with `/`, or with `~/`
+for the user's home directory.
+
+| Function | |
+|---|---|
+| `disk_size(path)` | *can fail.* The file's length in bytes, as a `long` |
+| `disk_read(path, at, dst)` | *can fail.* As many of its bytes, from `at` (a `long`) on, as `dst` holds; returns the count, 0 past the end. `NotFound` if there is no such file or it is not a plain one, `IoError` if it may not be read |
+
 **Network**
 
 UDP packets and TCP connections. No call waits: each does what can be done at

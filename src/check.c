@@ -292,6 +292,8 @@ static const Builtin builtins[] = {
     { "decoder_sound", "iiG", NULL, "decoder_sound", 1, 25 },
     { "decoder_drop", "vii", NULL, "decoder_drop", 1, 25 },
     { "decoder_close", "vi", NULL, "decoder_close", 1, 25 },
+    { "disk_size", "ls", NULL, "disk_size", 1, 26 },
+    { "disk_read", "islS", NULL, "disk_read", 1, 26 },
     { NULL, NULL, NULL }
 };
 

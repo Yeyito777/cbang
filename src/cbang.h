@@ -152,7 +152,7 @@ typedef struct Builtin {
 /* The floor only grows. A running game's holder has the floor it was started
  * with, so a program may use a function only if that holder has it. Levels up
  * to 5 predate this scheme. */
-#define CB_FLOOR_LEVEL 25
+#define CB_FLOOR_LEVEL 26
 #define CB_PHASE_LEVEL 17
 
 /* A struct, or all globals together, may be at most 1 GB. The layout tables
@@ -393,7 +393,7 @@ typedef struct {
     int argc;           /* what follows `--`: the program's own arguments */
     char **argv;
 } RunOpts;
-enum { CB_ALLOW_PTY = 1, CB_ALLOW_CLIPBOARD = 2 };
+enum { CB_ALLOW_PTY = 1, CB_ALLOW_CLIPBOARD = 2, CB_ALLOW_FILES = 4 };
 #define CB_MAX_COPIES 256
 
 /* macOS: the calling thread joins the game's work interval, if there is one (holder.c); nothing elsewhere */

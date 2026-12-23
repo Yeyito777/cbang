@@ -20,7 +20,8 @@ static void usage(void) {
         "      --scale N          window pixels per buffer pixel (default 3)\n"
         "      --many             start even if DIR is running already, as another copy of it\n"
         "      --allow WHAT       let the program use what it cannot by itself: pty (start other\n"
-        "                         programs), clipboard (read it), or both: pty,clipboard\n"
+        "                         programs), clipboard (read it), files (read any of yours);\n"
+        "                         several with commas: pty,clipboard\n"
         "      --class NAME       the name window managers know the window's kind by (Linux)\n"
         "      -- ARG ...         arguments for the program itself (arg_read)\n"
         "  cbang apply DIR        swap the running program to the current source, then report\n"
@@ -314,13 +315,14 @@ static int cmd_status(const char *arg) {
     return told ? 0 : -1;
 }
 
-/* --allow pty,clipboard */
+/* --allow pty,clipboard,files */
 static int allowed(const char *list) {
     int all = 0;
     while (*list) {
         size_t n = strcspn(list, ",");
         if (n == 3 && !strncmp(list, "pty", 3)) all |= CB_ALLOW_PTY;
         else if (n == 9 && !strncmp(list, "clipboard", 9)) all |= CB_ALLOW_CLIPBOARD;
+        else if (n == 5 && !strncmp(list, "files", 5)) all |= CB_ALLOW_FILES;
         else return -1;
         list += n;
         if (*list == ',') list++;
@@ -478,7 +480,7 @@ int main(int argc, char **argv) {
         } else if (!strcmp(a, "--many")) o.many = 1;
         else if (!strcmp(a, "--allow") && i + 1 < argc) {
             int what = allowed(argv[++i]);
-            if (what < 0) { fprintf(stderr, "cbang: --allow takes pty, clipboard or pty,clipboard\n"); return 1; }
+            if (what < 0) { fprintf(stderr, "cbang: --allow takes pty, clipboard or files, or several with commas between\n"); return 1; }
             o.allow |= what;
         } else if (!strcmp(a, "--class") && i + 1 < argc) {
             o.class = argv[++i];

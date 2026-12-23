@@ -102,9 +102,10 @@ below exists to keep the two cleanly separable.
   so is whom it trusts. Nothing in cbang knows that two programs are one game.
 - What reaches past the program's own directory into the user's other work is
   off until the person who starts it says so: `--allow pty` to start other
-  programs, `--allow clipboard` to read what they copied. A program's code can
-  come from another machine (above), and must not bring that with it. Writing
-  the clipboard is always allowed, as it is for a web page.
+  programs, `--allow clipboard` to read what they copied, `--allow files` to
+  read their files. A program's code can come from another machine (above),
+  and must not bring that with it. Writing the clipboard is always allowed, as
+  it is for a web page.
 - A terminal is a device like the window, and as bare: bytes in, bytes out, its
   size. Reading escape codes and drawing text are the program's work. What is
   the floor's is that it is always given back as it was found, crash or not,

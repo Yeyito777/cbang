@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <pwd.h>
 #ifdef __APPLE__
 #include <pthread/qos.h>
 #include <mach/mach.h>
@@ -581,6 +582,56 @@ static int h_file_size(CbCtx *c, CbSlice name, int32_t *out) {
     char rel[256];
     if (!take_name(name, rel)) return CB_E_BADNAME;
     return size_of_file(xfmt_tmp("%s/data/%s", prog_dir, rel), out);
+}
+
+/* The files of whoever started the program, if they said it may read them. Only plain files: anything else might
+ * make the game wait, or do something by being opened. */
+static int files_allowed;
+
+static int open_disk(CbSlice name, struct stat *st) {
+    if (!files_allowed) return -CB_E_NOTALLOWED;
+    char path[4096];
+    const uint8_t *p = name.p;
+    int n = cb_textlen(name), home = n > 1 && p[0] == '~' && p[1] == '/';
+    if (!n || (p[0] != '/' && !home)) return -CB_E_BADNAME;
+    const char *start = "";
+    if (home) {
+        struct passwd *pw;
+        start = getenv("HOME");
+        if (!start || *start != '/') start = (pw = getpwuid(getuid())) && pw->pw_dir ? pw->pw_dir : "/";
+    }
+    if (snprintf(path, sizeof path, "%s%.*s", start, n - home, (const char *)p + home) >= (int)sizeof path) return -CB_E_BADNAME;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
+    if (fd < 0) return errno == ENOENT || errno == ENOTDIR ? -CB_E_NOTFOUND : -CB_E_IO;
+    if (fstat(fd, st) || !S_ISREG(st->st_mode)) { close(fd); return -CB_E_NOTFOUND; }
+    return fd;
+}
+
+static int h_disk_size(CbCtx *c, CbSlice name, int64_t *out) {
+    struct stat st;
+    c->budget -= 100;
+    int fd = open_disk(name, &st);
+    if (fd < 0) return -fd;
+    close(fd);
+    *out = st.st_size;
+    return 0;
+}
+
+static int h_disk_read(CbCtx *c, CbSlice name, int64_t at, CbSlice dst, int32_t *out) {
+    struct stat st;
+    c->budget -= 100;
+    if (at < 0) return CB_E_BOUNDS;
+    int fd = open_disk(name, &st);
+    if (fd < 0) return -fd;
+    size_t want = dst.n > INT32_MAX ? INT32_MAX : dst.n, got = 0;
+    ssize_t n = 0;
+    while (got < want && ((n = pread(fd, (uint8_t *)dst.p + got, want - got, (off_t)at + (off_t)got)) > 0 || (n < 0 && errno == EINTR)))
+        if (n > 0) got += (size_t)n;
+    close(fd);
+    if (n < 0) return CB_E_IO;
+    c->budget -= (int64_t)got / 64;
+    *out = (int32_t)got;
+    return 0;
 }
 
 /* writes the file whole, or not at all, under one of the program's directories */
@@ -2028,6 +2079,8 @@ static int prepare(const char *dir) {
     host.tick_wait = h_tick_wait;
     host.copy_number = h_copy_number;
     host.file_size = h_file_size;
+    host.disk_size = h_disk_size;
+    host.disk_read = h_disk_read;
     host.asset_read = h_asset_read;
     host.asset_size = h_asset_size;
     host.asset_version = h_asset_version;
@@ -2098,6 +2151,7 @@ static int start_game_thread(pthread_t *game, void *(*entry)(void *), void *arg)
 int cb_run(const char *dir, RunOpts *o) {
     wake_open();
     pty_allow(o->allow & CB_ALLOW_PTY);
+    files_allowed = o->allow & CB_ALLOW_FILES;
     desk_allow((o->allow & CB_ALLOW_CLIPBOARD) != 0);
     desk_args(o->argc, o->argv);
     if (report_fd < 0 && gpu_configure()) return 1;

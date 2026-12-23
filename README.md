@@ -67,7 +67,7 @@ A directory runs once at a time, unless each start says `--many`: then every
 copy has its own window and memory, `apply` changes them all, and `DIR@2` names
 the second. What follows `--` is given to the program. `--allow pty` lets it
 start other programs in terminals of its own, `--allow clipboard` lets it read
-the clipboard.
+the clipboard, `--allow files` lets it read any file you can.
 
 `--terminal` runs a program inside the terminal, with no window: it reads what
 is typed there and draws with what it writes.

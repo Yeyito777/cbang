@@ -255,7 +255,7 @@ static int device_of(const char *name, int *write) {
     if (!strcmp(name, "audio_push")) return DEV_AUDIO;
     if (!strcmp(name, "audio_queued")) { *write = 0; return DEV_AUDIO; }
     if (!strcmp(name, "file_write") || !strcmp(name, "file_remove")) return DEV_FILES;
-    if (!strcmp(name, "file_read") || !strcmp(name, "file_size")) { *write = 0; return DEV_FILES; }
+    if (!strcmp(name, "file_read") || !strcmp(name, "file_size") || !strncmp(name, "disk_", 5)) { *write = 0; return DEV_FILES; }
     if (!strncmp(name, "net_", 4) || !strncmp(name, "udp_", 4) || !strncmp(name, "tcp_", 4) || !strcmp(name, "local_connect") || !strcmp(name, "local_listen")) return DEV_NET;
     if (!strncmp(name, "island_", 7)) return DEV_ISLAND;
     if (!strncmp(name, "source_", 7)) return DEV_SOURCE;
