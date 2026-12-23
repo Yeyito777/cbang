@@ -1605,10 +1605,11 @@ bad:
     return fail(CB_E_GPU, "Vulkan could not allocate counted draw resources");
 }
 
-static void record_counted(const DrawSet *d, unsigned slot) {
+static int record_counted(const DrawSet *d, unsigned slot) {
     (void)d;
     VkDeviceSize offset = offsetof(CountWork, args) + slot * sizeof(VkDrawIndirectCommand);
     vkCmdDrawIndirect(pass, count_work.buffer, offset, 1, sizeof(VkDrawIndirectCommand));
+    return 0;
 }
 
 static void encode_counts(VkCommandBuffer cmd, unsigned n) {

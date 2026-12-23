@@ -18,6 +18,7 @@ const VERTEX: c_int = 1;
 const FRAGMENT: c_int = 2;
 const COMPUTE: c_int = 4;
 const POINT_VERTEX: c_int = 8;
+const STRIP_VERTEX: c_int = 16;
 const UNIFORM: u32 = 1;
 const STORAGE: u32 = 2;
 const STORAGE_RW: u32 = 3;
@@ -25,6 +26,10 @@ const TEXTURE: u32 = 4;
 const SAMPLER: u32 = 5;
 const COMPARISON: u32 = 6;
 const MSL_SIZES: u8 = 28;
+#[cfg(any(test, target_os = "macos"))]
+const MSL_VERTICES: u8 = 29;
+#[cfg(any(test, target_os = "macos"))]
+const MSL_INSTANCES: u8 = 30;
 
 #[derive(Default, Clone, Copy)]
 #[repr(C)]
@@ -84,10 +89,14 @@ fn parse(source: &str) -> Result<Shader> {
             check(&output.binding)?;
         }
     }
-    let info = Validator::new(ValidationFlags::all(), Capabilities::default())
+    let info = validator()
         .validate(&module)
         .map_err(|e| e.emit_to_string(source))?;
     Ok(Shader { module, info })
+}
+
+fn validator() -> Validator {
+    Validator::new(ValidationFlags::all(), Capabilities::default())
 }
 
 fn bounds() -> BoundsCheckPolicies {
@@ -167,6 +176,17 @@ fn metal(
             SAMPLER | COMPARISON => slot.sampler = Some(msl::BindSamplerTarget::Resource(index)),
             _ => unreachable!(),
         }
+        map.resources.insert(key, slot);
+    }
+    // Only the strip rewrite declares these.
+    for (key, index) in [
+        (strip::INSTANCES, MSL_INSTANCES),
+        (strip::FIRST, MSL_VERTICES),
+    ] {
+        let slot = msl::BindTarget {
+            buffer: Some(index),
+            ..Default::default()
+        };
         map.resources.insert(key, slot);
     }
     let ep = &module.entry_points[0];
@@ -388,7 +408,7 @@ fn check_io(module: &Module, ep: &naga::EntryPoint, out: &mut CbShader) -> Resul
 
 fn translate(source: &str, target: c_int, stage: c_int, out: &mut CbShader) -> Result<()> {
     let (kind, name) = match stage {
-        VERTEX | POINT_VERTEX => (ShaderStage::Vertex, "vs_main"),
+        VERTEX | POINT_VERTEX | STRIP_VERTEX => (ShaderStage::Vertex, "vs_main"),
         FRAGMENT => (ShaderStage::Fragment, "fs_main"),
         COMPUTE => (ShaderStage::Compute, "cs_main"),
         _ => return Err("invalid shader stage".into()),
@@ -425,7 +445,15 @@ fn translate(source: &str, target: c_int, stage: c_int, out: &mut CbShader) -> R
         MSL => {
             resources(&module, &info, MSL, out)?;
             let bindings = &out.bindings[..out.nbindings as usize];
-            let (source, name) = metal(&module, &info, bindings, points)?;
+            let (source, name) = if stage == STRIP_VERTEX {
+                let s = strip::rewrite(&module, &out.inputs)?;
+                let (source, name) = metal(&s.module, &s.info, bindings, false)?;
+                // As Naga itself declares a run-time sized array. Metal's
+                // validation wants a buffer to hold all of a declared one.
+                (source.replace(&format!("inner[{}]", strip::WORDS), "inner[1]"), name)
+            } else {
+                metal(&module, &info, bindings, points)?
+            };
             if name.len() >= out.entry.len() {
                 return Err("Metal entry point name is too long".into());
             }
@@ -530,6 +558,9 @@ pub unsafe extern "C" fn cb_shader_translate(
         )
     })
 }
+
+#[cfg(any(test, target_os = "macos"))]
+mod strip;
 
 #[cfg(any(test, target_os = "linux"))]
 mod ptx;

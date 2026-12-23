@@ -55,7 +55,7 @@ static struct { Res *src; CountRequest request; } pending_counts[COUNT_LIMIT];
 static unsigned ncounts;
 
 static int prepare_counts(void);
-static void record_counted(const DrawSet *d, unsigned slot);
+static int record_counted(const DrawSet *d, unsigned slot);
 
 static int g_draw_counted(CbCtx *c, int32_t p, int32_t b, int32_t v, int32_t inst, int32_t first,
                           int32_t count, int32_t limit, int32_t storage, int32_t offset) {
@@ -82,7 +82,6 @@ static int g_draw_counted(CbCtx *c, int32_t p, int32_t b, int32_t v, int32_t ins
     unsigned slot = ncounts++;
     pending_counts[slot].src = src;
     pending_counts[slot].request = (CountRequest){first, count, limit, offset / 4, slot};
-    record_counted(&d, slot);
     draws++;
-    return 0;
+    return record_counted(&d, slot);
 }

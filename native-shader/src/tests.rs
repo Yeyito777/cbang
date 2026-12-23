@@ -236,3 +236,32 @@ fn cuda_rejects_unbounded_or_unsupported_work() {
         assert!(cuda(&invalid).is_err());
     }
 }
+
+#[test]
+fn strips() {
+    let text = r#"
+        struct In { @location(0) a: u32, @location(1) p: vec3f, @builtin(vertex_index) v: u32, @location(2) k: i32 }
+        struct Out { @builtin(position) at: vec4f, @location(0) @interpolate(flat) id: u32 }
+        @group(0) @binding(0) var<storage,read> table: array<vec4f>;
+        @vertex fn vs_main(in: In, @builtin(instance_index) n: u32) -> Out {
+            return Out(table[in.a + n] + vec4f(in.p, f32(in.v + u32(in.k))), n);
+        }
+        @fragment fn fs_main(in: Out) -> @location(0) vec4f { return vec4f(f32(in.id)); }
+    "#;
+    let (s, code) = compile(text, MSL, STRIP_VERTEX).unwrap();
+    let code = String::from_utf8(code).unwrap();
+    assert_eq!((s.nbindings, s.nsizes), (1, 1));
+    assert_eq!(s.inputs[..4], [11, 3, 12, 0]);
+    assert!(!code.contains("[[stage_in]]") && !code.contains("[[instance_id]]"));
+    assert!(code.contains("[[vertex_id]]") && code.contains("[[buffer(30)]]"));
+    assert!(code.contains("constant uint& strip_first [[buffer(29)]]"));
+    assert!(!code.contains("inner[67108864]") && code.contains("inner[1]"));
+    // no attributes: only the numbers change
+    let plain = "@vertex fn vs_main(@builtin(vertex_index) v: u32, @builtin(instance_index) n: u32) -> @builtin(position) vec4f { return vec4f(f32(v), f32(n), 0.0, 1.0); }";
+    let (_, code) = compile(plain, MSL, STRIP_VERTEX).unwrap();
+    let code = String::from_utf8(code).unwrap();
+    assert!(!code.contains("[[buffer(30)]]") && !code.contains("[[instance_id]]"));
+    // a picture over the whole screen has nothing to gain
+    let screen = "@vertex fn vs_main(@builtin(vertex_index) v: u32) -> @builtin(position) vec4f { return vec4f(f32(v)); }";
+    assert!(compile(screen, MSL, STRIP_VERTEX).is_err());
+}

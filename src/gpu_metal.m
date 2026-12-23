@@ -87,7 +87,8 @@ typedef struct {
     int64_t bytes;
     char *source;
     size_t len;
-    Stage *stages[2];
+    Stage *stages[3];       /* vertex, fragment, and a strip pipeline's plain vertex stage once a draw needs it */
+    int strip;              /* stages[0] takes one indexed draw for all instances (CB_STRIP_VERTEX) */
     int required;
     char text_hash[33];     /* which text a shader was made from */
     id<MTLBuffer> buffer, staging, cpu;
@@ -98,7 +99,7 @@ typedef struct {
     id<MTLTexture> texture, smooth;
     id<MTLSamplerState> sampler;
     int w, h, format, mips, samples, cube, layers, vol;
-    id<MTLRenderPipelineState> variant[4];
+    id<MTLRenderPipelineState> variant[8];  /* bits: a depth buffer it ignores, antialiased, plain instances */
     id<MTLComputePipelineState> compute;
     PipeDesc *desc;
     int vstride, istride;
@@ -153,6 +154,8 @@ static int pass_count, pass_bad, clipped;
 static unsigned pass_forgets;             /* one bit per target, the depth after the last colour */
 static int32_t pass_formats[MAX_TARGETS], pass_targets[MAX_TARGETS+1];
 static Res *set_pipe, *set_bind, *set_vb, *set_nb;
+static int set_form;
+static int64_t set_first;            /* a strip's first vertex as last bound, -1 for none */
 static int in_pass, pass_screen, pass_w, pass_h, pass_depth, pass_smooth;
 
 /* how long building objects has held up a tick */
@@ -424,13 +427,19 @@ static void release_uniform(Uniform *u) {
     free(u);
 }
 
+static void release_stages(Res *r) {
+    for (int i = 0; i < 3; i++) if (r->stages[i]) {
+        [r->stages[i]->function release];
+        free(r->stages[i]);
+        r->stages[i] = NULL;
+    }
+    for (int i = 0; i < 8; i++) { [r->variant[i] release]; r->variant[i] = nil; }
+}
+
 static void drop(Res *r) {
     free(r->source);
     free(r->indices);
-    for (int i = 0; i < 2; i++) if (r->stages[i]) {
-        [r->stages[i]->function release];
-        free(r->stages[i]);
-    }
+    release_stages(r);
     if (r->pending) {
         int i = r->pending - 1;
         pending[i] = pending[--reads_pending];
@@ -440,7 +449,6 @@ static void drop(Res *r) {
     else [r->buffer release];
     [r->staging release]; [r->cpu release]; [r->read release];
     [r->texture release]; [r->smooth release]; [r->sampler release];
-    for (int i = 0; i < 4; i++) [r->variant[i] release];
     [r->compute release];
     free(r->desc);
     for (int i = 0; i < r->nentries; i++) {
@@ -910,9 +918,8 @@ static void remember(const char *hash, const PipeDesc *d) {
     pthread_mutex_unlock(&recipe_mu);
 }
 
-static int compile_stage(Res *r, const void *text, size_t len, int kind) {
-    int i = kind == CB_FRAGMENT;
-    Stage *s = r->stages[i] = calloc(1,sizeof *s);
+static int compile_stage(Res *r, int place, const void *text, size_t len, int kind) {
+    Stage *s = r->stages[place] = calloc(1,sizeof *s);
     if (!s) return fail(CB_E_NOMEM,"out of shader memory");
     CbShader t = {0};
     char error[sizeof gpu_msg];
@@ -974,8 +981,28 @@ static int make_compute(Res *r) {
     }
 }
 
+/* Instance attributes of a strip are read by the shader itself, which
+ * needs them exactly as it declares them. */
+static int packed_instances(const uint32_t *inputs, const PipeDesc *p) {
+    for (int i = 0; i < 16; i++) if (inputs[i] != (i < p->ni ? (uint32_t)p->i[i] : 0)) return 0;
+    return 1;
+}
+
+static int compile_vertex(Res *r, const void *text, size_t len, const PipeDesc *p) {
+    if (p->topo == 3 && !p->nv && !compile_stage(r,0,text,len,CB_STRIP_VERTEX) && packed_instances(r->stages[0]->info.inputs,p)) {
+        r->strip = 1;
+        return 0;
+    }
+    release_stages(r);
+    r->required = 0;
+    set_msg("",0);
+    return compile_stage(r,0,text,len,p->topo == 2 ? CB_POINT_VERTEX : CB_VERTEX);
+}
+
 static int make_pipeline(Res *r, const PipeDesc *p, int variant) {
     @autoreleasepool {
+        int strip = r->strip && !(variant & 4);
+        Stage *vertex = r->stages[r->strip && !strip ? 2 : 0];
         MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
         int loc = 0;
         for (int stream = 0; stream < 2; stream++) {
@@ -983,20 +1010,22 @@ static int make_pipeline(Res *r, const PipeDesc *p, int variant) {
             int stride = 0;
             for (int j = 0; j < n; j++, loc++) {
                 int code = stream ? p->i[j] : p->v[j];
-                uint32_t want = r->stages[0]->info.inputs[loc];
+                uint32_t want = vertex->info.inputs[loc];
                 if (want && want != (uint32_t)code && (want > 4 || code > 4))
                     return fail(CB_E_GPU,"the shader and vertex attribute types do not match");
-                vd.attributes[loc].format = attr_format(code);
-                vd.attributes[loc].bufferIndex = slot;
-                vd.attributes[loc].offset = stride;
+                if (!strip) {
+                    vd.attributes[loc].format = attr_format(code);
+                    vd.attributes[loc].bufferIndex = slot;
+                    vd.attributes[loc].offset = stride;
+                }
                 stride += attr_bytes(code);
             }
             if (stream) r->istride = stride; else r->vstride = stride;
-            if (!stride) continue;
+            if (!stride || strip) continue;
             vd.layouts[slot].stride = stride;
             vd.layouts[slot].stepFunction = stream ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
         }
-        for (; loc < 16; loc++) if (r->stages[0]->info.inputs[loc]) return fail(CB_E_GPU,"missing vertex attributes");
+        for (; loc < 16; loc++) if (vertex->info.inputs[loc]) return fail(CB_E_GPU,"missing vertex attributes");
         if (p->ntargets) {
             CbShader *fs = &r->stages[1]->info;
             if ((fs->outputs >> p->ntargets) || (fs->writes_depth && !p->depth))
@@ -1004,7 +1033,7 @@ static int make_pipeline(Res *r, const PipeDesc *p, int variant) {
         }
         MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor new] autorelease];
         d.vertexDescriptor = vd;
-        d.vertexFunction = r->stages[0]->function;
+        d.vertexFunction = vertex->function;
         if (p->ntargets) d.fragmentFunction = r->stages[1]->function;
         d.rasterSampleCount = variant & 2 ? 4 : 1;
         if (p->depth || (variant & 1)) d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
@@ -1039,11 +1068,7 @@ static uint64_t reused;
 static void free_prepared(Prepared *p) {
     Res *r = &p->r;
     [r->compute release];
-    [r->variant[0] release];
-    for (int i = 0; i < 2; i++) if (r->stages[i]) {
-        [r->stages[i]->function release];
-        free(r->stages[i]);
-    }
+    release_stages(r);
     free(r->desc);
     free(r->source);
     free(p);
@@ -1086,17 +1111,26 @@ static int take_prepared(Res *r, const Res *s, const PipeDesc *pd) {
     p->r.gen = r->gen;
     p->r.kind = r->kind;
     *r = p->r;
-    free(r->source);
-    r->source = NULL;
+    if (!r->strip) { free(r->source); r->source = NULL; }
     free(p);
     reused++;
     return 1;
 }
 
 static int compile_draw(Res *r, const void *text, size_t len, const PipeDesc *pd) {
-    int e = compile_stage(r,text,len,pd->topo == 2 ? CB_POINT_VERTEX : CB_VERTEX);
-    if (!e && pd->ntargets) e = compile_stage(r,text,len,CB_FRAGMENT);
+    int e = compile_vertex(r,text,len,pd);
+    if (!e && pd->ntargets) e = compile_stage(r,1,text,len,CB_FRAGMENT);
     if (!e) e = make_pipeline(r,pd,0);
+    if (!e && r->strip) {
+        /* A longer strip still has to be drawn the plain way. */
+        char *copy = malloc(len + 1);
+        if (!copy) return fail(CB_E_NOMEM,"out of shader memory");
+        memcpy(copy,text,len);
+        copy[len] = 0;
+        free(r->source);
+        r->source = copy;
+        r->len = len;
+    }
     return e;
 }
 
@@ -1199,7 +1233,7 @@ int gpu_prepare_pipeline(const char *text, size_t len, const CbSlice *options) {
         if (!e && desc_problem(r->desc)) e = CB_E_BOUNDS;
         if (!e) e = compile_draw(r,text,len,r->desc);
     } else {
-        e = compile_stage(r,text,len,CB_COMPUTE);
+        e = compile_stage(r,0,text,len,CB_COMPUTE);
         if (!e) e = make_compute(r);
     }
     if (e) { free_prepared(p); return e; }
@@ -1220,7 +1254,7 @@ static int g_compute(CbCtx *c, int32_t shader, int32_t *out) {
     if (e) return e;
     if (take_prepared(r,s,NULL)) return 0;
     double t0 = ms_now();
-    e = compile_stage(r,s->source,s->len,CB_COMPUTE);
+    e = compile_stage(r,0,s->source,s->len,CB_COMPUTE);
     if (!e) e = make_compute(r);
     built(B_PIPELINE,t0);
     if (e) drop(r);
@@ -1243,11 +1277,10 @@ void gpu_warm(const char *old_hash, const char *new_hash, const void *text, size
     for (int j = 0; j < (count ?: 1); j++) {
         Res r = {0};
         PipeDesc p = count ? todo[j].d : (PipeDesc){0};
-        int e = compile_stage(&r,text,len,p.topo == 2 ? CB_POINT_VERTEX : CB_VERTEX);
+        int e = compile_vertex(&r,text,len,&p);
         if (e && !count) {
-            if (r.stages[0]) [r.stages[0]->function release];
-            free(r.stages[0]); r.stages[0] = NULL;
-            if (!compile_stage(&r,text,len,CB_COMPUTE) && !make_compute(&r)) ok = 1;
+            release_stages(&r);
+            if (!compile_stage(&r,0,text,len,CB_COMPUTE) && !make_compute(&r)) ok = 1;
         } else if (!e) {
             if (!count) {
                 for (int i = 0; i < MAX_ATTRS && r.stages[0]->info.inputs[i]; i++)
@@ -1255,17 +1288,14 @@ void gpu_warm(const char *old_hash, const char *new_hash, const void *text, size
                 p.ntargets = 1;
                 p.targets[0] = F_RGBA8;
             }
-            if (p.ntargets) e = compile_stage(&r,text,len,CB_FRAGMENT);
+            if (p.ntargets) e = compile_stage(&r,1,text,len,CB_FRAGMENT);
             if (!e && !make_pipeline(&r,&p,0)) {
                 if (count) remember(new_hash,&p);
                 ok = 1;
             }
         }
-        [r.compute release]; [r.variant[0] release];
-        for (int i = 0; i < 2; i++) if (r.stages[i]) {
-            [r.stages[i]->function release];
-            free(r.stages[i]);
-        }
+        [r.compute release];
+        release_stages(&r);
     }
     if (ok) {
         pthread_mutex_lock(&recipe_mu);
@@ -1503,6 +1533,7 @@ static int begin_pass(const int32_t *targets, int ntargets, int32_t depth, int c
     pass_forgets = 0;
     nranges = 0;
     set_pipe = set_bind = set_vb = set_nb = NULL;
+    set_first = -1;
     pass_smooth = smooth;
     pass_depth = depth_view != NULL;
     pass_screen = screen;
@@ -1541,6 +1572,20 @@ static int g_begin_over(CbCtx *c, CbSlice t, int32_t depth, int32_t color) { ret
 /* what a draw uses, checked once; the ranges drawn with it are checked one by one */
 #include "gpu_draw.h"
 
+static int use_form(Res *p, int form) {
+    if (!p->variant[form]) {
+        if ((form & 4) && !p->stages[2]) {
+            int e = compile_stage(p,2,p->source,p->len,CB_VERTEX);
+            if (e) return e;
+        }
+        int e = make_pipeline(p,p->desc,form);
+        if (e) return e;
+    }
+    [pass setRenderPipelineState:p->variant[form]];
+    set_form = form;
+    return 0;
+}
+
 static int bind_draw(int32_t pipeline, int32_t bindings, const DrawSet *d) {
     Res *p = d->p, *bg = NULL;
     if (bindings) {
@@ -1568,11 +1613,8 @@ static int bind_draw(int32_t pipeline, int32_t bindings, const DrawSet *d) {
         for (int i = 0; i <= pass_count; i++) if (pass_targets[i] == bg->made_of[j])
             return fail(CB_E_GPU,"a texture cannot be sampled while drawing into it");
     if (p != set_pipe) {
-        if (!p->variant[form]) {
-            int e = make_pipeline(p,p->desc,form);
-            if (e) return e;
-        }
-        [pass setRenderPipelineState:p->variant[form]];
+        int e = use_form(p,form);
+        if (e) return e;
         [pass setDepthStencilState:depths[p->desc->depth]];
         [pass setCullMode:p->desc->cull == 1 ? MTLCullModeBack : p->desc->cull == 2 ? MTLCullModeFront : MTLCullModeNone];
         float bias = p->desc->depth ? (float)p->desc->bias : 0;
@@ -1587,6 +1629,7 @@ static int bind_draw(int32_t pipeline, int32_t bindings, const DrawSet *d) {
     }
     if (d->vb && d->vb != set_vb) {
         [pass setVertexBuffer:d->vb->buffer offset:0 atIndex:CB_MSL_VERTICES];
+        set_first = -1;
         set_vb = d->vb;
     }
     if (d->nb && d->nb != set_nb) {
@@ -1599,26 +1642,85 @@ static int bind_draw(int32_t pipeline, int32_t bindings, const DrawSet *d) {
 static const MTLPrimitiveType draw_types[] = { MTLPrimitiveTypeTriangle, MTLPrimitiveTypeLine, MTLPrimitiveTypePoint,
                                                 MTLPrimitiveTypeTriangleStrip, MTLPrimitiveTypeLineStrip };
 
+/* Instances of a short strip as one indexed list of triangles: the device
+ * shades them in full batches instead of one instance at a time. The same
+ * triangles in the same order, with the same winding and first corners. */
+#define STRIP_CHUNK 262144              /* instances one index buffer covers */
+#define TEXT_OF(x) #x
+#define NUMBER_TEXT(x) TEXT_OF(x)
+typedef struct { int count, corners; id<MTLBuffer> indices; } StripShape;
+static StripShape shapes[4];
+
+static const StripShape *strip_shape(int count) {
+    if (count < 3 || count > CB_STRIP_PLACES) return NULL;
+    int k = 0;
+    for (; k < 4 && shapes[k].indices; k++) if (shapes[k].count == count) return &shapes[k];
+    if (k == 4) return NULL;
+    int corners = (count - 2) * 3;
+    size_t bytes = (size_t)STRIP_CHUNK * corners * 4;
+    id<MTLBuffer> b = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined];
+    if (!b) return NULL;
+    uint32_t *at = b.contents;
+    for (uint32_t i = 0; i < STRIP_CHUNK; i++) for (int t = 0; t < count - 2; t++) {
+        uint32_t v = i * CB_STRIP_PLACES + t;
+        *at++ = v;
+        *at++ = v + 1 + (t & 1);
+        *at++ = v + 2 - (t & 1);
+    }
+    shapes[k] = (StripShape){count,corners,b};
+    return &shapes[k];
+}
+
+/* The shape to draw this range with, or none for the plain way. Sets the
+ * pipeline's matching form. */
+static int pick_strip(const DrawSet *d, int first, int count, int64_t instances, const StripShape **shape) {
+    *shape = d->p->strip && !d->ib && instances <= INT32_MAX / CB_STRIP_PLACES ? strip_shape(count) : NULL;
+    int form = d->p->strip && !*shape ? set_form | 4 : set_form & ~4;
+    if (form != set_form) {
+        int e = use_form(d->p,form);
+        if (e) return e;
+    }
+    if (*shape && set_first != first) {
+        uint32_t word = (uint32_t)first;
+        [pass setVertexBytes:&word length:sizeof word atIndex:CB_MSL_VERTICES];
+        set_first = first;
+        set_vb = NULL;
+    }
+    return 0;
+}
+
 /* Only the count is GPU-controlled. The render encoder refers to fresh,
  * floor-owned records that no game handle can access. Clamping runs after
  * all pass uploads and before rendering, including for late count writes. */
-_Static_assert(sizeof(CountRequest) == 20, "MSL request layout");
-_Static_assert(sizeof(CountRequest) * COUNT_LIMIT < 4096, "Metal setBytes limit");
+typedef struct {
+    uint32_t first, vertices, limit, word, record;
+    uint32_t corners;           /* a strip's indices per instance, first is its first instance then */
+} CountItem;
+enum { COUNT_ITEMS = 128, COUNT_RECORDS = 1024, COUNT_RECORD = 20 };
+_Static_assert(sizeof(CountItem) == 24, "MSL request layout");
+_Static_assert(sizeof(CountItem) * COUNT_ITEMS < 4096, "Metal setBytes limit");
 _Static_assert(sizeof(MTLDrawPrimitivesIndirectArguments) == 16, "Metal indirect layout");
+_Static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == COUNT_RECORD, "Metal indexed indirect layout");
 
 static id<MTLComputePipelineState> count_pipe;
 static id<MTLBuffer> count_args;
+static struct { int record, corners; } count_places[COUNT_LIMIT];
+static int count_records;
 
 static int prepare_counts(void) {
     @autoreleasepool {
         if (!count_pipe) {
             NSString *text = @"#include <metal_stdlib>\nusing namespace metal;\n"
-                "struct Request { uint first, vertices, limit, word, slot; };\n"
+                "struct Item { uint first, vertices, limit, word, record, corners; };\n"
                 "kernel void cb_counts(device const uint *src [[buffer(0)]],"
-                " device uint4 *args [[buffer(1)]], constant Request *items [[buffer(2)]],"
+                " device packed_uint4 *args [[buffer(1)]], constant Item *items [[buffer(2)]],"
                 " uint i [[thread_position_in_grid]]) {"
-                " Request r = items[i];"
-                " args[r.slot] = uint4(r.vertices, min(src[r.word], r.limit), r.first, 0u); }";
+                " Item r = items[i];"
+                " uint n = min(src[r.word], r.limit);"
+                " device uint *a = (device uint *)args + r.record * 5u;"
+                " if (r.corners == 0u) { a[0] = r.vertices; a[1] = n; a[2] = r.first; a[3] = 0u; return; }"
+                " uint m = n > r.first ? min(n - r.first, " NUMBER_TEXT(STRIP_CHUNK) "u) : 0u;"
+                " a[0] = m * r.corners; a[1] = m > 0u ? 1u : 0u; a[2] = 0u; a[3] = r.first * 16u; a[4] = 0u; }";
             NSError *err = nil;
             id<MTLLibrary> lib = [dev newLibraryWithSource:text options:nil error:&err];
             if (!lib) return metal_error(err,"could not compile counted draw shader");
@@ -1629,13 +1731,14 @@ static int prepare_counts(void) {
             [fn release];
             if (!count_pipe) return metal_error(err,"could not build counted draw pipeline");
         }
-        if (count_pipe.maxTotalThreadsPerThreadgroup < COUNT_LIMIT)
+        if (count_pipe.maxTotalThreadsPerThreadgroup < COUNT_ITEMS)
             return fail(CB_E_GPU,"counted draw workgroup exceeds device limit");
         /* A failed earlier command must leave a zero draw, never stale
          * arguments. The CPU touches only this new allocation, once. */
-        count_args = [dev newBufferWithLength:COUNT_LIMIT * 16 options:MTLResourceStorageModeShared];
+        count_args = [dev newBufferWithLength:COUNT_RECORDS * COUNT_RECORD options:MTLResourceStorageModeShared];
         if (!count_args) return fail(CB_E_NOMEM,"out of counted draw memory");
-        memset(count_args.contents, 0, COUNT_LIMIT * 16);
+        memset(count_args.contents, 0, COUNT_RECORDS * COUNT_RECORD);
+        count_records = 0;
         return 0;
     }
 }
@@ -1643,6 +1746,13 @@ static int prepare_counts(void) {
 /* Source handles stay live until the pass ends (g_free). Both command
  * buffers retain their resources after encoding. One dispatch covers all
  * offsets of the same source, even for interleaved draws. */
+static int strip_chunks(uint32_t limit) { return (int)((limit + STRIP_CHUNK - 1) / STRIP_CHUNK); }
+
+static void count_now(id<MTLComputeCommandEncoder> cp, const CountItem *items, unsigned n) {
+    [cp setBytes:items length:n * sizeof *items atIndex:2];
+    [cp dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(n,1,1)];
+}
+
 static int encode_counts(void) {
     end_blit();
     if (!batch) batch = new_command();
@@ -1652,26 +1762,50 @@ static int encode_counts(void) {
         if (!cp) return fail(CB_E_GPU,"could not encode counted draws");
         [cp setComputePipelineState:count_pipe];
         [cp setBuffer:count_args offset:0 atIndex:1];
-        CountRequest items[COUNT_LIMIT];
+        CountItem items[COUNT_ITEMS];
         for (unsigned i = 0; i < ncounts; i++) {
             Res *src = pending_counts[i].src;
             if (!src) continue;
             unsigned n = 0;
+            [cp setBuffer:src->buffer offset:0 atIndex:0];
             for (unsigned j = i; j < ncounts; j++) if (pending_counts[j].src == src) {
-                items[n++] = pending_counts[j].request;
+                CountRequest q = pending_counts[j].request;
+                int corners = count_places[j].corners, chunks = corners ? strip_chunks(q.limit) : 1;
+                for (int k = 0; k < chunks; k++) {
+                    if (n == COUNT_ITEMS) { count_now(cp,items,n); n = 0; }
+                    items[n++] = (CountItem){ corners ? (uint32_t)k * STRIP_CHUNK : q.first, q.vertices, q.limit, q.word,
+                                              count_places[j].record + k, corners };
+                }
                 pending_counts[j].src = NULL;
             }
-            [cp setBuffer:src->buffer offset:0 atIndex:0];
-            [cp setBytes:items length:n * sizeof *items atIndex:2];
-            [cp dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(n,1,1)];
+            count_now(cp,items,n);
         }
         [cp endEncoding];
         return 0;
     }
 }
 
-static void record_counted(const DrawSet *d, unsigned slot) {
-    [pass drawPrimitives:draw_types[d->p->desc->topo] indirectBuffer:count_args indirectBufferOffset:slot * 16];
+static int record_counted(const DrawSet *d, unsigned slot) {
+    const CountRequest *q = &pending_counts[slot].request;
+    const StripShape *shape;
+    int e = pick_strip(d,q->first,q->vertices,q->limit,&shape);
+    if (e) { pending_counts[slot].src = NULL; return e; }
+    int chunks = shape ? strip_chunks(q->limit) : 1;
+    /* room for the plain form of every draw still to come */
+    if (shape && count_records + chunks > COUNT_RECORDS - COUNT_LIMIT) {
+        shape = NULL;
+        chunks = 1;
+        if ((e = use_form(d->p,set_form | 4))) { pending_counts[slot].src = NULL; return e; }
+    }
+    count_places[slot].record = count_records;
+    count_places[slot].corners = shape ? shape->corners : 0;
+    for (int k = 0; k < chunks; k++, count_records++) {
+        size_t at = (size_t)count_records * COUNT_RECORD;
+        if (shape) [pass drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:MTLIndexTypeUInt32 indexBuffer:shape->indices
+                             indexBufferOffset:0 indirectBuffer:count_args indirectBufferOffset:at];
+        else [pass drawPrimitives:draw_types[d->p->desc->topo] indirectBuffer:count_args indirectBufferOffset:at];
+    }
+    return 0;
 }
 
 static int draw_range(CbCtx *c, const DrawSet *d, int32_t first, int32_t count, int32_t base, int32_t first_instance, int32_t n) {
@@ -1694,6 +1828,16 @@ static int draw_range(CbCtx *c, const DrawSet *d, int32_t first, int32_t count, 
         ranges[nranges++] = range;
     }
     MTLPrimitiveType type = draw_types[d->p->desc->topo];
+    if (d->p->strip) {
+        const StripShape *shape;
+        e = pick_strip(d,first,count,(int64_t)first_instance + n,&shape);
+        if (e) return e;
+        for (int k = 0; shape && k < n; k += STRIP_CHUNK)
+            [pass drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:(size_t)MIN(n - k,STRIP_CHUNK) * shape->corners
+                              indexType:MTLIndexTypeUInt32 indexBuffer:shape->indices indexBufferOffset:0 instanceCount:1
+                             baseVertex:((NSInteger)first_instance + k) * CB_STRIP_PLACES baseInstance:0];
+        if (shape) return 0;
+    }
     if (d->ib) [pass drawIndexedPrimitives:type indexCount:count indexType:MTLIndexTypeUInt32
                                indexBuffer:d->ib->buffer indexBufferOffset:(size_t)first*4
                              instanceCount:n baseVertex:base baseInstance:first_instance];
@@ -2273,6 +2417,7 @@ static void g_shutdown(void) {
     [canvas release]; [front release]; [canvas_depth release]; [canvas_smooth release];
     for (int i = 0; i < 4; i++) [depths[i] release];
     [count_pipe release]; count_pipe = nil;
+    for (int i = 0; i < 4; i++) { [shapes[i].indices release]; shapes[i].indices = nil; }
     [queue release]; [dev release];
 }
 

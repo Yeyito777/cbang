@@ -4,7 +4,13 @@
 #include <stddef.h>
 /* Shared checked shader translation. Identifiers refer to group 0. */
 enum { CB_SPV = 1, CB_MSL = 2 };
-enum { CB_VERTEX = 1, CB_FRAGMENT = 2, CB_COMPUTE = 4, CB_POINT_VERTEX = 8 };
+/* CB_STRIP_VERTEX (MSL): vs_main for one indexed draw of many short strips.
+ * An index is CB_STRIP_PLACES * instance + place, the vertex that much after
+ * the u32 at CB_MSL_VERTICES. The shader's inputs are all instance
+ * attributes, packed in order, read from CB_MSL_INSTANCES as words the caller
+ * has checked. Fails if no input differs by instance. */
+enum { CB_VERTEX = 1, CB_FRAGMENT = 2, CB_COMPUTE = 4, CB_POINT_VERTEX = 8, CB_STRIP_VERTEX = 16 };
+enum { CB_STRIP_PLACES = 16 };
 enum { CB_UNIFORM = 1, CB_STORAGE, CB_STORAGE_RW, CB_TEXTURE, CB_SAMPLER, CB_COMPARISON };
 enum { CB_TEX_2D = 1, CB_TEX_ARRAY, CB_TEX_3D, CB_TEX_CUBE };
 enum { CB_MSL_SIZES = 28, CB_MSL_VERTICES = 29, CB_MSL_INSTANCES = 30 };
