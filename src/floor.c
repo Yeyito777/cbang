@@ -8,6 +8,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <errno.h>
+#include <sys/random.h>          /* getentropy */
 #ifdef CB_SDL
 #include <SDL.h>
 #include <SDL_syswm.h>
