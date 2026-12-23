@@ -250,7 +250,7 @@ static int gpu_start(void) {
 
 /* Metal's queue blocks once its command buffer pool fills. Keep headroom
  * for the presenter and return Busy before the game can reach that limit. */
-enum { COMMAND_LIMIT = 120, UPLOAD_PAGE = 256 * 1024 };
+enum { COMMAND_LIMIT = 120, UPLOAD_PAGE = 1024 * 1024 };
 static unsigned submitted, command_errors;
 static uint64_t gpu_time_us, gpu_samples;
 static int frame_us;
@@ -287,6 +287,48 @@ static void close_timing(int screen) {
 }
 static id<MTLBuffer> arena;
 static size_t used;
+
+/* The memory that writes go through (the arena, and the versions of a uniform) is used again once the GPU is done with it:
+ * asking the system for a new buffer, touching its memory for the first time and giving it back took a tenth of a
+ * millisecond a frame, and now and then several. A buffer let go of waits here under the number of the command buffer being
+ * recorded, the last that may read it. Command buffers finish in order as a rule; done_marks holds for any order. */
+enum { SPARE_LIMIT = 256, SPARE_BYTES = 64 * 1024 * 1024 };
+static struct { id<MTLBuffer> buffer; uint64_t last; } spare[SPARE_LIMIT];     /* the one let go of longest ago first */
+static unsigned nspare;
+static size_t spare_bytes;
+static uint64_t batch_no = 1, batches_done;     /* the one being recorded; all up to batches_done have finished */
+static uint64_t done_marks[256];                /* COMMAND_LIMIT is well below this */
+
+static void batch_done(uint64_t no) { __atomic_store_n(&done_marks[no & 255], no, __ATOMIC_RELEASE); }
+
+static id<MTLBuffer> take_shared(size_t size) {
+    while (batches_done + 1 < batch_no && __atomic_load_n(&done_marks[(batches_done + 1) & 255], __ATOMIC_ACQUIRE) == batches_done + 1) batches_done++;
+    for (unsigned i = 0; i < nspare && spare[i].last <= batches_done; i++) {
+        if (spare[i].buffer.length != size) continue;
+        id<MTLBuffer> b = spare[i].buffer;
+        spare_bytes -= size;
+        nspare--;
+        memmove(&spare[i], &spare[i + 1], (nspare - i) * sizeof spare[0]);
+        return b;
+    }
+    return [dev newBufferWithLength:size options:MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined];
+}
+
+static void drop_spares(unsigned n) {
+    for (unsigned i = 0; i < n; i++) { spare_bytes -= spare[i].buffer.length; [spare[i].buffer release]; }
+    nspare -= n;
+    memmove(spare, spare + n, nspare * sizeof spare[0]);
+}
+
+/* Takes over the caller's reference. */
+static void give_shared(id<MTLBuffer> b) {
+    if (!b) return;
+    if (b.length > UPLOAD_PAGE) { [b release]; return; }        /* a one-shot upload: Metal keeps it until it is read */
+    while (nspare == SPARE_LIMIT || (nspare && spare_bytes + b.length > SPARE_BYTES)) drop_spares(1);
+    spare[nspare].buffer = b;
+    spare[nspare++].last = batch_no;
+    spare_bytes += b.length;
+}
 
 static id<MTLCommandBuffer> new_command(void) {
     if (__atomic_load_n(&submitted, __ATOMIC_RELAXED) >= COMMAND_LIMIT) return nil;
@@ -328,6 +370,7 @@ static void flush(int frame) {
         timing = calloc(1, sizeof *timing);
         if (timing) timing->refs = 1;
     }
+    uint64_t no = batch_no++;
     FrameTime *t = timing;
     if (t) __atomic_add_fetch(&t->refs, 1, __ATOMIC_RELAXED);
     [batch addCompletedHandler:^(id<MTLCommandBuffer> cb) {
@@ -349,6 +392,7 @@ static void flush(int frame) {
             }
             release_timing(t);
         }
+        batch_done(no);
         if (frame) __atomic_add_fetch(&frames_finished, 1, __ATOMIC_RELAXED);
         __atomic_sub_fetch(&submitted, 1, __ATOMIC_RELAXED);
     }];
@@ -356,7 +400,7 @@ static void flush(int frame) {
     [batch release]; batch = nil;
     /* A large one-shot upload has consumed its whole buffer. Metal now
      * owns the in-flight reference, so the floor need not keep it around. */
-    if (used >= UPLOAD_PAGE) { [arena release]; arena = nil; used = 0; }
+    if (used >= UPLOAD_PAGE) { give_shared(arena); arena = nil; used = 0; }
 }
 
 /* Suballocate consecutive writes from shared memory. Never touch the same
@@ -367,8 +411,8 @@ static int stage(size_t n, size_t alignment, size_t *offset, int storage) {
     if (e) return e;
     if (!arena || used + n > arena.length) {
         if (n > dev.maxBufferLength) return fail(CB_E_NOMEM, "upload exceeds the Metal buffer limit");
-        [arena release];
-        arena = [dev newBufferWithLength:MAX(n, (size_t)UPLOAD_PAGE) options:MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined];
+        give_shared(arena);
+        arena = take_shared(MAX(n, (size_t)UPLOAD_PAGE));
         used = 0;
         if (!arena) return fail(CB_E_NOMEM, "out of Metal upload memory");
     }
@@ -550,10 +594,10 @@ static int write_uniform(Res *r, int offset, const void *data, size_t n) {
     if (u->bound) {
         unsigned charge = (u->size + 16383u) & ~16383u;
         if ((in_pass && u->bound == uniform_pass) || uniform_upload + charge > UNIFORM_LIMIT) return 0;
-        id<MTLBuffer> fresh = [dev newBufferWithLength:u->size options:MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined];
+        id<MTLBuffer> fresh = take_shared(u->size);
         if (!fresh) return 0;
         uniform_upload += charge;
-        [u->buffer release];
+        give_shared(u->buffer);
         u->buffer = r->buffer = fresh;
         u->bound = 0;
         memcpy(u->bytes + offset, data, n);
@@ -2250,6 +2294,7 @@ static void reset(void) {
     tick_drew = 0;
     free(ranges); ranges = NULL; capacity = nranges = 0;
     [arena release]; arena = nil; used = 0;
+    drop_spares(nspare);
     [capture release]; capture = nil;
     [readback release]; readback = nil;
     free(frame_px); frame_px = NULL;
