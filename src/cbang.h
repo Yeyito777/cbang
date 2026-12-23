@@ -152,7 +152,7 @@ typedef struct Builtin {
 /* The floor only grows. A running game's holder has the floor it was started
  * with, so a program may use a function only if that holder has it. Levels up
  * to 5 predate this scheme. */
-#define CB_FLOOR_LEVEL 23
+#define CB_FLOOR_LEVEL 24
 #define CB_PHASE_LEVEL 17
 
 /* A struct, or all globals together, may be at most 1 GB. The layout tables
@@ -380,7 +380,8 @@ const Asset *cb_manifest_find(const Manifest *m, const char *name);
 
 /* ---------- holder ---------- */
 typedef struct {
-    int headless;
+    int headless;       /* no window; also set by --terminal */
+    int terminal;       /* the terminal it was started in is the program's, and time is real */
     int paused;         /* tick only when told to with `cbang step` */
     long ticks;         /* 0 = run until quit */
     int fps;            /* 0 = unthrottled (headless only) */

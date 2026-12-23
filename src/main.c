@@ -12,6 +12,7 @@ static void usage(void) {
         "\n"
         "  cbang DIR [options]    compile DIR/changeable and run it\n"
         "      --headless         no window (the pixel buffer still exists)\n"
+        "      --terminal         no window: the program has the terminal it is started in (term_read)\n"
         "      --paused           tick only when told to with `cbang step`\n"
         "      --ticks N          stop after N ticks\n"
         "      --fps N            ticks per second (default 60; 0 = as fast as possible)\n"
@@ -466,6 +467,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "--headless")) o.headless = 1;
+        else if (!strcmp(a, "--terminal")) o.headless = o.terminal = 1;
         else if (!strcmp(a, "--paused")) o.paused = 1;
         else if (!strcmp(a, "--ticks") && i + 1 < argc) o.ticks = atol(argv[++i]);
         else if (!strcmp(a, "--fps") && i + 1 < argc) o.fps = atoi(argv[++i]);

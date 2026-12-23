@@ -253,7 +253,8 @@ static void offer_upgrade(int fd, char *arg, Buf *reply) {
     DeviceState *d = calloc(1, sizeof *d);
     if (!d) { buf_puts(reply, "refused: out of memory\n"); return; }
     int live = gpu_resume_devices(d, 0);
-    if (pty_live()) buf_puts(reply, "refused: programs are running in its ptys\n");
+    if (term_in_use()) buf_puts(reply, "refused: it has a terminal, which only the process started there can keep\n");
+    else if (pty_live()) buf_puts(reply, "refused: programs are running in its ptys\n");
     else if (net_resume(d, 0)) buf_puts(reply, "refused: network sockets or addresses are in use\n");
     else if (live && *arg != '1') buf_puts(reply, "refused: live GPU objects require bool cbang_restore()\n");
     else {

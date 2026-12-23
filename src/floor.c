@@ -276,7 +276,7 @@ static void au_callback(void *user, Uint8 *stream, int len) {
 static void au_open(void) {
     au_state = -1;
 #ifdef CB_SDL
-    if (headless) return;
+    if (headless && !term_in_use()) return;     /* a program in a terminal can still be heard */
     if (SDL_InitSubSystem(SDL_INIT_AUDIO)) return;
     SDL_AudioSpec want, have;
     SDL_zero(want);
@@ -837,6 +837,29 @@ static void f_local_time(CbCtx *c, CbSlice dst) {
     for (uint32_t i = 0; i < dst.n && i < 6; i++) out[i] = v[i];
 }
 
+/* milliseconds since 1970 in UTC, for dates that other machines wrote: certificates, messages */
+static int64_t f_utc_ms(CbCtx *c) {
+    (void)c;
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+/* the system's secure random bytes. All of dst or an Error: never something weaker in their place */
+static int f_random_bytes(CbCtx *c, CbSlice dst) {
+    uint8_t *p = dst.p;
+    c->budget -= dst.n / 64 + 20;
+    for (uint32_t at = 0; at < dst.n; ) {
+        size_t n = dst.n - at < 256 ? dst.n - at : 256;     /* what getentropy gives at once */
+        if (getentropy(p + at, n)) {
+            memset(p, 0, dst.n);
+            return CB_E_IO;
+        }
+        at += (uint32_t)n;
+    }
+    return 0;
+}
+
 void floor_fill_host(CbHost *h) {
     h->width = f_width;
     h->height = f_height;
@@ -883,6 +906,8 @@ void floor_fill_host(CbHost *h) {
     h->window_scale = f_window_scale;
     h->window_id = f_window_id;
     h->time_us = f_time_us;
+    h->random_bytes = f_random_bytes;
+    h->utc_ms = f_utc_ms;
     gpu_fill_host(h);
     desk_fill_host(h);
 }
@@ -900,6 +925,8 @@ int floor_init(RunOpts *o, const char *title) {
     clock_gettime(CLOCK_MONOTONIC, &t0);
     gpu_set_default_size(fbw * fbscale, fbh * fbscale);
     keep_awake();
+    if (o->terminal) rng ^= (uint32_t)t0.tv_nsec | 1;
+    if (!rng) rng = 1;
     if (headless) return 0;
     started_ms = o->started_ms > 0 ? o->started_ms : mono_ms();
     boot_tell = getenv("CBANG_TEST_BOOT") != NULL;

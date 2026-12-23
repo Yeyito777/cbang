@@ -1541,6 +1541,7 @@ static int handle_command(char *line, Buf *reply) {
         gpu_stats(reply);
     } else if (!strcmp(line, "pty")) {
         pty_stats(reply);
+        term_stats(reply);
     } else if (!strcmp(line, "prop") && arg) {
         desk_prop(arg, reply);
     } else if (!strcmp(line, "wav") && arg) {
@@ -1584,6 +1585,8 @@ static int handle_command(char *line, Buf *reply) {
 }
 
 /* the program's clock where there is no window: it goes by ticks, and by what it slept */
+/* without a window or a terminal, time is counted in ticks, so that the same steps give the same result */
+static int counted_time(void) { return run_opts->headless && !run_opts->terminal; }
 static int64_t program_ms(void) { return tick_no * 1000 / (tick_hz > 0 ? tick_hz : 60) + (int64_t)slept_ms; }
 
 static void run_tick(void) {
@@ -1653,7 +1656,7 @@ static void server_poll(void) {
             stepped = 1;
             while (pending_steps > 0 && !quitting()) {
                 swap_poll(0);
-                floor_set_virtual_ms(program_ms());
+                if (counted_time()) floor_set_virtual_ms(program_ms());
                 floor_ticks_begin(0);       /* each tick stepped by hand has its whole time */
                 floor_set_behind(0);
                 run_tick();
@@ -1837,7 +1840,7 @@ static void *game_main(void *arg) {
     RunOpts *o = run_opts;
 #ifdef __APPLE__
     int tick_timer = TIMER_UNOPENED;
-    if (!o->headless) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    if (!counted_time()) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     cb_join_game_group();
 #endif
     if (report_fd >= 0) {
@@ -1905,7 +1908,7 @@ static void *game_main(void *arg) {
         floor_ticks_begin(by_display);
         for (int i = 0; i < due && !quitting(); i++) {
             floor_set_behind(due - 1 - i);
-            if (o->headless) floor_set_virtual_ms(program_ms());
+            if (counted_time()) floor_set_virtual_ms(program_ms());
             double t0 = now_ms();
 #ifdef __APPLE__
             game_tick_begins();
@@ -2017,6 +2020,7 @@ static int prepare(const char *dir) {
     host.source_message = h_source_message;
     net_fill_host(&host);
     pty_fill_host(&host);
+    term_fill_host(&host);
     host.tick_wait = h_tick_wait;
     host.copy_number = h_copy_number;
     host.file_size = h_file_size;
@@ -2106,9 +2110,10 @@ int cb_run(const char *dir, RunOpts *o) {
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     if (report_fd < 0 && server_start()) return 1;
-    if (floor_init(o, dir)) { if (report_fd < 0 && !retired) unlink(sock_path); return 1; }
+    if (floor_init(o, dir) || (o->terminal && term_open(prog_dir))) { if (report_fd < 0 && !retired) unlink(sock_path); return 1; }
+    if (o->terminal) signal(SIGHUP, on_signal);
     if (o->headless) {
-        floor_set_virtual_ms(0);
+        if (counted_time()) floor_set_virtual_ms(0);
         fprintf(stderr, "cbang: running %s (code %s)%s\n", dir, cur.m->code_hash, paused ? ", paused: advance with `cbang step`" : "");
         pthread_t game;
         if (start_game_thread(&game, game_main, NULL)) {
@@ -2142,6 +2147,7 @@ int cb_run(const char *dir, RunOpts *o) {
     if (report_fd < 0 && !retired) unlink(sock_path);
     net_shutdown();
     pty_shutdown();
+    term_shutdown();
     floor_shutdown();
     fprintf(stderr, "cbang: stopped at tick %ld\n", tick_no);
     return 0;

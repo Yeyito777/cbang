@@ -45,7 +45,8 @@ closes. A start whose source has been built before (the same bytes in every
 file) loads that build without compiling anything (`cbang build DIR` makes it
 ahead). `cbang perf DIR` tells
 how long after start the window opened, the boot picture was shown and the
-first frame came. With `--headless` there is no window and no boot picture.
+first frame came. With `--headless` there is no window and no boot picture;
+`--terminal` is for programs that live in a terminal (see *The terminal*).
 
 ## Types
 
@@ -502,7 +503,13 @@ random int. `local_time(dst)` writes the wall clock in the machine's time
 zone into an `int[]`: year, month 1-12, day 1-31, hour 0-23, minute,
 second, in that order. It never fails: a shorter `dst` gets as many of
 them as fit, and a longer one keeps the rest of what it held. `time_us()` is
-microseconds since the start, as a `long`, for measuring.
+microseconds since the start, as a `long`, for measuring. `utc_ms()` is
+milliseconds since 1970 in UTC, as a `long`, for dates other machines wrote.
+
+**Secrets**: `random_bytes(dst)` *can fail.* Fills a `byte[]` with the
+operating system's secure random bytes: for keys, tokens and nonces, where
+`rand()` would be guessed. If the system has none it is `IoError` and `dst`
+is all zeros. Like `utc_ms()` it differs from run to run, with no window too.
 
 **Sleeping**: `tick_wait(ms)`, called in a tick, makes the next tick wait
 until something happens or `ms` milliseconds pass (-1: however long it
@@ -920,6 +927,39 @@ byte args[64];
 copy(args, "ls");                       // "ls", zero, "-l"
 args[3] = '-'; args[4] = 'l';
 int p = try pty_open(args, 5, "TERM=xterm-256color", 19, "", 80, 24);
+```
+
+**The terminal**
+
+`cbang --terminal DIR` runs a program in the terminal it is started from. It
+has no window: what the user types arrives as the bytes the terminal sends,
+and what the program writes goes there as it is. The terminal is *raw*
+meanwhile: nothing is echoed or edited, Enter is byte 13 and Ctrl+C is byte 3,
+like any other. Escape codes, keys and pictures are the program's business.
+Time is real and `play` can be heard. `print` and what cbang itself says go to
+`binary/terminal.log`, so they never land in the picture. A program that sleeps
+(`tick_wait`) wakes when something is typed or the size changes.
+
+| Function | |
+|---|---|
+| `term_ok()` | whether the program has a terminal. Without one the sizes are 0 and the calls that can fail are `BadHandle` |
+| `term_cols()`, `term_rows()` | its size in cells, as it is now: look each tick |
+| `term_width()`, `term_height()` | its size in pixels, or 0 if the terminal does not say |
+| `term_read(dst)` | *can fail.* What was typed: how many bytes, 0 if nothing new. Read until 0 each tick |
+| `term_write(data, n)` | *can fail.* Show `n` bytes; returns how many were taken (all, until 48 MB wait to be shown). Never waits |
+| `term_queued()` | how many bytes have not reached the terminal yet. A program that draws often holds a frame back while the last one is still on its way; it is woken when they have gone, if there were many |
+| `term_at_end(data, n)` | *can fail.* Bytes to send last, however the program ends, a crash included, 4096 at most: show the cursor again, leave the other screen |
+
+When it ends, the terminal gets the settings it had. If the terminal goes away, the
+program ends as if its window had been closed.
+
+```c
+void init() {
+    byte leave[] = { 27, '[', '?', '1', '0', '4', '9', 'l' };
+    try term_at_end(leave, 8);                  // back to the shell's screen
+    byte enter[] = { 27, '[', '?', '1', '0', '4', '9', 'h' };
+    try term_write(enter, 8);
+}
 ```
 
 **The clipboard**

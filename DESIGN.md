@@ -105,6 +105,10 @@ below exists to keep the two cleanly separable.
   programs, `--allow clipboard` to read what they copied. A program's code can
   come from another machine (above), and must not bring that with it. Writing
   the clipboard is always allowed, as it is for a web page.
+- A terminal is a device like the window, and as bare: bytes in, bytes out, its
+  size. Reading escape codes and drawing text are the program's work. What is
+  the floor's is that it is always given back as it was found, crash or not,
+  and that a slow terminal holds up nobody: `term_write` queues.
 - A program that wants to be still can be: `tick_wait` ends the ticking until
   something happens. It is asked for in each tick, never a mode, so new code
   that knows nothing of it ticks as every program does. What the floor gains

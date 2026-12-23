@@ -267,6 +267,17 @@ static const Builtin builtins[] = {
     { "arg_read", "iiS", NULL, "arg_read", 1, 23 },
     { "tick_wait", "vi", NULL, "tick_wait", 0, 23 },
     { "time_us", "l", NULL, "time_us", 0, 23 },
+    { "random_bytes", "vS", NULL, "random_bytes", 1, 24 },
+    { "utc_ms", "l", NULL, "utc_ms", 0, 24 },
+    { "term_ok", "b", NULL, "term_ok", 0, 24 },
+    { "term_cols", "i", NULL, "term_cols", 0, 24 },
+    { "term_rows", "i", NULL, "term_rows", 0, 24 },
+    { "term_width", "i", NULL, "term_width", 0, 24 },
+    { "term_height", "i", NULL, "term_height", 0, 24 },
+    { "term_read", "iS", NULL, "term_read", 1, 24 },
+    { "term_write", "isi", NULL, "term_write", 1, 24 },
+    { "term_queued", "i", NULL, "term_queued", 0, 24 },
+    { "term_at_end", "vsi", NULL, "term_at_end", 1, 24 },
     { NULL, NULL, NULL }
 };
 

@@ -69,6 +69,9 @@ the second. What follows `--` is given to the program. `--allow pty` lets it
 start other programs in terminals of its own, `--allow clipboard` lets it read
 the clipboard.
 
+`--terminal` runs a program inside the terminal, with no window: it reads what
+is typed there and draws with what it writes.
+
 For automation there is `--headless --paused` with `cbang step DIR N`,
 `cbang key DIR CODE 0|1` and `cbang shot DIR FILE`. Run `./cbang --help`.
 

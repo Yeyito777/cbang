@@ -861,6 +861,37 @@ rc=$?
 has "quit() lets its tick finish" "$out" "after quit"
 has "and runs no tick after it" "$out" "stopped at tick 3"
 
+# UTC time, and random bytes that fill what they are given
+d=$(mkprog secrets)
+cat > "$d/changeable/main.cbang" <<'X'
+byte a[1000]; byte b[1000]; byte none[4]; long now; int equal; int zeros; int low; int seen[256]; int kinds; int fine;
+void init() {
+    now = utc_ms();
+    try random_bytes(a);
+    random_bytes(b) catch (e) { print("refused", e); }
+    for (int i = 0; i < 1000; i++) {
+        if (try a[i] == try b[i]) { equal++; }
+        if (try a[i] == 0) { zeros++; }
+        if (i >= 990 && try a[i] == 0 && try b[i] == 0) { low++; }
+        try seen[try a[i]] += 1;
+    }
+    for (int i = 0; i < 256; i++) { if (try seen[i] > 0) { kinds++; } }
+    parallel for (int i = 0; i < 4; i++) { byte mine[16]; try random_bytes(mine); }
+    fine = 1;
+}
+void tick() { }
+X
+start "$d" && {
+    out=$("$CB" dump "$d")
+    val() { echo "$out" | sed -n "s/.*[^a-z]$1 = \([0-9-]*\).*/\1/p" | head -1; }
+    ms=$(val now); s=$(date +%s)
+    [ -n "$ms" ] && [ $((s - ms / 1000)) -ge 0 ] && [ $((s - ms / 1000)) -lt 60 ] && ok || bad "utc_ms is the time in UTC" "$ms, date says $s"
+    [ "$(val equal)" -lt 40 ] && [ "$(val zeros)" -lt 40 ] && [ "$(val low)" -lt 5 ] && ok || bad "random_bytes fills all of dst, anew each time" "$out"
+    [ "$(val kinds)" -gt 200 ] && ok || bad "random_bytes takes every value" "$out"
+    [ "$(val fine)" = 1 ] && ok || bad "random_bytes on any core" "$out"
+    "$CB" quit "$d" >/dev/null
+}
+
 # the wall clock in the machine's time zone, as many parts as fit
 d=$(mkprog localtime)
 cat > "$d/changeable/main.cbang" <<'X'

@@ -269,6 +269,18 @@ typedef struct CbHost {
     int (*arg_read)(CbCtx *, int32_t i, CbSlice dst, int32_t *out);
     void (*tick_wait)(CbCtx *, int32_t ms);
     int64_t (*time_us)(CbCtx *);
+    /* floor level 24 */
+    int (*random_bytes)(CbCtx *, CbSlice dst);
+    int64_t (*utc_ms)(CbCtx *);
+    int32_t (*term_ok)(CbCtx *);
+    int32_t (*term_cols)(CbCtx *);
+    int32_t (*term_rows)(CbCtx *);
+    int32_t (*term_width)(CbCtx *);
+    int32_t (*term_height)(CbCtx *);
+    int (*term_read)(CbCtx *, CbSlice dst, int32_t *out);
+    int (*term_write)(CbCtx *, CbSlice data, int32_t n, int32_t *out);
+    int32_t (*term_queued)(CbCtx *);
+    int (*term_at_end)(CbCtx *, CbSlice data, int32_t n);
 } CbHost;
 
 struct CbCtx {

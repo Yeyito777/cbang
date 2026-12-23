@@ -68,6 +68,13 @@ int pty_generations(uint32_t gen[64], int load);
 void pty_stats(Buf *b);
 void pty_shutdown(void);
 
+/* term.c */
+int term_open(const char *dir);
+int term_in_use(void);
+void term_stats(Buf *b);
+void term_shutdown(void);
+void term_fill_host(CbHost *h);
+
 /* desk.c */
 void desk_allow(int on);
 void desk_start(int kind, unsigned long window);
