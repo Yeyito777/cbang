@@ -142,3 +142,7 @@ finishes the file. The recorder never reads the desktop or microphone.
 - Game controllers, sound input.
 - A project's own `floor/` directory.
 - General-purpose disk snapshots of running memory. Games can write their own save files.
+
+## Licence
+
+[MIT](LICENSE)
