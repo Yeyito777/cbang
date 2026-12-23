@@ -112,6 +112,8 @@ Token *cb_lex(const char *file, const char *src, int *ntok) {
                     switch (e) {
                     case 'n': ch = '\n'; break;
                     case 't': ch = '\t'; break;
+                    case 'r': ch = '\r'; break;
+                    case 'e': ch = 27; break;
                     case '0': ch = 0; break;
                     case '\\': ch = '\\'; break;
                     case '"': ch = '"'; break;

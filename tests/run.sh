@@ -53,6 +53,11 @@ void init() { }
 void tick() { }
 X
 
+reject "an escape nobody defined" "unknown escape" <<'X'
+void init() { print("\q"); }
+void tick() { }
+X
+
 accept "prewarm entry can share shader helpers" <<'X'
 void init() {}
 void tick() {}
@@ -723,6 +728,17 @@ start "$d" && {
     has "held-back asset arrives with the next good change" "$(tail -1 "$d/out.txt")" "NEW 17 must not be seen"
     "$CB" quit "$d" >/dev/null
 }
+
+d=$(mkprog escapes)
+cat > "$d/changeable/main.cbang" <<'X'
+void init() {
+    byte t[8];
+    int n = copy(t, "\e7\r\n\t");
+    print("escapes", n, t[0], t[1], t[2], t[3], t[4], '\e', '\r');
+}
+void tick() { quit(); }
+X
+has "escapes in text" "$("$CB" "$d" --headless --ticks 1 2>&1)" "^escapes 5 27 55 13 10 9 27 13"
 
 echo "== apply reports on the new code"
 
