@@ -409,7 +409,7 @@ it with ordinary code, and `blit` it once per tick.
 | `key_pressed(k)`, `key_released(k)` | whether it went down, or came up, since the last tick |
 | `key_typed(k)` | like `key_pressed`, but also true each time the key auto-repeats while held; for text editing |
 | `key_pos(k)`, `key_pos_pressed(k)`, `key_pos_released(k)` | the same, naming a key by where it sits on a US keyboard |
-| `text_input(dst)` | copy the characters typed since the last tick into a `byte[]` as UTF-8; returns the byte count |
+| `text_input(dst)` | copy the characters typed since the last tick into a `byte[]` as UTF-8; returns the byte count (256 at most). Ctrl+V or cmd+V gives the clipboard's text here, in the tick `key_typed(KEY_V)` is true: a program that takes no letters while ctrl is held should let that one through |
 
 `key(KEY_W)` is the key that types W in the user's layout: use it for "press I
 for the inventory". `key_pos(KEY_W)` is the key where W is on a US keyboard,

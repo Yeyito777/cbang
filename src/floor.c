@@ -393,6 +393,13 @@ static void in_key(int which, int code, int down, int repeat) {
     }
 }
 
+static void in_text(const char *s) {
+    size_t n = strlen(s), room = sizeof pending.text - (size_t)pending.ntext;
+    if (n > room) n = room;
+    memcpy(pending.text + pending.ntext, s, n);
+    pending.ntext += (int)n;
+}
+
 static void in_button(int b, int down) {
     if (b < 1 || b >= NBUTTONS) return;
     if (down && !pending.btn[b]) bump(&pending.btn_pressed[b]);
@@ -1095,6 +1102,12 @@ static void handle_event(SDL_Event *ev, int *quit) {
         update_window_pixels();
         show_again();
     }
+    /* ctrl+V or cmd+V: the clipboard comes as typed text, in the same tick as the key. Fetched before the
+     * lock, since the program that holds it may be slow to answer. */
+    char *clip = NULL;
+    if (ev->type == SDL_KEYDOWN && ev->key.keysym.sym == SDLK_v &&
+        (ev->key.keysym.mod & (KMOD_CTRL | KMOD_GUI)) && !(ev->key.keysym.mod & KMOD_ALT))
+        clip = SDL_GetClipboardText();
     pthread_mutex_lock(&in_mu);
     switch (ev->type) {
     case SDL_KEYDOWN:
@@ -1102,13 +1115,11 @@ static void handle_event(SDL_Event *ev, int *quit) {
         int down = ev->type == SDL_KEYDOWN;
         in_key(0, map_symbol(ev->key.keysym), down, ev->key.repeat);
         in_key(1, map_position(ev->key.keysym.scancode), down, ev->key.repeat);
+        if (clip) in_text(clip);
         break;
     }
     case SDL_TEXTINPUT: {
-        size_t n = strlen(ev->text.text), room = sizeof pending.text - (size_t)pending.ntext;
-        if (n > room) n = room;
-        memcpy(pending.text + pending.ntext, ev->text.text, n);
-        pending.ntext += (int)n;
+        in_text(ev->text.text);
         break;
     }
     case SDL_MOUSEMOTION: {
@@ -1146,6 +1157,7 @@ static void handle_event(SDL_Event *ev, int *quit) {
     default: break;
     }
     pthread_mutex_unlock(&in_mu);
+    if (clip) SDL_free(clip);
 }
 
 static double wall_ms(void) {
