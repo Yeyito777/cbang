@@ -1352,6 +1352,10 @@ void floor_window_loop(int *quit) {
     pthread_t present_thread;
     int presenting = direct && pthread_create(&present_thread, NULL, present_main, quit) == 0;
     SDL_StartTextInput();
+    /* a window opened in the background was never given the focus, and no event says so */
+    pthread_mutex_lock(&in_mu);
+    pending.focused = (SDL_GetWindowFlags(win) & SDL_WINDOW_INPUT_FOCUS) != 0;
+    pthread_mutex_unlock(&in_mu);
     /* test hook: pretend the window system holds this thread for a while every second */
     const char *env = getenv("CBANG_TEST_WINDOW_STALL_MS");
     int stall_ms = env ? atoi(env) : 0;
