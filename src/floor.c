@@ -298,6 +298,7 @@ static uint64_t au_pushed, au_underruns;
 static float au_peak;
 static double au_sumsq;
 enum { AU_NONE, AU_OPEN, AU_ABSENT, AU_CLOSED };
+pthread_mutex_t sound_mu = PTHREAD_MUTEX_INITIALIZER;
 static int au_state;                    /* the sound device: not asked for yet; open; there is none; closed until there is something to play */
 static int au_hz = 60;                  /* ticks per second, for a queue that drains by the tick */
 static int64_t au_clock;                /* how far a queue without a device has been drained, by the clock (ns) */
@@ -336,8 +337,16 @@ static pthread_cond_t au_cv = PTHREAD_COND_INITIALIZER;
 static pthread_t au_thread;
 static int au_running, au_stop;
 
+static void au_close(void) {
+    pthread_mutex_lock(&sound_mu);
+    if (au_dev) SDL_CloseAudioDevice(au_dev);
+    au_dev = 0;
+    pthread_mutex_unlock(&sound_mu);
+}
+
 static int au_open(void) {
-    if (!SDL_WasInit(SDL_INIT_AUDIO) && SDL_InitSubSystem(SDL_INIT_AUDIO)) return 0;
+    pthread_mutex_lock(&sound_mu);
+    if (!SDL_WasInit(SDL_INIT_AUDIO) && SDL_InitSubSystem(SDL_INIT_AUDIO)) { pthread_mutex_unlock(&sound_mu); return 0; }
     SDL_AudioSpec want, have;
     SDL_zero(want);
     want.freq = AU_RATE;
@@ -346,6 +355,7 @@ static int au_open(void) {
     want.samples = 512;
     want.callback = au_callback;
     au_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    pthread_mutex_unlock(&sound_mu);
     if (au_dev) SDL_PauseAudioDevice(au_dev, 0);
     return au_dev != 0;
 }
@@ -375,10 +385,8 @@ static void *au_main(void *arg) {
         still = 0;
         if (open) __atomic_store_n(&au_state, AU_CLOSED, __ATOMIC_SEQ_CST);     /* what is pushed from here on opens it again */
         pthread_mutex_unlock(&au_mu);
-        if (open) {
-            SDL_CloseAudioDevice(au_dev);
-            au_dev = 0;
-        } else {
+        if (open) au_close();
+        else {
             int ok = au_open();
             if (!ok) __atomic_store_n(&au_clock, mono_ns(), __ATOMIC_RELAXED);
             __atomic_store_n(&au_state, ok ? AU_OPEN : AU_ABSENT, __ATOMIC_SEQ_CST);
@@ -391,12 +399,15 @@ static void *au_main(void *arg) {
 }
 #endif
 
+/* a program in a terminal has sound; one with neither window nor terminal has none */
+int floor_has_sound(void) { return !headless || term_in_use(); }
+
 /* something is queued: see that it is played */
 static void au_begin(void) {
     int s = __atomic_load_n(&au_state, __ATOMIC_SEQ_CST);
     if (s == AU_OPEN || s == AU_ABSENT) return;
 #ifdef CB_SDL
-    if (!headless || term_in_use()) {   /* a program in a terminal can be heard */
+    if (floor_has_sound()) {
         pthread_mutex_lock(&au_mu);
         if (!au_running) au_running = pthread_create(&au_thread, NULL, au_main, NULL) == 0;
         else pthread_cond_signal(&au_cv);
@@ -2425,6 +2436,7 @@ void floor_shutdown(void) {
 #endif
     gpu_shutdown();
 #ifdef CB_SDL
+    if (!mic_shutdown()) return;        /* stuck in the system's sound, where the rest would get stuck too */
     if (au_running) {
         pthread_mutex_lock(&au_mu);
         au_stop = 1;
@@ -2432,7 +2444,7 @@ void floor_shutdown(void) {
         pthread_mutex_unlock(&au_mu);
         pthread_join(au_thread, NULL);
     }
-    if (au_dev) SDL_CloseAudioDevice(au_dev);
+    au_close();
 #ifdef CB_DISPLAYLINK
     stop_display_link();
 #endif

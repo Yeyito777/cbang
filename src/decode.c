@@ -112,7 +112,7 @@ typedef struct {
 } Decoder;
 
 static Decoder *decs[MAX_DEC + 1];      /* game thread only */
-static uint32_t serial;                 /* so an old handle never means a new decoder */
+static uint32_t serial;                 /* so an old handle never means a new decoder; those of opus.c are counted with them */
 static uint64_t opened;
 static int threads;                     /* alive, some of them on their way out */
 
@@ -1067,6 +1067,8 @@ static void *work(void *arg) {
 
 /* ---- what the program calls ---- */
 
+uint32_t decode_next_serial(void) { return serial = serial + 1 < (1u << 19) ? serial + 1 : 1; }
+
 static Decoder *get(int32_t h) {
     uint32_t slot = (uint32_t)h & 0xFFF;
     return h > 0 && slot && slot <= MAX_DEC && decs[slot] && decs[slot]->id == h ? decs[slot] : NULL;
@@ -1098,8 +1100,7 @@ static int d_open(CbCtx *c, int32_t codec, CbSlice setup, int32_t n, int32_t *ou
     d->s.id = -1;
     pthread_mutex_init(&d->mu, NULL);
     pthread_cond_init(&d->more, NULL);
-    serial = serial + 1 < (1u << 19) ? serial + 1 : 1;
-    d->id = (int)(serial << 12 | (uint32_t)slot);
+    d->id = (int)(decode_next_serial() << 12 | (uint32_t)slot);
     pthread_t th;
     __atomic_fetch_add(&threads, 1, __ATOMIC_ACQ_REL);
     if (pthread_create(&th, NULL, work, d)) {

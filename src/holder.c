@@ -1667,6 +1667,7 @@ static int handle_command(char *line, Buf *reply) {
         do_perf(reply, arg);
     } else if (!strcmp(line, "audio")) {
         floor_audio_stats(reply);
+        mic_stats(reply);
     } else if (!strcmp(line, "net")) {
         net_stats(reply);
     } else if (!strcmp(line, "gpu")) {
@@ -1676,6 +1677,7 @@ static int handle_command(char *line, Buf *reply) {
         term_stats(reply);
     } else if (!strcmp(line, "decoder")) {
         decode_stats(reply);
+        opus_stats(reply);
     } else if (!strcmp(line, "prop") && arg) {
         desk_prop(arg, reply);
     } else if (!strcmp(line, "wav") && arg) {
@@ -2193,6 +2195,8 @@ static void do_restart(void) {
     net_restart();
     pty_shutdown();
     decode_restart();
+    opus_restart();
+    mic_restart();
     floor_restart();
     asks_closing = exit_code = 0;
     fprintf(stderr, "cbang: restarted %s at tick %ld\n", prog_dir, tick_no);
@@ -2240,6 +2244,8 @@ static int prepare(const char *dir) {
     pty_fill_host(&host);
     term_fill_host(&host);
     decode_fill_host(&host);
+    opus_fill_host(&host);
+    mic_fill_host(&host);
     host.tick_wait = h_tick_wait;
     host.tick_wait_us = h_tick_wait_us;
     host.tick_wait_frame = h_tick_wait_frame;
@@ -2325,6 +2331,7 @@ int cb_run(const char *dir, RunOpts *o) {
     pty_allow(o->allow & CB_ALLOW_PTY);
     files_allowed = o->allow & CB_ALLOW_FILES;
     desk_allow((o->allow & CB_ALLOW_CLIPBOARD) != 0);
+    mic_allow((o->allow & CB_ALLOW_MICROPHONE) != 0);
     desk_args(o->argc, o->argv);
     if (report_fd < 0 && gpu_configure()) return 1;
     prog_dir = dir;

@@ -528,9 +528,9 @@ program calls it in each tick after which it has nothing to do. What happens
 and wakes it: input, the window changing size, `cbang` commands that give
 input, output from a pty or its end, an answer from the clipboard, a property
 set from outside, data for a socket or a connection being made, a packet from
-an island, something decoded or a decoder with nothing left to do, the window
-coming into sight or going out of it, new code or
-assets. The tick after a sleep runs at once, not at
+an island, something decoded or a decoder with nothing left to do, sound from
+the microphone or a change of its state, the window
+coming into sight or going out of it, new code or assets. The tick after a sleep runs at once, not at
 the display's next refresh. A sleeping program costs next to nothing, and its
 window keeps its last picture. Sound does not wake it: one that plays sound
 sleeps no longer than what it has queued.
@@ -628,6 +628,60 @@ let r = (v - 128.0 / 255.0) * 255.0 / 224.0;
 let rgb = vec3(l + 1.5748 * r, l - 0.1873 * b - 0.4681 * r, l + 1.8556 * b);
 // 601:        l + 1.402  * r, l - 0.3441 * b - 0.7141 * r, l + 1.772  * b
 // 2020:       l + 1.4746 * r, l - 0.1646 * b - 0.5714 * r, l + 1.8814 * b
+```
+
+**Opus**: the sound of calls
+
+A decoder, one for each person speaking, or an encoder, works on one packet at
+a time and at once, in some tens of microseconds. Sound is at 48000 a second.
+Both are `int` handles, 64 at once. What carries the packets, their order and
+when to give one up for lost is the program's business.
+
+| Function | |
+|---|---|
+| `opus_decoder()` | *can fail.* A new decoder. `NotFound` if this machine has no Opus |
+| `opus_decode(d, data, at, n, dst)` | *can fail.* Decode the packet that is the `n` bytes of `data` from `at` into a `float[]`, as `audio_push` takes it: left, right, the same on both if the packet has one channel. Returns how many pairs: 960 for the usual 20 ms, 5760 at most, so 11520 floats always do. `TooBig` if `dst` is too short, and then nothing is decoded. `IoError` if the bytes are no packet or are damaged: treat it as lost |
+| `opus_lost(d, frames, dst)` | *can fail.* A packet did not come: make up as many pairs, a multiple of 120 up to 5760, that carry on from what was heard and fade. What comes next then follows on |
+| `opus_encoder(channels, kind, bitrate)` | *can fail.* A new encoder for 1 or 2 channels of `OPUS_VOICE` or `OPUS_MUSIC`, with so many bits per second (6000 to 510000; others count as the nearest). A packet takes as much of that as its sound needs |
+| `opus_encode(e, samples, dst)` | *can fail.* Make one packet of 20 ms: the first 960 samples of a `const float[]`, or 960 pairs with 2 channels. Returns its length in bytes. `dst` must have room for 1276, the longest there is |
+| `opus_bitrate(e, bitrate)` | *can fail.* From the next packet on |
+| `opus_reset(o)` | *can fail.* Forget what was heard, to begin anew |
+| `opus_close(o)` | *can fail.* |
+
+What is decoded is 312 samples (6.5 ms) later in its packet than what was
+encoded. On Linux libopus does it, if it is there; on macOS the system does,
+whose encoder takes the nearest of 18 bit rates (such as 60000 or 100000) and
+finds out by itself whether it hears a voice.
+
+**The microphone**
+
+For a program that was started with `cbang --allow microphone DIR`; otherwise
+`mic_open` fails with `NotAllowed`. One is open at a time.
+
+| Function | |
+|---|---|
+| `mic_open(name)` | *can fail.* Begin to open the one of that name, `""` for the one the system would choose. It returns at once. If one is open, this takes its place |
+| `mic_state()` | `MIC_CLOSED`; `MIC_OPENING`, also while macOS asks the user; `MIC_OPEN`; `MIC_GONE`: there is none of that name, or it was unplugged, so open one again; `MIC_REFUSED`: the system does not let this program listen, or the terminal it runs in |
+| `mic_queued()` | samples waiting |
+| `mic_read(dst)` | *can fail.* Take the oldest of them, as many as fit in a `float[]`: one channel, 48000 a second. Returns how many, 0 if none wait. At most a second is kept; what is not read by then is lost, the oldest first |
+| `mic_close()` | what waits is dropped |
+| `mic_count()` | how many microphones there are, as of the last look. Asking has another taken beside the program, once a second at most, and a list that changed wakes it: so the first answer is 0 |
+| `mic_name(i, dst)` | *can fail.* The name of the `i`-th; returns the length |
+
+Sound comes in pieces of about 10 ms, and each wakes a program that sleeps
+(`tick_wait`), as does a change of `mic_state()`. A device can take as long as
+it likes to open, so a program does not wait in `MIC_OPENING` for ever. With
+neither a window nor a terminal there are no microphones. `cbang audio DIR`
+tells how it is.
+
+```c
+float voice[960]; byte packet[1276];            // the encoder has one channel
+...
+while (mic_queued() >= 960) {
+    int got = try mic_read(voice);
+    int n = try opus_encode(encoder, voice, packet);
+    udp_send(sock, server, packet, n) catch { }
+}
 ```
 
 **GPU**
@@ -1158,7 +1212,8 @@ to 255, once it has ended.
 has now, in the same process and window: once the tick under way has run to
 its end, its memory is replaced by new memory (every global at its default,
 every pool empty), everything it held in the floor is let go (GPU objects,
-sockets, connections and listeners, addresses, ptys, decoders, properties; the
+sockets, connections and listeners, addresses, ptys, decoders, Opus
+coders, the microphone, properties; the
 canvas goes back to its first size, without antialiasing; the pointer is no longer captured, and is
 shown), and `init` runs. Its `data/` files are kept, so a program saves
 first and reads its save again in `init`. The window keeps showing the last

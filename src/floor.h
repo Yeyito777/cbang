@@ -3,6 +3,7 @@
 #include "cbang.h"
 #include "rt.h"
 #include <poll.h>
+#include <pthread.h>
 
 /* The numbers needed to resume without reusing a stale device handle. */
 typedef struct {
@@ -45,6 +46,8 @@ void floor_ticks_begin(int by_display);
 void floor_ticks_at(double ms);
 void floor_set_behind(int n);
 void floor_publish(void);
+int floor_has_sound(void);
+extern pthread_mutex_t sound_mu;       /* held while SDL opens or closes a sound device: two threads do (floor.c, mic.c) */
 void floor_audio_tick(void);
 void floor_audio_stats(Buf *b);
 int floor_audio_wav(const char *path);
@@ -91,6 +94,22 @@ uint32_t decode_serial(uint32_t set);
 void decode_stats(Buf *b);
 void decode_restart(void);
 void decode_shutdown(void);
+
+uint32_t decode_next_serial(void);
+
+/* opus.c */
+void opus_fill_host(CbHost *h);
+int opus_live(void);
+void opus_stats(Buf *b);
+void opus_restart(void);
+
+/* mic.c */
+void mic_allow(int on);
+void mic_fill_host(CbHost *h);
+int mic_live(void);
+void mic_stats(Buf *b);
+void mic_restart(void);
+int mic_shutdown(void);
 
 /* desk.c */
 void desk_allow(int on);

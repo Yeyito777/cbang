@@ -11,8 +11,8 @@
  * `parallel for (Zombie@ z in Zombie)` writes only the job's own zombie. */
 #include "cbang.h"
 
-enum { DEV_SCREEN, DEV_RNG, DEV_AUDIO, DEV_GPU, DEV_FILES, DEV_WINDOW, DEV_NET, DEV_SOURCE, DEV_ISLAND, DEV_RESIZE, DEV_PTY, DEV_INPUT, DEV_CLIP, DEV_TERM, DEV_DECODER, NDEV };
-static const char *dev_names[NDEV] = { "the screen", "the random number generator", "the sound queue", "the GPU", "the data files", "the window", "the network", "the program's source", "an island queue", "a growable array's length", "a pty", "the input queue", "the clipboard", "the terminal", "a decoder" };
+enum { DEV_SCREEN, DEV_RNG, DEV_AUDIO, DEV_GPU, DEV_FILES, DEV_WINDOW, DEV_NET, DEV_SOURCE, DEV_ISLAND, DEV_RESIZE, DEV_PTY, DEV_INPUT, DEV_CLIP, DEV_TERM, DEV_DECODER, DEV_OPUS, DEV_MIC, NDEV };
+static const char *dev_names[NDEV] = { "the screen", "the random number generator", "the sound queue", "the GPU", "the data files", "the window", "the network", "the program's source", "an island queue", "a growable array's length", "a pty", "the input queue", "the clipboard", "the terminal", "a decoder", "an Opus coder", "the microphone" };
 
 typedef struct { uint64_t *w; } Set;
 struct Effects { Set r, w; Set *pr, *pw; int has_parallel; };
@@ -252,6 +252,8 @@ static int device_of(const char *name, int *write) {
     if (!strncmp(name, "pty_", 4)) return DEV_PTY;
     if (!strcmp(name, "term_read") || !strcmp(name, "term_write") || !strcmp(name, "term_queued") || !strcmp(name, "term_at_end")) return DEV_TERM;
     if (!strncmp(name, "decoder_", 8)) return DEV_DECODER;
+    if (!strncmp(name, "opus_", 5)) return DEV_OPUS;
+    if (!strncmp(name, "mic_", 4)) return DEV_MIC;
     if (!strcmp(name, "input_next")) return DEV_INPUT;
     if (!strncmp(name, "clip_", 5)) return DEV_CLIP;
     if (!strcmp(name, "audio_push") || !strcmp(name, "audio_unqueue")) return DEV_AUDIO;
