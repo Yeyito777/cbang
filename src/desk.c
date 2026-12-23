@@ -26,6 +26,7 @@
 #include <dispatch/dispatch.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include "paste_mac.h"
 #endif
 
 #define CLIPS 2                 /* the clipboard, and the selection the middle button pastes */
@@ -505,16 +506,6 @@ static int x_start(unsigned long window) {
 #define MSG(ret, ...) ((ret (*)(__VA_ARGS__))objc_msgSend)
 static dispatch_queue_t queue;
 
-static CFStringRef mac_type(const char *type) {
-    static const struct { const char *mime, *uti; } known[] = {
-        { "text/plain", "public.utf8-plain-text" }, { "text/plain;charset=utf-8", "public.utf8-plain-text" }, { "text/html", "public.html" },
-        { "image/png", "public.png" }, { "image/tiff", "public.tiff" }, { "image/jpeg", "public.jpeg" }, { "text/uri-list", "public.file-url" },
-    };
-    for (size_t i = 0; i < sizeof known / sizeof *known; i++)
-        if (!strcmp(type, known[i].mime)) return CFStringCreateWithCString(NULL, known[i].uti, kCFStringEncodingUTF8);
-    return CFStringCreateWithCString(NULL, type, kCFStringEncodingUTF8);
-}
-
 static id pasteboard(void) {
     Class cls = objc_getClass("NSPasteboard");
     const char *test = getenv("CBANG_TEST_PASTEBOARD");         /* test hook: one of this name, and the user's own left alone */
@@ -525,45 +516,11 @@ static id pasteboard(void) {
     return pb;
 }
 
-static uint8_t *data_bytes(id data, size_t *n) {
-    if (!data) return NULL;
-    *n = (size_t)CFDataGetLength((CFDataRef)data);
-    return *n <= MAX_CLIP ? copy_bytes(CFDataGetBytePtr((CFDataRef)data), *n) : NULL;
-}
-
 static uint8_t *mac_read(const char *type, size_t *n) {
-    id pb = pasteboard();
-    if (!*type) {
-        static const char *const mimes[] = { "text/plain", "text/html", "image/png", "image/jpeg", "image/tiff", "text/uri-list" };
-        CFArrayRef have = (CFArrayRef)MSG(id, id, SEL)(pb, sel_registerName("types"));
-        Buf b = { 0 };
-        buf_puts(&b, "");
-        for (size_t i = 0; have && i < sizeof mimes / sizeof *mimes; i++) {
-            CFStringRef t = mac_type(mimes[i]), tiff = mac_type("image/tiff");
-            CFRange all = CFRangeMake(0, CFArrayGetCount(have));
-            /* pictures are often offered as TIFF alone: they can be asked for as PNG all the same */
-            int here = CFArrayContainsValue(have, all, t) || (!strcmp(mimes[i], "image/png") && CFArrayContainsValue(have, all, tiff));
-            if (here) buf_printf(&b, "%s%s", b.n ? "\n" : "", mimes[i]);
-            CFRelease(t);
-            CFRelease(tiff);
-        }
-        *n = b.n;
-        return (uint8_t *)b.p;
-    }
-    CFStringRef t = mac_type(type);
-    if (!t) return NULL;
-    id data = MSG(id, id, SEL, CFStringRef)(pb, sel_registerName("dataForType:"), t);
-    CFRelease(t);
-    if (!data && !strcmp(type, "image/png")) {
-        CFStringRef tiff = mac_type("image/tiff");
-        id raw = MSG(id, id, SEL, CFStringRef)(pb, sel_registerName("dataForType:"), tiff);
-        CFRelease(tiff);
-        id rep = raw ? MSG(id, Class, SEL, id)(objc_getClass("NSBitmapImageRep"), sel_registerName("imageRepWithData:"), raw) : NULL;
-        CFDictionaryRef none = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-        if (rep) data = MSG(id, id, SEL, unsigned long, CFDictionaryRef)(rep, sel_registerName("representationUsingType:properties:"), 4 /* PNG */, none);
-        CFRelease(none);
-    }
-    return data_bytes(data, n);
+    CFDataRef d = mac_paste(pasteboard(), type);
+    if (!d) return NULL;
+    *n = (size_t)CFDataGetLength(d);
+    return *n <= MAX_CLIP ? copy_bytes(CFDataGetBytePtr(d), *n) : NULL;
 }
 
 static void mac_write(void) {
@@ -572,10 +529,9 @@ static void mac_write(void) {
     pthread_mutex_lock(&mu);
     for (int i = 0; i < own[0].n; i++) {
         const Item *it = &own[0].item[i];
-        CFStringRef t = mac_type(it->type);
+        CFStringRef t = mac_uti(it->type);
         CFDataRef d = CFDataCreate(NULL, it->p, (CFIndex)it->n);
         if (t && d) MSG(BOOL, id, SEL, CFDataRef, CFStringRef)(pb, sel_registerName("setData:forType:"), d, t);
-        if (t) CFRelease(t);
         if (d) CFRelease(d);
     }
     offer_clear(&own[0]);       /* the system keeps it now */
