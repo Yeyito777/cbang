@@ -1082,6 +1082,9 @@ void init() {
 `which` is `CLIP_COPIED`, or `CLIP_SELECTED` for the text last selected, which
 the middle button pastes on Linux; elsewhere that one is the program's own.
 With no window, and under Wayland, so are both: they never touch the user's.
+On macOS a picture file copied in Finder is offered as the picture it holds
+(`"image/png"`, `"image/jpeg"`, `"image/gif"` or `"image/webp"`), made smaller
+or turned into one of those where a program could not show it as it is.
 
 **The window**
 
