@@ -184,9 +184,9 @@ void tick() {
     } else if (stage == 1) {
         int n = try read_some();
         if (try saw("33 91") && try saw("is a tty") && try saw("from the program") && try saw("/tmp")) {
-            int w = try pty_write(p, "hello\n", 6);
             byte where[256];
-            int m = pty_dir(p, where);
+            int m = pty_dir(p, where);              // while it waits: after the next line it may be gone already
+            int w = try pty_write(p, "hello\n", 6);
             print("dir", where, "wrote", w);
             stage = 2;
         }
