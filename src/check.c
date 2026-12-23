@@ -239,6 +239,34 @@ static const Builtin builtins[] = {
     { "gpu_draw_counted", "viiiiiiiii", NULL, "gpu_draw_counted", 1, 21 },
     { "gpu_begin_over", "vIii", NULL, "gpu_begin_over", 1, 22 },
     { "gpu_forget", "vi", NULL, "gpu_forget", 1, 22 },
+    { "pty_open", "isisisii", NULL, "pty_open", 1, 23 },
+    { "pty_read", "iiS", NULL, "pty_read", 1, 23 },
+    { "pty_write", "iisi", NULL, "pty_write", 1, 23 },
+    { "pty_resize", "viiiii", NULL, "pty_resize", 1, 23 },
+    { "pty_state", "ii", NULL, "pty_state", 0, 23 },
+    { "pty_status", "ii", NULL, "pty_status", 0, 23 },
+    { "pty_pid", "ii", NULL, "pty_pid", 0, 23 },
+    { "pty_dir", "iiS", NULL, "pty_dir", 0, 23 },
+    { "pty_close", "vi", NULL, "pty_close", 1, 23 },
+    { "input_next", "bJ", NULL, "input_next", 0, 23 },
+    { "clip_write", "vissi", NULL, "clip_write", 1, 23 },
+    { "clip_request", "vis", NULL, "clip_request", 1, 23 },
+    { "clip_state", "i", NULL, "clip_state", 0, 23 },
+    { "clip_size", "i", NULL, "clip_size", 0, 23 },
+    { "clip_read", "iiS", NULL, "clip_read", 0, 23 },
+    { "window_title", "vs", NULL, "window_title", 0, 23 },
+    { "window_attention", "v", NULL, "window_attention", 0, 23 },
+    { "window_scale", "f", NULL, "window_scale", 0, 23 },
+    { "window_id", "i", NULL, "window_id", 0, 23 },
+    { "copy_number", "i", NULL, "copy_number", 0, 23 },
+    { "mouse_shape", "vi", NULL, "mouse_shape", 0, 23 },
+    { "prop_set", "vss", NULL, "prop_set", 1, 23 },
+    { "prop_read", "isS", NULL, "prop_read", 0, 23 },
+    { "prop_version", "is", NULL, "prop_version", 0, 23 },
+    { "arg_count", "i", NULL, "arg_count", 0, 23 },
+    { "arg_read", "iiS", NULL, "arg_read", 1, 23 },
+    { "tick_wait", "vi", NULL, "tick_wait", 0, 23 },
+    { "time_us", "l", NULL, "time_us", 0, 23 },
     { NULL, NULL, NULL }
 };
 
@@ -247,6 +275,7 @@ static const struct { const char *name; int code; } builtin_errors[] = {
     { "OutOfMemory", CB_E_NOMEM }, { "DepthExceeded", CB_E_DEPTH }, { "OutOfBudget", CB_E_BUDGET },
     { "NotFound", CB_E_NOTFOUND }, { "TooBig", CB_E_TOOBIG }, { "BadName", CB_E_BADNAME }, { "IoError", CB_E_IO },
     { "NoGpu", CB_E_NOGPU }, { "GpuError", CB_E_GPU }, { "BadHandle", CB_E_BADHANDLE }, { "Busy", CB_E_BUSY }, { "TooMany", CB_E_TOOMANY },
+    { "NotAllowed", CB_E_NOTALLOWED },
     { NULL, 0 }
 };
 
@@ -270,7 +299,15 @@ static const struct { const char *name; int value; } builtin_consts[] = {
     { "GPU_SCREEN", 0 }, { "GPU_SCREEN_DEPTH", -1 }, { "GPU_NO_SAMPLER", -1 }, { "GPU_NONE", -2 },
     { "GPU_ANTIALIAS", 8 }, { "GPU_CUBE", 16 }, { "GPU_ANISOTROPIC", 32 }, { "GPU_DEPTH_BIAS", 1008 },
     { "NET_CONNECTING", 0 }, { "NET_OPEN", 1 }, { "NET_CLOSED", 2 },
-    { "SOURCE_IDLE", 0 }, { "SOURCE_APPLYING", 1 }, { "SOURCE_APPLIED", 2 }, { "SOURCE_REFUSED", 3 }, { NULL, 0 }
+    { "SOURCE_IDLE", 0 }, { "SOURCE_APPLYING", 1 }, { "SOURCE_APPLIED", 2 }, { "SOURCE_REFUSED", 3 },
+    { "PTY_RUNNING", 1 }, { "PTY_EXITED", 2 },
+    { "INPUT_KEY", 1 }, { "INPUT_KEY_UP", 2 }, { "INPUT_TEXT", 3 }, { "INPUT_MOUSE", 4 }, { "INPUT_BUTTON", 5 }, { "INPUT_BUTTON_UP", 6 },
+    { "INPUT_WHEEL", 7 }, { "INPUT_FOCUS", 8 }, { "INPUT_LOST", 9 },
+    { "MOD_SHIFT", 1 }, { "MOD_CTRL", 2 }, { "MOD_ALT", 4 }, { "MOD_CMD", 8 }, { "MOD_CAPS", 16 }, { "MOD_NUM", 32 },
+    { "WHEEL_STEPS", 0 }, { "WHEEL_TOUCH", 1 }, { "WHEEL_GLIDE", 2 }, { "WHEEL_END", 3 },
+    { "SHAPE_ARROW", 0 }, { "SHAPE_TEXT", 1 }, { "SHAPE_HAND", 2 },
+    { "CLIP_COPIED", 0 }, { "CLIP_SELECTED", 1 },
+    { "CLIP_IDLE", 0 }, { "CLIP_WAITING", 1 }, { "CLIP_READY", 2 }, { "CLIP_NONE", 3 }, { NULL, 0 }
 };
 
 static Program *P;
@@ -731,6 +768,7 @@ static void add_callee(Func *callee) {
 static Type *sig_type(char c) {
     switch (c) {
     case 'i': return &t_int;
+    case 'l': return &t_long;
     case 'f': return &t_float;
     case 'b': return &t_bool;
     case 's': return &v_text;

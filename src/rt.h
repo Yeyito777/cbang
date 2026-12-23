@@ -32,7 +32,9 @@ enum {
     CB_E_BADHANDLE = 13,
     CB_E_BUSY = 14,
     CB_E_TOOMANY = 15,
-    CB_E_USER = 16
+    CB_E_USER = 16,
+    /* user codes end 2,000,000,000 above that; built-in ones added since are higher still */
+    CB_E_NOTALLOWED = 2100000001
 };
 
 /* A checked reference to a pooled object. {0,0} is null. */
@@ -238,6 +240,35 @@ typedef struct CbHost {
                             int32_t first, int32_t count, int32_t max_instances, int32_t storage_count, int32_t byte_offset);
     int (*gpu_begin_over)(CbCtx *, CbSlice targets, int32_t depth, int32_t color);
     int (*gpu_forget)(CbCtx *, int32_t texture);
+    /* floor level 23: other programs, input in order, the desktop, sleeping */
+    int (*pty_open)(CbCtx *, CbSlice args, int32_t nargs, CbSlice env, int32_t nenv, CbSlice dir, int32_t cols, int32_t rows, int32_t *out);
+    int (*pty_read)(CbCtx *, int32_t pty, CbSlice dst, int32_t *out);
+    int (*pty_write)(CbCtx *, int32_t pty, CbSlice data, int32_t n, int32_t *out);
+    int (*pty_resize)(CbCtx *, int32_t pty, int32_t cols, int32_t rows, int32_t xpixels, int32_t ypixels);
+    int32_t (*pty_state)(CbCtx *, int32_t pty);
+    int32_t (*pty_status)(CbCtx *, int32_t pty);
+    int32_t (*pty_pid)(CbCtx *, int32_t pty);
+    int32_t (*pty_dir)(CbCtx *, int32_t pty, CbSlice dst);
+    int (*pty_close)(CbCtx *, int32_t pty);
+    int32_t (*input_next)(CbCtx *, CbSlice ev);
+    int (*clip_write)(CbCtx *, int32_t which, CbSlice type, CbSlice data, int32_t n);
+    int (*clip_request)(CbCtx *, int32_t which, CbSlice type);
+    int32_t (*clip_state)(CbCtx *);
+    int32_t (*clip_size)(CbCtx *);
+    int32_t (*clip_read)(CbCtx *, int32_t offset, CbSlice dst);
+    void (*window_title)(CbCtx *, CbSlice text);
+    void (*window_attention)(CbCtx *);
+    float (*window_scale)(CbCtx *);
+    int32_t (*window_id)(CbCtx *);
+    int32_t (*copy_number)(CbCtx *);
+    void (*mouse_shape)(CbCtx *, int32_t shape);
+    int (*prop_set)(CbCtx *, CbSlice name, CbSlice text);
+    int32_t (*prop_read)(CbCtx *, CbSlice name, CbSlice dst);
+    int32_t (*prop_version)(CbCtx *, CbSlice name);
+    int32_t (*arg_count)(CbCtx *);
+    int (*arg_read)(CbCtx *, int32_t i, CbSlice dst, int32_t *out);
+    void (*tick_wait)(CbCtx *, int32_t ms);
+    int64_t (*time_us)(CbCtx *);
 } CbHost;
 
 struct CbCtx {

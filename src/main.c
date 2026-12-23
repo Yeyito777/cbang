@@ -17,6 +17,11 @@ static void usage(void) {
         "      --fps N            ticks per second (default 60; 0 = as fast as possible)\n"
         "      --size WxH         pixel buffer size (default 320x240)\n"
         "      --scale N          window pixels per buffer pixel (default 3)\n"
+        "      --many             start even if DIR is running already, as another copy of it\n"
+        "      --allow WHAT       let the program use what it cannot by itself: pty (start other\n"
+        "                         programs), clipboard (read it), or both: pty,clipboard\n"
+        "      --class NAME       the name window managers know the window's kind by (Linux)\n"
+        "      -- ARG ...         arguments for the program itself (arg_read)\n"
         "  cbang apply DIR        swap the running program to the current source, then report\n"
         "                         whether the new code is returning Errors (--quick: do not wait)\n"
         "  cbang upgrade DIR      hand running memory to this cbang (see UPGRADE.md)\n"
@@ -35,6 +40,8 @@ static void usage(void) {
         "  cbang audio DIR        how much sound was pushed, its peak and rms\n"
         "  cbang gpu DIR          the GPU canvas, frames, draws and live objects\n"
         "  cbang net DIR          sockets, connections and traffic\n"
+        "  cbang pty DIR          the programs it runs in ptys\n"
+        "  cbang prop DIR NAME [TEXT]  read or set one of the window's properties (prop_read)\n"
         "  cbang wav DIR FILE     write the last 4 seconds of sound to FILE\n"
         "  cbang key DIR KEY 0|1  press (1) or release (0) a key, e.g. KEY_LEFT, KEY_A, KEY_F5\n"
         "  cbang mouse DIR X Y    move the pointer, in buffer pixels\n"
@@ -42,7 +49,10 @@ static void usage(void) {
         "  cbang wheel DIR DX DY  turn the scroll wheel\n"
         "  cbang type DIR TEXT    type text, as text_input sees it\n"
         "  cbang quit DIR         stop the running program\n"
-        "  cbang emit DIR         print the generated C\n",
+        "  cbang emit DIR         print the generated C\n"
+        "\n"
+        "With several copies running (--many), status shows each and apply changes them all; the\n"
+        "other commands take DIR@N, the Nth copy, as status names it.\n",
         stderr);
 }
 
@@ -82,25 +92,44 @@ static long running_tick(const char *dir) {
 /* A swap that went in is half the answer. This waits for the new code to run
  * for half a second and says whether it is returning Errors, so one command
  * tells the whole story. */
-static void report_after_swap(const char *dir, const char *swap_reply, int quick) {
+static void report_after_swap(const char *dir, const char *swap_reply, int quick, const char *who) {
     const char *at = strstr(swap_reply, "at tick ");
     long swapped = at ? atol(at + 8) : -1, now = swapped;
     if (quick || swapped < 0) return;
-    for (int waited = 0; waited < 1500; waited += 50) {
+    for (int waited = 0, still = 0; waited < 1500; waited += 50) {
         usleep(50000);
+        long was = now;
         now = running_tick(dir);
-        if (now < 0) { printf("the program stopped right after the change\n"); return; }
+        if (now < 0) { printf("%sthe program stopped right after the change\n", who); return; }
         if (now - swapped >= 30) break;
-        if (waited >= 150 && now == swapped) break;         /* not ticking: paused, nothing to wait for */
+        still = now == was ? still + 50 : 0;
+        if (still >= (now == swapped ? 150 : 300)) break;       /* not ticking: paused or asleep, nothing to wait for */
     }
     char *errors = NULL;
     if (cb_client(dir, "errors", 1, &errors)) return;
+    const char *ticks = now - swapped == 1 ? "tick" : "ticks";
     if (!strncmp(errors, "no uncaught", 11)) {
-        if (now > swapped) printf("after %ld ticks of the new code: no Errors\n", now - swapped);
+        if (now > swapped) printf("%safter %ld %s of the new code: no Errors\n", who, now - swapped, ticks);
     } else {
-        printf("after %ld ticks of the new code, tick is returning Errors (the game keeps running; whatever follows the failing call in tick is skipped):\n%s",
-               now - swapped, errors);
+        printf("%safter %ld %s of the new code, tick is returning Errors (the game keeps running; whatever follows the failing call in tick is skipped):\n%s",
+               who, now - swapped, ticks, errors);
     }
+}
+
+/* The one copy a command is for. DIR names it when only one runs; with more, the person has to say which. */
+static const char *one(const char *dir) {
+    int n, copies[CB_MAX_COPIES];
+    char *plain = cb_plain_dir(dir, &n);
+    if (n) return dir;
+    n = cb_copies(plain, copies, CB_MAX_COPIES);
+    if (n == 1) return copies[0] == 1 ? dir : xfmt("%s@%d", dir, copies[0]);
+    if (n > 1) {
+        fprintf(stderr, "cbang: %d copies of %s are running; say which:", n, dir);
+        for (int i = 0; i < n; i++) fprintf(stderr, " %s@%d", dir, copies[i]);
+        fprintf(stderr, "\n");
+        exit(1);
+    }
+    return dir;
 }
 
 static double secs(void) {
@@ -158,63 +187,143 @@ static void build_fresh_later(const char *dir) {
     _exit(build_fresh(dir, 0));
 }
 
-static int cmd_apply(const char *dir, int check_only, int quick) {
-    char code[17], schema[17], assets_now[17], assets_new[17] = "";
-    int running = running_version(dir, code, schema, assets_now);
+/* a running copy of the program, as an apply goes along */
+typedef struct {
+    const char *dir;                    /* DIR, or DIR@N */
+    const char *who;                    /* begins what is said about it, when there are several */
+    char code[17], schema[17], assets[17];
+    int floor, migration, prewarm, failed;
+    char *layout, *reply;
     CompileResult res;
-    char *layout = NULL;
-    if (running && cb_client(dir, "schema", 1, &layout)) running = 0;
-    if (cb_compile(dir, running ? schema : NULL, layout, running ? running_floor : 0, &res)) {
-        fputs(cb_diag.p ? cb_diag.p : "", stderr);
-        fprintf(stderr, running && !check_only ? "cbang: not applied; the running program is unchanged\n" : "cbang: does not compile\n");
-        return 1;
+    int built_as;                       /* the copy whose build it shares: one that ran the same version */
+} Running;
+
+static int cmd_apply(const char *arg, int check_only, int quick) {
+    static Running run[CB_MAX_COPIES];
+    int numbers[CB_MAX_COPIES], number, n = 0, failed = 0;
+    const char *dir = cb_plain_dir(arg, &number);
+    int copies = number ? 1 : cb_copies(dir, numbers, CB_MAX_COPIES);
+    if (number) numbers[0] = number;
+    for (int i = 0; i < copies; i++) {
+        Running *r = &run[n];
+        r->dir = numbers[i] == 1 ? dir : xfmt("%s@%d", dir, numbers[i]);
+        r->who = copies > 1 ? xfmt("%s@%d: ", dir, numbers[i]) : "";
+        if (!running_version(r->dir, r->code, r->schema, r->assets) || cb_client(r->dir, "schema", 1, &r->layout)) continue;
+        r->floor = running_floor;
+        r->migration = running_migration_v2;
+        r->prewarm = running_prewarm;
+        r->built_as = n++;
     }
-    if (running && res.migration_v2 && !running_migration_v2) {
-        fprintf(stderr, "cbang: renames, graph access and recursive migration helpers require a newer holder; the running program is unchanged\n");
-        return 1;
-    }
-    char *migrate_path = xfmt("%s/changeable/migrate.cbang", dir);
-    if (check_only || !running) {
-        printf("ok: compiles (version %s)%s\n", res.code_hash, running ? "" : "; not running, start it with `cbang DIR`");
+    if (check_only || !n) {
+        Running *r = n ? &run[0] : NULL;
+        CompileResult res;
+        if (cb_compile(dir, r ? r->schema : NULL, r ? r->layout : NULL, r ? r->floor : 0, &res)) {
+            fputs(cb_diag.p ? cb_diag.p : "", stderr);
+            fprintf(stderr, "cbang: does not compile\n");
+            return 1;
+        }
+        printf("ok: compiles (version %s)%s\n", res.code_hash, r ? "" : "; not running, start it with `cbang DIR`");
         return 0;
     }
-    /* assets are part of the change: snapshot them now so both switch on one tick */
-    if (cb_snapshot_assets(dir, assets_new)) {
-        fputs(cb_diag.p ? cb_diag.p : "", stderr);
-        fprintf(stderr, "cbang: not applied; the running program is unchanged\n");
-        return 1;
-    }
+    char *migrate_path = xfmt("%s/changeable/migrate.cbang", dir), assets_new[17] = "";
+    int used_migrate = 0, schema_changed = 0, swapped = 0, same = 0;
+    for (int i = 0; i < n; i++) {
+        Running *r = &run[i];
+        for (int j = 0; j < i; j++)
+            if (run[j].built_as == j && !strcmp(run[j].code, r->code) && !strcmp(run[j].schema, r->schema) && run[j].floor == r->floor) r->built_as = j;
+        if (r->built_as != i) {
+            r->res = run[r->built_as].res;
+            r->failed = run[r->built_as].failed;
+        } else if (cb_compile(dir, r->schema, r->layout, r->floor, &r->res)) {
+            fputs(cb_diag.p ? cb_diag.p : "", stderr);
+            cb_diag.n = 0;
+            r->failed = 1;
+        }
+        if (r->failed) {
+            fprintf(stderr, "%scbang: not applied; the running program is unchanged\n", r->who);
+            failed = 1;
+            continue;
+        }
+        if (r->res.migration_v2 && !r->migration) {
+            fprintf(stderr, "%scbang: renames, graph access and recursive migration helpers require a newer holder; the running program is unchanged\n", r->who);
+            failed = r->failed = 1;
+            continue;
+        }
+        /* assets are part of the change: snapshot them now so both switch on one tick */
+        if (!assets_new[0] && cb_snapshot_assets(dir, assets_new)) {
+            fputs(cb_diag.p ? cb_diag.p : "", stderr);
+            fprintf(stderr, "cbang: not applied; the running program is unchanged\n");
+            return 1;
+        }
 #if defined(__APPLE__) && defined(CB_NATIVE_GPU)
-    if (!running_prewarm && (strcmp(res.source_hash, code) || strcmp(assets_new, assets_now)))
-        cb_prewarm_legacy(dir, res.lib_path, assets_new);
+        if (!r->prewarm && (strcmp(r->res.source_hash, r->code) || strcmp(assets_new, r->assets)))
+            cb_prewarm_legacy(dir, r->res.lib_path, assets_new);
 #endif
-    if (!strcmp(res.source_hash, code) && !strcmp(assets_new, assets_now)) {
-        printf("ok: nothing changed\n");
-        return 0;
+        if (!strcmp(r->res.source_hash, r->code) && !strcmp(assets_new, r->assets)) { same++; continue; }
+        if (cb_client(r->dir, xfmt("swap %s %s", !strcmp(r->res.source_hash, r->code) ? "0000000000000000" : r->res.code_hash, assets_new), 1, &r->reply)) {
+            fprintf(stderr, "%scbang: the program stopped before the change could be applied\n", r->who);
+            failed = 1;
+            continue;
+        }
+        printf("%s%s", r->who, r->reply);
+        if (strncmp(r->reply, "ok", 2)) { failed = 1; r->reply = NULL; continue; }
+        swapped++;
+        used_migrate |= r->res.used_migrate;
+        schema_changed |= r->res.schema_changed;
     }
-    char *reply = NULL;
-    if (cb_client(dir, xfmt("swap %s %s", !strcmp(res.source_hash, code) ? "0000000000000000" : res.code_hash, assets_new), 1, &reply)) {
-        fprintf(stderr, "cbang: the program stopped before the change could be applied\n");
-        return 1;
-    }
-    fputs(reply, stdout);
-    if (strncmp(reply, "ok", 2)) return 1;
-    report_after_swap(dir, reply, quick);
-    if (res.used_migrate) {
+    if (same == n) { printf("ok: nothing changed\n"); return 0; }
+    for (int i = 0; i < n; i++)
+        if (run[i].reply) report_after_swap(run[i].dir, run[i].reply, quick, run[i].who);
+    if (!swapped) return 1;
+    if (used_migrate && !failed) {
         /* a migration runs once; keep a copy and clear the way for the next change */
         char *mdir = xfmt("%s/binary/migrations", dir);
         mkdir(mdir, 0755);
-        char *dest = xfmt("%s/%s.cbang", mdir, res.code_hash);
+        char *dest = xfmt("%s/%s.cbang", mdir, run[0].res.code_hash);
         if (rename(migrate_path, dest) == 0) printf("migrate.cbang was used and moved to %s\n", dest);
+    } else if (used_migrate) {
+        printf("note: migrate.cbang was left in place: not every copy has changed yet\n");
     } else if (file_exists(migrate_path)) {
         printf("note: migrate.cbang was not needed for this change and was left in place\n");
     }
-    if (res.schema_changed && !getenv("CBANG_NO_BACKGROUND_BUILD")) {
+    if (schema_changed && !getenv("CBANG_NO_BACKGROUND_BUILD")) {
         printf("a fresh start's build of this version is being made in the background, at low priority\n");
         fflush(stdout);
         build_fresh_later(dir);
     }
-    return 0;
+    return failed;
+}
+
+/* every running copy's answer, each after its name when there are several */
+static int cmd_status(const char *arg) {
+    int number, numbers[CB_MAX_COPIES];
+    char *dir = cb_plain_dir(arg, &number);
+    int n = number ? 0 : cb_copies(dir, numbers, CB_MAX_COPIES), told = 0;
+    if (n < 2) {
+        if (n == 1 && numbers[0] != 1) printf("%s@%d: ", dir, numbers[0]);
+        return cb_client(n == 1 && numbers[0] != 1 ? xfmt("%s@%d", dir, numbers[0]) : arg, "status", 0, NULL) ? -1 : 0;
+    }
+    for (int i = 0; i < n; i++) {
+        char *reply = NULL;
+        if (cb_client(xfmt("%s@%d", dir, numbers[i]), "status", 1, &reply)) continue;
+        printf("%s@%d: %s", dir, numbers[i], reply);
+        told++;
+    }
+    return told ? 0 : -1;
+}
+
+/* --allow pty,clipboard */
+static int allowed(const char *list) {
+    int all = 0;
+    while (*list) {
+        size_t n = strcspn(list, ",");
+        if (n == 3 && !strncmp(list, "pty", 3)) all |= CB_ALLOW_PTY;
+        else if (n == 9 && !strncmp(list, "clipboard", 9)) all |= CB_ALLOW_CLIPBOARD;
+        else return -1;
+        list += n;
+        if (*list == ',') list++;
+    }
+    return all ? all : -1;
 }
 
 int main(int argc, char **argv) {
@@ -222,6 +331,25 @@ int main(int argc, char **argv) {
     clock_gettime(CLOCK_MONOTONIC, &began);
     if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) { usage(); return argc < 2; }
     const char *cmd = argv[1];
+    /* these are about one running copy */
+    static const char *about[] = { "errors", "quit", "perf", "audio", "gpu", "net", "pty", "prop", "dump", "step", "shot", "wav", "record", "record-stop",
+                                   "key", "mouse", "wheel", "button", "window", "type", NULL };
+    for (int i = 0; about[i] && argc > 2; i++)
+        if (!strcmp(cmd, about[i])) argv[2] = (char *)one(argv[2]);
+    if (!strcmp(cmd, "status")) {
+        if (argc != 3) { usage(); return 1; }
+        if (cmd_status(argv[2])) { fprintf(stderr, "cbang: %s is not running\n", argv[2]); return 1; }
+        return 0;
+    }
+    if (!strcmp(cmd, "prop")) {
+        if (argc != 4 && argc != 5) { usage(); return 1; }
+        char *reply = NULL;
+        if (cb_client(argv[2], argc == 5 ? xfmt("prop %s %s", argv[3], argv[4]) : xfmt("prop %s", argv[3]), 0, &reply)) {
+            fprintf(stderr, "cbang: %s is not running\n", argv[2]);
+            return 1;
+        }
+        return !strncmp(reply, "failed:", 7);
+    }
     if (!strcmp(cmd, "perf") && argc == 4 && !strcmp(argv[3], "reset")) {
         if (cb_client(argv[2], "perf reset", 0, NULL)) { fprintf(stderr, "cbang: %s is not running\n", argv[2]); return 1; }
         return 0;
@@ -246,7 +374,7 @@ int main(int argc, char **argv) {
         free(request.p);
         return failed;
     }
-    static const char *simple[] = { "status", "errors", "quit", "perf", "audio", "gpu", "net", NULL };
+    static const char *simple[] = { "errors", "quit", "perf", "audio", "gpu", "net", "pty", NULL };
     for (int i = 0; simple[i]; i++) {
         if (strcmp(cmd, simple[i])) continue;
         if (argc != 3) { usage(); return 1; }
@@ -344,6 +472,18 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--scale") && i + 1 < argc) o.scale = atoi(argv[++i]);
         else if (!strcmp(a, "--size") && i + 1 < argc) {
             if (sscanf(argv[++i], "%dx%d", &o.width, &o.height) != 2) { usage(); return 1; }
+        } else if (!strcmp(a, "--many")) o.many = 1;
+        else if (!strcmp(a, "--allow") && i + 1 < argc) {
+            int what = allowed(argv[++i]);
+            if (what < 0) { fprintf(stderr, "cbang: --allow takes pty, clipboard or pty,clipboard\n"); return 1; }
+            o.allow |= what;
+        } else if (!strcmp(a, "--class") && i + 1 < argc) {
+            o.class = argv[++i];
+            if (!*o.class || strlen(o.class) > 63 || strpbrk(o.class, " \t\n\r")) { fprintf(stderr, "cbang: --class takes a name without spaces\n"); return 1; }
+        } else if (!strcmp(a, "--")) {
+            o.argc = argc - i - 1;
+            o.argv = argv + i + 1;
+            break;
         } else if (a[0] == '-') { fprintf(stderr, "cbang: unknown option %s\n", a); usage(); return 1; }
         else if (!dir) dir = a;
         else { usage(); return 1; }

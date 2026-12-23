@@ -1093,6 +1093,7 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     O("    { CB_E_NOMEM, \"OutOfMemory\" }, { CB_E_DEPTH, \"DepthExceeded\" }, { CB_E_BUDGET, \"OutOfBudget\" },\n");
     O("    { CB_E_NOTFOUND, \"NotFound\" }, { CB_E_TOOBIG, \"TooBig\" }, { CB_E_BADNAME, \"BadName\" }, { CB_E_IO, \"IoError\" },\n");
     O("    { CB_E_NOGPU, \"NoGpu\" }, { CB_E_GPU, \"GpuError\" }, { CB_E_BADHANDLE, \"BadHandle\" }, { CB_E_BUSY, \"Busy\" }, { CB_E_TOOMANY, \"TooMany\" },\n");
+    O("    { CB_E_NOTALLOWED, \"NotAllowed\" },\n");
     for (int i = 0; i < p->nerrors; i++) O("    { %d, \"%s\" },\n", p->errors[i]->code, p->errors[i]->name);
     O("};\n");
     O("static const CbMigrate cb_migrates[] = {\n");
@@ -1129,7 +1130,7 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     O("    %d, cb_types, %d,\n", p->nstructs + 1 + p->nstorage, p->nstructs);
     O("    %d, cb_enums,\n", p->nenums);
     O("    %d,\n", p->ndepth);
-    O("    %d, cb_errors,\n", 15 + p->nerrors);
+    O("    %d, cb_errors,\n", 16 + p->nerrors);
     O("    cb_init_entry, cb_tick_entry,\n");
     O("    %d, cb_migrates,\n", p->nmigrates);
     O("    %d, cb_old_sizes, cb_renames, cb_wide_defaults\n};\n", nold);

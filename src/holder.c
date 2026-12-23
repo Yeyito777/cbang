@@ -18,6 +18,7 @@
 #endif
 #include <signal.h>
 #include <spawn.h>
+#include <sys/file.h>
 #include <sys/wait.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -41,7 +42,8 @@ static int64_t tick_budget = 20000000;
 static size_t mem_used, mem_limit = (size_t)1 << 30;
 static int want_quit;         /* set by a signal, a command, the window closing or the game ending; read by both threads */
 #define quitting() __atomic_load_n(&want_quit, __ATOMIC_RELAXED)
-#define set_quit() __atomic_store_n(&want_quit, 1, __ATOMIC_RELAXED)
+#define set_quit() (__atomic_store_n(&want_quit, 1, __ATOMIC_RELAXED), wake_poke())
+static void wake_poke(void);
 static int paused;
 static long pending_steps;
 static int stepped;             /* ticks were run by hand since the last frame was handed over */
@@ -63,6 +65,41 @@ static uint64_t par_runs, par_chunks, par_chunks_elsewhere;
 static int par_threads = -1;
 static double display_ms;          /* display refresh period while presenting waits for it, else 0 */
 static uint64_t ticks_per_frame[4];
+
+/* ---------- waking a program that sleeps ----------
+ * tick_wait: the program would rather sleep until something happens than tick
+ * on. Whoever has something for it says so with cb_notify, from any thread;
+ * a byte in the pipe is only spent when the game's thread is in there. */
+static int wake_pipe[2] = { -1, -1 };
+static int news, dozing;                /* something happened that no tick has seen; the game's thread sleeps */
+static int wait_asked, wait_ms;         /* by the tick under way */
+static int waiting;                     /* as of the last tick (read by the presenter) */
+static double asleep_ms;                /* in all, and how many times, for `cbang perf` */
+static uint64_t sleeps;
+static double slept_ms;                 /* without a window: what sleeping has added to the program's clock */
+
+static void wake_open(void) {
+    if (pipe(wake_pipe)) { wake_pipe[0] = wake_pipe[1] = -1; return; }
+    for (int i = 0; i < 2; i++) {
+        fcntl(wake_pipe[i], F_SETFD, FD_CLOEXEC);
+        fcntl(wake_pipe[i], F_SETFL, fcntl(wake_pipe[i], F_GETFL) | O_NONBLOCK);
+    }
+}
+
+static void wake_poke(void) {           /* also from a signal handler */
+    if (__atomic_load_n(&dozing, __ATOMIC_SEQ_CST) && write(wake_pipe[1], "", 1) < 0) { }
+}
+
+void cb_notify(void) {
+    if (!__atomic_exchange_n(&news, 1, __ATOMIC_SEQ_CST)) wake_poke();
+}
+
+int cb_waiting(void) { return __atomic_load_n(&waiting, __ATOMIC_RELAXED); }
+
+static int copy_no = 1;
+static int32_t h_copy_number(CbCtx *c) { (void)c; return copy_no; }
+
+static void h_tick_wait(CbCtx *c, int32_t ms) { (void)c; wait_asked = 1; wait_ms = ms; }
 
 static double now_ms(void) {
     struct timespec t;
@@ -102,6 +139,8 @@ static void do_perf(Buf *b, const char *arg) {
         memset(&st_handover, 0, sizeof st_handover);
         memset(ticks_per_frame, 0, sizeof ticks_per_frame);
         nswaps = 0;
+        asleep_ms = 0;
+        sleeps = 0;
         buf_puts(b, "ok: timing reset\n");
         return;
     }
@@ -123,6 +162,7 @@ static void do_perf(Buf *b, const char *arg) {
         buf_printf(b, "%s  n %-8llu avg %-7.3f median %-7.3f p99 %-7.3f max %-8.3f %llu %s\n", rows[i].name, (unsigned long long)s->n,
                    s->sum / (double)s->n, stat_pct(s, 0.5), stat_pct(s, 0.99), s->max, (unsigned long long)s->over, rows[i].over);
     }
+    if (sleeps) buf_printf(b, "asleep    %llu times, %.1f s in all, waiting for something to happen (tick_wait)\n", (unsigned long long)sleeps, asleep_ms / 1000);
     floor_window_stats(b, frame_ms);
     if (par_runs)
         buf_printf(b, "parallel: %llu runs on %d threads, %llu chunks, %llu of them on other cores\n", (unsigned long long)par_runs, par_threads,
@@ -558,7 +598,7 @@ static int write_under(CbCtx *c, const char *sub, CbSlice name, CbSlice src, int
         mkdir(path, 0755);
         *p = '/';
     }
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    snprintf(tmp, sizeof tmp, "%s.%ld.tmp", path, (long)getpid());      /* other copies of the program may be writing it too */
     FILE *f = fopen(tmp, "wb");
     if (!f) return CB_E_IO;
     size_t put = fwrite(src.p, 1, (size_t)n, f);
@@ -1179,6 +1219,7 @@ static void *loader_main(void *arg) {
     if (pend.failed && pend.man) { cb_manifest_free(pend.man); pend.man = NULL; }
     pend.load_ms = now_ms() - pend.t0;
     __atomic_store_n(&pend.done, 1, __ATOMIC_RELEASE);
+    cb_notify();
     return NULL;
 }
 
@@ -1297,6 +1338,7 @@ static void swap_poll(int wait) {
     send_reply(pend.fd, &reply);
     free(pend.why.p);
     pend.active = 0;
+    cb_notify();                        /* a program that sleeps shows its new self at once */
 }
 
 static const char *kind_name(const CbModule *m, const CbField *f) {
@@ -1353,18 +1395,92 @@ static RunOpts *run_opts;
 static int srv = -1;
 static char sock_path[108];
 
-void cb_sock_path(const char *dir, char *out, size_t n) {
+/* One program can run several times at once (--many): the first copy answers
+ * to its directory's name, the others to DIR@2, DIR@3 and so on. */
+static const char *copy_split(const char *dir, char out[4096], int *copy) {
+    const char *at = strrchr(dir, '@');
+    struct stat st;
+    *copy = 1;
+    if (!at || at == dir || !at[1] || strlen(at + 1) > 3 || strspn(at + 1, "0123456789") != strlen(at + 1) ||
+        atoi(at + 1) < 1 || atoi(at + 1) > CB_MAX_COPIES || stat(dir, &st) == 0) return dir;
+    snprintf(out, 4096, "%.*s", (int)(at - dir), dir);
+    *copy = atoi(at + 1);
+    return out;
+}
+
+/* DIR of DIR@N; the caller's own copy */
+char *cb_plain_dir(const char *dir, int *copy) {
+    char plain[4096];
+    int n;
+    dir = copy_split(dir, plain, &n);
+    if (copy) *copy = dir == plain ? n : 0;
+    return xstrdup(dir);
+}
+
+static void sock_name(const char *dir, int copy, char *out, size_t n) {
     char real[4096];
     if (!realpath(dir, real)) snprintf(real, sizeof real, "%s", dir);
     char hex[17];
     hash_hex(fnv1a(real, strlen(real), FNV_SEED), hex);
-    snprintf(out, n, "/tmp/cbang-%s.sock", hex);
+    if (copy > 1) snprintf(out, n, "/tmp/cbang-%s-%d.sock", hex, copy);
+    else snprintf(out, n, "/tmp/cbang-%s.sock", hex);
+}
+
+void cb_sock_path(const char *dir, char *out, size_t n) {
+    char plain[4096];
+    int copy;
+    dir = copy_split(dir, plain, &copy);
+    sock_name(dir, copy, out, n);
+}
+
+static int sock_connect(const char *path) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof addr.sun_path, "%s", path);
+    if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+    if (fd < 0 || connect(fd, (struct sockaddr *)&addr, sizeof addr)) {
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* the numbers of the copies of DIR that are running now, lowest first */
+int cb_copies(const char *dir, int *numbers, int max) {
+    char path[108];
+    int n = 0;
+    for (int i = 1; i <= CB_MAX_COPIES && n < max; i++) {
+        sock_name(dir, i, path, sizeof path);
+        if (!access(path, F_OK)) numbers[n++] = i;
+    }
+    if (n < 2) return n;                /* one, or its socket left behind: whoever connects next finds out which */
+    int live = 0;
+    for (int i = 0; i < n; i++) {
+        sock_name(dir, numbers[i], path, sizeof path);
+        int fd = sock_connect(path);
+        if (fd < 0) continue;
+        close(fd);
+        numbers[live++] = numbers[i];
+    }
+    return live;
 }
 
 static int server_start(void) {
-    cb_sock_path(prog_dir, sock_path, sizeof sock_path);
-    if (cb_client(prog_dir, "status", 1, NULL) == 0) {
+    /* Only one start at a time looks for a free place: two at once would take the same one. */
+    int lock = open(prog_dir, O_RDONLY | O_CLOEXEC);
+    if (lock >= 0) flock(lock, LOCK_EX);
+    for (int i = 1; ; i++) {
+        copy_no = i;
+        if (i > CB_MAX_COPIES) { fprintf(stderr, "cbang: %d copies of %s are running already\n", CB_MAX_COPIES, prog_dir); close(lock); return -1; }
+        sock_name(prog_dir, i, sock_path, sizeof sock_path);
+        int fd = access(sock_path, F_OK) ? -1 : sock_connect(sock_path);
+        if (fd < 0) break;
+        close(fd);
+        if (run_opts->many) continue;
         fprintf(stderr, "cbang: %s is already running; use `cbang apply %s` to change it\n", prog_dir, prog_dir);
+        if (lock >= 0) close(lock);
         return -1;
     }
     unlink(sock_path);
@@ -1373,11 +1489,12 @@ static int server_start(void) {
     memset(&addr, 0, sizeof addr);
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof addr.sun_path, "%s", sock_path);
-    if (srv < 0 || bind(srv, (struct sockaddr *)&addr, sizeof addr) || listen(srv, 8)) {
-        fprintf(stderr, "cbang: cannot open control socket %s: %s\n", sock_path, strerror(errno));
-        return -1;
-    }
+    int failed = srv < 0 || bind(srv, (struct sockaddr *)&addr, sizeof addr) || listen(srv, 64);
+    if (failed) fprintf(stderr, "cbang: cannot open control socket %s: %s\n", sock_path, strerror(errno));
+    if (lock >= 0) close(lock);
+    if (failed) return -1;
     chmod(sock_path, 0600);
+    fcntl(srv, F_SETFD, FD_CLOEXEC);
     fcntl(srv, F_SETFL, fcntl(srv, F_GETFL) | O_NONBLOCK);
     return 0;
 }
@@ -1422,6 +1539,10 @@ static int handle_command(char *line, Buf *reply) {
         net_stats(reply);
     } else if (!strcmp(line, "gpu")) {
         gpu_stats(reply);
+    } else if (!strcmp(line, "pty")) {
+        pty_stats(reply);
+    } else if (!strcmp(line, "prop") && arg) {
+        desk_prop(arg, reply);
     } else if (!strcmp(line, "wav") && arg) {
         if (floor_audio_wav(arg)) buf_printf(reply, "failed: cannot write %s\n", arg);
         else buf_printf(reply, "ok: wrote %s\n", arg);
@@ -1462,10 +1583,23 @@ static int handle_command(char *line, Buf *reply) {
     return 0;
 }
 
+/* the program's clock where there is no window: it goes by ticks, and by what it slept */
+static int64_t program_ms(void) { return tick_no * 1000 / (tick_hz > 0 ? tick_hz : 60) + (int64_t)slept_ms; }
+
+static void run_tick(void) {
+    /* what happened up to here, this tick sees; what happens from here on wakes it again */
+    __atomic_store_n(&news, 0, __ATOMIC_SEQ_CST);
+    wait_asked = 0;
+    floor_input_tick();
+    run_entry(cur.m->tick, "tick");
+    __atomic_store_n(&waiting, wait_asked, __ATOMIC_RELAXED);
+}
+
 static void server_poll(void) {
     for (;;) {
         int fd = accept(srv, NULL, NULL);
         if (fd < 0) return;
+        fcntl(fd, F_SETFD, FD_CLOEXEC);         /* a program started in a pty must not keep a command waiting */
         fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
         struct timeval tv = { 2, 0 };
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
@@ -1519,11 +1653,10 @@ static void server_poll(void) {
             stepped = 1;
             while (pending_steps > 0 && !quitting()) {
                 swap_poll(0);
-                floor_set_virtual_ms(tick_no * 1000 / (tick_hz > 0 ? tick_hz : 60));
+                floor_set_virtual_ms(program_ms());
                 floor_ticks_begin(0);       /* each tick stepped by hand has its whole time */
                 floor_set_behind(0);
-                floor_input_tick();
-                run_entry(cur.m->tick, "tick");
+                run_tick();
                 floor_after_tick(1);
                 tick_no++;
                 pending_steps--;
@@ -1537,15 +1670,8 @@ static void server_poll(void) {
 int cb_client(const char *dir, const char *cmd, int quiet, char **reply) {
     char path[108];
     cb_sock_path(dir, path, sizeof path);
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof addr);
-    addr.sun_family = AF_UNIX;
-    snprintf(addr.sun_path, sizeof addr.sun_path, "%s", path);
-    if (fd < 0 || connect(fd, (struct sockaddr *)&addr, sizeof addr)) {
-        if (fd >= 0) close(fd);
-        return -1;
-    }
+    int fd = sock_connect(path);
+    if (fd < 0) return -1;
     char *msg = xfmt("%s\n", cmd);
     if (write(fd, msg, strlen(msg)) < 0) { close(fd); return -1; }
     Buf b = { 0 };
@@ -1647,6 +1773,61 @@ void cb_join_game_group(void) { }
 void cb_leave_game_group(void) { }
 #endif
 
+/* Sleeps until something happens that the program should have a tick for, or
+ * the time it asked for is over. Commands are answered meanwhile, and a
+ * change under way is seen through, without a tick. */
+enum { MAX_WAITS = 1100 };
+
+static void doze(void) {
+    static struct pollfd p[MAX_WAITS];
+    double begun = now_ms(), end = wait_ms < 0 ? INFINITY : begun + wait_ms, soonest = begun + frame_ms;
+    int deep = 0;
+    __atomic_store_n(&dozing, 1, __ATOMIC_SEQ_CST);
+    while (!quitting() && !__atomic_load_n(&want_restart, __ATOMIC_RELAXED)) {
+        char drain[64];
+        while (read(wake_pipe[0], drain, sizeof drain) > 0) { }
+        if (__atomic_load_n(&news, __ATOMIC_SEQ_CST)) {
+            swap_poll(0);                       /* the news may be of a change ready to go in */
+            break;
+        }
+        double now = now_ms();
+        if (now >= end) break;
+        double left = end - now;
+        if (!deep && now - begun >= 500) { floor_doze(1); deep = 1; }
+        if (!deep) left = fmin(left, begun + 500 - now);
+        /* these have no way to say that they are done, or have work between ticks */
+        if (apply_state == 1) left = fmin(left, 20);
+#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
+        if (movie_recording()) left = fmin(left, 4);
+#endif
+        p[0] = (struct pollfd){ .fd = srv, .events = POLLIN };
+        p[1] = (struct pollfd){ .fd = wake_pipe[0], .events = POLLIN };
+        /* A socket that has something counts when the next tick would have been: a program that
+         * does not take what is there must not be woken for it without end. */
+        int n = 2, listen_now = now >= soonest;
+        if (listen_now) n += net_poll(p + 2, MAX_WAITS - 2);
+        else if (net_poll(p + 2, 1)) left = fmin(left, soonest - now);
+        int got = poll(p, (nfds_t)n, left > 3600000 ? 3600000 : (int)ceil(left));
+        if (got > 0) {
+            int ready = 0;
+            for (int i = 2; i < n; i++) ready |= p[i].revents;
+            if (p[0].revents) server_poll();
+            if (ready) break;
+        }
+#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
+        movie_poll();
+#endif
+        if (pend.active) swap_poll(0);
+        if (apply_state == 1) { apply_poll(); if (apply_state != 1) break; }
+    }
+    __atomic_store_n(&dozing, 0, __ATOMIC_SEQ_CST);
+    if (deep) floor_doze(0);
+    double slept = now_ms() - begun;
+    asleep_ms += slept;
+    sleeps++;
+    if (run_opts->headless) slept_ms += slept;
+}
+
 /* The game: ticks, commands and swaps. Game time advances in fixed ticks of T
  * ms. The display paces the loop when there is one, and a timer on an absolute
  * grid does otherwise. Measured time is snapped to whole periods so jitter
@@ -1673,12 +1854,12 @@ static void *game_main(void *arg) {
     double T = o->fps > 0 ? 1000.0 / o->fps : 0;
     if (T > 0) frame_ms = T;
     double acc = 0, last = now_ms(), grid = last, timer_until = 0;
-    int misses = 0;
+    int misses = 0, woken = 0;
     while (!quitting() && (!o->ticks || tick_no < o->ticks)) {
         /* wait for the display's next refresh, if a display is pacing us */
         int by_display = 0;         /* how many refreshes the game is being told of now (one, unless it ran long) */
         display_ms = o->headless ? 0 : floor_refresh_ms();
-        if (display_ms > 0 && now_ms() >= timer_until) {
+        if (display_ms > 0 && !woken && now_ms() >= timer_until) {
             by_display = floor_wait_vblank(display_ms + 4.0);
             if (by_display) misses = 0;
             else if (++misses >= 3) { timer_until = now_ms() + 2000; misses = 0; }      /* no signal: use the timer for a while */
@@ -1700,6 +1881,10 @@ static void *game_main(void *arg) {
             last = loop0;
         } else if (T <= 0) {
             due = 1;
+        } else if (woken) {
+            due = 1;                    /* it slept until now, and its time starts over from here */
+            last = grid = loop0;
+            acc = 0;
         } else {
             double dt = loop0 - last;
             last = loop0;
@@ -1714,18 +1899,18 @@ static void *game_main(void *arg) {
             due = (int)floor(acc / T + 1e-6);
             if (due > 8) { due = 8; acc = 0; } else acc -= due * T;
         }
+        woken = 0;
         if (!paused) ticks_per_frame[due < 3 ? due : 3]++;
         double handover = 0;
         floor_ticks_begin(by_display);
         for (int i = 0; i < due && !quitting(); i++) {
             floor_set_behind(due - 1 - i);
-            if (o->headless) floor_set_virtual_ms(tick_no * 1000 / (tick_hz > 0 ? tick_hz : 60));
+            if (o->headless) floor_set_virtual_ms(program_ms());
             double t0 = now_ms();
 #ifdef __APPLE__
             game_tick_begins();
 #endif
-            floor_input_tick();
-            run_entry(cur.m->tick, "tick");
+            run_tick();
             double t1 = now_ms();
             stat_add(&st_tick, t1 - t0, frame_ms);
             floor_after_tick(0);
@@ -1742,6 +1927,12 @@ static void *game_main(void *arg) {
             double p0 = now_ms();
             floor_publish();
             if (due > 0) stat_add(&st_handover, handover + now_ms() - p0, 2.0);
+        }
+        if (due > 0 && !paused && cb_waiting() && wake_pipe[0] >= 0) {
+            if (o->ticks && tick_no >= o->ticks) break;
+            doze();
+            woken = 1;
+            continue;
         }
 
         double n = now_ms();
@@ -1781,6 +1972,7 @@ static void do_restart(void) {
     if (fresh_memory()) { fprintf(stderr, "cbang: no memory to restart %s in; it carries on as it was\n", prog_dir); return; }
     islands_reset(NULL);
     net_restart();
+    pty_shutdown();
     floor_restart();
     fprintf(stderr, "cbang: restarted %s at tick %ld\n", prog_dir, tick_no);
     run_entry(cur.m->init, "init");
@@ -1824,6 +2016,9 @@ static int prepare(const char *dir) {
     host.source_state = h_source_state;
     host.source_message = h_source_message;
     net_fill_host(&host);
+    pty_fill_host(&host);
+    host.tick_wait = h_tick_wait;
+    host.copy_number = h_copy_number;
     host.file_size = h_file_size;
     host.asset_read = h_asset_read;
     host.asset_size = h_asset_size;
@@ -1893,6 +2088,10 @@ static int start_game_thread(pthread_t *game, void *(*entry)(void *), void *arg)
 }
 
 int cb_run(const char *dir, RunOpts *o) {
+    wake_open();
+    pty_allow(o->allow & CB_ALLOW_PTY);
+    desk_allow((o->allow & CB_ALLOW_CLIPBOARD) != 0);
+    desk_args(o->argc, o->argv);
     if (report_fd < 0 && gpu_configure()) return 1;
     prog_dir = dir;
     const char *env;
@@ -1942,6 +2141,7 @@ int cb_run(const char *dir, RunOpts *o) {
     close(srv);
     if (report_fd < 0 && !retired) unlink(sock_path);
     net_shutdown();
+    pty_shutdown();
     floor_shutdown();
     fprintf(stderr, "cbang: stopped at tick %ld\n", tick_no);
     return 0;

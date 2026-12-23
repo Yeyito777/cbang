@@ -11,8 +11,8 @@
  * `parallel for (Zombie@ z in Zombie)` writes only the job's own zombie. */
 #include "cbang.h"
 
-enum { DEV_SCREEN, DEV_RNG, DEV_AUDIO, DEV_GPU, DEV_FILES, DEV_WINDOW, DEV_NET, DEV_SOURCE, DEV_ISLAND, DEV_RESIZE, NDEV };
-static const char *dev_names[NDEV] = { "the screen", "the random number generator", "the sound queue", "the GPU", "the data files", "the window", "the network", "the program's source", "an island queue", "a growable array's length" };
+enum { DEV_SCREEN, DEV_RNG, DEV_AUDIO, DEV_GPU, DEV_FILES, DEV_WINDOW, DEV_NET, DEV_SOURCE, DEV_ISLAND, DEV_RESIZE, DEV_PTY, DEV_INPUT, DEV_CLIP, NDEV };
+static const char *dev_names[NDEV] = { "the screen", "the random number generator", "the sound queue", "the GPU", "the data files", "the window", "the network", "the program's source", "an island queue", "a growable array's length", "a pty", "the input queue", "the clipboard" };
 
 typedef struct { uint64_t *w; } Set;
 struct Effects { Set r, w; Set *pr, *pw; int has_parallel; };
@@ -245,7 +245,11 @@ static int device_of(const char *name, int *write) {
     *write = 1;
     if (!strcmp(name, "clear") || !strcmp(name, "pixel") || !strcmp(name, "rect") || !strcmp(name, "blit")) return DEV_SCREEN;
     if (!strcmp(name, "rand")) return DEV_RNG;
-    if (!strcmp(name, "mouse_capture") || !strcmp(name, "mouse_show")) return DEV_WINDOW;
+    if (!strcmp(name, "mouse_capture") || !strcmp(name, "mouse_show") || !strcmp(name, "window_title") || !strcmp(name, "mouse_shape") || !strcmp(name, "window_attention") ||
+        !strncmp(name, "prop_", 5) || !strcmp(name, "tick_wait")) return DEV_WINDOW;
+    if (!strncmp(name, "pty_", 4)) return DEV_PTY;
+    if (!strcmp(name, "input_next")) return DEV_INPUT;
+    if (!strncmp(name, "clip_", 5)) return DEV_CLIP;
     if (!strcmp(name, "audio_push")) return DEV_AUDIO;
     if (!strcmp(name, "audio_queued")) { *write = 0; return DEV_AUDIO; }
     if (!strcmp(name, "file_write") || !strcmp(name, "file_remove")) return DEV_FILES;

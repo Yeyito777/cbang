@@ -3,9 +3,9 @@
 Run `/path/to/new/cbang upgrade DIR` with the environment you want the new
 game process to have. Use `apply` for everyday changes. Upgrade is for a new
 runtime or floor. It pauses ticks for the memory transfer and device rebuild
-and replaces the window. Both holders must support version 1 of this protocol
-on the same machine. A game started before this protocol needs one ordinary
-restart first.
+and replaces the window. Both holders must be on the same machine. A new one
+takes over from any that speaks version 1 or 2 of this protocol; a game started
+before it existed needs one ordinary restart first.
 
 The new executable compiles the current source and loads the assets while
 the original keeps running. This can include code changes, including calls to
@@ -36,9 +36,11 @@ the new PID and log in `binary/`. Use `cbang quit DIR` to stop it.
 
 ## Device state
 
-Input events, held keys, sound queues, pending lookups, diagnostic counters
-and window placement start afresh. Live network sockets or remembered
-addresses prevent upgrade. The GPU canvas size and antialias setting carry
+Input events, held keys, sound queues, pending lookups, clipboard requests,
+diagnostic counters and window placement start afresh. Arguments, what the
+program was allowed, the window's title and properties and the pointer's shape
+carry over. Live network sockets, remembered addresses or open ptys prevent
+upgrade. The GPU canvas size and antialias setting carry
 over. Its contents, GPU objects and pending readbacks are lost. Old handle
 generations carry over to prevent accidental reuse. A program with live GPU
 objects must provide the following optional entry point.

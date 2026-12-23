@@ -653,6 +653,17 @@ static int32_t t_peer(CbCtx *c, int32_t conn) {
     return s ? s->from : 0;
 }
 
+/* what to wait on for something to arrive, or a connection to be made; how many were written to p */
+int net_poll(struct pollfd *p, int max) {
+    int n = 0;
+    for (int i = 1; started && i < MAX_SOCK && n < max; i++) {
+        const Sock *s = &socks[i];
+        if (s->kind == S_FREE || (s->kind == S_CONN && s->state == C_CLOSED)) continue;
+        p[n++] = (struct pollfd){ .fd = s->fd, .events = s->kind == S_CONN && s->state == C_CONNECTING ? POLLOUT : POLLIN };
+    }
+    return n;
+}
+
 int net_resume(DeviceState *d, int load) {
     for (int i = 1; i < MAX_SOCK; i++) {
         if (socks[i].kind != S_FREE || d->sockets[i] >= (1u << 19)) return -1;

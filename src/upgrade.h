@@ -113,12 +113,77 @@ static uint64_t layout_id(void) {
     return h;
 }
 
+static int64_t program_ms(void);
 static void upgrade_info(char out[512]) {
     RunOpts *o = run_opts;
-    snprintf(out, 512, "v1 %d %d %ld %d %d %d %d %lld %zu %d %ld %s %s %s %016llx",
+    snprintf(out, 512, "v2 %d %d %ld %d %d %d %d %lld %zu %d %ld %s %s %s %016llx %d %d %.63s",
              o->headless, paused, o->ticks, tick_hz, o->width, o->height, o->scale,
              (long long)tick_budget, mem_limit, floor_level(), (long)getpid(),
-             cur.m->code_hash, cur.m->schema_hash, assets->id, (unsigned long long)layout_id());
+             cur.m->code_hash, cur.m->schema_hash, assets->id, (unsigned long long)layout_id(),
+             o->allow, o->many, o->class && *o->class ? o->class : "-");
+}
+
+/* What holders since protocol v2 pass on as well: the arguments, the title and
+ * properties, the clock's sleeps and the generations of closed ptys. */
+typedef struct { double slept; uint32_t ptys[64], shape, len; } Extra;
+static int upgrade_v2;          /* as the original speaks */
+
+static void put_text(Buf *b, const char *t) { buf_putn(b, t, strlen(t) + 1); }
+
+static const char *take_text(char **at, const char *end) {
+    char *t = *at, *z = t < end ? memchr(t, 0, (size_t)(end - t)) : NULL;
+    if (!z) return NULL;
+    *at = z + 1;
+    return t;
+}
+
+static int extra_transfer(Stream *s) {
+    Extra x = { 0 };
+    Buf b = { 0 };
+    buf_puts(&b, "");
+    if (!s->load) {
+        x.slept = slept_ms;
+        x.shape = (uint32_t)floor_shape();
+        if (pty_generations(x.ptys, 0)) return -1;
+        for (int i = 0; i < desk_arg_count(); i++) { put_text(&b, "arg"); put_text(&b, desk_arg(i)); }
+        if (floor_title()) { put_text(&b, "title"); put_text(&b, floor_title()); }
+        const char *name, *text;
+        for (int i = 0, v; (v = desk_prop_at(i, &name, &text)) >= 0; i++) {
+            put_text(&b, "prop");
+            put_text(&b, xfmt_tmp("%d", v));
+            put_text(&b, name);
+            put_text(&b, text);
+        }
+        x.len = (uint32_t)b.n;
+    }
+    if (transfer(s, &x, sizeof x) || x.len > 16u << 20) return -1;
+    if (s->load && !(b.p = realloc(b.p, x.len + 1))) return -1;
+    if (transfer(s, b.p, x.len)) return -1;
+    if (!s->load) { free(b.p); return 0; }
+    if (pty_generations(x.ptys, 1)) return -1;
+    slept_ms = x.slept;
+    char *at = b.p, *end = b.p + x.len;
+    const char *kind, *title = NULL;
+    char **argv = NULL;
+    int argc = 0;
+    while ((kind = take_text(&at, end))) {
+        const char *a = take_text(&at, end);
+        if (!a) return -1;
+        if (!strcmp(kind, "arg")) {
+            char **more = realloc(argv, (size_t)(argc + 1) * sizeof *argv);
+            if (!more) return -1;
+            argv = more;
+            argv[argc++] = (char *)a;
+        } else if (!strcmp(kind, "title")) title = a;
+        else if (!strcmp(kind, "prop")) {
+            const char *name = take_text(&at, end), *text = take_text(&at, end);
+            if (!name || !text) return -1;
+            desk_prop_put(name, text, atoi(a));
+        }
+    }
+    desk_args(argc, argv);              /* these point into b.p, which stays */
+    floor_dress(title, (int)x.shape);
+    return 0;
 }
 
 /* One descriptor, in one message. The receiver won't accept any connections
@@ -170,6 +235,7 @@ static int checkpoint(int fd, DeviceState *d, int load) {
         pages(&s, ctx.state, cur.m->types[cur.m->state_type].size)) return -1;
     for (int i = 0; i < cur.m->ntypes; i++)
         if (i != cur.m->state_type && pool_transfer(&s, &ctx.pools[i])) return -1;
+    if ((!load || upgrade_v2) && extra_transfer(&s)) return -1;
     uint64_t checksum = s.sum;
     if (exact(fd, &checksum, sizeof checksum, load) || checksum != s.sum) return -1;
     if (load) tick_no = (long)tick;
@@ -187,7 +253,8 @@ static void offer_upgrade(int fd, char *arg, Buf *reply) {
     DeviceState *d = calloc(1, sizeof *d);
     if (!d) { buf_puts(reply, "refused: out of memory\n"); return; }
     int live = gpu_resume_devices(d, 0);
-    if (net_resume(d, 0)) buf_puts(reply, "refused: network sockets or addresses are in use\n");
+    if (pty_live()) buf_puts(reply, "refused: programs are running in its ptys\n");
+    else if (net_resume(d, 0)) buf_puts(reply, "refused: network sockets or addresses are in use\n");
     else if (live && *arg != '1') buf_puts(reply, "refused: live GPU objects require bool cbang_restore()\n");
     else {
         upgrade_timeout(fd);
@@ -250,7 +317,7 @@ static int receive_upgrade(void) {
     if (!d || checkpoint(fd, d, 1) || listener(fd, 1) ||
         net_resume(d, 1) || gpu_resume_devices(d, 1)) return -1;
     free(d);
-    if (run_opts->headless) floor_set_virtual_ms(tick_no * 1000 / (tick_hz ? tick_hz : 60));
+    if (run_opts->headless) floor_set_virtual_ms(program_ms());
     if (restore_devices(restore) || quitting() || exact(fd, "R", 1, 0) ||
         exact(fd, &answer, 1, 1) || answer != 'G') return -1;
     close(fd);
@@ -266,7 +333,7 @@ int cb_upgrade(const char *dir, int report) {
          * a private log and wait only until handoff, even with captured stdout. */
         int fds[2];
         if (pipe(fds)) return 1;
-        char *log = xfmt("%s/binary/upgrade-XXXXXX", dir);
+        char *log = xfmt("%s/binary/upgrade-XXXXXX", cb_plain_dir(dir, NULL));
         int out = mkstemp(log);
         if (out < 0) { fprintf(stderr, "cbang: cannot open upgrade log in %s/binary\n", dir); return 1; }
         posix_spawn_file_actions_t fa;
@@ -304,19 +371,26 @@ int cb_upgrade(const char *dir, int report) {
     int level;
     char code[17], schema[17], aid[17];
     unsigned long long layout;
-    if (cb_client(dir, "upgrade-info", 1, &info) || strlen(info) >= sizeof expected ||
-        sscanf(info, "v1 %d %d %ld %d %d %d %d %lld %zu %d %ld %16s %16s %16s %llx",
+    int version = 0;
+    static char class[64];
+    int got = cb_client(dir, "upgrade-info", 1, &info) || strlen(info) >= sizeof expected ? 0 :
+        sscanf(info, "v%d %d %d %ld %d %d %d %d %lld %zu %d %ld %16s %16s %16s %llx %d %d %63s", &version,
                &o.headless, &o.paused, &o.ticks, &o.fps, &o.width, &o.height, &o.scale,
-               &budget, &mem_limit, &level, &pid, code, schema, aid, &layout) != 15 ||
+               &budget, &mem_limit, &level, &pid, code, schema, aid, &layout, &o.allow, &o.many, class);
+    if (!(version == 1 && got >= 16) && !(version == 2 && got == 19)) got = 0;
+    upgrade_v2 = version == 2;
+    if (upgrade_v2 && strcmp(class, "-")) o.class = class;
+    if (!got ||
         o.width < 1 || o.width > 8192 || o.height < 1 || o.height > 8192 || o.scale < 1 ||
         o.scale > 32 || o.fps < 0 || budget <= 0 || level > floor_level()) {
-        fprintf(stderr, "cbang: no compatible running holder (requires upgrade protocol v1 and equal or newer floor)\n");
+        fprintf(stderr, "cbang: no compatible running holder (requires upgrade protocol v1 or v2 and equal or newer floor)\n");
         return 1;
     }
     strcpy(expected, info);
     tick_budget = budget;
-    prog_dir = dir;
     cb_sock_path(dir, sock_path, sizeof sock_path);
+    dir = prog_dir = cb_plain_dir(dir, &copy_no);
+    if (!copy_no) copy_no = 1;
     /* prepare installs driver-specific function pointers. They must
      * belong to the same driver that restores the handle generations. */
     if (gpu_configure() || prepare(dir)) return 1;

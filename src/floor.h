@@ -2,6 +2,7 @@
 #define CBANG_FLOOR_H
 #include "cbang.h"
 #include "rt.h"
+#include <poll.h>
 
 /* The numbers needed to resume without reusing a stale device handle. */
 typedef struct {
@@ -52,6 +53,35 @@ void net_stats(Buf *b);
 void net_shutdown(void);
 void net_restart(void);
 
+int net_poll(struct pollfd *p, int max);
+int cb_waiting(void);                   /* the program asked to sleep until something happens (holder.c) */
+void floor_doze(int on);
+const char *floor_title(void);
+int floor_shape(void);
+void floor_dress(const char *title, int shape);
+
+/* pty.c */
+void pty_allow(int on);
+void pty_fill_host(CbHost *h);
+int pty_live(void);
+int pty_generations(uint32_t gen[64], int load);
+void pty_stats(Buf *b);
+void pty_shutdown(void);
+
+/* desk.c */
+void desk_allow(int on);
+void desk_start(int kind, unsigned long window);
+void desk_after_tick(void);
+void desk_prop(char *arg, Buf *reply);
+int desk_prop_at(int i, const char **name, const char **text);
+void desk_prop_put(const char *name, const char *text, int version);
+void desk_args(int n, char **v);
+int desk_arg_count(void);
+const char *desk_arg(int i);
+void desk_restart(void);
+void desk_shutdown(void);
+void desk_fill_host(CbHost *h);
+
 /* Graphics driver and CUDA */
 int gpu_configure(void);
 void gpu_fill_host(CbHost *h);
@@ -66,6 +96,7 @@ void movie_start(const char *path, int fd, ShotReply reply);
 void movie_stop(int fd, ShotReply reply);
 void movie_audio(const float *samples, uint32_t frames);
 void movie_poll(void);
+int movie_recording(void);
 void movie_shutdown(void);
 /* On success, call back once on a worker with RGBA rows (NULL on GPU failure). */
 int gpu_capture_async(void (^done)(const uint8_t *, int, int, size_t));

@@ -47,6 +47,7 @@ static int h_island_send(CbCtx *c, int32_t id, CbSlice src) {
     q->slot[i % PACKETS].n = src.n;
     memcpy(q->slot[i % PACKETS].data, src.p, sizeof(int32_t) * src.n);
     __atomic_store_n(&q->write, i + 1, __ATOMIC_RELEASE);
+    if (!id) cb_notify();
     return 0;
 }
 
@@ -105,6 +106,7 @@ static void *island_main(void *arg) {
     }
     release_memory(m, c, &w->used);
     __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);  /* last access, even to the library */
+    cb_notify();
     return NULL;
 }
 

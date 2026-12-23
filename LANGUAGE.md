@@ -218,7 +218,7 @@ These operations can fail, and each must be handled where it is written:
 | `parallel` statements | whatever a job fails with |
 | `new` | `OutOfMemory` |
 | `free` | `StaleHandle` |
-| the floor calls marked below | `NotFound`, `TooBig`, `BadName`, `IoError`, `OutOfBounds`, and the GPU's |
+| the floor calls marked below | `NotFound`, `TooBig`, `BadName`, `IoError`, `OutOfBounds`, `NotAllowed`, and the GPU's |
 
 Two more arrive through calls: `DepthExceeded` (recursion limit) and
 `OutOfBudget` (the tick ran too long).
@@ -444,7 +444,49 @@ Key names:
 | `mouse_dx()`, `mouse_dy()` | how far the pointer moved since the last tick, in buffer pixels |
 | `mouse_capture(on)` | hide the pointer and keep it in the window, so `mouse_dx`/`mouse_dy` keep reporting movement with no edge to stop at (for looking around). It is let go while the window is not focused |
 | `mouse_show(on)` | show or hide the pointer over the window |
+| `mouse_shape(shape)` | what the pointer looks like over the window: `SHAPE_ARROW`, `SHAPE_TEXT` (the bar) or `SHAPE_HAND` |
 | `window_focused()` | whether the window has the keyboard. Held keys and buttons are released when it loses it |
+
+**Input in order**
+
+The calls above say what state things are in. For a program to which the
+order matters, such as an editor or a terminal, `input_next(ev)` gives the
+same input one event at a time, oldest first: it fills an `int[8]` and returns
+true, or returns false when this tick has no more. What a tick does not take
+is gone at the next. Both ways can be used together.
+
+```c
+int ev[8];
+while (input_next(ev)) {
+    if (ev[0] == INPUT_KEY && ev[1] == KEY_ENTER) { try submit(); }
+    if (ev[0] == INPUT_TEXT) { try insert(ev[1]); }
+}
+```
+
+| `ev[0]` | `ev[1]` | `ev[2]` | `ev[4]` | `ev[5]`, `ev[6]` |
+|---|---|---|---|---|
+| `INPUT_KEY`, `INPUT_KEY_UP` | the key, as `key()` names it; -1 if it has no name | the key by position, as `key_pos()` | 1 if it repeats while held | the character it types by itself, and with the shift, caps lock and alt gr held now (0 if none); ctrl, alt and cmd make no difference |
+| `INPUT_TEXT` | one typed character, as its Unicode number | | | |
+| `INPUT_MOUSE` | how far it moved, right | and down | | where the pointer is |
+| `INPUT_BUTTON`, `INPUT_BUTTON_UP` | the button | | | where the pointer is |
+| `INPUT_WHEEL` | how far, right, in thousandths | and up | how: see below | where the pointer is |
+| `INPUT_FOCUS` | 1 the window has the keyboard, 0 it has lost it | | | |
+| `INPUT_LOST` | how many events there was no room for (more than 4096 in one tick) | | | |
+
+`ev[3]` is the modifiers held just after the event, added together:
+`MOD_SHIFT MOD_CTRL MOD_ALT MOD_CMD MOD_CAPS MOD_NUM`. `ev[7]` is when it
+happened, as `time_ms()`. The pointer is in the window's own pixels
+(`window_width()` across), not the picture's. A key that types something gives
+an `INPUT_KEY` and then an `INPUT_TEXT`; ctrl with a letter gives only the key.
+
+The wheel's `ev[4]` is `WHEEL_STEPS` for a wheel that clicks: 1000 is one
+click. A touchpad on macOS counts window pixels instead, and says
+`WHEEL_TOUCH` while fingers are on it, `WHEEL_GLIDE` while it runs on by
+itself, and `WHEEL_END` when it has stopped.
+
+Ctrl+V or cmd+V puts the clipboard into `text_input` only. A program that calls
+`input_next` and never `text_input` gets the key, and asks for the clipboard
+itself.
 
 **Time**: `tick_rate()` is how many times a second `tick` is called (60
 unless the program was started with `--fps N`; a first-person game on a
@@ -459,7 +501,20 @@ the last of them need draw no frame, as only the last one's is seen); `rand()` i
 random int. `local_time(dst)` writes the wall clock in the machine's time
 zone into an `int[]`: year, month 1-12, day 1-31, hour 0-23, minute,
 second, in that order. It never fails: a shorter `dst` gets as many of
-them as fit, and a longer one keeps the rest of what it held.
+them as fit, and a longer one keeps the rest of what it held. `time_us()` is
+microseconds since the start, as a `long`, for measuring.
+
+**Sleeping**: `tick_wait(ms)`, called in a tick, makes the next tick wait
+until something happens or `ms` milliseconds pass (-1: however long it
+takes). A tick that does not call it is followed by the next as ever, so a
+program calls it in each tick after which it has nothing to do. What happens
+and wakes it: input, the window changing size, `cbang` commands that give
+input, output from a pty or its end, an answer from the clipboard, a property
+set from outside, data for a socket or a connection being made, a packet from
+an island, new code or assets. The tick after a sleep runs at once, not at
+the display's next refresh. A sleeping program costs next to nothing, and its
+window keeps its last picture. Sound does not wake it: one that plays sound
+sleeps no longer than what it has queued.
 
 **Sound**
 
@@ -841,6 +896,71 @@ Bytes from the network are checked like any others: a packet that is too
 short, or that names an object which does not exist, produces an Error where
 it is read, and nothing worse. `cbang net DIR` shows sockets and traffic.
 
+**Other programs**: ptys
+
+A pty is a terminal without a window: a program started in one, a shell or
+anything else, believes a person sits at it. These work only if whoever
+started this program allowed it, `cbang --allow pty DIR`; otherwise they fail
+with `NotAllowed`. A pty is an `int` handle, kept by cbang, so what runs in it
+goes on across swaps.
+
+| Function | |
+|---|---|
+| `pty_open(args, n, env, m, dir, cols, rows)` | *can fail.* Start a program. `args` holds its name and arguments as `n` bytes, with a zero byte between them; `n` = 0 starts the user's shell. `env` changes its environment the same way, in `m` bytes: `NAME=value` sets, `NAME` alone removes. `dir` is where it starts (`""`: where this program was started). `NotFound` if there is no such program |
+| `pty_read(pty, dst)` | *can fail.* What it has printed: how many bytes, 0 if nothing new, -1 once it has ended and everything was read. Read until 0 each tick; past 4 MB unread, the program waits |
+| `pty_write(pty, data, n)` | *can fail.* Type `n` bytes; returns how many were taken (all, until 48 MB wait to be read). `IoError` once it is over |
+| `pty_resize(pty, cols, rows, xpixels, ypixels)` | *can fail.* Tell it the terminal's size changed |
+| `pty_state(pty)` | `PTY_RUNNING`, `PTY_EXITED`, or 0 for a handle that is no pty |
+| `pty_status(pty)` | what it returned when it ended, 128 more than the signal that ended it, or -1 while it runs |
+| `pty_pid(pty)`, `pty_dir(pty, dst)` | its process number; the directory it is in now, as text, returning the length (0 if that cannot be told) |
+| `pty_close(pty)` | *can fail.* Let go of it. A program still running is told its terminal is gone |
+
+```c
+byte args[64];
+copy(args, "ls");                       // "ls", zero, "-l"
+args[3] = '-'; args[4] = 'l';
+int p = try pty_open(args, 5, "TERM=xterm-256color", 19, "", 80, 24);
+```
+
+**The clipboard**
+
+| Function | |
+|---|---|
+| `clip_write(which, type, data, n)` | *can fail.* Put the first `n` bytes of `data` on the clipboard. `type` is what they are: `"text/plain"` (UTF-8), `"text/html"`, `"image/png"`. Writes in one tick are one copy in several forms, eight at most. Always allowed |
+| `clip_request(which, type)` | *can fail.* Ask for what is on it; with `""` as the type, for the list of types there are, one on each line. `Busy` while an earlier request waits. Only with `cbang --allow clipboard DIR`, otherwise `NotAllowed` |
+| `clip_state()` | how the last request went: `CLIP_IDLE` (none made), `CLIP_WAITING`, `CLIP_READY`, or `CLIP_NONE`: nothing of that type, or no answer within five seconds |
+| `clip_size()`, `clip_read(at, dst)` | the answer's length in bytes, and as many of them, from `at` on, as `dst` holds; returns the count |
+
+`which` is `CLIP_COPIED`, or `CLIP_SELECTED` for the text last selected, which
+the middle button pastes on Linux; elsewhere that one is the program's own.
+With no window, and under Wayland, so are both: they never touch the user's.
+
+**The window**
+
+`window_title(text)` names the window. `window_width()` and
+`window_height()` are its real pixels, and `window_scale()` how many of them make one
+of the units sizes are given in (2.0 on a Retina display). `window_attention()`
+asks the user to look at it, as the system does that, until they do.
+`window_id()` is the number other programs know it by (X11 and macOS; 0 with
+no window).
+
+A window can have **properties**, short texts by name that other programs set
+and read. On X11 they are the window's own (`xprop` shows them); everywhere
+`cbang prop DIR NAME [TEXT]` reads or sets one.
+
+| Function | |
+|---|---|
+| `prop_set(name, text)` | *can fail.* Set one; an empty text removes it. Names are letters, digits and `_` |
+| `prop_read(name, dst)` | its text, whoever set it last; returns the length |
+| `prop_version(name)` | how many times something else has set it, 0 for never. Remember the number, and a new one means news |
+
+**Arguments**: what follows `--` on the command line (`cbang DIR -- one two`)
+is the program's. `arg_count()` is how many, and `arg_read(i, dst)`, which *can
+fail*, copies one and returns its length. A directory can run several times
+at once, each with a window and memory of its own, if each is started with
+`--many`; `copy_number()` is which of them this one is, from 1 up. They share
+`data/`.
+
 **The program's own source**: the files under `changeable/`
 
 A running program can read and write the files it is made of and have them
@@ -867,7 +987,7 @@ fails, and works with no window too.
 has now, in the same process and window: once the tick under way has run to
 its end, its memory is replaced by new memory (every global at its default,
 every pool empty), everything it held in the floor is let go (GPU objects,
-sockets, connections and listeners, addresses; the canvas goes back to its
+sockets, connections and listeners, addresses, ptys, properties; the canvas goes back to its
 first size, without antialiasing; the pointer is no longer captured, and is
 shown), and `init` runs. Its `data/` files are kept, so a program saves
 first and reads its save again in `init`. The window keeps showing the last
@@ -890,6 +1010,10 @@ Edit the source, then run `cbang apply DIR`. The change is compiled against
 the running program and swapped in between two ticks. `apply` then waits half
 a second and reports whether the new code is returning Errors.
 [LIVE.md](LIVE.md) is the working method for doing this while someone plays.
+
+With several copies running (`--many`), `apply` changes them all, each at its
+own moment, and none loses its memory. Commands for one copy name it `DIR@N`,
+as `cbang status DIR` lists them.
 
 - **Code only:** memory is untouched.
 - **New field or global:** existing objects get its default.

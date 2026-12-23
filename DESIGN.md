@@ -100,6 +100,15 @@ below exists to keep the two cleanly separable.
   session. A program can write its own source and apply it, so one program
   can hand code to another; whether and when is the program's decision, and
   so is whom it trusts. Nothing in cbang knows that two programs are one game.
+- What reaches past the program's own directory into the user's other work is
+  off until the person who starts it says so: `--allow pty` to start other
+  programs, `--allow clipboard` to read what they copied. A program's code can
+  come from another machine (above), and must not bring that with it. Writing
+  the clipboard is always allowed, as it is for a web page.
+- A program that wants to be still can be: `tick_wait` ends the ticking until
+  something happens. It is asked for in each tick, never a mode, so new code
+  that knows nothing of it ticks as every program does. What the floor gains
+  that can bring news calls `cb_notify`.
 - No floor call waits. Whatever takes time (a name lookup, the compiler, the
   GPU) happens elsewhere, and the call says `Busy` or returns a state to ask
   about later.

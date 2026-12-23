@@ -63,6 +63,12 @@ makes sound; edit `changeable/assets/level.txt` while it runs.
 `examples/duel` is a 1v1 wizard duel against an AI opponent; its controls
 are at the top of `changeable/main.cbang`.
 
+A directory runs once at a time, unless each start says `--many`: then every
+copy has its own window and memory, `apply` changes them all, and `DIR@2` names
+the second. What follows `--` is given to the program. `--allow pty` lets it
+start other programs in terminals of its own, `--allow clipboard` lets it read
+the clipboard.
+
 For automation there is `--headless --paused` with `cbang step DIR N`,
 `cbang key DIR CODE 0|1` and `cbang shot DIR FILE`. Run `./cbang --help`.
 
@@ -100,12 +106,15 @@ finishes the file. The recorder never reads the desktop or microphone.
   the CPU.
 - The network: UDP packets, TCP connections and local sockets to other
   programs on the machine, with name lookup, none of it ever waiting.
+- Other programs, run in ptys the program holds; the clipboard; the window's
+  title and properties; arguments; and sleeping until something happens. With
+  these a program can be a tool and not only a game.
 - A program can read and write its own source and apply it to itself, so a
   server can hand new code to its clients.
 - Floor levels: a newer cbang keeps applying changes to a game an older one is
   holding, and refuses only calls that older one does not have.
 - A floor with a pixel buffer, the whole keyboard (by symbol and by position,
-  with press and release events and typed text), the whole mouse (every
+  with press and release events and typed text, or one by one in order), the whole mouse (every
   button, wheel, movement, capture), time, random numbers, sound output,
   read-only assets and a data directory for saves.
 - Assets applied together with the code, on the same tick.

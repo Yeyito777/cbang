@@ -15,11 +15,20 @@ ifneq ($(SDL_LIBS),)
 FEATURES += -DCB_SDL $(shell sdl2-config --cflags 2>/dev/null)
 LIBS += $(SDL_LIBS)
 ifeq ($(UNAME_S),Darwin)
-LIBS += -framework CoreVideo
+LIBS += -framework CoreVideo -framework Carbon
+else
+# the clipboard and window properties of X11; a system without its headers does without
+ifneq ($(shell pkg-config --exists x11 2>/dev/null && echo yes),)
+FEATURES += -DCB_X11 $(shell pkg-config --cflags x11)
+LIBS += $(shell pkg-config --libs x11)
 endif
+endif
+endif
+ifeq ($(UNAME_S),Linux)
+LIBS += -lutil
 endif
 
-SRC = src/main.c src/util.c src/lex.c src/parse.c src/modules.c src/check.c src/emit.c src/compile.c src/holder.c src/floor.c src/assets.c src/gpu_cuda.c src/net.c src/effects.c src/keys.c
+SRC = src/main.c src/util.c src/lex.c src/parse.c src/modules.c src/check.c src/emit.c src/compile.c src/holder.c src/floor.c src/assets.c src/gpu_cuda.c src/net.c src/effects.c src/keys.c src/pty.c src/desk.c
 HDR = src/prewarm.h src/upgrade.h src/islands.h src/dump.h src/generic.inc src/cbang.h src/rt.h src/floor.h src/gpu_cuda.h src/gpu_host.h
 
 # The direct graphics drivers share Naga for validated WGSL translation.

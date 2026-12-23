@@ -294,6 +294,8 @@ void movie_poll(void) {
     }
 }
 
+int movie_recording(void) { return movie_active; }
+
 void movie_stop(int fd, ShotReply reply) {
     if (!atomic_exchange(&movie_active, 0)) {
         if (reply) reply(fd, "recording (none active)", 1);

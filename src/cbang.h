@@ -152,7 +152,7 @@ typedef struct Builtin {
 /* The floor only grows. A running game's holder has the floor it was started
  * with, so a program may use a function only if that holder has it. Levels up
  * to 5 predate this scheme. */
-#define CB_FLOOR_LEVEL 22
+#define CB_FLOOR_LEVEL 23
 #define CB_PHASE_LEVEL 17
 
 /* A struct, or all globals together, may be at most 1 GB. The layout tables
@@ -386,7 +386,14 @@ typedef struct {
     int fps;            /* 0 = unthrottled (headless only) */
     int width, height, scale;
     double started_ms;  /* CLOCK_MONOTONIC when the process began, for the start-up times in `cbang perf` */
+    int allow;          /* CB_ALLOW_*: what the person who started it lets it do beyond its own directory */
+    int many;           /* others may already be running from the same directory */
+    const char *class;  /* the name window managers know the window's kind by; NULL: SDL's choice */
+    int argc;           /* what follows `--`: the program's own arguments */
+    char **argv;
 } RunOpts;
+enum { CB_ALLOW_PTY = 1, CB_ALLOW_CLIPBOARD = 2 };
+#define CB_MAX_COPIES 256
 
 /* macOS: the calling thread joins the game's work interval, if there is one (holder.c); nothing elsewhere */
 void cb_join_game_group(void);
@@ -397,6 +404,9 @@ void cb_prewarm_legacy(const char *dir, const char *path, char id[17]);
 int cb_upgrade(const char *dir, int report);
 int cb_restoring(void);
 int cb_run(const char *dir, RunOpts *o);
+void cb_notify(void);                   /* something happened that a sleeping program wants to know of; any thread */
+char *cb_plain_dir(const char *dir, int *copy);     /* DIR of DIR@N, and N (0: no number given) */
+int cb_copies(const char *dir, int *numbers, int max);
 int cb_client(const char *dir, const char *cmd, int quiet, char **reply);
 void cb_sock_path(const char *dir, char *out, size_t n);
 
