@@ -170,7 +170,8 @@ Only a local array takes a list. Fill a global array in `init`, or `copy` a
 local one into it.
 
 Text is an array of `byte`. A string literal is a `const byte[]`, and a
-character literal such as `'a'` is an `int`:
+character literal such as `'a'` is an `int`. In both, `\n`, `\r`, `\t`, `\e` (escape, 27), `\0`,
+`\\`, `\"` and `\'` stand for those characters:
 
 ```c
 byte name[16];
