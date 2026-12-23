@@ -483,6 +483,22 @@ rc=0; wait $! || rc=$?
 [ $rc = 4 ] || fail "exit status $rc"
 printed 1 "closing at stage 4 early true copy 1 true copy 2 false copy 0 false"
 [ "$(cat "$d/data/deep/last")" = bye ] || fail "what the last tick wrote"
+# sound is taken back, and goes on being played while the program sleeps
+cat > "$main" <<'CB'
+int n; float s[9600];
+void init() { }
+void tick() {
+    n += 1;
+    if (n == 1) { print("pushed", audio_push(s), audio_push(s), audio_queued()); tick_wait(50); return; }
+    int left = audio_queued();
+    print("some played", left <= 6400, "the rest back", audio_unqueue() == left, audio_queued(), audio_unqueue());
+    quit();
+}
+CB
+start 1
+printed 1 "pushed 4800 4800 9600"
+printed 1 "some played true the rest back true 0 0"
+wait
 # a signal is the end as well; the program's own quit() is not news to it
 cat > "$main" <<'CB'
 int n;

@@ -51,6 +51,13 @@ static int64_t virtual_ms = -1;
 static struct timespec t0;
 static struct timespec tick_t0;         /* when the ticks being run were due to begin */
 
+static int64_t mono_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+
 #ifdef CB_SDL
 static SDL_Window *win;
 static SDL_Renderer *ren;
@@ -130,12 +137,6 @@ static pthread_mutex_t vb_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t vb_cv = PTHREAD_COND_INITIALIZER;
 static uint64_t vb_count, vb_seen;
 static struct timespec vb_time;         /* when the last one came */
-
-static int64_t mono_ns(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
-}
 
 /* The system tells of a refresh by its own clock, evenly, though the news of it may arrive late on a busy
  * machine. Its time is that of the picture, a little after the news at best: the most it was ahead of
@@ -288,16 +289,25 @@ static float *au_keep;
 static uint64_t au_pushed, au_underruns;
 static float au_peak;
 static double au_sumsq;
-static int au_state;                    /* 0 not opened, 1 open, -1 unavailable */
+enum { AU_NONE, AU_OPEN, AU_ABSENT, AU_CLOSED };
+static int au_state;                    /* the sound device: not asked for yet; open; there is none; closed until there is something to play */
+static int au_hz = 60;                  /* ticks per second, for a queue that drains by the tick */
+static int64_t au_clock;                /* how far a queue without a device has been drained, by the clock (ns) */
+
+static uint32_t au_left(void) { return __atomic_load_n(&au_w, __ATOMIC_SEQ_CST) - __atomic_load_n(&au_r, __ATOMIC_SEQ_CST); }
+
 #ifdef CB_SDL
 static SDL_AudioDeviceID au_dev;
 
 static void au_callback(void *user, Uint8 *stream, int len) {
     (void)user;
     float *out = (float *)stream;
-    uint32_t frames = (uint32_t)len / (2 * sizeof(float));
-    uint32_t r = __atomic_load_n(&au_r, __ATOMIC_RELAXED), w = __atomic_load_n(&au_w, __ATOMIC_ACQUIRE);
-    uint32_t n = w - r < frames ? w - r : frames;
+    uint32_t frames = (uint32_t)len / (2 * sizeof(float)), r = __atomic_load_n(&au_r, __ATOMIC_ACQUIRE), n;
+    /* they are its own from here on, and no longer to be taken back (audio_unqueue) */
+    do {
+        n = __atomic_load_n(&au_w, __ATOMIC_ACQUIRE) - r;
+        if (n > frames) n = frames;
+    } while (!__atomic_compare_exchange_n(&au_r, &r, r + n, 0, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE));
     for (uint32_t i = 0; i < n; i++) {
         uint32_t at = (r + i) & (AU_CAP - 1);
         out[i * 2] = au_ring[at * 2];
@@ -307,16 +317,19 @@ static void au_callback(void *user, Uint8 *stream, int len) {
 #if defined(__APPLE__) && defined(CB_NATIVE_GPU)
     movie_audio(out, frames);
 #endif
-    if (n < frames && w) __atomic_add_fetch(&au_underruns, 1, __ATOMIC_RELAXED);
-    __atomic_store_n(&au_r, r + n, __ATOMIC_RELEASE);
+    if (n < frames && r + n) __atomic_add_fetch(&au_underruns, 1, __ATOMIC_RELAXED);
 }
-#endif
 
-static void au_open(void) {
-    au_state = -1;
-#ifdef CB_SDL
-    if (headless && !term_in_use()) return;     /* a program in a terminal can still be heard */
-    if (SDL_InitSubSystem(SDL_INIT_AUDIO)) return;
+/* The device is opened and closed on a thread of its own, for either can take a while. It is closed once
+ * the program has slept for some time with nothing queued, or it would wake the machine a hundred times a
+ * second for silence. One that ticks on keeps it, so that its next sound comes at once. */
+static pthread_mutex_t au_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t au_cv = PTHREAD_COND_INITIALIZER;
+static pthread_t au_thread;
+static int au_running, au_stop;
+
+static int au_open(void) {
+    if (!SDL_WasInit(SDL_INIT_AUDIO) && SDL_InitSubSystem(SDL_INIT_AUDIO)) return 0;
     SDL_AudioSpec want, have;
     SDL_zero(want);
     want.freq = AU_RATE;
@@ -325,26 +338,108 @@ static void au_open(void) {
     want.samples = 512;
     want.callback = au_callback;
     au_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
-    if (!au_dev) return;
-    SDL_PauseAudioDevice(au_dev, 0);
-    au_state = 1;
+    if (au_dev) SDL_PauseAudioDevice(au_dev, 0);
+    return au_dev != 0;
+}
+
+static int au_needed(void) {
+#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
+    if (movie_recording()) return 1;
 #endif
+    return au_left() || !cb_waiting();
+}
+
+static void *au_main(void *arg) {
+    (void)arg;
+    int still = 0;
+    pthread_mutex_lock(&au_mu);
+    while (!au_stop) {
+        int open = __atomic_load_n(&au_state, __ATOMIC_SEQ_CST) == AU_OPEN;
+        if (!open && !au_left()) { pthread_cond_wait(&au_cv, &au_mu); continue; }
+        if (open && (still = au_needed() ? 0 : still + 1) < 5) {
+            struct timespec until;
+            clock_gettime(CLOCK_REALTIME, &until);
+            until.tv_nsec += 500000000;
+            if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
+            pthread_cond_timedwait(&au_cv, &au_mu, &until);
+            continue;
+        }
+        still = 0;
+        if (open) __atomic_store_n(&au_state, AU_CLOSED, __ATOMIC_SEQ_CST);     /* what is pushed from here on opens it again */
+        pthread_mutex_unlock(&au_mu);
+        if (open) {
+            SDL_CloseAudioDevice(au_dev);
+            au_dev = 0;
+        } else {
+            int ok = au_open();
+            if (!ok) __atomic_store_n(&au_clock, mono_ns(), __ATOMIC_RELAXED);
+            __atomic_store_n(&au_state, ok ? AU_OPEN : AU_ABSENT, __ATOMIC_SEQ_CST);
+            if (!ok) return NULL;
+        }
+        pthread_mutex_lock(&au_mu);
+    }
+    pthread_mutex_unlock(&au_mu);
+    return NULL;
+}
+#endif
+
+/* something is queued: see that it is played */
+static void au_begin(void) {
+    int s = __atomic_load_n(&au_state, __ATOMIC_SEQ_CST);
+    if (s == AU_OPEN || s == AU_ABSENT) return;
+#ifdef CB_SDL
+    if (!headless || term_in_use()) {   /* a program in a terminal can be heard */
+        pthread_mutex_lock(&au_mu);
+        if (!au_running) au_running = pthread_create(&au_thread, NULL, au_main, NULL) == 0;
+        else pthread_cond_signal(&au_cv);
+        int ok = au_running;
+        pthread_mutex_unlock(&au_mu);
+        if (ok) return;
+    }
+#endif
+    au_clock = mono_ns();
+    __atomic_store_n(&au_state, AU_ABSENT, __ATOMIC_SEQ_CST);
+}
+
+/* Without a device the queue drains as if there were one: as time goes by, or where that is counted in
+ * ticks, by the tick and what was slept. */
+static void au_drain(uint32_t take) {
+    uint32_t r = au_r, avail = au_w - r;
+    if (take > avail) { if (au_w) au_underruns++; take = avail; }
+    __atomic_store_n(&au_r, r + take, __ATOMIC_SEQ_CST);
+}
+
+static void au_elapse(void) {
+    if (virtual_ms >= 0 || __atomic_load_n(&au_state, __ATOMIC_SEQ_CST) != AU_ABSENT) return;
+    int64_t now = mono_ns(), take = (now - au_clock) * AU_RATE / 1000000000;
+    if (take <= 0) return;
+    au_clock += take * 1000000000 / AU_RATE;
+    if (!au_left()) au_clock = now;     /* the next sound begins when it is pushed */
+    else au_drain(take > AU_CAP ? AU_CAP : (uint32_t)take);
 }
 
 static int32_t f_audio_rate(CbCtx *c) { (void)c; return AU_RATE; }
 
 static int32_t f_audio_queued(CbCtx *c) {
     (void)c;
-    return (int32_t)(au_w - __atomic_load_n(&au_r, __ATOMIC_ACQUIRE));
+    au_elapse();
+    return (int32_t)au_left();
+}
+
+/* takes back what was pushed and is not with the device yet; returns the frames */
+static int32_t f_audio_unqueue(CbCtx *c) {
+    (void)c;
+    au_elapse();
+    return (int32_t)(au_w - __atomic_exchange_n(&au_r, au_w, __ATOMIC_SEQ_CST));
 }
 
 /* queues interleaved left/right samples; returns the frames accepted */
 static int32_t f_audio_push(CbCtx *c, CbSlice samples) {
-    if (!au_state) au_open();
+    au_elapse();
     const float *src = samples.p;
     uint32_t frames = samples.n / 2;
     uint32_t r = __atomic_load_n(&au_r, __ATOMIC_ACQUIRE), w = au_w;
-    uint32_t space = AU_CAP - (w - r);
+    uint32_t space = AU_CAP - 4096 - (w - r);           /* the rest may still be on its way out */
     if (frames > space) frames = space;
     c->budget -= frames / 8 + 1;
     for (uint32_t i = 0; i < frames * 2; i++) {
@@ -360,16 +455,15 @@ static int32_t f_audio_push(CbCtx *c, CbSlice samples) {
         au_sumsq += (double)v * v;
     }
     au_pushed += frames;
-    __atomic_store_n(&au_w, w + frames, __ATOMIC_RELEASE);
+    __atomic_store_n(&au_w, w + frames, __ATOMIC_SEQ_CST);
+    if (frames) au_begin();
     return (int32_t)frames;
 }
 
-/* without a sound device the queue drains at the real rate, one tick at a time */
+/* after each tick */
 void floor_audio_tick(void) {
-    if (au_state == 1) return;
-    uint32_t r = au_r, avail = au_w - r, take = AU_RATE / 60;
-    if (take > avail) { if (au_w) au_underruns++; take = avail; }
-    au_r = r + take;
+    if (virtual_ms < 0) { au_elapse(); return; }
+    if (au_state == AU_ABSENT) au_drain((uint32_t)(AU_RATE / au_hz));
 }
 
 void floor_audio_stats(Buf *b) {
@@ -377,7 +471,8 @@ void floor_audio_stats(Buf *b) {
     buf_printf(b, "%llu frames pushed (%.2f s at %d Hz), %d queued, peak %.3f, rms %.3f, %llu underruns, %s\n", (unsigned long long)au_pushed, secs,
                AU_RATE, (int)(au_w - __atomic_load_n(&au_r, __ATOMIC_ACQUIRE)), (double)au_peak, au_pushed ? sqrt(au_sumsq / (double)(au_pushed * 2)) : 0.0,
                (unsigned long long)__atomic_load_n(&au_underruns, __ATOMIC_RELAXED),
-               au_state == 1 ? "playing on the sound device" : au_state ? "no sound device, draining virtually" : "nothing pushed yet");
+               au_state == AU_OPEN ? "playing on the sound device" : au_state == AU_ABSENT ? "no sound device, draining virtually" :
+               au_state == AU_CLOSED ? "the sound device is closed until there is something to play" : au_pushed ? "opening the sound device" : "nothing pushed yet");
 }
 
 /* writes the last few seconds that were pushed as a 16-bit WAV */
@@ -1050,6 +1145,7 @@ void floor_fill_host(CbHost *h) {
     h->audio_rate = f_audio_rate;
     h->audio_queued = f_audio_queued;
     h->audio_push = f_audio_push;
+    h->audio_unqueue = f_audio_unqueue;
     h->local_time = f_local_time;
     h->input_next = f_input_next;
     h->window_title = f_window_title;
@@ -1113,6 +1209,7 @@ int floor_init(RunOpts *o, const char *title) {
     fbh = o->height;
     fbscale = o->scale;
     headless = o->headless;
+    au_hz = o->fps > 0 ? o->fps : 60;
     const char *profile = getenv("CBANG_PROFILE_CLOCK");
     profile_clock = headless && profile && !strcmp(profile,"1");
     fb = calloc((size_t)fbw * (size_t)fbh, sizeof *fb);
@@ -2310,6 +2407,13 @@ void floor_shutdown(void) {
 #endif
     gpu_shutdown();
 #ifdef CB_SDL
+    if (au_running) {
+        pthread_mutex_lock(&au_mu);
+        au_stop = 1;
+        pthread_cond_signal(&au_cv);
+        pthread_mutex_unlock(&au_mu);
+        pthread_join(au_thread, NULL);
+    }
     if (au_dev) SDL_CloseAudioDevice(au_dev);
 #ifdef CB_DISPLAYLINK
     stop_display_link();
@@ -2346,7 +2450,12 @@ void floor_restart(void) {
     floor_wake();
 }
 
-void floor_set_virtual_ms(int64_t ms) { virtual_ms = ms; }
+/* before each tick, where time is counted in them */
+void floor_set_virtual_ms(int64_t ms) {
+    int64_t slept = ms - virtual_ms - (1000 + au_hz - 1) / au_hz;       /* beyond the last tick itself */
+    if (virtual_ms >= 0 && slept > 0 && au_state == AU_ABSENT) au_drain(slept > 1000 ? AU_CAP : (uint32_t)(slept * AU_RATE / 1000));
+    virtual_ms = ms;
+}
 
 /* Pack RGB a row at a time. Metal supplies padded RGBA rows. Software
  * frames are 0xAARRGGBB words and are only read on the game thread. */

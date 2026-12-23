@@ -254,7 +254,7 @@ static int device_of(const char *name, int *write) {
     if (!strncmp(name, "decoder_", 8)) return DEV_DECODER;
     if (!strcmp(name, "input_next")) return DEV_INPUT;
     if (!strncmp(name, "clip_", 5)) return DEV_CLIP;
-    if (!strcmp(name, "audio_push")) return DEV_AUDIO;
+    if (!strcmp(name, "audio_push") || !strcmp(name, "audio_unqueue")) return DEV_AUDIO;
     if (!strcmp(name, "audio_queued")) { *write = 0; return DEV_AUDIO; }
     if (!strcmp(name, "file_write") || !strcmp(name, "file_remove")) return DEV_FILES;
     if (!strcmp(name, "file_read") || !strcmp(name, "file_size") || !strcmp(name, "file_names") || !strncmp(name, "disk_", 5)) { *write = 0; return DEV_FILES; }

@@ -562,6 +562,7 @@ void tick() {
 | `audio_rate()` | samples per second, per channel: 48000 |
 | `audio_queued()` | frames waiting to be played |
 | `audio_push(samples)` | queue a `const float[]` of interleaved left, right samples from -1 to 1; returns the frames accepted |
+| `audio_unqueue()` | take back what is queued and has not been handed to the sound device yet, as when what plays is paused or jumps; returns the frames |
 
 Each tick, if less than two or three ticks' worth is queued (a tick is 800
 frames), generate the next 800 frames and push them. A queue that runs empty
