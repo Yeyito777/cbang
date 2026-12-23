@@ -2153,14 +2153,18 @@ static void *present_main(void *arg) {
     size_t boot_cap = 0;
     int boot_made_w = 0, boot_made_h = 0;
     double holdoff = 0;
-    int again_ms = 0;
+    int again_ms = 0, owed = 0;         /* owed: a frame was not taken while the program was still busy */
+    /* test hook: pretend the first frames each take this long to show */
+    const char *env = getenv("CBANG_TEST_PRESENT_STALL_MS");
+    int stall_ms = env ? atoi(env) : 0, stalls = 4;
     while (mine && !__atomic_load_n(quit, __ATOMIC_RELAXED)) {
         struct timespec until;
         clock_gettime(CLOCK_REALTIME, &until);
         until.tv_nsec += __atomic_load_n(&event_wait, __ATOMIC_RELAXED) * 1000000L;
         while (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
         pthread_mutex_lock(&shown_mu);
-        if (!shown_dirty) pthread_cond_timedwait(&shown_cv, &shown_mu, &until);
+        if (!shown_dirty && !(owed && cb_waiting())) pthread_cond_timedwait(&shown_cv, &shown_mu, &until);
+        if (owed && cb_waiting()) shown_dirty = 1;
         int dirty = shown_dirty, is_gpu = shown_is_gpu, is_boot = shown_boot;
         if (dirty && !is_gpu && !is_boot) memcpy(mine, shown_fb, (size_t)fbw * (size_t)fbh * sizeof *mine);
         shown_dirty = 0;
@@ -2193,6 +2197,9 @@ static void *present_main(void *arg) {
             shown = gpu_window_present(mine, fbw, fbh, is_gpu);
             if (shown) boot_shown(0);
         }
+        if (shown && stall_ms > 0 && stalls > 0) { SDL_Delay((Uint32)stall_ms); stalls--; }
+        double took = wall_ms() - p0;           /* before the pause below, which is no sign of a slow display */
+        owed = !shown && !is_boot && __atomic_load_n(&win_visible, __ATOMIC_RELAXED);
         /* A program that sleeps until something happens draws no other frame soon, so one the window
          * did not take must be offered again. An invisible window is offered it when it is seen again. */
         if (shown) again_ms = 0;
@@ -2204,7 +2211,6 @@ static void *present_main(void *arg) {
             shown_dirty = 1;
             pthread_mutex_unlock(&shown_mu);
         }
-        double took = wall_ms() - p0;
         pthread_mutex_lock(&vb_mu);
         uint64_t vb_now = vb_count;
         pthread_mutex_unlock(&vb_mu);
@@ -2219,7 +2225,7 @@ static void *present_main(void *arg) {
             shown_at = vb_now;
         } else skipped_presents++;
         pthread_mutex_unlock(&stats_mu);
-        if (took > 100) holdoff = p0 + took + 300;      /* the display is not taking frames: stop offering for a moment */
+        if (!shown && took > 100) holdoff = p0 + took + 300;    /* the display is not taking frames: stop offering for a moment */
 #ifndef CB_DISPLAYLINK
         if (shown && vsync_on && !link_on) vblank_signal(1, 0, mono_ns());
 #endif
