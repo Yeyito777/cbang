@@ -601,7 +601,7 @@ begin() {       # begin N OPTIONS...: a start with --spare from here/, its outpu
     pid=$!
 }
 begin 1 -- first
-printed 1 "in $real/here"
+printed 1 "${d##*/}/here"
 has "$(cat "$d/out1")" "^init false 1 0$"
 has "$(cat "$d/out1")" "^begun 1 first env 1$"
 waits 2
@@ -609,7 +609,7 @@ one=$pid
 # the next start takes the copy that waits: no init of its own, but all else of that start's
 begin 2 -- second word
 two=$pid
-printed 2 "in $real/here"
+printed 2 "${d##*/}/here"
 if grep -q init "$d/out2"; then fail "it did not take the copy that waits"; fi
 has "$(cat "$d/out2")" "^begun 2 second env 2$"
 waits 3
