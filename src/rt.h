@@ -322,6 +322,7 @@ typedef struct CbHost {
     int32_t (*copy_running)(CbCtx *, int32_t n);
     int32_t (*pty_queued)(CbCtx *, int32_t p);
     int32_t (*audio_unqueue)(CbCtx *);
+    int64_t (*frame_us)(CbCtx *);
 } CbHost;
 
 struct CbCtx {

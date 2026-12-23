@@ -139,19 +139,27 @@ static uint64_t vb_count, vb_seen;
 static struct timespec vb_time;         /* when the last one came */
 
 /* The system tells of a refresh by its own clock, evenly, though the news of it may arrive late on a busy
- * machine. Its time is that of the picture, a little after the news at best: the most it was ahead of
- * late is taken off, so that a refresh is never in the future. */
-static int64_t vb_ahead[2];
-static int vb_ahead_n;
+ * machine. The time it gives is that of the picture, somewhat after the news: how much is learnt from the last
+ * few, of which most were neither early nor late, and taken off, so that a refresh is when it is usually heard of. */
+static int64_t vb_ahead[32];
+static unsigned vb_told;
+
+static int later_first(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return x > y ? -1 : x < y;
+}
 
 /* n refreshes have passed, the last at `at` by the system's word (0 if it gives none), as of `now` */
 static void vblank_signal(int n, int64_t at, int64_t now) {
     if (at) {
-        if (++vb_ahead_n == 240) { vb_ahead[1] = vb_ahead[0]; vb_ahead[0] = 0; vb_ahead_n = 0; }
-        if (at - now > vb_ahead[0]) vb_ahead[0] = at - now;
-        at -= vb_ahead[0] > vb_ahead[1] ? vb_ahead[0] : vb_ahead[1];
+        int64_t sorted[32];
+        vb_ahead[vb_told++ % 32] = at - now;
+        unsigned have = vb_told < 32 ? vb_told : 32;
+        memcpy(sorted, vb_ahead, have * sizeof *sorted);
+        qsort(sorted, have, sizeof *sorted, later_first);
+        at -= sorted[have / 4];
     }
-    if (!at || now - at > 1000000000) at = now;
+    if (!at || now - at > 1000000000 || at - now > 1000000000) at = now;
     pthread_mutex_lock(&vb_mu);
     vb_count += (uint64_t)n;
     vb_time = (struct timespec){ (time_t)(at / 1000000000), (long)(at % 1000000000) };
@@ -948,6 +956,15 @@ static int32_t f_tick_us(CbCtx *c) {
     return us < 0 ? 0 : us > 2000000000 ? 2000000000 : (int32_t)us;
 }
 
+static int64_t f_time_us(CbCtx *c);
+
+/* The refresh this tick belongs to, on time_us's clock. News of one that came sooner than usual is no reason
+ * to move its time: it may lie a little ahead. */
+static int64_t f_frame_us(CbCtx *c) {
+    if ((virtual_ms >= 0 && !profile_clock) || !tick_t0.tv_sec) return f_time_us(c);
+    return (int64_t)(tick_t0.tv_sec - t0.tv_sec) * 1000000 + (tick_t0.tv_nsec - t0.tv_nsec) / 1000;
+}
+
 static int32_t f_time_ms(CbCtx *c) {
     (void)c;
     if (virtual_ms >= 0) return (int32_t)virtual_ms;
@@ -1165,6 +1182,7 @@ void floor_fill_host(CbHost *h) {
     h->compose_cursor = f_compose_cursor;
     h->option_is_alt = f_option_is_alt;
     h->time_us = f_time_us;
+    h->frame_us = f_frame_us;
     h->random_bytes = f_random_bytes;
     h->utc_ms = f_utc_ms;
     gpu_fill_host(h);

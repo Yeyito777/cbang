@@ -315,6 +315,7 @@ static const Builtin builtins[] = {
     { "file_names", "iS", NULL, "file_names", 0, 27 },
     { "copy_running", "bi", NULL, "copy_running", 0, 27 },
     { "pty_queued", "ii", NULL, "pty_queued", 0, 27 },
+    { "frame_us", "l", NULL, "frame_us", 0, 27 },
     { "audio_unqueue", "i", NULL, "audio_unqueue", 0, 27 },
     { NULL, NULL, NULL }
 };

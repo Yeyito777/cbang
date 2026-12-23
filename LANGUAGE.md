@@ -541,16 +541,16 @@ sleeps no longer than what it has queued.
 | `tick_early()` | whether this tick came because something happened, before the time the last one asked for |
 | `refresh_us()` | the time between two of the display's refreshes, in microseconds (of a display at 60 Hz where there is none) |
 
-The last of these calls in a tick is the one that counts. `tick_us()` in a tick
-that waited for a refresh says how long ago that refresh was, by the system's
-own word, however late the news of it came: `time_us() - tick_us()` moves on
-evenly from frame to frame, and is what to reckon a movement by.
+The last of these calls in a tick is the one that counts. `frame_us()` is when the
+refresh was that this tick belongs to, as a `long` on `time_us()`'s clock. It is by the system's
+own word, however late the news of it came, so it moves on
+evenly from frame to frame: reckon movement by it, and not by the time it is now.
 
 ```c
 void tick() {
     while (input_next(ev)) { try take_input(); }
     if (!moving) { tick_wait(-1); return; }
-    if (!tick_early()) { try move_to(time_us() - tick_us()); try draw(); }
+    if (!tick_early()) { try move_to(frame_us()); try draw(); }
     tick_wait_frame();
 }
 ```
