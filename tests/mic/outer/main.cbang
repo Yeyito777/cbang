@@ -1,0 +1,15 @@
+// A terminal for the program under test: runs one shell command in a pty until it ends.
+int p; byte cmd[1000]; byte got[4096];
+void init() {
+    byte line[900];
+    int n = try arg_read(0, line);
+    byte sh[] = { 's', 'h', 0, '-', 'c', 0 };
+    for (int i = 0; i < 6; i++) { try cmd[i] = try sh[i]; }
+    for (int i = 0; i < n; i++) { try cmd[6 + i] = try line[i]; }
+    p = try pty_open(cmd, 6 + n, "", 0, "", 80, 24);
+}
+void tick() {
+    int n = try pty_read(p, got);
+    if (n < 0) { quit(); }
+    if (n == 0) { tick_wait(-1); }
+}

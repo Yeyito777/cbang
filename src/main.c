@@ -20,8 +20,8 @@ static void usage(void) {
         "      --scale N          window pixels per buffer pixel (default 3)\n"
         "      --many             start even if DIR is running already, as another copy of it\n"
         "      --allow WHAT       let the program use what it cannot by itself: pty (start other\n"
-        "                         programs), clipboard (read it), files (read any of yours);\n"
-        "                         several with commas: pty,clipboard\n"
+        "                         programs), clipboard (read it), files (read any of yours),\n"
+        "                         microphone (listen); several with commas: pty,clipboard\n"
         "      --class NAME       the name window managers know the window's kind by (Linux);\n"
         "                         INSTANCE,CLASS for both of X11's\n"
         "      --hidden           do not show the window until the program does (window_show)\n"
@@ -42,7 +42,7 @@ static void usage(void) {
         "  cbang record DIR FILE  start a Metal canvas and stereo sound recording (MP4)\n"
         "  cbang record-stop DIR  finish the current recording\n"
 #endif
-        "  cbang audio DIR        how much sound was pushed, its peak and rms\n"
+        "  cbang audio DIR        how much sound was pushed, its peak and rms; the microphone\n"
         "  cbang gpu DIR          the GPU canvas, frames, draws and live objects\n"
         "  cbang net DIR          sockets, connections and traffic\n"
         "  cbang pty DIR          the programs it runs in ptys\n"
@@ -318,7 +318,7 @@ static int cmd_status(const char *arg) {
     return told ? 0 : -1;
 }
 
-/* --allow pty,clipboard,files */
+/* --allow pty,clipboard,files,microphone */
 static int allowed(const char *list) {
     int all = 0;
     while (*list) {
@@ -326,6 +326,7 @@ static int allowed(const char *list) {
         if (n == 3 && !strncmp(list, "pty", 3)) all |= CB_ALLOW_PTY;
         else if (n == 9 && !strncmp(list, "clipboard", 9)) all |= CB_ALLOW_CLIPBOARD;
         else if (n == 5 && !strncmp(list, "files", 5)) all |= CB_ALLOW_FILES;
+        else if (n == 10 && !strncmp(list, "microphone", 10)) all |= CB_ALLOW_MICROPHONE;
         else return -1;
         list += n;
         if (*list == ',') list++;
@@ -485,7 +486,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--hidden")) o.hidden = 1;
         else if (!strcmp(a, "--allow") && i + 1 < argc) {
             int what = allowed(argv[++i]);
-            if (what < 0) { fprintf(stderr, "cbang: --allow takes pty, clipboard or files, or several with commas between\n"); return 1; }
+            if (what < 0) { fprintf(stderr, "cbang: --allow takes pty, clipboard, files or microphone, or several with commas between\n"); return 1; }
             o.allow |= what;
         } else if (!strcmp(a, "--class") && i + 1 < argc) {
             o.class = argv[++i];

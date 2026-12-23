@@ -103,9 +103,9 @@ below exists to keep the two cleanly separable.
 - What reaches past the program's own directory into the user's other work is
   off until the person who starts it says so: `--allow pty` to start other
   programs, `--allow clipboard` to read what they copied, `--allow files` to
-  read their files. A program's code can come from another machine (above),
-  and must not bring that with it. Writing the clipboard is always allowed, as
-  it is for a web page.
+  read their files, `--allow microphone` to listen. A program's code can come
+  from another machine (above), and must not bring that with it. Writing the
+  clipboard is always allowed, as it is for a web page.
 - A terminal is a device like the window, and as bare: bytes in, bytes out, its
   size. Reading escape codes and drawing text are the program's work. What is
   the floor's is that it is always given back as it was found, crash or not,
@@ -123,6 +123,9 @@ below exists to keep the two cleanly separable.
   these are exact and never change. It gives back plain bytes and samples with
   their times, and leaves clocks, containers, colours and speakers to the
   program: none of those has one right answer.
+- Opus, the sound of calls, works on the calling thread, a packet at a time.
+  Decoding beside the program would only add delay, which in a conversation is
+  what matters most.
 - No floor call waits. Whatever takes time (a name lookup, the compiler, the
   GPU) happens elsewhere, and the call says `Busy` or returns a state to ask
   about later.
