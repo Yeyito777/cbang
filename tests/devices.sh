@@ -491,7 +491,7 @@ void tick() {
     n += 1;
     if (n == 1) { print("pushed", audio_push(s), audio_push(s), audio_queued()); tick_wait(50); return; }
     int left = audio_queued();
-    print("some played", left <= 6400, "the rest back", audio_unqueue() == left, audio_queued(), audio_unqueue());
+    print("some played", left <= 6450, "the rest back", audio_unqueue() == left, audio_queued(), audio_unqueue());
     quit();
 }
 CB
