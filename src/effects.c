@@ -246,7 +246,9 @@ static int device_of(const char *name, int *write) {
     if (!strcmp(name, "clear") || !strcmp(name, "pixel") || !strcmp(name, "rect") || !strcmp(name, "blit")) return DEV_SCREEN;
     if (!strcmp(name, "rand")) return DEV_RNG;
     if (!strcmp(name, "mouse_capture") || !strcmp(name, "mouse_show") || !strcmp(name, "window_title") || !strcmp(name, "mouse_shape") || !strcmp(name, "window_attention") ||
-        !strncmp(name, "prop_", 5) || !strcmp(name, "tick_wait")) return DEV_WINDOW;
+        !strcmp(name, "window_show") || !strcmp(name, "window_resize") || !strcmp(name, "window_move") || !strcmp(name, "window_resizable") || !strcmp(name, "window_min_size") ||
+        !strcmp(name, "window_class") || !strcmp(name, "window_text_area") || !strcmp(name, "option_is_alt") || !strcmp(name, "exit_status") ||
+        !strncmp(name, "prop_", 5) || !strncmp(name, "tick_wait", 9)) return DEV_WINDOW;
     if (!strncmp(name, "pty_", 4)) return DEV_PTY;
     if (!strcmp(name, "term_read") || !strcmp(name, "term_write") || !strcmp(name, "term_queued") || !strcmp(name, "term_at_end")) return DEV_TERM;
     if (!strncmp(name, "decoder_", 8)) return DEV_DECODER;
@@ -255,7 +257,7 @@ static int device_of(const char *name, int *write) {
     if (!strcmp(name, "audio_push")) return DEV_AUDIO;
     if (!strcmp(name, "audio_queued")) { *write = 0; return DEV_AUDIO; }
     if (!strcmp(name, "file_write") || !strcmp(name, "file_remove")) return DEV_FILES;
-    if (!strcmp(name, "file_read") || !strcmp(name, "file_size") || !strncmp(name, "disk_", 5)) { *write = 0; return DEV_FILES; }
+    if (!strcmp(name, "file_read") || !strcmp(name, "file_size") || !strcmp(name, "file_names") || !strncmp(name, "disk_", 5)) { *write = 0; return DEV_FILES; }
     if (!strncmp(name, "net_", 4) || !strncmp(name, "udp_", 4) || !strncmp(name, "tcp_", 4) || !strcmp(name, "local_connect") || !strcmp(name, "local_listen")) return DEV_NET;
     if (!strncmp(name, "island_", 7)) return DEV_ISLAND;
     if (!strncmp(name, "source_", 7)) return DEV_SOURCE;

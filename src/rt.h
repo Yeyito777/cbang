@@ -299,6 +299,28 @@ typedef struct CbHost {
     /* floor level 26: files outside the program's directory */
     int (*disk_size)(CbCtx *, CbSlice path, int64_t *out);
     int (*disk_read)(CbCtx *, CbSlice path, int64_t at, CbSlice dst, int32_t *out);
+    /* floor level 27: the window's place and kind, waiting for the display, the end */
+    void (*tick_wait_frame)(CbCtx *);
+    void (*tick_wait_us)(CbCtx *, int32_t us);
+    int32_t (*tick_early)(CbCtx *);
+    int32_t (*refresh_us)(CbCtx *);
+    int32_t (*closing)(CbCtx *);
+    void (*exit_status)(CbCtx *, int32_t status);
+    void (*window_show)(CbCtx *, int32_t on);
+    int32_t (*window_visible)(CbCtx *);
+    void (*window_resize)(CbCtx *, int32_t w, int32_t h);
+    void (*window_move)(CbCtx *, int32_t x, int32_t y);
+    void (*window_resizable)(CbCtx *, int32_t on);
+    void (*window_min_size)(CbCtx *, int32_t w, int32_t h);
+    int (*window_class)(CbCtx *, CbSlice instance, CbSlice kind);
+    void (*window_text_area)(CbCtx *, int32_t x, int32_t y, int32_t w, int32_t h);
+    int32_t (*compose_text)(CbCtx *, CbSlice dst);
+    int32_t (*compose_cursor)(CbCtx *);
+    void (*option_is_alt)(CbCtx *, int32_t on);
+    int32_t (*clip_version)(CbCtx *);
+    int32_t (*file_names)(CbCtx *, CbSlice dst);
+    int32_t (*copy_running)(CbCtx *, int32_t n);
+    int32_t (*pty_queued)(CbCtx *, int32_t p);
 } CbHost;
 
 struct CbCtx {

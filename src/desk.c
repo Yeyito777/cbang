@@ -9,6 +9,7 @@
 #include "cbang.h"
 #include "rt.h"
 #include "floor.h"
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -51,6 +52,8 @@ static void offer_clear(Offer *o) {
     for (int i = 0; i < o->n; i++) free(o->item[i].p);
     memset(o, 0, sizeof *o);
 }
+
+static int clips;                                       /* how often the clipboard has changed; 0 where nobody says */
 
 static int is_text(const char *type) { return !strcmp(type, "text/plain") || !strcmp(type, "text/plain;charset=utf-8"); }
 
@@ -115,12 +118,15 @@ static int nprops;                                      /* both guarded by mu */
 
 /* Names the window system gives a meaning of its own are not the program's to change. */
 static int prop_name(CbSlice s, char out[64]) {
+    static const char *const theirs[] = { "_NET_WM_ICON_NAME" };        /* but these are meant to be set */
     static const char *const kept[] = { "WM_", "_NET_", "_MOTIF_", "_XEMBED", "_GTK_", "_KDE_", "XKLAVIER", "SDL_" };
     int n = cb_textlen(s);
     if (n < 1 || n > 63) return 0;
     memcpy(out, s.p, (size_t)n);
     out[n] = 0;
     if (strspn(out, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.") != (size_t)n) return 0;
+    for (size_t i = 0; i < sizeof theirs / sizeof *theirs; i++)
+        if (!strcmp(out, theirs[i])) return 1;
     for (size_t i = 0; i < sizeof kept / sizeof *kept; i++)
         if (!strncmp(out, kept[i], strlen(kept[i]))) return 0;
     return 1;
@@ -401,13 +407,43 @@ static void x_commands(void) {
     x_ask(type_atom(type));
 }
 
+/* The clipboard changing hands is told by an extension of X, asked for at run time where it is there. */
+static int clip_event = -1;
+static void x_watch_clipboard(void) {
+    void *lib = dlopen("libXfixes.so.3", RTLD_NOW | RTLD_LOCAL);
+    int first, error;
+    Bool (*query)(Display *, int *, int *) = lib ? (Bool (*)(Display *, int *, int *))dlsym(lib, "XFixesQueryExtension") : NULL;
+    void (*select)(Display *, Window, Atom, unsigned long) = lib ? (void (*)(Display *, Window, Atom, unsigned long))dlsym(lib, "XFixesSelectSelectionInput") : NULL;
+    if (!query || !select || !query(dpy, &first, &error)) return;
+    select(dpy, mine, a_clipboard, 7);          /* a new owner, or none */
+    clip_event = first;                         /* XFixesSelectionNotify */
+    __atomic_store_n(&clips, 1, __ATOMIC_RELAXED);
+}
+
+/* Whether others can see the window: on the screen, and not wholly behind other windows. */
+static int obscured;
+static void x_look(void) {
+    XWindowAttributes a;
+    int x = 0, y = 0;
+    Window child;
+    if (!XGetWindowAttributes(dpy, target, &a)) return;
+    XTranslateCoordinates(dpy, target, a.root, 0, 0, &x, &y, &child);
+    floor_uncovered(!obscured && a.map_state == IsViewable && x < WidthOfScreen(a.screen) && y < HeightOfScreen(a.screen) && x + a.width > 0 && y + a.height > 0);
+}
+
 static void *x_main(void *arg) {
     (void)arg;
     while (!__atomic_load_n(&x_stop, __ATOMIC_ACQUIRE)) {
+        int look = 0;
         x_commands();
         while (XPending(dpy)) {
             XEvent e;
             XNextEvent(dpy, &e);
+            if (e.type == clip_event) { __atomic_add_fetch(&clips, 1, __ATOMIC_RELAXED); continue; }
+            if (e.xany.window == target) {
+                if (e.type == VisibilityNotify) { obscured = e.xvisibility.state == VisibilityFullyObscured; look = 1; }
+                look |= e.type == MapNotify || e.type == UnmapNotify || e.type == ConfigureNotify || e.type == ReparentNotify;
+            }
             if (e.type == SelectionNotify) on_selection(&e.xselection);
             else if (e.type == SelectionRequest) on_request(&e.xselectionrequest);
             else if (e.type == PropertyNotify) on_property(&e.xproperty);
@@ -419,6 +455,7 @@ static void *x_main(void *arg) {
                 pthread_mutex_unlock(&mu);
             }
         }
+        if (look) x_look();
         double now = clock_ms();
         int waiting = 0;
         if (take.active && now > take.due) { take.incr = 0; free(take.p); take.p = NULL; take_done(NULL, 0); }
@@ -450,13 +487,14 @@ static int x_start(unsigned long window) {
     target = window;
     mine = XCreateSimpleWindow(dpy, DefaultRootWindow(dpy), -10, -10, 1, 1, 0, 0, 0);
     XSelectInput(dpy, mine, PropertyChangeMask);
-    XSelectInput(dpy, target, PropertyChangeMask);      /* each connection has its own say in what it hears */
+    XSelectInput(dpy, target, PropertyChangeMask | VisibilityChangeMask | StructureNotifyMask);        /* each connection has its own say in what it hears */
     a_clipboard = XInternAtom(dpy, "CLIPBOARD", False);
     a_targets = XInternAtom(dpy, "TARGETS", False);
     a_utf8 = XInternAtom(dpy, "UTF8_STRING", False);
     a_text = XInternAtom(dpy, "TEXT", False);
     a_incr = XInternAtom(dpy, "INCR", False);
     a_answer = XInternAtom(dpy, "CBANG_ANSWER", False);
+    x_watch_clipboard();
     x_running = pthread_create(&x_thread, NULL, x_main, NULL) == 0;
     return x_running;
 }
@@ -613,6 +651,7 @@ void desk_after_tick(void) {
 #endif
         pthread_mutex_unlock(&mu);
         memset(&staged[w], 0, sizeof staged[w]);
+        if (!backend && w == 0) __atomic_add_fetch(&clips, 1, __ATOMIC_RELAXED);
 #ifdef CB_X11
         if (backend == 1) x_nudge();
 #endif
@@ -672,6 +711,20 @@ static int32_t k_state(CbCtx *c) {
     int s = state;
     pthread_mutex_unlock(&mu);
     return s;
+}
+
+/* A number that is another one whenever the clipboard was changed, by anybody. */
+static int32_t k_version(CbCtx *c) {
+    c->budget -= 100;
+#ifdef __APPLE__
+    if (backend == 2) {
+        void *pool = objc_autoreleasePoolPush();
+        long n = MSG(long, id, SEL)(pasteboard(), sel_registerName("changeCount"));
+        objc_autoreleasePoolPop(pool);
+        return (int32_t)n;
+    }
+#endif
+    return __atomic_load_n(&clips, __ATOMIC_RELAXED);
 }
 
 static int32_t k_size(CbCtx *c) {
@@ -866,6 +919,7 @@ void desk_shutdown(void) {
 void desk_fill_host(CbHost *h) {
     h->clip_write = k_write;
     h->clip_request = k_request;
+    h->clip_version = k_version;
     h->clip_state = k_state;
     h->clip_size = k_size;
     h->clip_read = k_read;

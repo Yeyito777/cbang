@@ -275,9 +275,9 @@ ev 3 97 0 0 0 97 97
 ev 3 233 0 0 0 233 233
 ev 3 128512 0 0 0 128512 128512
 ev 4 20 40 0 0 20 40
-ev 5 1 0 0 0 20 40
+ev 5 1 0 0 1 20 40
 ev 7 0 -1500 0 0 20 40
-ev 6 1 0 0 0 20 40
+ev 6 1 0 0 1 20 40
 W
 grep '^ev' "$d/out1" > "$d/got" || true
 cmp -s "$d/want" "$d/got" || { diff "$d/want" "$d/got" >&2 || true; fail "events"; }
@@ -395,6 +395,111 @@ start 1 --many                               # and a new one takes the first fre
 "$cb" quit "$d@1" >/dev/null
 "$cb" quit "$d@2" >/dev/null
 wait
+
+# ---- the last tick, waiting for a frame, waiting for less than a millisecond, names of files, copies
+cat > "$main" <<'CB'
+int n; int stage; long began; int early; int frames; int shorts; byte b[256]; int p; int filled;
+int put(byte[] to, int at, const byte[] text) {
+    for (int i = 0; i < len(text); i++) { try to[at + i] = try text[i]; }
+    return len(text);
+}
+void init() { began = time_us(); exit_status(7); print("version", clip_version()); }
+void tick() {
+    n += 1;
+    if (closing()) {
+        print("closing at stage", stage, "early", tick_early(), "copy 1", copy_running(1), "copy 2", copy_running(2), "copy 0", copy_running(0));
+        try file_write("deep/last", "bye", 3);
+        exit_status(stage);
+        return;
+    }
+    if (stage == 0) {                       // frames, by the clock: there is no display
+        frames += 1;
+        if (tick_early()) { early += 1; }
+        if (frames == 40) {
+            int ms = (int)((time_us() - began) / 1000);
+            print("40 frames at", refresh_us(), ms > 600 && ms < 1500, "early", early);
+            stage = 1; frames = 0; began = time_us();
+        }
+        tick_wait_frame();
+        return;
+    }
+    if (stage == 1) {
+        shorts += 1;
+        if (shorts == 100) {
+            int us = (int)(time_us() - began);
+            us -= 100 * 1000000 / 60;       // without a window each tick counts for its 60th of a second; the rest it slept
+            print("100 short sleeps", us >= 29000 && us < 600000);
+            stage = 2;
+            try file_write("b.txt", "1", 1);
+            try file_write("deep/a.txt", "22", 2);
+            int m = file_names(b);
+            byte four[4]; print("names", m, file_names(four), try four[0] == 0);
+            fill(b, 0);
+            m = file_names(b);
+            int lines = 0;
+            for (int i = 0; i < m; i++) { if (try b[i] == '\n') { lines += 1; } }
+            print("lines", lines);
+            try clip_write(CLIP_COPIED, "text/plain", "x", 1);
+            byte args[32];
+            copy(args, "sleep"); args[6] = '9';
+            p = try pty_open(args, 7, "", 0, "", 80, 24);
+            byte line[1000];
+            fill(line, 'x'); line[999] = '\n';
+            for (int i = 0; i < 200; i++) { try pty_write(p, line, 1000); }
+            print("queued", pty_queued(p) > 100000, pty_queued(0));
+        }
+        tick_wait_us(300);
+        return;
+    }
+    if (stage == 2) {
+        print("version", clip_version(), "compose", compose_text(b), compose_cursor(), "visible", window_visible());
+        window_resize(100, 100); window_move(5, 5); window_show(false); window_resizable(false); window_min_size(10, 10);
+        window_text_area(1, 2, 3, 4); option_is_alt(true);
+        try window_class("one two", "Three");
+        window_class("", "Three") catch { print("no name"); }
+        try prop_set("_NET_WM_ICON_NAME", "icon");
+        prop_set("_NET_WM_NAME", "x") catch { print("not that one"); }
+        stage = 3;
+    }
+    if (tick_early()) { print("early for key"); stage = 4; }
+    tick_wait(60000);
+}
+CB
+rm -rf "$d/data"
+start 1 --allow pty,clipboard --many
+printed 1 "version 0"
+printed 1 "40 frames at 16667 true early 0"
+printed 1 "100 short sleeps true"
+printed 1 "names 17 17 true"
+printed 1 "lines 2"
+printed 1 "queued true 0"
+printed 1 "version 1 compose 0 0 visible true"
+printed 1 "no name"
+printed 1 "not that one"
+"$cb" key "$d" KEY_Q 1 >/dev/null
+printed 1 "early for key"
+"$cb" quit "$d" >/dev/null
+rc=0; wait $! || rc=$?
+[ $rc = 4 ] || fail "exit status $rc"
+printed 1 "closing at stage 4 early true copy 1 true copy 2 false copy 0 false"
+[ "$(cat "$d/data/deep/last")" = bye ] || fail "what the last tick wrote"
+# a signal is the end as well; the program's own quit() is not news to it
+cat > "$main" <<'CB'
+int n;
+void init() { }
+void tick() { n += 1; if (closing()) { print("last tick", n); return; } if (key_pressed(KEY_Q)) { print("by itself"); quit(); } tick_wait(-1); }
+CB
+start 1
+sleep 0.2
+kill -TERM $!
+wait $! || fail "exit status after SIGTERM"
+printed 1 "last tick 2"
+start 1
+sleep 0.2
+"$cb" key "$d" KEY_Q 1 >/dev/null
+wait $! || fail "exit status after quit()"
+printed 1 "by itself"
+if grep -q "last tick" "$d/out1"; then fail "a last tick after quit()"; fi
 
 # ---- a new holder takes over what the program was given, but no running ptys
 cat > "$main" <<'CB'

@@ -456,6 +456,17 @@ static int p_resize(CbCtx *c, int32_t h, int32_t cols, int32_t rows, int32_t xp,
     return e;
 }
 
+/* how much of what was written the child has not taken yet */
+static int32_t p_queued(CbCtx *c, int32_t h) {
+    (void)c;
+    Pty *t = get(h);
+    if (!t) return 0;
+    pthread_mutex_lock(&t->mu);
+    size_t n = t->ended ? 0 : t->in.n;
+    pthread_mutex_unlock(&t->mu);
+    return (int32_t)n;
+}
+
 static int32_t p_state(CbCtx *c, int32_t h) {
     (void)c;
     Pty *t = get(h);
@@ -555,6 +566,7 @@ void pty_shutdown(void) {
 }
 
 void pty_fill_host(CbHost *h) {
+    h->pty_queued = p_queued;
     h->pty_open = p_open;
     h->pty_read = p_read;
     h->pty_write = p_write;

@@ -3,6 +3,7 @@
 #include "cbang.h"
 #include "rt.h"
 #include "floor.h"
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -73,7 +74,13 @@ static uint64_t ticks_per_frame[4];
  * a byte in the pipe is only spent when the game's thread is in there. */
 static int wake_pipe[2] = { -1, -1 };
 static int news, dozing;                /* something happened that no tick has seen; the game's thread sleeps */
-static int wait_asked, wait_ms;         /* by the tick under way */
+static int wait_asked, wait_frame;      /* by the tick under way; the second: until the display's next refresh */
+static double wait_len;                 /* in ms; for ever if below 0 */
+static int came_early;                  /* the tick under way came before the time the last one asked for */
+static double frame_base;               /* when the last frame's time began, to go on from by the clock where no display says */
+static int base_by_clock;
+static double frame_due;                /* when the clock says the frame began that the tick under way is for; 0 if it does not say */
+static int link_quiet;                  /* the display let a refresh go by without a word: go by the clock until it speaks again */
 static int waiting;                     /* as of the last tick (read by the presenter) */
 static double asleep_ms;                /* in all, and how many times, for `cbang perf` */
 static uint64_t sleeps;
@@ -100,7 +107,21 @@ int cb_waiting(void) { return __atomic_load_n(&waiting, __ATOMIC_RELAXED); }
 static int copy_no = 1;
 static int32_t h_copy_number(CbCtx *c) { (void)c; return copy_no; }
 
-static void h_tick_wait(CbCtx *c, int32_t ms) { (void)c; wait_asked = 1; wait_ms = ms; }
+static void h_tick_wait(CbCtx *c, int32_t ms) { (void)c; wait_asked = 1; wait_frame = 0; wait_len = ms; }
+static void h_tick_wait_us(CbCtx *c, int32_t us) { (void)c; wait_asked = 1; wait_frame = 0; wait_len = us / 1000.0; }
+static void h_tick_wait_frame(CbCtx *c) { (void)c; wait_asked = wait_frame = 1; }
+static int32_t h_tick_early(CbCtx *c) { (void)c; return came_early; }
+
+/* the time between two of the display's refreshes, or what stands in for it where no display says */
+static double refresh_period(void) {
+    double d = floor_refresh_ms();
+    return d > 0 ? d : frame_ms;
+}
+static int32_t h_refresh_us(CbCtx *c) { (void)c; return (int32_t)(refresh_period() * 1000 + 0.5); }
+
+/* called by whoever hears the display refresh (floor.c): a program waiting for that is woken by it */
+static int frame_dozing;
+void cb_refreshed(void) { if (__atomic_load_n(&frame_dozing, __ATOMIC_SEQ_CST)) wake_poke(); }
 
 static double now_ms(void) {
     struct timespec t;
@@ -577,6 +598,44 @@ static int h_file_read(CbCtx *c, CbSlice name, CbSlice dst, int32_t *out) {
     return read_into(c, xfmt_tmp("%s/data/%s", prog_dir, rel), dst, out);
 }
 
+/* The names of the files in data/, one to a line. Returns the length of the whole list: more than dst
+ * has room for means that it holds only the names that fit. */
+typedef struct { uint8_t *p; size_t room, n; int64_t cost; int cut; } Names;
+static void list_names(Names *l, const char *sub, int depth) {
+    DIR *d = opendir(xfmt_tmp("%s/data/%s", prog_dir, sub));
+    struct dirent *e;
+    while (d && (e = readdir(d))) {
+        char rel[256], path[4096];
+        struct stat st;
+        if (e->d_name[0] == '.' || snprintf(rel, sizeof rel, "%s%s", sub, e->d_name) > 200) continue;
+        if (!cb_name_ok(rel) || snprintf(path, sizeof path, "%s/data/%s", prog_dir, rel) >= (int)sizeof path || stat(path, &st)) continue;
+        l->cost += 100;
+        if (S_ISDIR(st.st_mode)) {
+            strcat(rel, "/");
+            if (depth < 8) list_names(l, rel, depth + 1);
+            continue;
+        }
+        size_t len = strlen(rel);
+        if (!S_ISREG(st.st_mode) || (len > 4 && !strcmp(rel + len - 4, ".tmp"))) continue;     /* the latter: being written */
+        rel[len++] = '\n';
+        if (!l->cut && l->n + len <= l->room) memcpy(l->p + l->n, rel, len);
+        else {
+            if (!l->cut) memset(l->p + l->n, 0, l->room - l->n);
+            l->cut = 1;
+        }
+        l->n += len;
+    }
+    if (d) closedir(d);
+}
+
+static int32_t h_file_names(CbCtx *c, CbSlice dst) {
+    Names l = { dst.p, dst.n, 0, 100, 0 };
+    list_names(&l, "", 0);
+    if (!l.cut) memset(l.p + l.n, 0, l.room - l.n);
+    c->budget -= l.cost;
+    return l.n > INT32_MAX ? INT32_MAX : (int32_t)l.n;
+}
+
 static int h_file_size(CbCtx *c, CbSlice name, int32_t *out) {
     (void)c;
     char rel[256];
@@ -674,7 +733,29 @@ static int tick_hz;
 static int32_t h_tick_rate(CbCtx *c) { (void)c; return tick_hz; }
 
 /* the program asks to end, as if its window were closed: the tick under way finishes, and no other begins */
-static void h_quit(CbCtx *c) { (void)c; set_quit(); }
+static int quit_itself;
+static void h_quit(CbCtx *c) { (void)c; quit_itself = 1; set_quit(); }
+
+/* A program that asks whether it is being closed gets one tick more when it is, to put its things away. */
+static int asks_closing, is_closing;
+static int32_t h_closing(CbCtx *c) { (void)c; asks_closing = 1; return is_closing; }
+
+static int exit_code;
+static void h_exit_status(CbCtx *c, int32_t n) { (void)c; exit_code = n & 255; }
+
+/* whether copy N of this program is running (--many) */
+static void sock_name(const char *dir, int copy, char *out, size_t n);
+static int sock_connect(const char *path);
+static int32_t h_copy_running(CbCtx *c, int32_t n) {
+    char path[108];
+    c->budget -= 200;
+    if (n == copy_no) return 1;
+    if (n < 1 || n > CB_MAX_COPIES) return 0;
+    sock_name(prog_dir, n, path, sizeof path);
+    int fd = access(path, F_OK) ? -1 : sock_connect(path);
+    if (fd >= 0) close(fd);
+    return fd >= 0;
+}
 
 /* the program asks to start again: done after the tick under way (do_restart) */
 static int want_restart;
@@ -1712,6 +1793,7 @@ static void server_poll(void) {
                 if (counted_time()) floor_set_virtual_ms(program_ms());
                 floor_ticks_begin(0);       /* each tick stepped by hand has its whole time */
                 floor_set_behind(0);
+                came_early = 0;
                 run_tick();
                 floor_after_tick(1);
                 tick_no++;
@@ -1834,20 +1916,77 @@ void cb_leave_game_group(void) { }
  * change under way is seen through, without a tick. */
 enum { MAX_WAITS = 1100 };
 
-static void doze(void) {
+/* poll(), but for a time that is not in whole milliseconds */
+static int poll_ms(struct pollfd *p, int n, double ms) {
+    if (ms > 3600000) ms = 3600000;
+    if (ms < 0) ms = 0;
+#ifdef __linux__
+    struct timespec t = { (time_t)(ms / 1000), (long)(fmod(ms, 1000) * 1e6) };
+    return ppoll(p, (nfds_t)n, &t, NULL);
+#else
+    int top = 0;
+    for (int i = 0; i < n; i++) if (p[i].fd > top) top = p[i].fd;
+    if (ms > 100 || top >= FD_SETSIZE) return poll(p, (nfds_t)n, (int)ceil(ms));
+    fd_set rd, wr;
+    FD_ZERO(&rd);
+    FD_ZERO(&wr);
+    for (int i = 0; i < n; i++) {
+        p[i].revents = 0;
+        if (p[i].fd < 0) continue;
+        if (p[i].events & POLLIN) FD_SET(p[i].fd, &rd);
+        if (p[i].events & POLLOUT) FD_SET(p[i].fd, &wr);
+    }
+    struct timeval t = { 0, (int)(ms * 1000) };
+    int got = select(top + 1, &rd, &wr, NULL, &t);
+    for (int i = 0; got > 0 && i < n; i++) {
+        if (p[i].fd < 0) continue;
+        if (FD_ISSET(p[i].fd, &rd)) p[i].revents |= POLLIN;
+        if (FD_ISSET(p[i].fd, &wr)) p[i].revents |= POLLOUT;
+    }
+    return got;
+#endif
+}
+
+/* Returns how many of the display's refreshes the next tick is being told of: some, only if it was waiting for one. */
+static int doze(void) {
     static struct pollfd p[MAX_WAITS];
-    double begun = now_ms(), end = wait_ms < 0 ? INFINITY : begun + wait_ms, soonest = begun + frame_ms;
-    int deep = 0;
+    double begun = now_ms(), end = wait_len < 0 ? INFINITY : begun + wait_len, soonest = begun + frame_ms;
+    int deep = 0, by_frame = wait_frame, refreshes = 0;
+    if (by_frame) {
+        /* Until the display says so. In case it does not, the clock does: a little later than expected
+         * once, and on time from then on until the display is heard again. */
+        double period = refresh_period();
+        end = frame_base + period;
+        if (floor_refresh_ms() > 0 && !link_quiet) end += period / 2;
+        if (end < begun - period || end > begun + 2 * period) end = begun + period;
+    }
+    came_early = 0;
+    __atomic_store_n(&frame_dozing, by_frame, __ATOMIC_SEQ_CST);
     __atomic_store_n(&dozing, 1, __ATOMIC_SEQ_CST);
     while (!quitting() && !__atomic_load_n(&want_restart, __ATOMIC_RELAXED)) {
         char drain[64];
         while (read(wake_pipe[0], drain, sizeof drain) > 0) { }
+        if (by_frame && floor_refresh_new()) {
+            link_quiet = 0;
+            refreshes = floor_wait_vblank(0);
+            if (floor_refresh_at() > frame_base + (base_by_clock ? refresh_period() / 2 : 0)) break;
+            refreshes = 0;                      /* late word of a refresh from before the last tick, or that the clock has given a tick */
+        }
         if (__atomic_load_n(&news, __ATOMIC_SEQ_CST)) {
             swap_poll(0);                       /* the news may be of a change ready to go in */
+            came_early = 1;
             break;
         }
         double now = now_ms();
-        if (now >= end) break;
+        if (now >= end) {
+            if (by_frame) {
+                double period = refresh_period();
+                link_quiet = 1;
+                frame_due = frame_base + period;
+                if (now - frame_due > period || now < frame_due) frame_due = now;
+            }
+            break;
+        }
         double left = end - now;
         if (!deep && now - begun >= 500) { floor_doze(1); deep = 1; }
         if (!deep) left = fmin(left, begun + 500 - now);
@@ -1863,25 +2002,29 @@ static void doze(void) {
         int n = 2, listen_now = now >= soonest;
         if (listen_now) n += net_poll(p + 2, MAX_WAITS - 2);
         else if (net_poll(p + 2, 1)) left = fmin(left, soonest - now);
-        int got = poll(p, (nfds_t)n, left > 3600000 ? 3600000 : (int)ceil(left));
+        int got = poll_ms(p, n, left);
         if (got > 0) {
             int ready = 0;
             for (int i = 2; i < n; i++) ready |= p[i].revents;
             if (p[0].revents) server_poll();
-            if (ready) break;
+            if (ready) { came_early = 1; break; }
         }
 #if defined(__APPLE__) && defined(CB_NATIVE_GPU)
         movie_poll();
 #endif
         if (pend.active) swap_poll(0);
-        if (apply_state == 1) { apply_poll(); if (apply_state != 1) break; }
+        if (apply_state == 1) { apply_poll(); if (apply_state != 1) { came_early = 1; break; } }
     }
     __atomic_store_n(&dozing, 0, __ATOMIC_SEQ_CST);
-    if (deep) floor_doze(0);
+    __atomic_store_n(&frame_dozing, 0, __ATOMIC_SEQ_CST);
+    if (deep) { floor_doze(0); link_quiet = 1; }        /* the display's own signal takes a moment to come back */
+    /* A refresh that came while it slept is over: the next to wait for is one still to come. */
+    if (!by_frame) floor_skip_refreshes();
     double slept = now_ms() - begun;
     asleep_ms += slept;
     sleeps++;
-    if (run_opts->headless) slept_ms += slept;
+    if (run_opts->headless && !by_frame) slept_ms += slept;     /* a frame's time is its tick's own */
+    return refreshes;
 }
 
 /* The game: ticks, commands and swaps. Game time advances in fixed ticks of T
@@ -1910,10 +2053,11 @@ static void *game_main(void *arg) {
     double T = o->fps > 0 ? 1000.0 / o->fps : 0;
     if (T > 0) frame_ms = T;
     double acc = 0, last = now_ms(), grid = last, timer_until = 0;
-    int misses = 0, woken = 0;
+    int misses = 0, woken = 0, woken_by = 0;
     while (!quitting() && (!o->ticks || tick_no < o->ticks)) {
         /* wait for the display's next refresh, if a display is pacing us */
-        int by_display = 0;         /* how many refreshes the game is being told of now (one, unless it ran long) */
+        int by_display = woken_by;  /* how many refreshes the game is being told of now (one, unless it ran long) */
+        woken_by = 0;
         display_ms = o->headless ? 0 : floor_refresh_ms();
         if (display_ms > 0 && !woken && now_ms() >= timer_until) {
             by_display = floor_wait_vblank(display_ms + 4.0);
@@ -1955,10 +2099,18 @@ static void *game_main(void *arg) {
             due = (int)floor(acc / T + 1e-6);
             if (due > 8) { due = 8; acc = 0; } else acc -= due * T;
         }
+        if (!woken) came_early = 0;
         woken = 0;
+        int by_clock = frame_due > 0;       /* where a refresh would have been */
+        if (!came_early) {
+            frame_base = by_display ? floor_refresh_at() : by_clock ? frame_due : loop0;
+            base_by_clock = by_clock;
+        }
         if (!paused) ticks_per_frame[due < 3 ? due : 3]++;
         double handover = 0;
-        floor_ticks_begin(by_display);
+        if (by_clock) floor_ticks_at(frame_due);
+        else floor_ticks_begin(by_display);
+        frame_due = 0;
         for (int i = 0; i < due && !quitting(); i++) {
             floor_set_behind(due - 1 - i);
             if (counted_time()) floor_set_virtual_ms(program_ms());
@@ -1977,6 +2129,7 @@ static void *game_main(void *arg) {
             tick_no++;
             if (o->ticks && tick_no >= o->ticks) break;
             if (__atomic_load_n(&want_restart, __ATOMIC_RELAXED)) break;      /* the rest of the ticks due belong to the program after it */
+            if (cb_waiting() && wake_pipe[0] >= 0) break;       /* it wants no more of them */
         }
         if (due > 0 || stepped) {
             stepped = 0;
@@ -1986,7 +2139,7 @@ static void *game_main(void *arg) {
         }
         if (due > 0 && !paused && cb_waiting() && wake_pipe[0] >= 0) {
             if (o->ticks && tick_no >= o->ticks) break;
-            doze();
+            woken_by = doze();
             woken = 1;
             continue;
         }
@@ -2015,6 +2168,16 @@ static void *game_main(void *arg) {
 #ifdef __APPLE__
     if (tick_timer >= 0) close(tick_timer);
 #endif
+    if (asks_closing && quitting() && !quit_itself && !retired) {
+        is_closing = 1;
+        came_early = 1;
+        if (counted_time()) floor_set_virtual_ms(program_ms());
+        floor_ticks_begin(0);
+        floor_set_behind(0);
+        run_tick();
+        floor_after_tick(0);
+        tick_no++;
+    }
     set_quit();
     floor_wake();
     cb_leave_game_group();
@@ -2031,6 +2194,7 @@ static void do_restart(void) {
     pty_shutdown();
     decode_restart();
     floor_restart();
+    asks_closing = exit_code = 0;
     fprintf(stderr, "cbang: restarted %s at tick %ld\n", prog_dir, tick_no);
     run_entry(cur.m->init, "init");
     floor_after_tick(0);
@@ -2077,6 +2241,14 @@ static int prepare(const char *dir) {
     term_fill_host(&host);
     decode_fill_host(&host);
     host.tick_wait = h_tick_wait;
+    host.tick_wait_us = h_tick_wait_us;
+    host.tick_wait_frame = h_tick_wait_frame;
+    host.tick_early = h_tick_early;
+    host.refresh_us = h_refresh_us;
+    host.closing = h_closing;
+    host.exit_status = h_exit_status;
+    host.copy_running = h_copy_running;
+    host.file_names = h_file_names;
     host.copy_number = h_copy_number;
     host.file_size = h_file_size;
     host.disk_size = h_disk_size;
@@ -2209,5 +2381,5 @@ int cb_run(const char *dir, RunOpts *o) {
     decode_shutdown();
     floor_shutdown();
     fprintf(stderr, "cbang: stopped at tick %ld\n", tick_no);
-    return 0;
+    return exit_code;
 }

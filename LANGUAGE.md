@@ -469,7 +469,7 @@ while (input_next(ev)) {
 | `INPUT_KEY`, `INPUT_KEY_UP` | the key, as `key()` names it; -1 if it has no name | the key by position, as `key_pos()` | 1 if it repeats while held | the character it types by itself, and with the shift, caps lock and alt gr held now (0 if none); ctrl, alt and cmd make no difference |
 | `INPUT_TEXT` | one typed character, as its Unicode number | | | |
 | `INPUT_MOUSE` | how far it moved, right | and down | | where the pointer is |
-| `INPUT_BUTTON`, `INPUT_BUTTON_UP` | the button | | | where the pointer is |
+| `INPUT_BUTTON`, `INPUT_BUTTON_UP` | the button | | which click in a row this is, as the system counts them: 2 for the second of a double click | where the pointer is |
 | `INPUT_WHEEL` | how far, right, in thousandths | and up | how: see below | where the pointer is |
 | `INPUT_FOCUS` | 1 the window has the keyboard, 0 it has lost it | | | |
 | `INPUT_LOST` | how many events there was no room for (more than 4096 in one tick) | | | |
@@ -484,6 +484,15 @@ The wheel's `ev[4]` is `WHEEL_STEPS` for a wheel that clicks: 1000 is one
 click. A touchpad on macOS counts window pixels instead, and says
 `WHEEL_TOUCH` while fingers are on it, `WHEEL_GLIDE` while it runs on by
 itself, and `WHEEL_END` when it has stopped.
+
+Text that is made of several keys in an input method (Japanese, Chinese, an
+accent and its letter) arrives when it is done. `compose_text(dst)` is what is
+being put together meanwhile, returning its length, 0 for nothing, and
+`compose_cursor()` is where in it the cursor is, in bytes. A program that takes
+such text shows it where its own cursor is, and says where that is with
+`window_text_area(x, y, w, h)`, in the window's pixels, so that the system puts
+its list of choices beside it. On macOS the option key makes signs and accents:
+`option_is_alt(true)` has it be a plain alt, for a program that uses alt itself.
 
 Ctrl+V or cmd+V puts the clipboard into `text_input` only. A program that calls
 `input_next` and never `text_input` gets the key, and asks for the clipboard
@@ -518,11 +527,33 @@ program calls it in each tick after which it has nothing to do. What happens
 and wakes it: input, the window changing size, `cbang` commands that give
 input, output from a pty or its end, an answer from the clipboard, a property
 set from outside, data for a socket or a connection being made, a packet from
-an island, something decoded or a decoder with nothing left to do, new code or
+an island, something decoded or a decoder with nothing left to do, the window
+coming into sight or going out of it, new code or
 assets. The tick after a sleep runs at once, not at
 the display's next refresh. A sleeping program costs next to nothing, and its
 window keeps its last picture. Sound does not wake it: one that plays sound
 sleeps no longer than what it has queued.
+
+| Function | |
+|---|---|
+| `tick_wait_us(us)` | the same in microseconds, for a time that is not in whole milliseconds |
+| `tick_wait_frame()` | until the display's next refresh, or until something happens if that comes first. For a program that sleeps when it is still and moves in step with the display when it is not. Where no display says when it refreshes, the clock stands in for it |
+| `tick_early()` | whether this tick came because something happened, before the time the last one asked for |
+| `refresh_us()` | the time between two of the display's refreshes, in microseconds (of a display at 60 Hz where there is none) |
+
+The last of these calls in a tick is the one that counts. `tick_us()` in a tick
+that waited for a refresh says how long ago that refresh was, by the system's
+own word, however late the news of it came: `time_us() - tick_us()` moves on
+evenly from frame to frame, and is what to reckon a movement by.
+
+```c
+void tick() {
+    while (input_next(ev)) { try take_input(); }
+    if (!moving) { tick_wait(-1); return; }
+    if (!tick_early()) { try move_to(time_us() - tick_us()); try draw(); }
+    tick_wait_frame();
+}
+```
 
 **Sound**
 
@@ -884,6 +915,7 @@ void tick() {
 | `file_write(name, src, n)` | *can fail.* Replace the file with the first `n` bytes of `src` |
 | `file_remove(name)` | *can fail.* Delete the file; `NotFound` if there is none |
 | `file_size(name)` | *can fail.* |
+| `file_names(dst)` | the names of all there are, in subdirectories too, one on each line and in no order. Returns the length of the whole list: if that is more than `dst` holds, only the names that fit are in it |
 
 Names use letters, digits, `.`, `_`, `-` and `/` for subdirectories; anything
 that could leave the directory is `BadName`.
@@ -988,6 +1020,7 @@ goes on across swaps.
 | `pty_open(args, n, env, m, dir, cols, rows)` | *can fail.* Start a program. `args` holds its name and arguments as `n` bytes, with a zero byte between them; `n` = 0 starts the user's shell. `env` changes its environment the same way, in `m` bytes: `NAME=value` sets, `NAME` alone removes. `dir` is where it starts (`""`: where this program was started). `NotFound` if there is no such program |
 | `pty_read(pty, dst)` | *can fail.* What it has printed: how many bytes, 0 if nothing new, -1 once it has ended and everything was read. Read until 0 each tick; past 4 MB unread, the program waits |
 | `pty_write(pty, data, n)` | *can fail.* Type `n` bytes; returns how many were taken (all, until 48 MB wait to be read). `IoError` once it is over |
+| `pty_queued(pty)` | how much of what was written it has not read yet, in bytes |
 | `pty_resize(pty, cols, rows, xpixels, ypixels)` | *can fail.* Tell it the terminal's size changed |
 | `pty_state(pty)` | `PTY_RUNNING`, `PTY_EXITED`, or 0 for a handle that is no pty |
 | `pty_status(pty)` | what it returned when it ended, 128 more than the signal that ended it, or -1 while it runs |
@@ -1042,6 +1075,7 @@ void init() {
 | `clip_request(which, type)` | *can fail.* Ask for what is on it; with `""` as the type, for the list of types there are, one on each line. `Busy` while an earlier request waits. Only with `cbang --allow clipboard DIR`, otherwise `NotAllowed` |
 | `clip_state()` | how the last request went: `CLIP_IDLE` (none made), `CLIP_WAITING`, `CLIP_READY`, or `CLIP_NONE`: nothing of that type, or no answer within five seconds |
 | `clip_size()`, `clip_read(at, dst)` | the answer's length in bytes, and as many of them, from `at` on, as `dst` holds; returns the count |
+| `clip_version()` | a number that is another one once anybody has copied something else; 0 where the system does not say. Always allowed |
 
 `which` is `CLIP_COPIED`, or `CLIP_SELECTED` for the text last selected, which
 the middle button pastes on Linux; elsewhere that one is the program's own.
@@ -1055,6 +1089,19 @@ of the units sizes are given in (2.0 on a Retina display). `window_attention()`
 asks the user to look at it, as the system does that, until they do.
 `window_id()` is the number other programs know it by (X11 and macOS; 0 with
 no window).
+
+| Function | |
+|---|---|
+| `window_visible()` | whether any of it can be seen: not hidden, off the screen or wholly behind others, as far as the system says. A program that draws for its own sake can stop while it is false (true with no window) |
+| `window_show(on)` | take it off the screen or put it there. Started with `cbang --hidden DIR`, a program has a window that nobody sees until this |
+| `window_resize(w, h)`, `window_move(x, y)` | ask for another size or place, in real pixels. A window manager that lays windows out itself may not listen; `window_width()` says what became of it |
+| `window_min_size(w, h)`, `window_resizable(on)` | the least the user can make of it; whether they can change its size at all |
+| `window_class(instance, class)` | *can fail.* What window managers know its kind by, on X11 (`WM_CLASS`). They look when it comes on the screen: `cbang --class INSTANCE,CLASS DIR` gives it from the start, `--class CLASS` only the second |
+
+`cbang --bare DIR` is for a program that is no game but a window among others:
+on macOS the picture fills the whole window, with no title bar, and the system is not
+asked for what games want: the screen may go dark as ever, and a compositor
+keeps drawing the desktop.
 
 A window can have **properties**, short texts by name that other programs set
 and read. On X11 they are the window's own (`xprop` shows them); everywhere
@@ -1070,7 +1117,8 @@ and read. On X11 they are the window's own (`xprop` shows them); everywhere
 is the program's. `arg_count()` is how many, and `arg_read(i, dst)`, which *can
 fail*, copies one and returns its length. A directory can run several times
 at once, each with a window and memory of its own, if each is started with
-`--many`; `copy_number()` is which of them this one is, from 1 up. They share
+`--many`; `copy_number()` is which of them this one is, from 1 up, and
+`copy_running(n)` whether there is an `n`th one now. They share
 `data/`.
 
 **The program's own source**: the files under `changeable/`
@@ -1094,6 +1142,12 @@ and the files stay as written until it writes them again.
 **The process**: `quit()` ends the program, the same as its window being
 closed: the tick under way runs to its end, and no other begins. It never
 fails, and works with no window too.
+
+A program that asks `closing()` in its ticks has one more tick when it is being
+ended from outside, by its window's closing, `cbang quit` or a signal, and in
+that one it is true: the place to save. Not after its own `quit()`, which it
+knows of. `exit_status(n)` is what `cbang` returns to whoever started it, 0
+to 255, once it has ended.
 
 `restart()` starts the program again as on a fresh start, with the code it
 has now, in the same process and window: once the tick under way has run to

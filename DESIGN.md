@@ -113,7 +113,11 @@ below exists to keep the two cleanly separable.
 - A program that wants to be still can be: `tick_wait` ends the ticking until
   something happens. It is asked for in each tick, never a mode, so new code
   that knows nothing of it ticks as every program does. What the floor gains
-  that can bring news calls `cb_notify`.
+  that can bring news calls `cb_notify`. `tick_wait_frame` is the same for a
+  program that is moving: the display's refresh is one more thing that wakes it.
+- A refresh is timed by the system's own stamp, never by when a thread of ours
+  heard of it. On a busy machine the two differ by milliseconds, and movement
+  reckoned from the second is uneven.
 - The floor decodes video and compressed sound, though a program could do
   both itself, because machines have hardware for the first and formats like
   these are exact and never change. It gives back plain bytes and samples with

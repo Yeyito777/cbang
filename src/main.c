@@ -22,7 +22,10 @@ static void usage(void) {
         "      --allow WHAT       let the program use what it cannot by itself: pty (start other\n"
         "                         programs), clipboard (read it), files (read any of yours);\n"
         "                         several with commas: pty,clipboard\n"
-        "      --class NAME       the name window managers know the window's kind by (Linux)\n"
+        "      --class NAME       the name window managers know the window's kind by (Linux);\n"
+        "                         INSTANCE,CLASS for both of X11's\n"
+        "      --hidden           do not show the window until the program does (window_show)\n"
+        "      --bare             an ordinary window that is all picture, for what is not a game\n"
         "      -- ARG ...         arguments for the program itself (arg_read)\n"
         "  cbang apply DIR        swap the running program to the current source, then report\n"
         "                         whether the new code is returning Errors (--quick: do not wait)\n"
@@ -478,13 +481,15 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--size") && i + 1 < argc) {
             if (sscanf(argv[++i], "%dx%d", &o.width, &o.height) != 2) { usage(); return 1; }
         } else if (!strcmp(a, "--many")) o.many = 1;
+        else if (!strcmp(a, "--bare")) o.bare = 1;
+        else if (!strcmp(a, "--hidden")) o.hidden = 1;
         else if (!strcmp(a, "--allow") && i + 1 < argc) {
             int what = allowed(argv[++i]);
             if (what < 0) { fprintf(stderr, "cbang: --allow takes pty, clipboard or files, or several with commas between\n"); return 1; }
             o.allow |= what;
         } else if (!strcmp(a, "--class") && i + 1 < argc) {
             o.class = argv[++i];
-            if (!*o.class || strlen(o.class) > 63 || strpbrk(o.class, " \t\n\r")) { fprintf(stderr, "cbang: --class takes a name without spaces\n"); return 1; }
+            if (!*o.class || strlen(o.class) > 63 || strpbrk(o.class, " \t\n\r")) { fprintf(stderr, "cbang: --class takes a name without spaces, or two with a comma between\n"); return 1; }
         } else if (!strcmp(a, "--")) {
             o.argc = argc - i - 1;
             o.argv = argv + i + 1;

@@ -22,6 +22,10 @@ void floor_publish(void);
 void floor_wake(void);
 void floor_window_loop(int *quit);
 int floor_wait_vblank(double timeout_ms);
+int floor_refresh_new(void);
+void floor_skip_refreshes(void);
+double floor_refresh_at(void);
+void cb_refreshed(void);                /* the display refreshed (holder.c) */
 void floor_window_stats(Buf *b, double frame);
 void floor_window_stats_reset(void);
 void floor_shutdown(void);
@@ -38,6 +42,7 @@ typedef void (*ShotReply)(int fd, const char *path, int failed);
 void floor_shot(const char *path, int fd, ShotReply reply);
 double floor_refresh_ms(void);
 void floor_ticks_begin(int by_display);
+void floor_ticks_at(double ms);
 void floor_set_behind(int n);
 void floor_publish(void);
 void floor_audio_tick(void);
@@ -57,6 +62,10 @@ int net_poll(struct pollfd *p, int max);
 int cb_waiting(void);                   /* the program asked to sleep until something happens (holder.c) */
 void floor_doze(int on);
 const char *floor_title(void);
+int floor_hidden(void);
+const char *floor_asked(int i);
+void floor_ask_again(int i, const char *text);
+void floor_uncovered(int on);           /* what desk.c hears of the window on X11 */
 int floor_shape(void);
 void floor_dress(const char *title, int shape);
 

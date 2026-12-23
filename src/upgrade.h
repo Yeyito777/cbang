@@ -120,7 +120,7 @@ static void upgrade_info(char out[512]) {
              o->headless, paused, o->ticks, tick_hz, o->width, o->height, o->scale,
              (long long)tick_budget, mem_limit, floor_level(), (long)getpid(),
              cur.m->code_hash, cur.m->schema_hash, assets->id, (unsigned long long)layout_id(),
-             o->allow, o->many, o->class && *o->class ? o->class : "-");
+             o->allow | (floor_hidden() ? 1 << 16 : 0) | (o->bare ? 1 << 17 : 0), o->many, o->class && *o->class ? o->class : "-");
 }
 
 /* What holders since protocol v2 pass on as well: the arguments, the title and
@@ -148,6 +148,8 @@ static int extra_transfer(Stream *s) {
         x.ptys[0] = decode_serial(0);           /* there is no pty 0 */
         for (int i = 0; i < desk_arg_count(); i++) { put_text(&b, "arg"); put_text(&b, desk_arg(i)); }
         if (floor_title()) { put_text(&b, "title"); put_text(&b, floor_title()); }
+        if (floor_asked(0)) { put_text(&b, "class"); put_text(&b, floor_asked(0)); }
+        if (floor_asked(1)) { put_text(&b, "window"); put_text(&b, floor_asked(1)); }
         const char *name, *text;
         for (int i = 0, v; (v = desk_prop_at(i, &name, &text)) >= 0; i++) {
             put_text(&b, "prop");
@@ -178,6 +180,8 @@ static int extra_transfer(Stream *s) {
             argv = more;
             argv[argc++] = (char *)a;
         } else if (!strcmp(kind, "title")) title = a;
+        else if (!strcmp(kind, "class")) floor_ask_again(0, a);
+        else if (!strcmp(kind, "window")) floor_ask_again(1, a);
         else if (!strcmp(kind, "prop")) {
             const char *name = take_text(&at, end), *text = take_text(&at, end);
             if (!name || !text) return -1;
@@ -385,6 +389,9 @@ int cb_upgrade(const char *dir, int report) {
     if (!(version == 1 && got >= 16) && !(version == 2 && got == 19)) got = 0;
     upgrade_v2 = version == 2;
     if (upgrade_v2 && strcmp(class, "-")) o.class = class;
+    o.hidden = o.allow >> 16 & 1;
+    o.bare = o.allow >> 17 & 1;
+    o.allow &= 0xFFFF;
     if (!got ||
         o.width < 1 || o.width > 8192 || o.height < 1 || o.height > 8192 || o.scale < 1 ||
         o.scale > 32 || o.fps < 0 || budget <= 0 || level > floor_level()) {

@@ -31,6 +31,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <mach/mach_time.h>
 #include <pthread/qos.h>
 #include <sys/resource.h>
 #endif
@@ -130,13 +131,50 @@ static pthread_cond_t vb_cv = PTHREAD_COND_INITIALIZER;
 static uint64_t vb_count, vb_seen;
 static struct timespec vb_time;         /* when the last one came */
 
-static void vblank_signal(void) {
+static int64_t mono_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+/* The system tells of a refresh by its own clock, evenly, though the news of it may arrive late on a busy
+ * machine. Its time is that of the picture, a little after the news at best: the most it was ahead of
+ * late is taken off, so that a refresh is never in the future. */
+static int64_t vb_ahead[2];
+static int vb_ahead_n;
+
+/* n refreshes have passed, the last at `at` by the system's word (0 if it gives none), as of `now` */
+static void vblank_signal(int n, int64_t at, int64_t now) {
+    if (at) {
+        if (++vb_ahead_n == 240) { vb_ahead[1] = vb_ahead[0]; vb_ahead[0] = 0; vb_ahead_n = 0; }
+        if (at - now > vb_ahead[0]) vb_ahead[0] = at - now;
+        at -= vb_ahead[0] > vb_ahead[1] ? vb_ahead[0] : vb_ahead[1];
+    }
+    if (!at || now - at > 1000000000) at = now;
     pthread_mutex_lock(&vb_mu);
-    vb_count++;
-    clock_gettime(CLOCK_MONOTONIC, &vb_time);
+    vb_count += (uint64_t)n;
+    vb_time = (struct timespec){ (time_t)(at / 1000000000), (long)(at % 1000000000) };
     pthread_cond_broadcast(&vb_cv);
     pthread_mutex_unlock(&vb_mu);
+    cb_refreshed();
 }
+
+/* whether there was a refresh the game has not been told of */
+int floor_refresh_new(void) {
+    pthread_mutex_lock(&vb_mu);
+    int yes = vb_count != vb_seen;
+    pthread_mutex_unlock(&vb_mu);
+    return yes;
+}
+
+void floor_skip_refreshes(void) {
+    pthread_mutex_lock(&vb_mu);
+    vb_seen = vb_count;
+    pthread_mutex_unlock(&vb_mu);
+}
+
+/* when the refresh the game was last told of came, in ms by the clock */
+double floor_refresh_at(void) { return (double)tick_t0.tv_sec * 1000.0 + (double)tick_t0.tv_nsec / 1e6; }
 
 /* Waits for a refresh the game has not been told of yet, and returns how many
  * there were since the last call: more than none at once, if one came while
@@ -382,6 +420,8 @@ typedef struct {
     int inside, focused;
     char text[256];             /* what was typed, as UTF-8 */
     int ntext;
+    char compose[256];          /* what an input method is still putting together */
+    int ncompose, compose_at;
 } Input;
 static Input pending = { .focused = 1 }, in = { .focused = 1 };
 static pthread_mutex_t in_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -485,6 +525,7 @@ static void in_move(float x, float y, float dx, float dy) {
  * is catching up. Their time counts from the display's refresh they belong to
  * (floor_wait_vblank has noted it), or from now when a timer paces the game. */
 void floor_ticks_begin(int by_display) { if (!by_display) clock_gettime(CLOCK_MONOTONIC, &tick_t0); }
+void floor_ticks_at(double ms) { tick_t0 = (struct timespec){ (time_t)(ms / 1000), (long)(fmod(ms, 1000) * 1e6) }; }
 
 static int ticks_behind;
 void floor_set_behind(int n) { ticks_behind = n; }
@@ -541,6 +582,16 @@ static int32_t f_text_input(CbCtx *c, CbSlice dst) {
     if (n < dst.n) memset((uint8_t *)dst.p + n, 0, dst.n - n);
     return (int32_t)n;
 }
+
+/* the text an input method is still putting together, to be shown at the cursor but not taken yet */
+static int32_t f_compose_text(CbCtx *c, CbSlice dst) {
+    (void)c;
+    uint32_t n = (uint32_t)in.ncompose < dst.n ? (uint32_t)in.ncompose : dst.n;
+    memcpy(dst.p, in.compose, n);
+    if (n < dst.n) memset((uint8_t *)dst.p + n, 0, dst.n - n);
+    return (int32_t)n;
+}
+static int32_t f_compose_cursor(CbCtx *c) { (void)c; return in.compose_at; }
 
 static int32_t f_mouse_x(CbCtx *c) { (void)c; return (int32_t)floorf(in.x); }
 static int32_t f_mouse_y(CbCtx *c) { (void)c; return (int32_t)floorf(in.y); }
@@ -616,6 +667,97 @@ static void f_window_attention(CbCtx *c) {
     floor_wake();
 }
 
+/* ---- the window's place and kind ----
+ * Sizes and places are in the display's real pixels, as window_width gives them. */
+enum { ASK_SIZE = 1, ASK_MOVE = 2, ASK_FIXED = 4, ASK_MIN = 8, ASK_CLASS = 16, ASK_AREA = 32, ASK_OPTION = 64 };
+typedef struct { int what, w, h, x, y, fixed, min_w, min_h, option; int32_t area[4]; char instance[64], kind[64]; } Asks;
+static Asks asks;                       /* guarded by title_mu; `what` says which the window thread has yet to do */
+static int want_shown = 1;
+static int seen = 1;                    /* whether any of the window can be seen, as far as the window system says */
+
+static void ask(int what, void (*set)(Asks *, const int32_t *), const int32_t *v) {
+    pthread_mutex_lock(&title_mu);
+    set(&asks, v);
+    asks.what |= what;
+    pthread_mutex_unlock(&title_mu);
+    floor_wake();
+}
+static void ask_size(Asks *a, const int32_t *v) { a->w = v[0]; a->h = v[1]; }
+static void ask_move(Asks *a, const int32_t *v) { a->x = v[0]; a->y = v[1]; }
+static void ask_min(Asks *a, const int32_t *v) { a->min_w = v[0]; a->min_h = v[1]; }
+static void ask_fixed(Asks *a, const int32_t *v) { a->fixed = v[0]; }
+static void ask_option(Asks *a, const int32_t *v) { a->option = v[0]; }
+static void ask_area(Asks *a, const int32_t *v) { memcpy(a->area, v, sizeof a->area); }
+
+static int within(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+static void f_window_resize(CbCtx *c, int32_t w, int32_t h) { (void)c; ask(ASK_SIZE, ask_size, (int32_t[]){ within(w, 1, 16384), within(h, 1, 16384) }); }
+static void f_window_move(CbCtx *c, int32_t x, int32_t y) { (void)c; ask(ASK_MOVE, ask_move, (int32_t[]){ within(x, -32768, 32767), within(y, -32768, 32767) }); }
+static void f_window_min_size(CbCtx *c, int32_t w, int32_t h) { (void)c; ask(ASK_MIN, ask_min, (int32_t[]){ within(w, 1, 16384), within(h, 1, 16384) }); }
+static void f_window_resizable(CbCtx *c, int32_t on) { (void)c; ask(ASK_FIXED, ask_fixed, (int32_t[]){ !on }); }
+static void f_option_is_alt(CbCtx *c, int32_t on) { (void)c; ask(ASK_OPTION, ask_option, (int32_t[]){ on != 0 }); }
+static void f_window_text_area(CbCtx *c, int32_t x, int32_t y, int32_t w, int32_t h) {
+    (void)c;
+    int32_t v[4] = { x, y, w, h };
+    pthread_mutex_lock(&title_mu);
+    int same = !memcmp(asks.area, v, sizeof v);         /* a program says so whenever its cursor may have moved */
+    pthread_mutex_unlock(&title_mu);
+    if (!same) ask(ASK_AREA, ask_area, v);
+}
+
+static void f_window_show(CbCtx *c, int32_t on) {
+    (void)c;
+    if (__atomic_exchange_n(&want_shown, on != 0, __ATOMIC_RELAXED) != (on != 0)) floor_wake();
+}
+
+static int32_t f_window_visible(CbCtx *c) { (void)c; return headless || __atomic_load_n(&seen, __ATOMIC_RELAXED); }
+
+/* what window managers know the window by (X11's WM_CLASS) */
+static int f_window_class(CbCtx *c, CbSlice instance, CbSlice kind) {
+    (void)c;
+    CbSlice both[2] = { instance, kind };
+    char name[2][64];
+    for (int i = 0; i < 2; i++) {
+        int n = cb_textlen(both[i]);
+        const uint8_t *p = both[i].p;
+        if (n < 1 || n > 63) return CB_E_BADNAME;
+        for (int j = 0; j < n; j++) if (p[j] < 32 || p[j] == 127) return CB_E_BADNAME;
+        memcpy(name[i], p, (size_t)n);
+        name[i][n] = 0;
+    }
+    pthread_mutex_lock(&title_mu);
+    memcpy(asks.instance, name[0], 64);
+    memcpy(asks.kind, name[1], 64);
+    asks.what |= ASK_CLASS;
+    pthread_mutex_unlock(&title_mu);
+    floor_wake();
+    return 0;
+}
+
+/* for a handover to another holder (upgrade.h): all of it as text, which the other end asks for again */
+int floor_hidden(void) { return !headless && !__atomic_load_n(&want_shown, __ATOMIC_RELAXED); }
+const char *floor_asked(int i) {
+    static char out[160];
+    pthread_mutex_lock(&title_mu);
+    Asks a = asks;
+    pthread_mutex_unlock(&title_mu);
+    *out = 0;
+    if (i == 0 && *a.kind) snprintf(out, sizeof out, "%s\n%s", a.instance, a.kind);
+    if (i == 1) snprintf(out, sizeof out, "%d %d %d %d", a.min_w, a.min_h, a.fixed, a.option);
+    return *out ? out : NULL;
+}
+void floor_ask_again(int i, const char *text) {
+    if (i == 0) {
+        size_t n = strcspn(text, "\n");
+        if (text[n]) f_window_class(NULL, (CbSlice){ (void *)text, (uint32_t)n }, (CbSlice){ (void *)(text + n + 1), (uint32_t)strlen(text + n + 1) });
+        return;
+    }
+    int w = 0, h = 0, fixed = 0, option = 0;
+    if (sscanf(text, "%d %d %d %d", &w, &h, &fixed, &option) != 4) return;
+    if (w > 0) f_window_min_size(NULL, w, h);
+    if (fixed) f_window_resizable(NULL, 0);
+    if (option) f_option_is_alt(NULL, 1);
+}
+
 /* the number other programs know the window by (X11, macOS); 0 if there is none */
 static int32_t window_number;
 static int32_t f_window_id(CbCtx *c) { (void)c; return window_number; }
@@ -661,8 +803,17 @@ void floor_set_mouse(float x, float y) {
 
 void floor_set_button(int button, int down) {
     pthread_mutex_lock(&in_mu);
+    static int last, clicks, x, y, at;
+    if (down) {
+        int now = f_time_ms(NULL);
+        clicks = button == last && now - at < 500 && abs(at_x - x) < 6 && abs(at_y - y) < 6 ? clicks + 1 : 1;
+        last = button;
+        x = at_x;
+        y = at_y;
+        at = now;
+    }
     in_button(button, down);
-    in_event(down ? EV_BUTTON : EV_BUTTON_UP, button, 0, now_mods, 0, at_x, at_y);
+    in_event(down ? EV_BUTTON : EV_BUTTON_UP, button, 0, now_mods, clicks, at_x, at_y);
     pthread_mutex_unlock(&in_mu);
     cb_notify();
 }
@@ -906,12 +1057,56 @@ void floor_fill_host(CbHost *h) {
     h->window_attention = f_window_attention;
     h->window_scale = f_window_scale;
     h->window_id = f_window_id;
+    h->window_show = f_window_show;
+    h->window_visible = f_window_visible;
+    h->window_resize = f_window_resize;
+    h->window_move = f_window_move;
+    h->window_resizable = f_window_resizable;
+    h->window_min_size = f_window_min_size;
+    h->window_class = f_window_class;
+    h->window_text_area = f_window_text_area;
+    h->compose_text = f_compose_text;
+    h->compose_cursor = f_compose_cursor;
+    h->option_is_alt = f_option_is_alt;
     h->time_us = f_time_us;
     h->random_bytes = f_random_bytes;
     h->utc_ms = f_utc_ms;
     gpu_fill_host(h);
     desk_fill_host(h);
 }
+
+#if defined(CB_SDL) && defined(__APPLE__)
+/* --bare: the picture has the whole window, with nothing of the system's over it */
+static void dress_nswindow(id w, int bare, int width, int height) {
+    if (!w || !bare) return;
+#define TELL(type, name, value) ((void (*)(id, SEL, type))objc_msgSend)(w, sel_registerName(name), value)
+    unsigned long style = ((unsigned long (*)(id, SEL))objc_msgSend)(w, sel_registerName("styleMask"));
+    TELL(unsigned long, "setStyleMask:", style | 1ul << 15);    /* NSWindowStyleMaskFullSizeContentView */
+    TELL(BOOL, "setTitlebarAppearsTransparent:", YES);
+    TELL(long, "setTitleVisibility:", 1);                       /* NSWindowTitleHidden */
+    TELL(BOOL, "setMovable:", YES);
+    TELL(long, "setTabbingMode:", 2);                           /* NSWindowTabbingModeDisallowed */
+    TELL(long, "setAnimationBehavior:", 2);                     /* NSWindowAnimationBehaviorNone */
+    for (long b = 0; b < 3; b++) {
+        id button = ((id (*)(id, SEL, long))objc_msgSend)(w, sel_registerName("standardWindowButton:"), b);
+        if (button) ((void (*)(id, SEL, BOOL))objc_msgSend)(button, sel_registerName("setHidden:"), YES);
+    }
+#undef TELL
+    SDL_SetWindowSize(win, width, height);
+    SDL_SetWindowPosition(win, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+}
+
+/* a window started hidden belongs to an application nobody knows of: now it is one like any other */
+static void step_forward(void) {
+    id app = ((id (*)(Class, SEL))objc_msgSend)(objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
+    ((BOOL (*)(id, SEL, long))objc_msgSend)(app, sel_registerName("setActivationPolicy:"), 0);
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(app, sel_registerName("activateIgnoringOtherApps:"), YES);
+}
+#endif
+
+#ifdef CB_SDL
+static void window_asks(const Asks *a);
+#endif
 
 int floor_init(RunOpts *o, const char *title) {
     fbw = o->width;
@@ -937,7 +1132,19 @@ int floor_init(RunOpts *o, const char *title) {
     if (!rng) rng = 1;
 #ifdef CB_SDL
     SDL_SetMainReady();
-    if (o->class) setenv("SDL_VIDEO_X11_WMCLASS", o->class, 1), setenv("SDL_VIDEO_WAYLAND_WMCLASS", o->class, 1);
+    const char *comma = o->class ? strchr(o->class, ',') : NULL, *class = comma ? comma + 1 : o->class;
+    if (class) setenv("SDL_VIDEO_X11_WMCLASS", class, 1), setenv("SDL_VIDEO_WAYLAND_WMCLASS", class, 1);
+    if (o->bare) {                      /* what a game asks of the desktop, and an ordinary window does not */
+        SDL_SetHint("SDL_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR", "0");
+        SDL_SetHint("SDL_VIDEO_ALLOW_SCREENSAVER", "1");
+    }
+    __atomic_store_n(&want_shown, !o->hidden, __ATOMIC_RELAXED);
+    if (o->hidden) {
+        win_visible = seen = 0;
+#ifdef __APPLE__
+        SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");  /* no place in the Dock, and the focus left where it is, until it is shown */
+#endif
+    }
     if (SDL_Init(SDL_INIT_VIDEO)) { fprintf(stderr, "cbang: SDL: %s\n", SDL_GetError()); return -1; }
     /* CBANG_PRESENT=copy has SDL show the frames, GPU frames being copied back
      * first (5 ms a frame at 1920x1080); otherwise the GPU draws them onto the
@@ -949,16 +1156,31 @@ int floor_init(RunOpts *o, const char *title) {
 #ifdef __APPLE__
     if (want_direct) flags |= SDL_WINDOW_METAL;
 #endif
-    win = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, fbw * fbscale, fbh * fbscale, flags);
+    win = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, fbw * fbscale, fbh * fbscale, flags | SDL_WINDOW_HIDDEN);
     if (!win) { fprintf(stderr, "cbang: SDL: %s\n", SDL_GetError()); return -1; }
+    if (class) unsetenv("SDL_VIDEO_X11_WMCLASS"), unsetenv("SDL_VIDEO_WAYLAND_WMCLASS");        /* not for the programs it starts */
+    SDL_SysWMinfo wm;
+    SDL_VERSION(&wm.version);
+    int have_wm = SDL_GetWindowWMInfo(win, &wm) == SDL_TRUE;
+#ifdef CB_X11
+    if (have_wm && wm.subsystem == SDL_SYSWM_X11) {
+        window_number = (int32_t)wm.info.x11.window;
+        if (comma) {
+            CbSlice instance = { (void *)o->class, (uint32_t)(comma - o->class) }, kind = { (void *)class, (uint32_t)strlen(class) };
+            if (!f_window_class(NULL, instance, kind)) window_asks(&asks), asks.what = 0;
+        }
+        desk_start(1, wm.info.x11.window);      /* before it is on the screen: it hears from the first whether it can be seen */
+    }
+#endif
+#ifdef __APPLE__
+    if (have_wm && wm.subsystem == SDL_SYSWM_COCOA) dress_nswindow((id)wm.info.cocoa.window, o->bare, fbw * fbscale, fbh * fbscale);
+#endif
+    if (!o->hidden) SDL_ShowWindow(win);
     SDL_PumpEvents();                   /* on the screen now, before the GPU is set up */
     window_at = mono_ms();
     if (boot_tell > 0) fprintf(stderr, "cbang: window open %.0f ms after start\n", window_at - started_ms);
     const char *novsync = getenv("CBANG_VSYNC");
     int want_pacing = !(novsync && !strcmp(novsync, "0"));
-    SDL_SysWMinfo wm;
-    SDL_VERSION(&wm.version);
-    int have_wm = SDL_GetWindowWMInfo(win, &wm) == SDL_TRUE;
 #ifdef __APPLE__
     if (have_wm && wm.subsystem == SDL_SYSWM_COCOA) nswindow = (void *)wm.info.cocoa.window;
     if (nswindow) {                     /* black, not the system's window colour, for the moment before anything is drawn */
@@ -1010,12 +1232,6 @@ int floor_init(RunOpts *o, const char *title) {
         window_number = (int32_t)((long (*)(id, SEL))objc_msgSend)((id)nswindow, sel_registerName("windowNumber"));
         desk_start(2, 0);
         watch_wheel();
-    }
-#endif
-#ifdef CB_X11
-    if (have_wm && wm.subsystem == SDL_SYSWM_X11) {
-        window_number = (int32_t)wm.info.x11.window;
-        desk_start(1, wm.info.x11.window);
     }
 #endif
     update_window_pixels();
@@ -1120,8 +1336,11 @@ static CVDisplayLinkRef display_link;
 static int display_link_on;
 
 static CVReturn on_refresh(CVDisplayLinkRef link, const CVTimeStamp *now, const CVTimeStamp *out, CVOptionFlags in, CVOptionFlags *flags, void *user) {
-    (void)link; (void)now; (void)out; (void)in; (void)flags; (void)user;
-    vblank_signal();
+    (void)link; (void)now; (void)in; (void)flags; (void)user;
+    mach_timebase_info_data_t base;
+    mach_timebase_info(&base);
+    int64_t now_ns = mono_ns(), ahead = out ? (int64_t)(out->hostTime - mach_absolute_time()) * base.numer / base.denom : 0;
+    vblank_signal(1, ahead > -1000000000 && ahead < 1000000000 ? now_ns + ahead : 0, now_ns);
     return kCVReturnSuccess;
 }
 
@@ -1185,6 +1404,7 @@ static int drm_find(int x, int y, int *pipe, uint32_t *us) {
 static void *drm_main(void *arg) {
     (void)arg;
     int fd = -1, pipe = 0, n = 0, x = 0, y = 0;
+    unsigned before = 0;
     while (!__atomic_load_n(&drm_stop, __ATOMIC_RELAXED)) {
         if (__atomic_load_n(&drm_rest, __ATOMIC_RELAXED)) {     /* the program sleeps: nobody listens (floor_doze) */
             pthread_mutex_lock(&vb_mu);
@@ -1216,7 +1436,9 @@ static void *drm_main(void *arg) {
             continue;
         }
         n++;
-        vblank_signal();
+        unsigned passed = v.reply.sequence - before;
+        before = v.reply.sequence;
+        vblank_signal(passed > 0 && passed < 1000 && n > 1 ? (int)passed : 1, (int64_t)v.reply.tval_sec * 1000000000 + (int64_t)v.reply.tval_usec * 1000, mono_ns());
     }
     if (fd >= 0) close(fd);
     return NULL;
@@ -1294,11 +1516,13 @@ static void update_display_period(void) {
     __atomic_store_n(&display_us, us, __ATOMIC_RELAXED);
 }
 
+/* X11 has its own word for a window that others cover, or that lies outside the screen: desk.c hears it.
+ * Only the program is told. Frames are shown all the same, for a compositor may be drawing it somewhere. */
+static int uncovered = 1;
+void floor_uncovered(int on) { if (__atomic_exchange_n(&uncovered, on, __ATOMIC_RELAXED) != on) floor_wake(); }
+
 /* whether anything of the window can be seen; drawing into one that cannot is wasted and can stall */
-static int window_visible(void) {
-    static int ignore = -1;         /* test hook: offer frames to a window even when it cannot be seen */
-    if (ignore < 0) ignore = getenv("CBANG_TEST_SHOW_HIDDEN") != NULL;
-    if (ignore) return 1;
+static int window_shows(void) {
     if (SDL_GetWindowFlags(win) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) return 0;
 #ifdef __APPLE__
     if (nswindow) {
@@ -1307,6 +1531,14 @@ static int window_visible(void) {
     }
 #endif
     return 1;
+}
+
+static int window_visible(void) {
+    static int ignore = -1;         /* test hook: offer frames to a window even when it cannot be seen */
+    if (ignore < 0) ignore = getenv("CBANG_TEST_SHOW_HIDDEN") != NULL;
+    int shows = window_shows(), sees = shows && __atomic_load_n(&uncovered, __ATOMIC_RELAXED);
+    if (__atomic_exchange_n(&seen, sees, __ATOMIC_RELAXED) != sees) cb_notify();
+    return ignore || shows;
 }
 
 /* tells the GPU floor how many real pixels the window has */
@@ -1458,6 +1690,30 @@ static void watch_wheel(void) {
                                                                          1ull << 22, (id)see);      /* NSEventMaskScrollWheel */
     wheel_watched = token != NULL;
 }
+
+/* option_is_alt: a key pressed with option types what it does without, instead of the signs and accents the
+ * layout keeps under option. The event is swapped for one that says so, before the system reads it. */
+static int option_alt;
+static void watch_option(void) {
+    static id token;
+    Class cls = objc_getClass("NSEvent");
+    if (!cls || token) return;
+    id (^see)(id) = ^id(id e) {
+#define ASK(type, name) ((type (*)(id, SEL))objc_msgSend)(e, sel_registerName(name))
+        unsigned long flags = ASK(unsigned long, "modifierFlags");
+        if (!option_alt || !(flags & 1ul << 19) || (flags & (1ul << 18 | 1ul << 20)) || ASK(id, "window") != (id)nswindow) return e;
+        id plain = ASK(id, "charactersIgnoringModifiers");
+        id other = ((id (*)(Class, SEL, unsigned long, CGPoint, unsigned long, double, long, id, id, id, BOOL, unsigned short))objc_msgSend)(
+            cls, sel_registerName("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"),
+            ASK(unsigned long, "type"), ASK(CGPoint, "locationInWindow"), flags, ASK(double, "timestamp"), ASK(long, "windowNumber"), (id)NULL,
+            plain, plain, ASK(BOOL, "isARepeat"), ASK(unsigned short, "keyCode"));
+        return other ? other : e;
+#undef ASK
+    };
+    token = ((id (*)(Class, SEL, unsigned long long, id))objc_msgSend)(cls, sel_registerName("addLocalMonitorForEventsMatchingMask:handler:"),
+                                                                       1ull << 10 | 1ull << 11, (id)see);        /* key down, key up */
+    if (token) ((id (*)(id, SEL))objc_msgSend)(token, sel_registerName("retain"));
+}
 #endif
 
 /* where a point of the window falls on the picture, in pixel-buffer units */
@@ -1498,6 +1754,17 @@ static void show_again(void) {
     pthread_mutex_unlock(&shown_mu);
 }
 
+/* what an input method is putting together, with its cursor after that many characters; callers hold in_mu */
+static void in_compose(const char *text, int at) {
+    size_t n = strlen(text);
+    if (n >= sizeof pending.compose) for (n = sizeof pending.compose - 1; n && (text[n] & 0xC0) == 0x80; n--) { }
+    memcpy(pending.compose, text, n);
+    pending.ncompose = (int)n;
+    int i = 0;
+    while (i < (int)n && (at > 0 || (text[i] & 0xC0) == 0x80)) { i++; if ((text[i] & 0xC0) != 0x80) at--; }
+    pending.compose_at = i;
+}
+
 static void handle_event(SDL_Event *ev, int *quit) {
     if (ev->type == SDL_QUIT) { __atomic_store_n(quit, 1, __ATOMIC_RELAXED); return; }
     if (ev->type == SDL_WINDOWEVENT && (ev->window.event == SDL_WINDOWEVENT_SIZE_CHANGED || ev->window.event == SDL_WINDOWEVENT_EXPOSED)) {
@@ -1534,6 +1801,15 @@ static void handle_event(SDL_Event *ev, int *quit) {
         in_event_text(ev->text.text, now_mods);
         break;
     }
+    case SDL_TEXTEDITING:
+        in_compose(ev->edit.text, ev->edit.start);
+        break;
+#if SDL_VERSION_ATLEAST(2, 0, 22)
+    case SDL_TEXTEDITING_EXT:
+        in_compose(ev->editExt.text, ev->editExt.start);
+        SDL_free(ev->editExt.text);
+        break;
+#endif
     case SDL_MOUSEMOTION: {
         /* the event carries whole buffer pixels; ask for the exact place */
         int wx, wy;
@@ -1554,7 +1830,7 @@ static void handle_event(SDL_Event *ev, int *quit) {
     case SDL_MOUSEBUTTONUP:
         in_button(ev->button.button, ev->type == SDL_MOUSEBUTTONDOWN);
         if (!ren) window_pixel(ev->button.x, ev->button.y, &at_x, &at_y);
-        in_event(ev->type == SDL_MOUSEBUTTONDOWN ? EV_BUTTON : EV_BUTTON_UP, ev->button.button, 0, mods_of(SDL_GetModState()), 0, at_x, at_y);
+        in_event(ev->type == SDL_MOUSEBUTTONDOWN ? EV_BUTTON : EV_BUTTON_UP, ev->button.button, 0, mods_of(SDL_GetModState()), ev->button.clicks, at_x, at_y);
         break;
     case SDL_MOUSEWHEEL: {
         float flip = ev->wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1.0f : 1.0f;
@@ -1590,6 +1866,41 @@ static void handle_event(SDL_Event *ev, int *quit) {
     if (clip) SDL_free(clip);
 }
 
+/* real pixels in the units the OS measures windows in: as many as it takes */
+static int points(int px) {
+    int s = __atomic_load_n(&window_scale, __ATOMIC_RELAXED);
+    return s <= 1000 ? px : (int)(((int64_t)px * 1000 + (px < 0 ? 0 : s - 1)) / s);
+}
+
+static void window_asks(const Asks *a) {
+    if (a->what & ASK_CLASS) {
+#ifdef CB_X11
+        SDL_SysWMinfo wm;
+        SDL_VERSION(&wm.version);
+        if (SDL_GetWindowWMInfo(win, &wm) && wm.subsystem == SDL_SYSWM_X11) {
+            XClassHint hint = { (char *)a->instance, (char *)a->kind };
+            XSetClassHint(wm.info.x11.display, wm.info.x11.window, &hint);
+            XFlush(wm.info.x11.display);
+        }
+#endif
+    }
+    if (a->what & ASK_MIN) SDL_SetWindowMinimumSize(win, points(a->min_w), points(a->min_h));
+    if (a->what & ASK_FIXED) SDL_SetWindowResizable(win, a->fixed ? SDL_FALSE : SDL_TRUE);
+    if (a->what & ASK_SIZE) {
+        SDL_SetWindowSize(win, points(a->w), points(a->h));
+        update_window_pixels();
+        show_again();
+    }
+    if (a->what & ASK_MOVE) SDL_SetWindowPosition(win, points(a->x), points(a->y));
+    if (a->what & ASK_AREA) {
+        SDL_Rect r = { points(a->area[0]), points(a->area[1]), points(a->area[2]), points(a->area[3]) };
+        SDL_SetTextInputRect(&r);
+    }
+#ifdef __APPLE__
+    if (a->what & ASK_OPTION) { option_alt = a->option; watch_option(); }
+#endif
+}
+
 /* what the program asked of the window since the last look (window thread) */
 static void window_wishes(void) {
     static int have_shape, x_events;
@@ -1607,6 +1918,11 @@ static void window_wishes(void) {
         if (shapes[shape]) SDL_SetCursor(shapes[shape]);
         have_shape = shape;
     }
+    pthread_mutex_lock(&title_mu);
+    Asks a = asks;
+    asks.what = 0;
+    pthread_mutex_unlock(&title_mu);
+    if (a.what) window_asks(&a);
     if (__atomic_exchange_n(&want_attention, 0, __ATOMIC_RELAXED) && !(SDL_GetWindowFlags(win) & SDL_WINDOW_INPUT_FOCUS)) {
 #if SDL_VERSION_ATLEAST(2, 0, 16)
         SDL_FlashWindow(win, SDL_FLASH_UNTIL_FOCUSED);
@@ -1682,7 +1998,6 @@ void floor_publish(void) {
 }
 
 /* for tests: asks the window thread to take the window off the screen, or put it back */
-static int want_shown = 1;
 int floor_window_show(int show) {
 #ifdef CB_SDL
     if (headless || !win) return -1;
@@ -1751,7 +2066,7 @@ static void *present_main(void *arg) {
             if (p0 >= holdoff && __atomic_load_n(&win_visible, __ATOMIC_RELAXED))
                 shown = ready ? gpu_window_present(boot, boot_made_w, boot_made_h, 0) : gpu_window_present(&black, 1, 1, 0);
             if (shown) boot_shown(1);
-            else {
+            else if (__atomic_load_n(&win_visible, __ATOMIC_RELAXED)) {
                 /* not taken (a window not on the screen yet takes nothing): offer it again shortly */
                 pthread_mutex_lock(&shown_mu);
                 if (shown_boot) shown_dirty = 1;
@@ -1791,7 +2106,7 @@ static void *present_main(void *arg) {
         pthread_mutex_unlock(&stats_mu);
         if (took > 100) holdoff = p0 + took + 300;      /* the display is not taking frames: stop offering for a moment */
 #ifndef CB_DISPLAYLINK
-        if (shown && vsync_on && !link_on) vblank_signal();
+        if (shown && vsync_on && !link_on) vblank_signal(1, 0, mono_ns());
 #endif
     }
     free(mine);
@@ -1830,7 +2145,7 @@ static void boot_render(void) {
 void floor_window_loop(int *quit) {
 #ifdef CB_SDL
     double holdoff = 0, checked = 0, stalled = 0;
-    int have_capture = 0, have_cursor = 1, have_shown = 1, boot_logical = 0;
+    int have_capture = 0, have_cursor = 1, have_shown = !(SDL_GetWindowFlags(win) & SDL_WINDOW_HIDDEN), boot_logical = 0;
     pthread_t present_thread;
     int presenting = direct && pthread_create(&present_thread, NULL, present_main, quit) == 0;
     SDL_StartTextInput();
@@ -1859,11 +2174,15 @@ void floor_window_loop(int *quit) {
         }
         if (busy0 - checked > 1000) { update_display_period(); update_window_pixels(); checked = busy0; }
         int shown_now = __atomic_load_n(&want_shown, __ATOMIC_RELAXED);
+        window_wishes();                /* before it is shown: window managers look then */
         if (shown_now != have_shown) {
+#ifdef __APPLE__
+            static int forward;
+            if (shown_now && !forward++) step_forward();
+#endif
             if (shown_now) SDL_ShowWindow(win); else SDL_HideWindow(win);
             have_shown = shown_now;
         }
-        window_wishes();
         int visible = window_visible(), was = __atomic_exchange_n(&win_visible, visible, __ATOMIC_RELAXED);
         if (visible && !was) show_again();      /* what was drawn meanwhile was not shown */
         if (direct) {
@@ -1936,7 +2255,7 @@ void floor_window_loop(int *quit) {
             }
         }
 #ifndef CB_DISPLAYLINK
-        if (presented && vsync_on) vblank_signal();
+        if (presented && vsync_on) vblank_signal(1, 0, mono_ns());
         if (wall_ms() - busy0 < 2) SDL_Delay(presented ? 2 : 8);    /* presenting did not wait: do not spin */
 #else
         (void)presented;
