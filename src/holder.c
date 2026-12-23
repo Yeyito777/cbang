@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
 #include <pwd.h>
 #ifdef __APPLE__
@@ -1633,6 +1634,8 @@ static int server_start(void) {
 
 static int prepare(const char *dir);
 #include "upgrade.h"
+#include "spare.h"
+static int32_t h_spare(CbCtx *c) { (void)c; return spare_waits; }
 
 static void shot_reply(int fd, const char *path, int failed) {
     Buf reply = { 0 };
@@ -1657,8 +1660,8 @@ static int handle_command(char *line, Buf *reply) {
 #if defined(__APPLE__) && defined(CB_NATIVE_GPU)
                    " prewarm=1"
 #endif
-                   "\n", cur.m->code_hash, cur.m->source_hash,
-                   cur.m->schema_hash, assets ? assets->id : "none", tick_no, err_total, floor_level());
+                   "%s\n", cur.m->code_hash, cur.m->source_hash,
+                   cur.m->schema_hash, assets ? assets->id : "none", tick_no, err_total, floor_level(), spare_waits ? " waits" : "");
     } else if (!strcmp(line, "swap") && arg) {
         return swap_begin(arg, reply);
     } else if (!strcmp(line, "schema")) {
@@ -1770,10 +1773,16 @@ static void server_poll(void) {
         int stepping = !strncmp(line, "step ", 5);
         double c0 = now_ms();
         int deferred = 0;
-        if (!strcmp(line, "upgrade-info")) {
+        if (!strncmp(line, "upgrade", 7) && spare_waits) {
+            buf_puts(&reply, "failed: it waits to be used (--spare); `cbang quit` ends it, and the next start makes a new one\n");
+        } else if (!strcmp(line, "upgrade-info")) {
             char info[512];
             upgrade_info(info);
             buf_puts(&reply, info);
+        } else if (!strncmp(line, "take ", 5)) {
+            free(reply.p);
+            if (!spare_taken(fd, line)) close(fd);
+            return;
         } else if (!strncmp(line, "upgrade ", 8)) {
             offer_upgrade(fd, line + 8, &reply);
             send_reply(fd, &reply);
@@ -1992,6 +2001,7 @@ static int doze(void) {
         if (!deep) left = fmin(left, begun + 500 - now);
         /* these have no way to say that they are done, or have work between ticks */
         if (apply_state == 1) left = fmin(left, 20);
+        if (spare_waits) { left = fmin(left, 60000); spare_look(); }
 #if defined(__APPLE__) && defined(CB_NATIVE_GPU)
         if (movie_recording()) left = fmin(left, 4);
 #endif
@@ -2047,6 +2057,7 @@ static void *game_main(void *arg) {
     } else {
         run_entry(cur.m->init, "init");
         floor_after_tick(0);
+        spare_ready();
     }
     floor_publish();
 
@@ -2248,6 +2259,7 @@ static int prepare(const char *dir) {
     host.closing = h_closing;
     host.exit_status = h_exit_status;
     host.copy_running = h_copy_running;
+    host.spare = h_spare;
     host.file_names = h_file_names;
     host.copy_number = h_copy_number;
     host.file_size = h_file_size;
@@ -2321,18 +2333,32 @@ static int start_game_thread(pthread_t *game, void *(*entry)(void *), void *arg)
 }
 
 int cb_run(const char *dir, RunOpts *o) {
+    int n;
     wake_open();
     pty_allow(o->allow & CB_ALLOW_PTY);
     files_allowed = o->allow & CB_ALLOW_FILES;
     desk_allow((o->allow & CB_ALLOW_CLIPBOARD) != 0);
     desk_args(o->argc, o->argv);
-    if (report_fd < 0 && gpu_configure()) return 1;
     prog_dir = dir;
+    run_opts = o;
+    if (report_fd < 0 && o->spare) {
+        char *whole = realpath(dir, NULL);
+        if (whole) dir = prog_dir = whole;
+        own_options = o->own;
+        for (n = 0; own_options[n]; n++) { }
+        spare_know(own_options, n);
+        int copy, pid, status = o->spare == 1 ? spare_use(o) : -1;
+        if (status >= 0) return status;
+        char slot[108];
+        spare_slot(slot, sizeof slot);
+        if (o->spare == 2 && slot_read(slot, &copy, &pid) && !kill(pid, 0)) return 0;       /* one waits already */
+        if (o->spare == 2) { spare_waits = 1; if (getenv("HOME") && chdir(getenv("HOME"))) { } }
+    }
+    if (report_fd < 0 && gpu_configure()) return 1;
     const char *env;
     if (report_fd < 0 && (env = getenv("CBANG_BUDGET")) && atoll(env) > 0) tick_budget = atoll(env);
     if (report_fd < 0 && (env = getenv("CBANG_MEM_MB")) && atoll(env) > 0) mem_limit = (size_t)atoll(env) << 20;
     paused = o->paused;
-    run_opts = o;
     tick_hz = o->fps > 0 ? o->fps : 0;
     if (report_fd < 0 && o->headless && prepare(dir)) return 1;
 
@@ -2381,5 +2407,6 @@ int cb_run(const char *dir, RunOpts *o) {
     decode_shutdown();
     floor_shutdown();
     fprintf(stderr, "cbang: stopped at tick %ld\n", tick_no);
+    spare_ended(exit_code);
     return exit_code;
 }

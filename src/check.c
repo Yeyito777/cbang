@@ -317,6 +317,10 @@ static const Builtin builtins[] = {
     { "pty_queued", "ii", NULL, "pty_queued", 0, 27 },
     { "frame_us", "l", NULL, "frame_us", 0, 27 },
     { "audio_unqueue", "i", NULL, "audio_unqueue", 0, 27 },
+    { "spare", "b", NULL, "spare", 0, 29 },
+    { "window_opacity", "vf", NULL, "window_opacity", 0, 29 },
+    { "screen_width", "i", NULL, "screen_width", 0, 29 },
+    { "screen_height", "i", NULL, "screen_height", 0, 29 },
     { NULL, NULL, NULL }
 };
 

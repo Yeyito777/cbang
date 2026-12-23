@@ -152,7 +152,7 @@ typedef struct Builtin {
 /* The floor only grows. A running game's holder has the floor it was started
  * with, so a program may use a function only if that holder has it. Levels up
  * to 5 predate this scheme. */
-#define CB_FLOOR_LEVEL 27
+#define CB_FLOOR_LEVEL 29
 #define CB_PHASE_LEVEL 17
 
 /* A struct, or all globals together, may be at most 1 GB. The layout tables
@@ -391,6 +391,8 @@ typedef struct {
     int many;           /* others may already be running from the same directory */
     int bare;           /* macOS: the picture fills the whole window, with no title bar */
     int hidden;         /* the window is made but not shown: the program shows it (window_show) */
+    int spare;          /* 1: use a copy that waits, and see to it that another does; 2: be the one that waits */
+    char **own;         /* cbang's own arguments, without the directory and the program's; ends with NULL */
     const char *class;  /* the name window managers know the window's kind by; NULL: SDL's choice */
     int argc;           /* what follows `--`: the program's own arguments */
     char **argv;

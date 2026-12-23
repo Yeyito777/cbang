@@ -323,6 +323,11 @@ typedef struct CbHost {
     int32_t (*pty_queued)(CbCtx *, int32_t p);
     int32_t (*audio_unqueue)(CbCtx *);
     int64_t (*frame_us)(CbCtx *);
+    /* floor level 29: started ahead of need */
+    int32_t (*spare)(CbCtx *);
+    void (*window_opacity)(CbCtx *, float a);
+    int32_t (*screen_width)(CbCtx *);
+    int32_t (*screen_height)(CbCtx *);
 } CbHost;
 
 struct CbCtx {

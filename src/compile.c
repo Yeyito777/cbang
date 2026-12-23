@@ -202,7 +202,8 @@ static Program *load_program(const char *dir, const char *from_text, char **main
  * cbang's version, rt.h, and the name and bytes of every source file except
  * migrate.cbang, hashed exactly as load_program does. A library under that
  * hash is what cb_compile would return after checking the same bytes, so this
- * cannot give older code than the source. Returns 0 if found. */
+ * cannot give older code than the source. Returns 0 if found; the source's
+ * hash is there either way. */
 int cb_compile_cached(const char *dir, CompileResult *res) {
     memset(res, 0, sizeof *res);
     char *changeable = xfmt("%s/changeable", dir);
@@ -226,6 +227,7 @@ int cb_compile_cached(const char *dir, CompileResult *res) {
     }
     char hash[17];
     hash_hex(h, hash);
+    memcpy(res->source_hash, hash, 17);
     char *bin = xfmt("%s/binary", dir);
     char *meta = read_file(xfmt("%s/%s.meta", bin, hash), NULL);
     char schema[64], from[64], built_for[160], stack[64];
@@ -234,7 +236,6 @@ int cb_compile_cached(const char *dir, CompileResult *res) {
         return -1;
     snprintf(res->lib_path, sizeof res->lib_path, "%s/%s.so", bin, hash);
     if (!file_exists(res->lib_path) || !file_exists(xfmt("%s/schema-%s.cbang", bin, schema))) return -1;
-    memcpy(res->source_hash, hash, 17);
     memcpy(res->code_hash, hash, 17);
     memcpy(res->schema_hash, schema, 17);
     if (!meta_get(meta, "stack", stack, sizeof stack)) return -1;

@@ -1099,7 +1099,9 @@ no window).
 |---|---|
 | `window_visible()` | whether any of it can be seen: not hidden, off the screen or wholly behind others, as far as the system says. A program that draws for its own sake can stop while it is false (true with no window) |
 | `window_show(on)` | take it off the screen or put it there. Started with `cbang --hidden DIR`, a program has a window that nobody sees until this |
+| `window_opacity(a)` | how solid it is, from 0 (not to be seen) to 1. On Linux only a compositor makes it so. On macOS a window shown while it is at 0 leaves the focus where it is |
 | `window_resize(w, h)`, `window_move(x, y)` | ask for another size or place, in real pixels. A window manager that lays windows out itself may not listen; `window_width()` says what became of it |
+| `screen_width()`, `screen_height()` | how large the desktop is, all displays together, in real pixels (0 with no window) |
 | `window_min_size(w, h)`, `window_resizable(on)` | the least the user can make of it; whether they can change its size at all |
 | `window_class(instance, class)` | *can fail.* What window managers know its kind by, on X11 (`WM_CLASS`). They look when it comes on the screen: `cbang --class INSTANCE,CLASS DIR` gives it from the start, `--class CLASS` only the second |
 
@@ -1125,6 +1127,32 @@ at once, each with a window and memory of its own, if each is started with
 `--many`; `copy_number()` is which of them this one is, from 1 up, and
 `copy_running(n)` whether there is an `n`th one now. They share
 `data/`.
+
+`cbang --many --spare DIR` makes starting it a matter of milliseconds: it leaves
+a copy waiting, hidden, its window and GPU made and its `init` run, and the next
+start with the same options takes that copy and leaves another. `spare()` is
+true while a copy waits. Then it turns false: from that tick on `arg_read`,
+`env_read`, the directory and the environment of `pty_open`, and where `print` goes
+are those of the start that took it, and its window is shown (unless there is `--hidden` too:
+then the program shows it). So a program does in `init` what every start needs,
+and the rest once `spare()` is false:
+
+```c
+bool begun;
+
+void init() { try load_fonts(); }
+
+void tick() {
+    if (spare()) { tick_wait(-1); return; }
+    if (!begun) { begun = true; try open_files(); }     // looks at the arguments
+    ...
+}
+```
+
+The start that took a copy stays until the program ends, returns what it
+returned, and passes on a signal to end. A copy is not used once the source, its assets or
+cbang itself are others than those it was started with or last had applied. It is a
+copy like any other for `cbang status`, `apply` and `quit`.
 
 **The program's own source**: the files under `changeable/`
 

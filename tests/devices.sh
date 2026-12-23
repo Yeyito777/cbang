@@ -10,7 +10,7 @@ d=$(mktemp -d /tmp/cbang-devices.XXXXXX)
 mkdir "$d/changeable"
 main=$d/changeable/main.cbang
 cleanup() {
-    for n in 1 2 3; do "$cb" quit "$d@$n" >/dev/null 2>&1 || true; done
+    for n in 1 2 3 4; do "$cb" quit "$d@$n" >/dev/null 2>&1 || true; done
     wait
     rm -rf "$d"
 }
@@ -554,4 +554,99 @@ has "$("$cb" dump "$d" notes)" "notes = 2"
 if "$cb" dump "$d" can | grep -q "can = 0"; then fail "ptys after an upgrade: $("$cb" errors "$d")"; fi
 "$cb" quit "$d" >/dev/null
 wait
+
+# ---- copies started ahead of need
+cat > "$main" <<'CB'
+bool begun; int ticks;
+void init() { print("init", spare(), arg_count(), screen_width()); }
+void tick() {
+    ticks += 1;
+    if (spare()) { tick_wait(-1); return; }
+    if (!begun) {
+        begun = true;
+        byte a[64]; byte v[64];
+        int n = arg_read(0, a) catch { };
+        int m = env_read("SPARE_TEST", v);
+        print("begun", arg_count(), a, v);
+        int p = try pty_open("pwd", 3, "", 0, "", 80, 24);
+        window_opacity(0.5);
+    }
+    byte out[256];
+    int got = pty_read(4097, out) catch { };
+    if (got > 0) { print("in", out); exit_status(9); }
+    if (closing()) { print("the end"); return; }
+    tick_wait(20);
+}
+CB
+"$cb" build "$d" >/dev/null
+mkdir "$d/here"
+waits() {       # waits N: until copy N is the one that waits
+    i=0
+    until "$cb" status "$d@$1" 2>/dev/null | grep -q " waits$"; do
+        i=$((i+1))
+        [ "$i" -lt 500 ] || fail "copy $1 does not wait: $("$cb" status "$d" 2>&1)"
+        sleep 0.02
+    done
+}
+copy_pid() {    # the process of the copy that waits
+    for f in /tmp/cbang-*.spare; do
+        read -r _ p < "$f" || continue
+        if ps -o args= -p "$p" | grep -qF "$real"; then echo "$p"; return; fi
+    done
+}
+real=$(cd "$d" && pwd -P)
+begin() {       # begin N OPTIONS...: a start with --spare from here/, its output in outN
+    n=$1; shift
+    (cd "$d/here" && SPARE_TEST="env $n" exec "$cb" "$d" --headless --many --allow pty --spare "$@" > "$d/out$n" 2> "$d/err$n") &
+    pid=$!
+}
+begin 1 -- first
+printed 1 "in $real/here"
+has "$(cat "$d/out1")" "^init false 1 0$"
+has "$(cat "$d/out1")" "^begun 1 first env 1$"
+waits 2
+one=$pid
+# the next start takes the copy that waits: no init of its own, but all else of that start's
+begin 2 -- second word
+two=$pid
+printed 2 "in $real/here"
+if grep -q init "$d/out2"; then fail "it did not take the copy that waits"; fi
+has "$(cat "$d/out2")" "^begun 2 second env 2$"
+waits 3
+has "$("$cb" status "$d" | grep -c running)" "^3$"
+# it returns what the program does, and a signal to it ends the program
+kill -TERM $two
+rc=0; wait $two || rc=$?
+[ "$rc" = 9 ] || fail "a start that took a copy returned $rc"
+printed 2 "the end"
+"$cb" quit "$d@1" >/dev/null
+rc=0; wait $one || rc=$?
+[ "$rc" = 9 ] || fail "a start that found no copy returned $rc"
+# DIR alone is not the one that waits; it cannot be upgraded, and changes along with the others
+if out=$("$cb" upgrade "$d@3" 2>&1); then fail "upgraded a copy that waits"; fi
+sed 's/print("begun"/print("changed"/' "$main" > "$d/new" && mv "$d/new" "$main"
+has "$("$cb" apply "$d")" "^ok"
+# other options are another kind of start: the copy waits on
+begin 1 --fps 30 -- third
+printed 1 "changed 1 third env 1"
+has "$(cat "$d/out1")" "^init false"
+waits 3
+"$cb" quit "$d@1" >/dev/null
+wait $pid || true
+# the source as it is now is what starts, applied or not
+sed 's/print("changed"/print("edited"/' "$main" > "$d/new" && mv "$d/new" "$main"
+begin 1 -- fourth
+printed 1 "edited 1 fourth env 1"
+has "$(cat "$d/out1")" "^init false"
+i=0; until "$cb" status "$d" | grep -q " waits$"; do i=$((i+1)); [ "$i" -lt 500 ] || fail "none waits after an edit"; sleep 0.02; done
+# one that was killed is not missed
+sleep 0.3
+kill -9 "$(copy_pid)"
+begin 2 -- fifth
+printed 2 "edited 1 fifth env 2"
+has "$(cat "$d/out2")" "^init false"
+i=0; until "$cb" status "$d" | grep -q " waits$"; do i=$((i+1)); [ "$i" -lt 500 ] || fail "none waits after a kill"; sleep 0.02; done
+for n in 1 2 3 4; do "$cb" quit "$d@$n" >/dev/null 2>&1 || true; done
+wait
+if "$cb" "$d" --headless --spare >/dev/null 2>&1; then fail "--spare without --many"; fi
 echo "devices: ok"

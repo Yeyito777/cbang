@@ -772,8 +772,8 @@ static void f_window_attention(CbCtx *c) {
 
 /* ---- the window's place and kind ----
  * Sizes and places are in the display's real pixels, as window_width gives them. */
-enum { ASK_SIZE = 1, ASK_MOVE = 2, ASK_FIXED = 4, ASK_MIN = 8, ASK_CLASS = 16, ASK_AREA = 32, ASK_OPTION = 64 };
-typedef struct { int what, w, h, x, y, fixed, min_w, min_h, option; int32_t area[4]; char instance[64], kind[64]; } Asks;
+enum { ASK_SIZE = 1, ASK_MOVE = 2, ASK_FIXED = 4, ASK_MIN = 8, ASK_CLASS = 16, ASK_AREA = 32, ASK_OPTION = 64, ASK_OPACITY = 128 };
+typedef struct { int what, w, h, x, y, fixed, min_w, min_h, option, clear; int32_t area[4]; char instance[64], kind[64]; } Asks;
 static Asks asks;                       /* guarded by title_mu; `what` says which the window thread has yet to do */
 static int want_shown = 1;
 static int seen = 1;                    /* whether any of the window can be seen, as far as the window system says */
@@ -790,6 +790,7 @@ static void ask_move(Asks *a, const int32_t *v) { a->x = v[0]; a->y = v[1]; }
 static void ask_min(Asks *a, const int32_t *v) { a->min_w = v[0]; a->min_h = v[1]; }
 static void ask_fixed(Asks *a, const int32_t *v) { a->fixed = v[0]; }
 static void ask_option(Asks *a, const int32_t *v) { a->option = v[0]; }
+static void ask_opacity(Asks *a, const int32_t *v) { a->clear = v[0]; }
 static void ask_area(Asks *a, const int32_t *v) { memcpy(a->area, v, sizeof a->area); }
 
 static int within(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -798,6 +799,7 @@ static void f_window_move(CbCtx *c, int32_t x, int32_t y) { (void)c; ask(ASK_MOV
 static void f_window_min_size(CbCtx *c, int32_t w, int32_t h) { (void)c; ask(ASK_MIN, ask_min, (int32_t[]){ within(w, 1, 16384), within(h, 1, 16384) }); }
 static void f_window_resizable(CbCtx *c, int32_t on) { (void)c; ask(ASK_FIXED, ask_fixed, (int32_t[]){ !on }); }
 static void f_option_is_alt(CbCtx *c, int32_t on) { (void)c; ask(ASK_OPTION, ask_option, (int32_t[]){ on != 0 }); }
+static void f_window_opacity(CbCtx *c, float a) { (void)c; ask(ASK_OPACITY, ask_opacity, (int32_t[]){ 1000 - (a > 0 ? a < 1 ? (int32_t)(a * 1000 + 0.5f) : 1000 : 0) }); }
 static void f_window_text_area(CbCtx *c, int32_t x, int32_t y, int32_t w, int32_t h) {
     (void)c;
     int32_t v[4] = { x, y, w, h };
@@ -811,6 +813,10 @@ static void f_window_show(CbCtx *c, int32_t on) {
     (void)c;
     if (__atomic_exchange_n(&want_shown, on != 0, __ATOMIC_RELAXED) != (on != 0)) floor_wake();
 }
+
+static int32_t screen_w, screen_h;      /* all displays together, in real pixels */
+static int32_t f_screen_width(CbCtx *c) { (void)c; return __atomic_load_n(&screen_w, __ATOMIC_RELAXED); }
+static int32_t f_screen_height(CbCtx *c) { (void)c; return __atomic_load_n(&screen_h, __ATOMIC_RELAXED); }
 
 static int32_t f_window_visible(CbCtx *c) { (void)c; return headless || __atomic_load_n(&seen, __ATOMIC_RELAXED); }
 
@@ -1171,6 +1177,9 @@ void floor_fill_host(CbHost *h) {
     h->window_scale = f_window_scale;
     h->window_id = f_window_id;
     h->window_show = f_window_show;
+    h->window_opacity = f_window_opacity;
+    h->screen_width = f_screen_width;
+    h->screen_height = f_screen_height;
     h->window_visible = f_window_visible;
     h->window_resize = f_window_resize;
     h->window_move = f_window_move;
@@ -1211,10 +1220,10 @@ static void dress_nswindow(id w, int bare, int width, int height) {
 }
 
 /* a window started hidden belongs to an application nobody knows of: now it is one like any other */
-static void step_forward(void) {
+static void step_forward(int focus) {
     id app = ((id (*)(Class, SEL))objc_msgSend)(objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
     ((BOOL (*)(id, SEL, long))objc_msgSend)(app, sel_registerName("setActivationPolicy:"), 0);
-    ((void (*)(id, SEL, BOOL))objc_msgSend)(app, sel_registerName("activateIgnoringOtherApps:"), YES);
+    if (focus) ((void (*)(id, SEL, BOOL))objc_msgSend)(app, sel_registerName("activateIgnoringOtherApps:"), YES);
 }
 #endif
 
@@ -1253,14 +1262,18 @@ int floor_init(RunOpts *o, const char *title) {
         SDL_SetHint("SDL_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR", "0");
         SDL_SetHint("SDL_VIDEO_ALLOW_SCREENSAVER", "1");
     }
-    __atomic_store_n(&want_shown, !o->hidden, __ATOMIC_RELAXED);
-    if (o->hidden) {
+    int hidden = o->hidden || o->spare == 2;
+    __atomic_store_n(&want_shown, !hidden, __ATOMIC_RELAXED);
+    if (hidden) {
         win_visible = seen = 0;
 #ifdef __APPLE__
         SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");  /* no place in the Dock, and the focus left where it is, until it is shown */
 #endif
     }
     if (SDL_Init(SDL_INIT_VIDEO)) { fprintf(stderr, "cbang: SDL: %s\n", SDL_GetError()); return -1; }
+#ifdef __APPLE__
+    if (o->spare == 2) step_forward(0);                 /* known to window managers before it is needed; its window shows at once then */
+#endif
     /* CBANG_PRESENT=copy has SDL show the frames, GPU frames being copied back
      * first (5 ms a frame at 1920x1080); otherwise the GPU draws them onto the
      * window itself. */
@@ -1270,6 +1283,13 @@ int floor_init(RunOpts *o, const char *title) {
     if (want_direct) flags |= SDL_WINDOW_ALLOW_HIGHDPI;
 #ifdef __APPLE__
     if (want_direct) flags |= SDL_WINDOW_METAL;
+#endif
+#ifdef CB_X11
+    if (!strcmp(SDL_GetCurrentVideoDriver(), "x11")) {
+        /* On a server where nobody has used this name yet, SDL makes the window a dialog of the whole screen. */
+        Display *d = XOpenDisplay(NULL);
+        if (d) { XInternAtom(d, "_MOTIF_WM_HINTS", False); XCloseDisplay(d); }
+    }
 #endif
     win = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, fbw * fbscale, fbh * fbscale, flags | SDL_WINDOW_HIDDEN);
     if (!win) { fprintf(stderr, "cbang: SDL: %s\n", SDL_GetError()); return -1; }
@@ -1290,7 +1310,7 @@ int floor_init(RunOpts *o, const char *title) {
 #ifdef __APPLE__
     if (have_wm && wm.subsystem == SDL_SYSWM_COCOA) dress_nswindow((id)wm.info.cocoa.window, o->bare, fbw * fbscale, fbh * fbscale);
 #endif
-    if (!o->hidden) SDL_ShowWindow(win);
+    if (!hidden) SDL_ShowWindow(win);
     SDL_PumpEvents();                   /* on the screen now, before the GPU is set up */
     window_at = mono_ms();
     if (boot_tell > 0) fprintf(stderr, "cbang: window open %.0f ms after start\n", window_at - started_ms);
@@ -1672,6 +1692,16 @@ static void update_window_pixels(void) {
     int changed = __atomic_exchange_n(&win_pw, w, __ATOMIC_RELAXED) != w;
     changed |= __atomic_exchange_n(&win_ph, h, __ATOMIC_RELAXED) != h;
     if (ww > 0 && w > 0) __atomic_store_n(&window_scale, (int32_t)((int64_t)w * 1000 / ww), __ATOMIC_RELAXED);
+    int right = 0, bottom = 0;
+    for (int i = 0; i < SDL_GetNumVideoDisplays(); i++) {
+        SDL_Rect r;
+        if (SDL_GetDisplayBounds(i, &r)) continue;
+        if (r.x + r.w > right) right = r.x + r.w;
+        if (r.y + r.h > bottom) bottom = r.y + r.h;
+    }
+    int32_t scale = __atomic_load_n(&window_scale, __ATOMIC_RELAXED);
+    __atomic_store_n(&screen_w, (int32_t)((int64_t)right * scale / 1000), __ATOMIC_RELAXED);
+    __atomic_store_n(&screen_h, (int32_t)((int64_t)bottom * scale / 1000), __ATOMIC_RELAXED);
     gpu_window_size(w, h);
     if (changed) cb_notify();
 }
@@ -2000,6 +2030,7 @@ static void window_asks(const Asks *a) {
 #endif
     }
     if (a->what & ASK_MIN) SDL_SetWindowMinimumSize(win, points(a->min_w), points(a->min_h));
+    if (a->what & ASK_OPACITY) SDL_SetWindowOpacity(win, (float)(1000 - a->clear) / 1000.0f);
     if (a->what & ASK_FIXED) SDL_SetWindowResizable(win, a->fixed ? SDL_FALSE : SDL_TRUE);
     if (a->what & ASK_SIZE) {
         SDL_SetWindowSize(win, points(a->w), points(a->h));
@@ -2299,9 +2330,16 @@ void floor_window_loop(int *quit) {
         if (shown_now != have_shown) {
 #ifdef __APPLE__
             static int forward;
-            if (shown_now && !forward++) step_forward();
+            float opacity = 1;
+            SDL_GetWindowOpacity(win, &opacity);
+            if (shown_now && !forward++) step_forward(opacity > 0);
+            SDL_SetHint("SDL_WINDOW_ACTIVATE_WHEN_SHOWN", opacity > 0 ? "1" : "0");
 #endif
             if (shown_now) SDL_ShowWindow(win); else SDL_HideWindow(win);
+#ifdef __APPLE__
+            /* the window of an application that is not in front would go behind the others */
+            if (shown_now && nswindow && opacity <= 0) ((void (*)(id, SEL))objc_msgSend)((id)nswindow, sel_registerName("orderFrontRegardless"));
+#endif
             have_shown = shown_now;
         }
         int visible = window_visible(), was = __atomic_exchange_n(&win_visible, visible, __ATOMIC_RELAXED);
