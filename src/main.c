@@ -42,6 +42,7 @@ static void usage(void) {
         "  cbang gpu DIR          the GPU canvas, frames, draws and live objects\n"
         "  cbang net DIR          sockets, connections and traffic\n"
         "  cbang pty DIR          the programs it runs in ptys\n"
+        "  cbang decoder DIR      what it decodes, and how far each decoder is\n"
         "  cbang prop DIR NAME [TEXT]  read or set one of the window's properties (prop_read)\n"
         "  cbang wav DIR FILE     write the last 4 seconds of sound to FILE\n"
         "  cbang key DIR KEY 0|1  press (1) or release (0) a key, e.g. KEY_LEFT, KEY_A, KEY_F5\n"
@@ -333,7 +334,7 @@ int main(int argc, char **argv) {
     if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) { usage(); return argc < 2; }
     const char *cmd = argv[1];
     /* these are about one running copy */
-    static const char *about[] = { "errors", "quit", "perf", "audio", "gpu", "net", "pty", "prop", "dump", "step", "shot", "wav", "record", "record-stop",
+    static const char *about[] = { "errors", "quit", "perf", "audio", "gpu", "net", "pty", "decoder", "prop", "dump", "step", "shot", "wav", "record", "record-stop",
                                    "key", "mouse", "wheel", "button", "window", "type", NULL };
     for (int i = 0; about[i] && argc > 2; i++)
         if (!strcmp(cmd, about[i])) argv[2] = (char *)one(argv[2]);
@@ -375,7 +376,7 @@ int main(int argc, char **argv) {
         free(request.p);
         return failed;
     }
-    static const char *simple[] = { "errors", "quit", "perf", "audio", "gpu", "net", "pty", NULL };
+    static const char *simple[] = { "errors", "quit", "perf", "audio", "gpu", "net", "pty", "decoder", NULL };
     for (int i = 0; simple[i]; i++) {
         if (strcmp(cmd, simple[i])) continue;
         if (argc != 3) { usage(); return 1; }

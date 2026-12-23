@@ -12,7 +12,7 @@ compiler and the process that holds a running program.
 ## Build
 
 ```
-make            # needs a C compiler; SDL2 is optional and gives the window
+make            # needs a C compiler; SDL2 (the window) and, on Linux, FFmpeg (video) are optional
 make test       # end-to-end checks, headless
 ```
 
@@ -112,6 +112,8 @@ finishes the file. The recorder never reads the desktop or microphone.
 - Other programs, run in ptys the program holds; the clipboard; the window's
   title and properties; arguments; and sleeping until something happens. With
   these a program can be a tool and not only a game.
+- Video (H.264) and sound (AAC), decoded beside the program, on macOS by the
+  machine's video hardware.
 - A program can read and write its own source and apply it to itself, so a
   server can hand new code to its clients.
 - Floor levels: a newer cbang keeps applying changes to a game an older one is

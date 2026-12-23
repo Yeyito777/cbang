@@ -518,7 +518,8 @@ program calls it in each tick after which it has nothing to do. What happens
 and wakes it: input, the window changing size, `cbang` commands that give
 input, output from a pty or its end, an answer from the clipboard, a property
 set from outside, data for a socket or a connection being made, a packet from
-an island, new code or assets. The tick after a sleep runs at once, not at
+an island, something decoded or a decoder with nothing left to do, new code or
+assets. The tick after a sleep runs at once, not at
 the display's next refresh. A sleeping program costs next to nothing, and its
 window keeps its last picture. Sound does not wake it: one that plays sound
 sleeps no longer than what it has queued.
@@ -534,6 +535,67 @@ sleeps no longer than what it has queued.
 Each tick, if less than two or three ticks' worth is queued (a tick is 800
 frames), generate the next 800 frames and push them. A queue that runs empty
 plays silence.
+
+**Video and compressed sound**: decoders
+
+A decoder takes H.264 or AAC a piece at a time, each with the time it belongs
+to, and gives back pictures or samples in the order they are to be seen and
+heard. It works beside the program, on a thread of its own, and stops when 16
+pictures (64 MB of them, if that is fewer) or 64 pieces of sound wait to be
+taken. When to show a picture is the program's decision: usually when what has
+been heard, which is what was pushed less `audio_queued()`, reaches its time.
+
+| Function | |
+|---|---|
+| `decoder_open(codec, setup, n)` | *can fail.* `DECODE_H264`, or `DECODE_AAC` with the `n` bytes of `setup` that say what kind (an AudioSpecificConfig, which MP4, Matroska and others keep beside the sound). H.264 needs no setup if the stream carries its own, as here it must to change size. Returns a handle; 16 at once. `NotFound` if there is no decoder for that |
+| `decoder_send(d, data, at, n, us)` | *can fail.* Give it the `n` bytes of `data` from `at`: one whole picture with its start codes (Annex B), or one frame of AAC without a header. `us` is its time in microseconds, a `long`. In the order they are stored, which with H.264 is not always the order of their times. `Busy` when 64 MB wait |
+| `decoder_ready(d)` | how many pictures or pieces of sound wait to be taken |
+| `decoder_time(d, i)` | *can fail.* The time of the `i`-th of them, 0 the next one, as a `long` |
+| `decoder_picture(d, info)` | *can fail.* What the next picture is, into an `int[]`: width, height, how its colours were made (601, 709 or 2020), and 1 if they use the full range 0 to 255 |
+| `decoder_read(d, plane, dst)` | *can fail.* The next picture's bytes, row after row with no gaps, returning how many: plane 0 is brightness, 1 and 2 are the two colour differences (Cb, Cr), half as wide and half as high, rounded up |
+| `decoder_drop(d, n)` | *can fail.* Be done with the next `n` |
+| `decoder_sound(d, dst)` | *can fail.* The next samples, as `audio_push` takes them (48000 a second, left and right, whatever the stream has), into a `float[]`. Returns how many pairs: as many as fit, wait and follow on from each other (a jump in time ends them), with silence after them. They are then taken, and `decoder_time(d, 0)` is the time of the one after |
+| `decoder_end(d)` | *can fail.* Nothing follows what was sent: the pictures it was holding back come out. What is sent later begins anew |
+| `decoder_flush(d)` | *can fail.* Forget all that was sent and all that waits, to begin somewhere else |
+| `decoder_state(d)` | `DECODER_BUSY` (it has more to do, perhaps once some are taken), `DECODER_IDLE` (it has done all it was given), `DECODER_FAILED` (this machine cannot decode it), `DECODER_TOO_BIG` (pictures of more than 4096 x 4096 pixels; it goes on when smaller ones come), or 0 for a handle that is no decoder |
+| `decoder_queued(d)`, `decoder_errors(d)` | the bytes sent that it has not begun on; how many pieces it could not decode since it was opened or last flushed. It goes on after one |
+| `decoder_close(d)` | *can fail.* |
+
+A stream can be begun only at certain pictures (in H.264, one that needs no
+other, or a recovery point). Until one comes, what is sent is passed over.
+
+On macOS the machine's video hardware decodes. On Linux libavcodec (part of
+FFmpeg) does, on the processor, and pictures larger than 1920 x 1088 come a few
+later than they could, because several are worked on at once. A cbang built
+without it has no decoders. `cbang decoder DIR` lists what a program has open.
+
+To draw a picture, keep three `GPU_R8` textures of its planes' sizes:
+
+```c
+byte plane[8294400];                            // the largest it expects
+...
+if (decoder_ready(d) > 0) {
+    if (try decoder_time(d, 0) <= now) {
+        for (int i = 0; i < 3; i++) {
+            int n = try decoder_read(d, i, plane);
+            try gpu_texture_write_bytes(try planes[i], plane);
+        }
+        try decoder_drop(d, 1);
+    }
+}
+```
+
+and turn them into red, green and blue in the shader. For 709, with `y`, `u`
+and `v` as sampled:
+
+```wgsl
+let l = (y - 16.0 / 255.0) * 255.0 / 219.0;     // full range: just y
+let b = (u - 128.0 / 255.0) * 255.0 / 224.0;    // full range: u - 128.0 / 255.0
+let r = (v - 128.0 / 255.0) * 255.0 / 224.0;
+let rgb = vec3(l + 1.5748 * r, l - 0.1873 * b - 0.4681 * r, l + 1.8556 * b);
+// 601:        l + 1.402  * r, l - 0.3441 * b - 0.7141 * r, l + 1.772  * b
+// 2020:       l + 1.4746 * r, l - 0.1646 * b - 0.5714 * r, l + 1.8814 * b
+```
 
 **GPU**
 
@@ -1027,8 +1089,8 @@ fails, and works with no window too.
 has now, in the same process and window: once the tick under way has run to
 its end, its memory is replaced by new memory (every global at its default,
 every pool empty), everything it held in the floor is let go (GPU objects,
-sockets, connections and listeners, addresses, ptys, properties; the canvas goes back to its
-first size, without antialiasing; the pointer is no longer captured, and is
+sockets, connections and listeners, addresses, ptys, decoders, properties; the
+canvas goes back to its first size, without antialiasing; the pointer is no longer captured, and is
 shown), and `init` runs. Its `data/` files are kept, so a program saves
 first and reads its save again in `init`. The window keeps showing the last
 frame until the program draws a new one, as at a start it keeps the boot

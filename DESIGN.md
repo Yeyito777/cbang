@@ -113,6 +113,11 @@ below exists to keep the two cleanly separable.
   something happens. It is asked for in each tick, never a mode, so new code
   that knows nothing of it ticks as every program does. What the floor gains
   that can bring news calls `cb_notify`.
+- The floor decodes video and compressed sound, though a program could do
+  both itself, because machines have hardware for the first and formats like
+  these are exact and never change. It gives back plain bytes and samples with
+  their times, and leaves clocks, containers, colours and speakers to the
+  program: none of those has one right answer.
 - No floor call waits. Whatever takes time (a name lookup, the compiler, the
   GPU) happens elsewhere, and the call says `Busy` or returns a state to ask
   about later.

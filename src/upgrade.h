@@ -145,6 +145,7 @@ static int extra_transfer(Stream *s) {
         x.slept = slept_ms;
         x.shape = (uint32_t)floor_shape();
         if (pty_generations(x.ptys, 0)) return -1;
+        x.ptys[0] = decode_serial(0);           /* there is no pty 0 */
         for (int i = 0; i < desk_arg_count(); i++) { put_text(&b, "arg"); put_text(&b, desk_arg(i)); }
         if (floor_title()) { put_text(&b, "title"); put_text(&b, floor_title()); }
         const char *name, *text;
@@ -160,6 +161,8 @@ static int extra_transfer(Stream *s) {
     if (s->load && !(b.p = realloc(b.p, x.len + 1))) return -1;
     if (transfer(s, b.p, x.len)) return -1;
     if (!s->load) { free(b.p); return 0; }
+    decode_serial(x.ptys[0]);
+    x.ptys[0] = 0;
     if (pty_generations(x.ptys, 1)) return -1;
     slept_ms = x.slept;
     char *at = b.p, *end = b.p + x.len;
@@ -255,6 +258,7 @@ static void offer_upgrade(int fd, char *arg, Buf *reply) {
     int live = gpu_resume_devices(d, 0);
     if (term_in_use()) buf_puts(reply, "refused: it has a terminal, which only the process started there can keep\n");
     else if (pty_live()) buf_puts(reply, "refused: programs are running in its ptys\n");
+    else if (decode_live()) buf_puts(reply, "refused: it has decoders open\n");
     else if (net_resume(d, 0)) buf_puts(reply, "refused: network sockets or addresses are in use\n");
     else if (live && *arg != '1') buf_puts(reply, "refused: live GPU objects require bool cbang_restore()\n");
     else {

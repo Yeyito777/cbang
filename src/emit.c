@@ -249,7 +249,7 @@ static void emit_call(Expr *e) {
             O("%s(c%s%s); })", callee, comma, args.p);
             return;
         }
-        if (has_ret) O("%s __r%d = 0; ", b->sig[0] == 'f' ? "float" : "int32_t", id);
+        if (has_ret) O("%s __r%d = 0; ", b->sig[0] == 'f' ? "float" : b->sig[0] == 'l' ? "int64_t" : "int32_t", id);
         O("int __c%d = %s(c%s%s%s); if (__c%d) { cb_raise(c, __c%d, \"%s\", %d); ", id, callee, comma, args.p,
           has_ret ? xfmt(", &__r%d", id) : "", id, id, fname(), e->loc.line);
         jump(xfmt("__c%d", id));

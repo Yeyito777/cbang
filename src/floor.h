@@ -75,6 +75,14 @@ void term_stats(Buf *b);
 void term_shutdown(void);
 void term_fill_host(CbHost *h);
 
+/* decode.c */
+void decode_fill_host(CbHost *h);
+int decode_live(void);
+uint32_t decode_serial(uint32_t set);
+void decode_stats(Buf *b);
+void decode_restart(void);
+void decode_shutdown(void);
+
 /* desk.c */
 void desk_allow(int on);
 void desk_start(int kind, unsigned long window);

@@ -1542,6 +1542,8 @@ static int handle_command(char *line, Buf *reply) {
     } else if (!strcmp(line, "pty")) {
         pty_stats(reply);
         term_stats(reply);
+    } else if (!strcmp(line, "decoder")) {
+        decode_stats(reply);
     } else if (!strcmp(line, "prop") && arg) {
         desk_prop(arg, reply);
     } else if (!strcmp(line, "wav") && arg) {
@@ -1976,6 +1978,7 @@ static void do_restart(void) {
     islands_reset(NULL);
     net_restart();
     pty_shutdown();
+    decode_restart();
     floor_restart();
     fprintf(stderr, "cbang: restarted %s at tick %ld\n", prog_dir, tick_no);
     run_entry(cur.m->init, "init");
@@ -2021,6 +2024,7 @@ static int prepare(const char *dir) {
     net_fill_host(&host);
     pty_fill_host(&host);
     term_fill_host(&host);
+    decode_fill_host(&host);
     host.tick_wait = h_tick_wait;
     host.copy_number = h_copy_number;
     host.file_size = h_file_size;
@@ -2148,6 +2152,7 @@ int cb_run(const char *dir, RunOpts *o) {
     net_shutdown();
     pty_shutdown();
     term_shutdown();
+    decode_shutdown();
     floor_shutdown();
     fprintf(stderr, "cbang: stopped at tick %ld\n", tick_no);
     return 0;

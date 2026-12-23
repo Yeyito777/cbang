@@ -281,6 +281,21 @@ typedef struct CbHost {
     int (*term_write)(CbCtx *, CbSlice data, int32_t n, int32_t *out);
     int32_t (*term_queued)(CbCtx *);
     int (*term_at_end)(CbCtx *, CbSlice data, int32_t n);
+    /* floor level 25: pictures and sound out of compressed streams */
+    int (*decoder_open)(CbCtx *, int32_t codec, CbSlice setup, int32_t n, int32_t *out);
+    int (*decoder_send)(CbCtx *, int32_t d, CbSlice data, int32_t at, int32_t n, int64_t us);
+    int (*decoder_end)(CbCtx *, int32_t d);
+    int (*decoder_flush)(CbCtx *, int32_t d);
+    int32_t (*decoder_state)(CbCtx *, int32_t d);
+    int32_t (*decoder_errors)(CbCtx *, int32_t d);
+    int32_t (*decoder_queued)(CbCtx *, int32_t d);
+    int32_t (*decoder_ready)(CbCtx *, int32_t d);
+    int (*decoder_time)(CbCtx *, int32_t d, int32_t i, int64_t *out);
+    int (*decoder_picture)(CbCtx *, int32_t d, CbSlice info);
+    int (*decoder_read)(CbCtx *, int32_t d, int32_t plane, CbSlice dst, int32_t *out);
+    int (*decoder_sound)(CbCtx *, int32_t d, CbSlice dst, int32_t *out);
+    int (*decoder_drop)(CbCtx *, int32_t d, int32_t n);
+    int (*decoder_close)(CbCtx *, int32_t d);
 } CbHost;
 
 struct CbCtx {

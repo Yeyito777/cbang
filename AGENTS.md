@@ -41,8 +41,9 @@ describes the language as implemented; keep it in step with the compiler.
   `src/rt.h` is the ABI shared with generated code; `src/holder.c` owns a
   running program's memory and performs swaps. The devices are in
   `src/floor.c`, `src/net.c`, `src/pty.c`, `src/desk.c` (clipboard, window
-  properties, arguments), `src/gpu_metal.m`, `src/gpu_vulkan.c` and
-  `src/gpu_cuda.c`. Builds without graphics use `src/gpu.c`.
+  properties, arguments), `src/decode.c` (video and AAC), `src/gpu_metal.m`,
+  `src/gpu_vulkan.c` and `src/gpu_cuda.c`. Builds without graphics use
+  `src/gpu.c`.
 - The graphics drivers share `src/gpu_host.h`. Validate handles and resource
   types before encoding. Metal command buffers retain resources. On Vulkan,
   release resources after the submission fence signals. See DESIGN.md, "GPU".
