@@ -91,7 +91,9 @@ run() {
     outer=$!
     wait_for "<ok size 80 24 0 0 >"
 }
-same_modes() { wait $outer || true; cmp -s "$d/before" "$d/after" || { diff "$d/before" "$d/after" >&2 || true; fail "the terminal's modes were not put back ($1)"; }; }
+# macOS sets PENDIN (0x20000000 in lflag) by itself when a terminal leaves raw mode, until something reads from it
+modes() { sed 's/lflag=2\([0-9a-f]\{7\}\):/lflag=\1:/; s/lflag=0*/lflag=/' "$1"; }
+same_modes() { wait $outer || true; [ "$(modes "$d/before")" = "$(modes "$d/after")" ] || { diff "$d/before" "$d/after" >&2 || true; fail "the terminal's modes were not put back ($1)"; }; }
 
 # bytes both ways, raw: ctrl+C and return arrive as they are, and nothing is echoed
 run
