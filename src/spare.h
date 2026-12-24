@@ -82,6 +82,36 @@ static void spare_know(char **options, int n) {
     exe_stamp(spare_kind.stamp, sizeof spare_kind.stamp);
 }
 
+/* The process that will be the next to wait is told of in SLOT.next, until it does. A start that finds none waiting
+ * is served sooner by one that is on its way than by starting from nothing. One start can have it. */
+static void spare_coming(pid_t pid) {
+    char slot[108], path[128], text[32];
+    spare_slot(slot, sizeof slot);
+    snprintf(path, sizeof path, "%s.next", slot);
+    if (!pid) { unlink(path); return; }
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600), n = snprintf(text, sizeof text, "1 %d\n", (int)pid);
+    if (fd < 0) return;
+    if (write(fd, text, (size_t)n) != n) unlink(path);
+    close(fd);
+}
+
+/* waits for one on its way; whether there may be one now */
+static int spare_await(const char *slot) {
+    char path[128], mine[144];
+    int copy, pid, there = 0;
+    struct stat st;
+    snprintf(path, sizeof path, "%s.next", slot);
+    snprintf(mine, sizeof mine, "%s.%d", path, (int)getpid());
+    if (rename(path, mine)) return 0;
+    if (slot_read(mine, &copy, &pid) && !stat(mine, &st) && time(NULL) - st.st_mtime < 5)
+        for (double until = now_ms() + 3000; !(there = !stat(slot, &st)) && now_ms() < until && !kill(pid, 0); ) {
+            struct timespec d = { 0, 2000000 };
+            nanosleep(&d, NULL);
+        }
+    unlink(mine);
+    return there;
+}
+
 /* starts the copy that waits next: with a session, input and output of its own, in no hurry */
 static void spare_start(void) {
     char *argv[80], *log = xfmt("%s/binary/spare.log", prog_dir);
@@ -110,6 +140,7 @@ static void spare_start(void) {
     posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
     pid_t pid;
     if (posix_spawn(&pid, self_path(), &fa, &at, argv, environ)) fprintf(stderr, "cbang: cannot start a copy of %s to wait\n", prog_dir);
+    else spare_coming(pid);
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&at);
     free(log);
@@ -120,6 +151,7 @@ static void spare_ready(void) {
     if (run_opts->spare == 1) { spare_start(); return; }
     if (run_opts->spare != 2) return;
     if (!slot_take()) { fprintf(stderr, "cbang: another copy of %s waits already\n", prog_dir); spare_waits = 0; set_quit(); return; }
+    spare_coming(0);
     spare_looked = now_ms();
 }
 
@@ -266,7 +298,7 @@ static int spare_use(RunOpts *o) {
     int copy, pid;
     spare_slot(slot, sizeof slot);
     snprintf(claim, sizeof claim, "%s.%d", slot, (int)getpid());
-    if (rename(slot, claim)) return -1;
+    if (rename(slot, claim) && (!spare_await(slot) || rename(slot, claim))) return -1;
     int there = slot_read(claim, &copy, &pid);
     unlink(claim);
     int fd = there ? spare_connect(copy) : -1;
@@ -323,7 +355,7 @@ static int spare_use(RunOpts *o) {
         left[k] = 0;
         char *line = left, *end;
         for (; (end = strchr(line, '\n')); line = end + 1) {
-            if (!strncmp(line, "shown", 5)) begins = fmin(begins, now_ms() + 200);
+            if (!strncmp(line, "shown", 5)) begins = fmin(begins, now_ms() + 40);
             sscanf(line, "exit %d", &status);
         }
         k = (int)strlen(line);

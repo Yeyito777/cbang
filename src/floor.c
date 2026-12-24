@@ -2131,28 +2131,36 @@ static void size_hints(Display *d, Window w, const Asks *a) {
     XFree(hints);
 }
 
-/* A window that is not on the screen is no window manager's business yet, so what is asked of it can be done at
- * once: SDL would wait each time for one to have its say, 10 ms or more. It hears of the changes by their events.
+/* SDL would wait each time for the window manager to have its say, 10 ms or more; it hears of the changes by their
+ * events. A window that is not on the screen is no window manager's business yet, and changes at once.
  * Returns what of it is done. */
-static int asks_unseen(const Asks *a) {
+static int asks_x11(const Asks *a) {
     SDL_SysWMinfo wm;
     SDL_VERSION(&wm.version);
     int what = a->what & (ASK_MIN | ASK_STEPS | ASK_SIZE | ASK_MOVE), sw = 0, sh = 0;
-    if (!what || !(SDL_GetWindowFlags(win) & SDL_WINDOW_HIDDEN) || !SDL_GetWindowWMInfo(win, &wm) || wm.subsystem != SDL_SYSWM_X11) return 0;
+    if (!what || !SDL_GetWindowWMInfo(win, &wm) || wm.subsystem != SDL_SYSWM_X11) return 0;
     Display *d = wm.info.x11.display;
     Window w = wm.info.x11.window;
     XWindowAttributes is;
     XWindowChanges to;
     unsigned mask = 0;
-    if (!XGetWindowAttributes(d, w, &is) || is.map_state != IsUnmapped) return 0;
+    if (!XGetWindowAttributes(d, w, &is)) return 0;
+    int unseen = is.map_state == IsUnmapped;
+    if (!unseen) what &= ~ASK_MOVE;     /* where its frame goes: SDL knows */
     if (what & (ASK_MIN | ASK_STEPS)) size_hints(d, w, a);
-    SDL_GetWindowSize(win, &sw, &sh);
+    sw = is.width;
+    sh = is.height;
     if (what & ASK_SIZE) sw = points(a->w), sh = points(a->h);
-    if (a->min_w > sw) sw = a->min_w;
-    if (a->min_h > sh) sh = a->min_h;
+    if (what & (ASK_SIZE | ASK_MIN)) {
+        if (a->min_w > sw) sw = a->min_w;
+        if (a->min_h > sh) sh = a->min_h;
+    }
     if (sw != is.width || sh != is.height) mask |= CWWidth | CWHeight, to.width = sw, to.height = sh;
     if (what & ASK_MOVE) mask |= CWX | CWY, to.x = points(a->x), to.y = points(a->y);
-    if (mask) {
+    if (mask && !unseen) {
+        XConfigureWindow(d, w, mask, &to);
+        XFlush(d);
+    } else if (mask) {
         XSetWindowAttributes ours = { .override_redirect = True }, theirs = { .override_redirect = False };
         XChangeWindowAttributes(d, w, CWOverrideRedirect, &ours);
         XConfigureWindow(d, w, mask, &to);
@@ -2184,7 +2192,7 @@ static void show_window(void) {
 static void window_asks(const Asks *all) {
     Asks left = *all, *a = &left;
 #ifdef CB_X11
-    a->what &= ~asks_unseen(a);
+    a->what &= ~asks_x11(a);
 #endif
     if (a->what & ASK_CLASS) {
 #ifdef CB_X11
