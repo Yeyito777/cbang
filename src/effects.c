@@ -256,7 +256,7 @@ static int device_of(const char *name, int *write) {
     if (!strncmp(name, "mic_", 4)) return DEV_MIC;
     if (!strcmp(name, "input_next")) return DEV_INPUT;
     if (!strncmp(name, "clip_", 5)) return DEV_CLIP;
-    if (!strcmp(name, "audio_push") || !strcmp(name, "audio_unqueue")) return DEV_AUDIO;
+    if (!strcmp(name, "audio_push") || !strcmp(name, "audio_unqueue") || !strcmp(name, "audio_name")) return DEV_AUDIO;
     if (!strcmp(name, "audio_queued") || !strcmp(name, "audio_delay_us")) { *write = 0; return DEV_AUDIO; }
     if (!strncmp(name, "file_write", 10) || !strcmp(name, "file_remove")) return DEV_FILES;
     if (!strcmp(name, "file_read") || !strcmp(name, "file_size") || !strcmp(name, "file_names") || !strncmp(name, "disk_", 5)) { *write = 0; return DEV_FILES; }

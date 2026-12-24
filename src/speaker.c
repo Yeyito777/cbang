@@ -47,7 +47,7 @@ int64_t speaker_delay_ns(void) {
 #define PA_CALLS(X) X(pa_threaded_mainloop_new) X(pa_threaded_mainloop_free) X(pa_threaded_mainloop_start) X(pa_threaded_mainloop_stop) \
     X(pa_threaded_mainloop_lock) X(pa_threaded_mainloop_unlock) X(pa_threaded_mainloop_wait) X(pa_threaded_mainloop_signal) \
     X(pa_threaded_mainloop_get_api) X(pa_context_new) X(pa_context_unref) X(pa_context_connect) X(pa_context_disconnect) \
-    X(pa_context_get_state) X(pa_context_set_state_callback) X(pa_context_rttime_new) X(pa_stream_new) X(pa_stream_unref) X(pa_stream_connect_playback) \
+    X(pa_context_get_state) X(pa_context_set_state_callback) X(pa_context_rttime_new) X(pa_stream_new_with_proplist) X(pa_proplist_new) X(pa_proplist_sets) X(pa_proplist_free) X(pa_stream_unref) X(pa_stream_connect_playback) \
     X(pa_stream_disconnect) X(pa_stream_get_state) X(pa_stream_set_state_callback) X(pa_stream_set_write_callback) \
     X(pa_stream_set_underflow_callback) X(pa_stream_begin_write) X(pa_stream_write) X(pa_stream_update_timing_info) X(pa_stream_get_timing_info) X(pa_operation_unref) X(pa_rtclock_now)
 static struct {
@@ -147,7 +147,7 @@ static void on_write(pa_stream *s, size_t bytes, void *user) {
     }
 }
 
-int speaker_open(void (*what)(float *, uint32_t)) {
+int speaker_open(void (*what)(float *, uint32_t), const char *name, const char *role) {
     if (!pa_load()) return 0;
     fill = what;
     broken = late = asked = 0;
@@ -158,7 +158,7 @@ int speaker_open(void (*what)(float *, uint32_t)) {
     pa.pa_threaded_mainloop_lock(loop);
     pa_mainloop_api *api = pa.pa_threaded_mainloop_get_api(loop);
     int ok = 0;
-    if ((context = pa.pa_context_new(api, "cbang"))) {
+    if ((context = pa.pa_context_new(api, name))) {
         pa.pa_context_set_state_callback(context, on_context, NULL);
         pa_time_event *timer = pa.pa_context_rttime_new(context, pa.pa_rtclock_now() + 3 * PA_USEC_PER_SEC, on_late, NULL);
         if (pa.pa_context_connect(context, NULL, PA_CONTEXT_NOAUTOSPAWN, NULL) >= 0)
@@ -166,7 +166,11 @@ int speaker_open(void (*what)(float *, uint32_t)) {
         if (pa.pa_context_get_state(context) == PA_CONTEXT_READY) {
             pa_sample_spec spec = { .format = PA_SAMPLE_FLOAT32NE, .rate = RATE, .channels = 2 };
             pa_buffer_attr attr = { .maxlength = (uint32_t)-1, .tlength = 2 * 1024 * 8, .prebuf = (uint32_t)-1, .minreq = (uint32_t)-1, .fragsize = (uint32_t)-1 };
-            if ((stream = pa.pa_stream_new(context, "sound", &spec, NULL))) {
+            pa_proplist *known = pa.pa_proplist_new();
+            if (known && *role) pa.pa_proplist_sets(known, PA_PROP_MEDIA_ROLE, role);
+            stream = pa.pa_stream_new_with_proplist(context, "sound", &spec, NULL, known);
+            if (known) pa.pa_proplist_free(known);
+            if (stream) {
                 pa.pa_stream_set_state_callback(stream, on_stream, NULL);
                 pa.pa_stream_set_write_callback(stream, on_write, NULL);
                 pa.pa_stream_set_underflow_callback(stream, on_empty, NULL);
@@ -265,7 +269,8 @@ static OSStatus on_render(void *user, AudioUnitRenderActionFlags *flags, const A
     return noErr;
 }
 
-int speaker_open(void (*what)(float *, uint32_t)) {
+int speaker_open(void (*what)(float *, uint32_t), const char *name, const char *role) {
+    (void)name, (void)role;
     AudioComponentDescription d = { .componentType = kAudioUnitType_Output, .componentSubType = kAudioUnitSubType_DefaultOutput,
                                     .componentManufacturer = kAudioUnitManufacturer_Apple };
     AudioComponent c = AudioComponentFindNext(NULL, &d);
@@ -304,7 +309,7 @@ static int is_open(void) { return __atomic_load_n(&up, __ATOMIC_ACQUIRE); }
 #define NAME "CoreAudio"
 
 #else
-int speaker_open(void (*fill)(float *, uint32_t)) { (void)fill; return 0; }
+int speaker_open(void (*fill)(float *, uint32_t), const char *name, const char *role) { (void)fill, (void)name, (void)role; return 0; }
 void speaker_close(void) { __atomic_store_n(&last_heard, 0, __ATOMIC_RELEASE); }
 static int is_open(void) { return 0; }
 #define NAME ""

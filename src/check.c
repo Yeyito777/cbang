@@ -341,6 +341,7 @@ static const Builtin builtins[] = {
     { "process_id", "i", NULL, "process_id", 0, 30 },
     { "window_steps", "vii", NULL, "window_steps", 0, 30 },
     { "audio_delay_us", "i", NULL, "audio_delay_us", 0, 31 },
+    { "audio_name", "vss", NULL, "audio_name", 1, 31 },
     { NULL, NULL, NULL }
 };
 

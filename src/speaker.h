@@ -7,8 +7,9 @@
 
 /* Opens the system's own output, which can say how far away the ear is. `fill`
  * is called on a thread of the system's and must not wait. 0 if there is none
- * here (floor.c then tries SDL's). */
-int speaker_open(void (*fill)(float *out, uint32_t frames));
+ * here (floor.c then tries SDL's). `name` and `role` are what mixers know it
+ * by (PulseAudio's application.name and media.role; "": no role). */
+int speaker_open(void (*fill)(float *out, uint32_t frames), const char *name, const char *role);
 void speaker_close(void);
 /* 0 if it is not open, or went away; `last`: when it last asked for sound (sound_ms()) */
 int speaker_there(int64_t last);

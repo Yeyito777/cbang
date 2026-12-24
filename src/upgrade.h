@@ -150,6 +150,7 @@ static int extra_transfer(Stream *s) {
         if (floor_title()) { put_text(&b, "title"); put_text(&b, floor_title()); }
         if (floor_asked(0)) { put_text(&b, "class"); put_text(&b, floor_asked(0)); }
         if (floor_asked(1)) { put_text(&b, "window"); put_text(&b, floor_asked(1)); }
+        if (floor_asked(2)) { put_text(&b, "sound"); put_text(&b, floor_asked(2)); }
         const char *name, *text;
         for (int i = 0, v; (v = desk_prop_at(i, &name, &text)) >= 0; i++) {
             put_text(&b, "prop");
@@ -182,6 +183,7 @@ static int extra_transfer(Stream *s) {
         } else if (!strcmp(kind, "title")) title = a;
         else if (!strcmp(kind, "class")) floor_ask_again(0, a);
         else if (!strcmp(kind, "window")) floor_ask_again(1, a);
+        else if (!strcmp(kind, "sound")) floor_ask_again(2, a);
         else if (!strcmp(kind, "prop")) {
             const char *name = take_text(&at, end), *text = take_text(&at, end);
             if (!name || !text) return -1;

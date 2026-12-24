@@ -571,6 +571,7 @@ void tick() {
 | `audio_push(samples)` | queue a `const float[]` of interleaved left, right samples from -1 to 1; returns the frames accepted |
 | `audio_unqueue()` | take back what is queued and has not been handed to the sound device yet, as when what plays is paused or jumps; returns the frames |
 | `audio_delay_us()` | how long it takes, in microseconds, from now until the last sample the sound device took is heard: a few hundredths of a second, and with wireless headphones several times that. It asks nothing and never waits; before a device is open it is a guess, or what it was with the last one, and 0 without a device |
+| `audio_name(name, role)` | *can fail.* What the desktop's mixer shows the sound as and keeps its volume by, on Linux. Without it that is the program's name and `"game"`, and all sound with the same role shares one volume, or is muted together. Other roles are PulseAudio's, such as `"video"`, `"music"` and `"phone"`; with `""` the volume is kept by the name. `BadName` for more than 63 characters |
 
 Each tick, if less than two or three ticks' worth is queued (a tick is 800
 frames), generate the next 800 frames and push them. A queue that runs empty

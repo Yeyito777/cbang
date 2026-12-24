@@ -38,6 +38,9 @@
 #endif
 #ifdef CB_X11
 #include <X11/Xutil.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
 #endif
 #if defined(CB_SDL) && defined(__APPLE__)
 #include <Carbon/Carbon.h>              /* what a key types in the current layout */
@@ -70,6 +73,8 @@ static int direct;                      /* the GPU draws onto the window itself;
 static void *metal_view;
 #ifdef CB_X11
 static Display *present_x;
+static Display *wait_x;                 /* the window thread waits on this connection itself, and for wake_fd */
+static int wake_fd = -1;
 #endif
 static int win_visible = 1;
 static int event_wait = 50;             /* how long the window thread and the presenter sleep with nothing to do; longer while the program sleeps */
@@ -353,6 +358,8 @@ static void au_callback(void *user, Uint8 *stream, int len) {
 static pthread_mutex_t au_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t au_cv = PTHREAD_COND_INITIALIZER;
 static int au_running, au_stop, au_wanted;      /* under au_mu; wanted: something was pushed since the last try */
+static char au_name[64] = "cbang", au_role[64] = "game";       /* under au_mu: what mixers know the sound by */
+static int au_renamed;                  /* under au_mu: since the device was opened */
 
 static void au_close(void) {
     pthread_mutex_lock(&sound_mu);
@@ -363,12 +370,20 @@ static void au_close(void) {
 }
 
 static int au_open(void) {
+    char name[sizeof au_name], role[sizeof au_role];
+    pthread_mutex_lock(&au_mu);
+    strcpy(name, au_name);
+    strcpy(role, au_role);
+    au_renamed = 0;
+    pthread_mutex_unlock(&au_mu);
     const char *how = getenv("CBANG_SOUND");            /* "sdl": by SDL, as where there is no other way */
-    if (!(how && !strcmp(how, "sdl")) && !getenv("SDL_AUDIODRIVER") && speaker_open(au_fill)) {
+    if (!(how && !strcmp(how, "sdl")) && !getenv("SDL_AUDIODRIVER") && speaker_open(au_fill, name, role)) {
         __atomic_store_n(&au_beat, sound_ms(), __ATOMIC_RELAXED);
         __atomic_store_n(&au_state, AU_OPEN, __ATOMIC_SEQ_CST);
         return SOUND_OPEN;
     }
+    SDL_SetHint("SDL_AUDIO_DEVICE_APP_NAME", name);
+    SDL_SetHint("SDL_AUDIO_DEVICE_STREAM_ROLE", role);
     SDL_AudioSpec want;
     SDL_zero(want);
     want.freq = AU_RATE;
@@ -438,11 +453,13 @@ static void *au_main(void *arg) {
         }
         au_wait(500);
         if (au_stop) break;
+        int renamed = au_renamed;
         pthread_mutex_unlock(&au_mu);
         int there = au_there();
         still = au_needed() ? 0 : still + 1;
-        if (there && still >= 5) __atomic_store_n(&au_state, AU_CLOSED, __ATOMIC_SEQ_CST);     /* what is pushed from here on opens it again */
-        if (!there || still >= 5) au_close();
+        int done = still >= 5 || renamed;
+        if (there && done) __atomic_store_n(&au_state, AU_CLOSED, __ATOMIC_SEQ_CST);     /* what is pushed from here on opens it again */
+        if (!there || done) au_close();
         if (!there) au_absent();
         pthread_mutex_lock(&au_mu);
         if (!there) au_wanted = 1;
@@ -527,6 +544,32 @@ static int32_t f_audio_unqueue(CbCtx *c) {
     (void)c;
     au_elapse();
     return (int32_t)(au_w - __atomic_exchange_n(&au_r, au_w, __ATOMIC_SEQ_CST));
+}
+
+/* what mixers show the sound as and keep its volume by; the device is opened again for it */
+static int name_audio(const char *text) {
+    size_t n = strcspn(text, "\n"), k = text[n] ? strlen(text + n + 1) : 64;
+    if (n < 1 || n > 63 || k > 63) return CB_E_BADNAME;
+    for (const char *p = text; *p; p++) if (((uint8_t)*p < 32 && p != text + n) || *p == 127) return CB_E_BADNAME;
+#ifdef CB_SDL
+    pthread_mutex_lock(&au_mu);
+    if (strncmp(au_name, text, n) || au_name[n] || strcmp(au_role, text + n + 1)) {
+        snprintf(au_name, sizeof au_name, "%.*s", (int)n, text);
+        strcpy(au_role, text + n + 1);
+        au_renamed = 1;
+    }
+    pthread_mutex_unlock(&au_mu);
+#endif
+    return 0;
+}
+
+static int f_audio_name(CbCtx *c, CbSlice name, CbSlice role) {
+    (void)c;
+    char both[160];
+    int n = cb_textlen(name), k = cb_textlen(role);
+    if (n < 1 || n > 63 || k > 63 || memchr(name.p, '\n', (size_t)n)) return CB_E_BADNAME;
+    snprintf(both, sizeof both, "%.*s\n%.*s", n, (const char *)name.p, k, (const char *)role.p);
+    return name_audio(both);
 }
 
 /* from now until the last sample the device took is heard, in microseconds */
@@ -956,6 +999,11 @@ const char *floor_asked(int i) {
     *out = 0;
     if (i == 0 && *a.kind) snprintf(out, sizeof out, "%s\n%s", a.instance, a.kind);
     if (i == 1) snprintf(out, sizeof out, "%d %d %d %d", a.min_w, a.min_h, a.fixed, a.option);
+#ifdef CB_SDL
+    pthread_mutex_lock(&au_mu);
+    if (i == 2) snprintf(out, sizeof out, "%s\n%s", au_name, au_role);
+    pthread_mutex_unlock(&au_mu);
+#endif
     return *out ? out : NULL;
 }
 void floor_ask_again(int i, const char *text) {
@@ -964,6 +1012,7 @@ void floor_ask_again(int i, const char *text) {
         if (text[n]) f_window_class(NULL, (CbSlice){ (void *)text, (uint32_t)n }, (CbSlice){ (void *)(text + n + 1), (uint32_t)strlen(text + n + 1) });
         return;
     }
+    if (i == 2) { name_audio(text); return; }
     int w = 0, h = 0, fixed = 0, option = 0;
     if (sscanf(text, "%d %d %d %d", &w, &h, &fixed, &option) != 4) return;
     if (w > 0) f_window_min_size(NULL, w, h);
@@ -1273,6 +1322,7 @@ void floor_fill_host(CbHost *h) {
     h->audio_queued = f_audio_queued;
     h->audio_push = f_audio_push;
     h->audio_unqueue = f_audio_unqueue;
+    h->audio_name = f_audio_name;
     h->audio_delay_us = f_audio_delay_us;
     h->local_time = f_local_time;
     h->input_next = f_input_next;
@@ -1373,6 +1423,10 @@ int floor_init(RunOpts *o, const char *title) {
     keep_awake();
     if (o->terminal) rng ^= (uint32_t)t0.tv_nsec | 1;
     if (!rng) rng = 1;
+#ifdef CB_SDL
+    const char *last = strrchr(title, '/') ? strrchr(title, '/') + 1 : title;
+    snprintf(au_name, sizeof au_name, "%s", *last ? last : "cbang");
+#endif
     if (headless) return 0;
     started_ms = o->started_ms > 0 ? o->started_ms : mono_ms();
     boot_tell = getenv("CBANG_TEST_BOOT") != NULL;
@@ -1511,6 +1565,9 @@ int floor_init(RunOpts *o, const char *title) {
 #endif
     update_window_pixels();
     wake_event = SDL_RegisterEvents(1);
+#ifdef CB_X11
+    if (direct && have_wm && wm.subsystem == SDL_SYSWM_X11 && (wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) >= 0) wait_x = wm.info.x11.display;
+#endif
 #ifdef CB_DISPLAYLINK
     if (want_pacing) start_display_link();
 #endif
@@ -2455,6 +2512,9 @@ int floor_window_show(int show) {
 void floor_wake(void) {
 #ifdef CB_SDL
     if (headless || !wake_event) return;
+#ifdef CB_X11
+    if (wait_x) { if (write(wake_fd, &(uint64_t){ 1 }, 8) < 0) {} return; }
+#endif
     SDL_Event ev;
     SDL_zero(ev);
     ev.type = wake_event;
@@ -2589,6 +2649,21 @@ static void boot_render(void) {
 }
 #endif
 
+/* The window thread's wait. SDL's wakes itself through the X server for every event it finds while waiting, so that
+ * each key makes it go round twice. */
+static int wait_event(SDL_Event *ev, int ms) {
+#ifdef CB_X11
+    if (wait_x) {
+        if (!XEventsQueued(wait_x, QueuedAfterFlush) && !SDL_HasEvents(SDL_FIRSTEVENT, SDL_LASTEVENT)) {
+            struct pollfd p[2] = { { .fd = ConnectionNumber(wait_x), .events = POLLIN }, { .fd = wake_fd, .events = POLLIN } };
+            if (poll(p, 2, ms) > 0 && p[1].revents) { uint64_t n; if (read(wake_fd, &n, 8) < 0) {} }
+        }
+        return SDL_PollEvent(ev);
+    }
+#endif
+    return SDL_WaitEventTimeout(ev, ms);
+}
+
 /* The main thread's whole job while a game runs: wait in the OS event loop,
  * take input, and show each frame the game hands over (or, when the GPU
  * draws onto the window itself, leave that to the presenter). */
@@ -2613,9 +2688,9 @@ void floor_window_loop(int *quit) {
             stalled = wall_ms();
         }
 #ifdef CB_DISPLAYLINK
-        int got = SDL_WaitEventTimeout(&ev, veiled ? 20 : __atomic_load_n(&event_wait, __ATOMIC_RELAXED));
+        int got = wait_event(&ev, veiled ? 20 : __atomic_load_n(&event_wait, __ATOMIC_RELAXED));
 #else
-        int got = direct ? SDL_WaitEventTimeout(&ev, __atomic_load_n(&event_wait, __ATOMIC_RELAXED)) : SDL_PollEvent(&ev);
+        int got = direct ? wait_event(&ev, __atomic_load_n(&event_wait, __ATOMIC_RELAXED)) : SDL_PollEvent(&ev);
 #endif
         double busy0 = wall_ms();
         while (got) {

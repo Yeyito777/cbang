@@ -1,6 +1,6 @@
 // Plays a tone, 60 ms ahead, and with an argument also listens to the microphone, which it opens again when it is gone.
 float wave[1920]; int at; float s[48000]; bool call; int since;
-void init() { call = arg_count() > 0; if (call) { try mic_open(""); } }
+void init() { call = arg_count() > 0; if (call) { try mic_open(""); try audio_name("Caller", "phone"); } }
 void tick() {
     if (call) {
         int n = try mic_read(s);
