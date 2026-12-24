@@ -2094,10 +2094,14 @@ static int doze(void) {
         }
         /* Until the display says so. In case it does not, the clock does: a little later than expected
          * once, and on time from then on until the display is heard again. */
-        double period = refresh_period();
-        end = frame_base + period;
-        if (floor_refresh_ms() > 0 && !link_quiet) end += period / 2;
-        if (end < begun - period || end > begun + 2 * period) end = begun + period;
+        double period = refresh_period(), grace = floor_refresh_ms() > 0 && !link_quiet ? period / 2 : 0;
+        end = frame_base + period + grace;
+        if (end < begun - period || end > begun + 2 * period) {
+            /* The last tick at a refresh is long ago: it is counted from now, and from now on. Counted anew each time
+             * the program is woken early, the wait would never end where something happens more often than that. */
+            if (!floor_refresh_new()) { frame_base = begun; base_by_clock = 0; }
+            end = begun + period + grace;
+        }
     }
     came_early = 0;
     __atomic_store_n(&frame_dozing, by_frame, __ATOMIC_SEQ_CST);
