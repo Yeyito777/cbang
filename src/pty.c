@@ -15,6 +15,7 @@
 #include "floor.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <pwd.h>
 #include <signal.h>
@@ -24,6 +25,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <libproc.h>
@@ -151,6 +153,12 @@ static void *wait_main(void *arg) {
     return NULL;
 }
 
+static int64_t clock_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
 static void *move_main(void *arg) {
     Pty *t = arg;
     uint8_t *buf = malloc(65536);
@@ -197,6 +205,15 @@ static void *move_main(void *arg) {
             else if (put < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ring_drop(&t->in, t->in.n);
             pthread_mutex_unlock(&t->mu);
         }
+    }
+    /* The pty is over a moment before the child is: how it ended is known first, unless it lives on without one. */
+    for (int64_t until = clock_ms() + 500, left; (left = until - clock_ms()) > 0; ) {
+        pthread_mutex_lock(&t->mu);
+        int known = t->exited || t->closing;
+        pthread_mutex_unlock(&t->mu);
+        if (known) break;
+        struct pollfd p = { .fd = t->wake[0], .events = POLLIN };
+        if (poll(&p, 1, (int)left) > 0 && read(t->wake[0], (char[64]){ 0 }, 64) < 0) {}
     }
     free(buf);
     pthread_mutex_lock(&t->mu);
