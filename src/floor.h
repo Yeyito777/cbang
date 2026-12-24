@@ -23,7 +23,7 @@ void floor_publish(void);
 void floor_wake(void);
 void floor_window_loop(int *quit);
 void floor_displayed(double begun, double at);           /* when the display showed a picture */
-void floor_slide(double later, int steady);              /* seconds by which each refresh is told of later than the last one was; not steady: at once */
+void floor_slide(double later, int steady);              /* seconds by which each refresh is told of later than the last one was, or QUEUE_HOME (queue.h); not steady: none */
 int floor_headless(void);                                 /* there is no window */
 int floor_wait_vblank(double timeout_ms);
 int floor_refresh_new(void);

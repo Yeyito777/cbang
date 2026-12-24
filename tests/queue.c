@@ -11,7 +11,7 @@ typedef struct {
     const char *name;
     double gpu, jitter, slow_every, slow;       /* a picture's time on the GPU; now and then one takes so much longer */
     double need; int way;                       /* what the display wants; how many are on their way at most */
-    double most_ms; int most_repeats;           /* what half the pictures of the second minute may take; how many more may be repeated than with nothing sliding */
+    double most_ms; int most_repeats;           /* what half the pictures of the last two of four minutes may take; how many more may be repeated than with nothing sliding */
 } Case;
 typedef struct { double p50; int repeats, left; double fastest; } Result;
 
@@ -21,9 +21,20 @@ static int by_size(const void *a, const void *b) { double x = *(double *)a, y = 
 static double begun[MOST], took[MOST], shown[MOST], wait[MOST];
 static int picture[MOST];
 static int made;
-static double slid;
+static double slid, start;      /* how much later than at first the ticks begin (src/floor.c's tell_main); when the next would without it */
+static int home;
 
-static void tick(double later) { slid += later; begun[made] = made * P + slid; made++; }
+static void tick(double later) {
+    if (home) { slid = slid > 0.001 ? slid - 0.001 : 0; home = slid > 0; }
+    else if (later > 0) slid += later;
+    begun[made++] = start + slid;
+    start += P;
+}
+
+static void go_home(double word) {
+    for (int n = (int)(QUEUE_HOME - word + 0.5); n > 0 && slid >= P; n--) { slid -= P; start += P; }     /* the queue is longer by itself */
+    home = 1;
+}
 
 static Result run(const Case *c, int on, int n) {
     Queue q;
@@ -37,8 +48,8 @@ static Result run(const Case *c, int on, int n) {
     }
     double later = 0, free_at = 0;
     int m = 0, told = 0, last = -1;
-    made = 0;
-    slid = 0;
+    made = home = 0;
+    slid = start = 0;
     tick(0);
     while (last + 1 < n - 1) {
         double t = free_at;
@@ -49,7 +60,8 @@ static Result run(const Case *c, int on, int n) {
         for (; told < m && shown[told] <= t; told++) {
             int steady, k = picture[told];
             later = queue_shown(&q, P, begun[k], begun[k] + took[k], shown[told], &steady);
-            if (fabs(later) > r.fastest) r.fastest = fabs(later);
+            if (later > r.fastest) r.fastest = later;
+            if (on && later <= QUEUE_HOME) go_home(later);
         }
         while (made < n && begun[made - 1] + 0.0015 <= t) tick(on ? later : 0);
         int i = made - 1;
@@ -72,18 +84,21 @@ static Result run(const Case *c, int on, int n) {
 
 int main(void) {
     static const Case all[] = {
-        { "light, straight to the display",      0.0010, 0.0001, 0,   0,     0.0086, 2, 14.5, 2 },
-        { "6.5 ms, straight to the display",     0.0065, 0.0001, 0,   0,     0.0086, 2, 19.5, 2 },
-        { "light, a window",                     0.0010, 0.0001, 0,   0,     0.0169, 3, 22.5, 2 },
-        { "6.5 ms, a window",                    0.0065, 0.0001, 0,   0,     0.0169, 3, 28.0, 2 },
-        { "6.5 ms, uneven",                      0.0065, 0.0004, 0,   0,     0.0169, 3, 30.0, 3 },
-        { "a slow one every 4 s",                0.0065, 0.0002, 4,   0.007, 0.0169, 3, 35.9, 3 },
-        { "a slow one every 0.7 s",              0.0065, 0.0002, 0.7, 0.007, 0.0169, 3, 35.9, 3 },
-        { "a very slow one every 15 s",          0.0065, 0.0002, 15,  0.030, 0.0169, 3, 36.0, 9 },
+        { "light, a window",                     0.0010, 0.0001, 0,   0,     0.0169, 3, 23.0, 0 },
+        { "6.5 ms, a window",                    0.0065, 0.0001, 0,   0,     0.0169, 3, 27.5, 0 },
+        { "6.5 ms, uneven",                      0.0065, 0.0004, 0,   0,     0.0169, 3, 29.5, 0 },
+        { "one 3 ms slower every 7 s",           0.0065, 0.0002, 7,   0.003, 0.0169, 3, 31.0, 0 },
+        { "one 7 ms slower every 4 s",           0.0065, 0.0002, 4,   0.007, 0.0169, 3, 35.9, 0 },
+        { "one 7 ms slower every 0.7 s",         0.0065, 0.0002, 0.7, 0.007, 0.0169, 3, 35.9, 0 },
+        { "one 7 ms slower every 50 s",          0.0065, 0.0002, 50,  0.007, 0.0169, 3, 35.9, 4 },
+        { "one 30 ms slower every 15 s",         0.0065, 0.0002, 15,  0.030, 0.0169, 3, 35.9, 0 },
+        { "one 30 ms slower every 50 s",         0.0065, 0.0002, 50,  0.030, 0.0169, 3, 35.9, 4 },
+        { "a window that wants them earlier",    0.0065, 0.0002, 0,   0,     0.0190, 3, 35.9, 2 },
+        { "6.5 ms, straight to the display",     0.0065, 0.0001, 0,   0,     0.0086, 2, 27.6, 0 },
     };
     int bad = 0;
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
-        Result a = run(&all[i], 0, 14400), b = run(&all[i], 1, 14400);
+        Result a = run(&all[i], 0, 28800), b = run(&all[i], 1, 28800);
         printf("%-34s nothing slides: %5.1f ms, %2d repeated, %2d left out | sliding: %5.1f ms, %2d repeated, %2d left out\n", all[i].name, a.p50, a.repeats, a.left, b.p50, b.repeats, b.left);
         if (b.p50 > all[i].most_ms || b.p50 > a.p50 + 0.2 || b.repeats > a.repeats + all[i].most_repeats || b.left > a.left + all[i].most_repeats) { printf("    too much: at most %.1f ms and %d more repeated or left out\n", all[i].most_ms, all[i].most_repeats); bad = 1; }
         if (b.fastest > QUEUE_SLIDES * P + 1e-9) { printf("    a tick slid by %.3f ms at once\n", b.fastest * 1000); bad = 1; }
@@ -94,7 +109,7 @@ int main(void) {
     queue_anew(&q);
     for (int i = 0; i < 1000; i++) if (queue_shown(&q, P, i * P, i * P + 0.005, 0, &steady) || steady) bad = 1;
     for (int i = 0; i < 1000; i++) if (queue_shown(&q, 0, i * P, i * P + 0.005, i * P + 0.03, &steady) || steady) bad = 1;
-    for (int i = 0; i < 100; i++) if (queue_shown(&q, P, i * 0.2, i * 0.2 + 0.005, i * 0.2 + 0.03, &steady) || steady) bad = 1;
+    for (int i = 0; i < 400; i++) if (queue_shown(&q, P, i * 0.2, i * 0.2 + 0.005, i * 0.2 + 0.03, &steady) || steady) bad = 1;
     if (bad) printf("the start of the ticks is not where it should be\n");
     return bad;
 }

@@ -3,6 +3,7 @@
 #include "cbang.h"
 #include "rt.h"
 #include "floor.h"
+#include "queue.h"
 #include "speaker.h"
 #include <math.h>
 #include <time.h>
@@ -1741,6 +1742,7 @@ static int telling;                     /* the news goes through the thread */
 static uint64_t later_news;
 static int64_t later_at;                /* when the refresh last heard of was */
 static double later_by, later_step;     /* ns: how long the news is kept; how much longer each time than the last */
+static int later_whole, later_home;     /* refreshes not told of on the way there; whether it goes back to no delay */
 static double later_word;               /* when that was last said, in ms */
 
 static void sleep_to(int64_t at) {
@@ -1774,14 +1776,18 @@ static void *tell_main(void *arg) {
             /* nothing is shown any more, or not one picture a refresh: the news goes straight to the game again */
             telling = 0;
             later_by = later_step = 0;
+            later_whole = later_home = 0;
             __atomic_store_n(&told_later, 0, __ATOMIC_RELAXED);
         } else {
-            later_by += later_step;
+            later_by += later_home ? -1e6 : later_step;     /* back within some refreshes: a tick a millisecond sooner is still in time */
             if (later_by >= period) {               /* this one's time has just been told of, as that of the one before */
                 later_by -= period;
+                later_whole++;
                 if (!--n) continue;
+            } else if (later_by < 0) {
+                if (later_whole > 0) { later_by += period; later_whole--; again = 1; }  /* told of now, and the next one before it is heard of */
+                else later_by = later_home = 0;
             }
-            if (later_by < 0) { later_by += period; again = 1; }    /* it is told of now, and the next one before it is heard of */
             __atomic_store_n(&told_later, (int64_t)later_by, __ATOMIC_RELAXED);
         }
         int64_t by = (int64_t)later_by;
@@ -1799,10 +1805,15 @@ void floor_slide(double later, int steady) {
     static pthread_t thread;
     pthread_mutex_lock(&later_mu);
     if (off < 0) off = getenv("CBANG_TEST_KEEP_QUEUE") != NULL;
-    if (steady && !off && (telling || later != 0)) {
+    if (steady && !off && (telling || later > 0)) {
         if (!started && !pthread_create(&thread, NULL, tell_main, NULL)) started = 1;
         if (started && !telling) { telling = 1; later_by = 0; }
-        later_step = later * 1e9;
+        if (later <= QUEUE_HOME) {
+            int longer = (int)(QUEUE_HOME - later + 0.5);       /* the queue is by itself */
+            later_whole = later_whole > longer ? later_whole - longer : 0;
+            later_home = 1;
+        }
+        later_step = later > QUEUE_HOME ? later * 1e9 : 0;
         later_word = mono_ms();
     } else if (telling) later_step = 0;
     pthread_mutex_unlock(&later_mu);
