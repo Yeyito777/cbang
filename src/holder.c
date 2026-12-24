@@ -2067,13 +2067,16 @@ static int doze(void) {
     sleeps_between(1);
     if (by_frame) {
         if (link_rests) {
-            /* The clock goes on from the display's last refresh, so nothing jumps when it is heard again. */
+            /* The clock goes on from the display's last refresh, so nothing jumps when it is heard again.
+             * Where that is not known, the first word of it is waited for a little longer. */
             double last = floor_refresh_last(), period = refresh_period();
-            if (last > 0 && last <= begun) {
+            int known = last > 0 && last <= begun;
+            if (known) {
                 frame_base = last + floor((begun - last) / period) * period;
                 base_by_clock = 1;
             }
             link_rest(0);
+            if (!known) link_quiet = 0;
         }
         /* Until the display says so. In case it does not, the clock does: a little later than expected
          * once, and on time from then on until the display is heard again. */

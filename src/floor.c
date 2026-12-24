@@ -1651,7 +1651,8 @@ static void stop_drm_link(void) {
 
 #endif
 
-/* When the display last refreshed, in ms by the clock, for a program that has not listened for a while; 0 if nobody knows. */
+/* When the display last refreshed, in ms by the clock, for a program that has not listened for a while; 0 if nobody
+ * knows (macOS says nothing before the first refresh it tells of, and some change how often they refresh meanwhile). */
 double floor_refresh_last(void) {
     double at = 0;
 #ifdef CB_DRMLINK
@@ -1673,20 +1674,6 @@ double floor_refresh_last(void) {
     pthread_mutex_lock(&vb_mu);
     at = (double)v.reply.tval_sec * 1000.0 + (double)v.reply.tval_usec / 1000.0 - (double)vb_lead / 1e6;
     pthread_mutex_unlock(&vb_mu);
-#endif
-#ifdef CB_DISPLAYLINK
-    /* counted on from the last one heard: true enough for some seconds */
-    pthread_mutex_lock(&vb_mu);
-    if (vb_count) at = (double)vb_time.tv_sec * 1000.0 + (double)vb_time.tv_nsec / 1e6;
-    pthread_mutex_unlock(&vb_mu);
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    double period = display_link ? CVDisplayLinkGetActualOutputVideoRefreshPeriod(display_link) * 1000.0 : 0, now = (double)mono_ns() / 1e6;
-    static double exact;                /* it knows while it runs */
-    if (period > 0) exact = period;
-#pragma clang diagnostic pop
-    if (at <= 0 || exact <= 0 || now - at > 30000) return 0;
-    if (now > at) at += floor((now - at) / exact) * exact;
 #endif
     return at;
 }
