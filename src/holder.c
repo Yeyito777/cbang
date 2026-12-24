@@ -1473,11 +1473,12 @@ static void swap_finish(Lib nl, double load_ms, Buf *reply) {
     uint32_t *depth = calloc((size_t)(nl.m->ndepth ? nl.m->ndepth : 1), sizeof *depth);
     if (!depth) { dlclose(nl.dl); buf_puts(reply, "refused: out of memory\n"); return; }
 
-    if (!strcmp(nl.m->schema_hash, cur.m->schema_hash)) {
+    const char *from = nl.m->from_schema_hash;
+    if (migration_v2(nl.m)) from += sizeof CB_MIG_V2 - 1;
+    int same = !strcmp(nl.m->schema_hash, cur.m->schema_hash);
+    if (same && !*from) {
         buf_printf(reply, "ok: code swapped at tick %ld, memory untouched\n", tick_no);
     } else {
-        const char *from = nl.m->from_schema_hash;
-        if (migration_v2(nl.m)) from += sizeof CB_MIG_V2 - 1;
         if (strcmp(from, cur.m->schema_hash)) {
             dlclose(nl.dl);
             free(depth);
@@ -1499,7 +1500,7 @@ static void swap_finish(Lib nl, double load_ms, Buf *reply) {
         ctx.pools = pools;
         migrated = 1;
         migrate_ms = now_ms() - t0;
-        buf_printf(reply, "ok: code swapped at tick %ld, memory migrated to the new layout\n", tick_no);
+        buf_printf(reply, "ok: code swapped at tick %ld, memory migrated%s\n", tick_no, same ? ", its layout as before" : " to the new layout");
     }
     free(ctx.depth);
     ctx.depth = depth;
@@ -1738,7 +1739,7 @@ static int handle_command(char *line, Buf *reply) {
     char *arg = strchr(line, ' ');
     if (arg) *arg++ = 0;
     if (!strcmp(line, "status")) {
-        buf_printf(reply, "running code=%s source=%s schema=%s assets=%s tick=%ld errors=%ld floor=%d migration=2"
+        buf_printf(reply, "running code=%s source=%s schema=%s assets=%s tick=%ld errors=%ld floor=%d migration=2 migrates-same=1"
 #if defined(__APPLE__) && defined(CB_NATIVE_GPU)
                    " prewarm=1"
 #endif
@@ -2337,7 +2338,7 @@ static void do_restart(void) {
 /* compiles the program and loads it: before the window opens with no window, after it with one */
 static int prepare(const char *dir) {
     CompileResult res;
-    if (cb_compile_cached(dir, &res) && cb_compile(dir, NULL, NULL, 0, &res)) {
+    if (cb_compile_cached(dir, &res) && cb_compile(dir, NULL, NULL, NULL, 0, &res)) {
         fputs(cb_diag.p ? cb_diag.p : "", stderr);
         fprintf(stderr, "cbang: %s does not compile\n", dir);
         return 1;

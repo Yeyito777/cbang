@@ -77,7 +77,7 @@ static int key_code(const char *s) {
     return *s && !*end && v >= 0 && v < CBK_COUNT ? (int)v : -1;
 }
 
-static int running_migration_v2, running_prewarm;
+static int running_migration_v2, running_same, running_prewarm;
 static int running_floor = 5;       /* what the running game's holder offers; holders older than level 6 do not say */
 
 static int running_version(const char *dir, char source[17], char schema[17], char assets[17]) {
@@ -87,6 +87,7 @@ static int running_version(const char *dir, char source[17], char schema[17], ch
     if (!c || !s || !a) return 0;
     running_prewarm = strstr(reply, " prewarm=1") != NULL;
     running_migration_v2 = strstr(reply, " migration=2") != NULL;
+    running_same = strstr(reply, " migrates-same=1") != NULL;
     running_floor = f ? atoi(f + 6) : 5;
     snprintf(source, 17, "%.16s", c + 7);
     snprintf(schema, 17, "%.16s", s + 7);
@@ -175,7 +176,7 @@ static int build_fresh(const char *dir, int say) {
     int rc = 0;
     if (!cb_compile_cached(dir, &res)) {
         if (say) printf("already built (version %s), by another build that finished %.1f s after this one began\n", res.code_hash, secs() - t0);
-    } else if (cb_compile(dir, NULL, NULL, 0, &res)) {
+    } else if (cb_compile(dir, NULL, NULL, NULL, 0, &res)) {
         if (say) {
             fputs(cb_diag.p ? cb_diag.p : "", stderr);
             fprintf(stderr, "cbang: does not compile\n");
@@ -212,7 +213,7 @@ typedef struct {
     const char *dir;                    /* DIR, or DIR@N */
     const char *who;                    /* begins what is said about it, when there are several */
     char code[17], schema[17], assets[17];
-    int floor, migration, prewarm, failed;
+    int floor, migration, migrates_same, prewarm, failed;
     char *layout, *reply;
     CompileResult res;
     int built_as;                       /* the copy whose build it shares: one that ran the same version */
@@ -231,13 +232,14 @@ static int cmd_apply(const char *arg, int check_only, int quick) {
         if (!running_version(r->dir, r->code, r->schema, r->assets) || cb_client(r->dir, "schema", 1, &r->layout)) continue;
         r->floor = running_floor;
         r->migration = running_migration_v2;
+        r->migrates_same = running_same;
         r->prewarm = running_prewarm;
         r->built_as = n++;
     }
     if (check_only || !n) {
         Running *r = n ? &run[0] : NULL;
         CompileResult res;
-        if (cb_compile(dir, r ? r->schema : NULL, r ? r->layout : NULL, r ? r->floor : 0, &res)) {
+        if (cb_compile(dir, r ? r->code : NULL, r ? r->schema : NULL, r ? r->layout : NULL, r ? r->floor : 0, &res)) {
             fputs(cb_diag.p ? cb_diag.p : "", stderr);
             fprintf(stderr, "cbang: does not compile\n");
             return 1;
@@ -254,7 +256,7 @@ static int cmd_apply(const char *arg, int check_only, int quick) {
         if (r->built_as != i) {
             r->res = run[r->built_as].res;
             r->failed = run[r->built_as].failed;
-        } else if (cb_compile(dir, r->schema, r->layout, r->floor, &r->res)) {
+        } else if (cb_compile(dir, r->code, r->schema, r->layout, r->floor, &r->res)) {
             fputs(cb_diag.p ? cb_diag.p : "", stderr);
             cb_diag.n = 0;
             r->failed = 1;
@@ -266,6 +268,12 @@ static int cmd_apply(const char *arg, int check_only, int quick) {
         }
         if (r->res.migration_v2 && !r->migration) {
             fprintf(stderr, "%scbang: renames, graph access and recursive migration helpers require a newer holder; the running program is unchanged\n", r->who);
+            failed = r->failed = 1;
+            continue;
+        }
+        if (r->res.same_layout && !r->migrates_same) {
+            fprintf(stderr, "%scbang: migrate.cbang changes values and the layout stays, which the cbang running this program cannot do yet; "
+                            "use cbang upgrade first, or give what changes its meaning a new name. The running program is unchanged\n", r->who);
             failed = r->failed = 1;
             continue;
         }
@@ -291,7 +299,11 @@ static int cmd_apply(const char *arg, int check_only, int quick) {
         used_migrate |= r->res.used_migrate;
         schema_changed |= r->res.schema_changed;
     }
-    if (same == n) { printf("ok: nothing changed\n"); return 0; }
+    if (same == n) {
+        printf("ok: nothing changed\n");
+        if (file_exists(migrate_path)) printf("note: migrate.cbang was left in place: it runs with a change of the source\n");
+        return 0;
+    }
     for (int i = 0; i < n; i++)
         if (run[i].reply) report_after_swap(run[i].dir, run[i].reply, quick, run[i].who);
     if (!swapped) return 1;

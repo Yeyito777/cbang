@@ -245,7 +245,7 @@ int cb_compile_cached(const char *dir, CompileResult *res) {
     return 0;
 }
 
-int cb_compile(const char *dir, const char *from_schema, const char *from_text, int holder_level, CompileResult *res) {
+int cb_compile(const char *dir, const char *from_source, const char *from_schema, const char *from_text, int holder_level, CompileResult *res) {
     memset(res, 0, sizeof *res);
     diag_reset();
     Loc none = { 0 };
@@ -266,7 +266,14 @@ int cb_compile(const char *dir, const char *from_schema, const char *from_text, 
     char *schema = cb_schema_text(p);
     char schema_hash[17] = "";
     if (schema) hash_hex(fnv1a(schema, strlen(schema), FNV_SEED), schema_hash);
+    /* A migration is a part of the change also where the layout stays: what a value means may be all that
+     * changes. Not if the program has this source already, as a copy that was changed before the others. */
     int changed = from_schema && schema && strcmp(schema_hash, from_schema);
+    if (from_schema && schema && !changed && migrate_src && from_source) {
+        char now[17];
+        hash_hex(h, now);
+        changed = strcmp(now, from_source) != 0;
+    }
     if (changed && migrate_src) {
         diag_reset();
         p = load_program(dir, from_text, &main_path, &migrate_src, &h);
@@ -300,6 +307,7 @@ int cb_compile(const char *dir, const char *from_schema, const char *from_text, 
     strcpy(res->schema_hash, schema_hash);
     res->schema_changed = changed;
     res->used_migrate = with_migrate && (p->nmigrates || p->nrenames);
+    res->same_layout = changed && !strcmp(schema_hash, from_schema);
     res->migration_v2 = p->migration_v2;
 
     char *bin = xfmt("%s/binary", dir);

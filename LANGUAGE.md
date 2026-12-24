@@ -1286,7 +1286,8 @@ With several copies running (`--many`), `apply` changes them all, each at its
 own moment, and none loses its memory. Commands for one copy name it `DIR@N`,
 as `cbang status DIR` lists them.
 
-- **Code only:** memory is untouched.
+- **Code only:** memory is untouched, unless there is a
+  `changeable/migrate.cbang`, as when what a value means has changed.
 - **New field or global:** existing objects get its default.
 - **Removed field, global or type:** dropped.
 - **Reordered fields, renamed files:** no effect. Enum values follow their

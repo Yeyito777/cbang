@@ -726,6 +726,23 @@ start "$d" && {
     has "its asset was not applied either" "$out" "level = 5"
     cp "$d/good.cbang" "$d/changeable/main.cbang"
 
+    # a zero byte in a literal is one of its bytes, whatever follows it
+    z=$(mkprog zeros)
+    cat > "$z/changeable/main.cbang" <<'X'
+int length; int second; byte kept[8]; int one;
+int size(const byte[] t) { return len(t); }
+int nth(const byte[] t, int i) { return try t[i]; }
+void init() { }
+void tick() { length = try size("p\04321"); second = try nth("p\04321", 1) * 10 + (try nth("p\04321", 2) - '0'); copy(kept, "ab\0cd\0"); one = '\0'; }
+X
+    if start "$z"; then
+        "$CB" step "$z" 1 >/dev/null
+        out=$("$CB" dump "$z")
+        has "a literal with a zero byte has all its bytes" "$out" "length = 6"
+        has "a zero byte does not take the digits after it" "$out" "second = 4"
+        "$CB" quit "$z" >/dev/null 2>&1
+    fi
+
     # bytes migrate; text survives a longer array
     sed -i.bak 's/byte title\[16\];/byte title[32];\nbyte extra = 9;/' "$d/changeable/main.cbang"
     out=$("$CB" apply "$d" 2>&1)

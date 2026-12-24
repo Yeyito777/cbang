@@ -1,10 +1,12 @@
 # Migrating a running game
 
 Write the game as it should start from scratch. Put the conversion for this
-one change in `changeable/migrate.cbang`. When the schema changes, `cbang
-check DIR` checks it against the running program and `cbang apply DIR` runs it
-between ticks. A successful swap moves the file to `binary/migrations/`.
-A fresh start and a code-only swap ignore it. A conversion cannot declare
+one change in `changeable/migrate.cbang`. `cbang check DIR` checks it against
+the running program and `cbang apply DIR` runs it between ticks, with the
+change it was written for. That can be one that leaves the layout as it is: a
+time that was in seconds and is now in milliseconds. A successful swap moves
+the file to `binary/migrations/`. A fresh start ignores it, and so does an
+apply that finds the source unchanged. A conversion cannot declare
 globals, structs or enums. Its helper functions may live in the file.
 
 ## Renaming without losing data

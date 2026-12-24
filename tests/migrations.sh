@@ -191,4 +191,35 @@ out=$("$CB" dump "$d")
 has "$out" 'reward = 8'
 has "$out" 'head = Item#0'
 has "$out" '#1: amount = 105, edge = Item#0'
+# What values mean can change where the layout stays: the migration runs with that change, once.
+cat > "$mig" <<'X'
+migrate state(old, new) { new.reward = try (old.reward / (old.reward - old.reward)); }
+X
+before=$("$CB" dump "$d")
+echo '// reward is in thousandths' >> "$main"
+if out=$("$CB" apply "$d" --quick 2>&1); then echo "unexpectedly accepted $out" >&2; exit 1; fi
+has "$out" 'DivByZero'
+test "$before" = "$("$CB" dump "$d")"
+cat > "$mig" <<'X'
+migrate state(old, new) { new.reward = old.reward * 1000; }
+migrate Item(old, new) { new.amount = old.amount + 1; }
+X
+out=$("$CB" apply "$d" --quick)
+has "$out" 'memory migrated, its layout as before'
+test ! -f "$mig"
+out=$("$CB" dump "$d")
+has "$out" 'reward = 8000'
+has "$out" 'head = Item#0'
+has "$out" '#1: amount = 106, edge = Item#0'
+sed 's/^int reward/int added; int reward/' "$main" > "$d/next"
+mv "$d/next" "$main"
+has "$("$CB" apply "$d" --quick)" 'memory migrated to the new layout'
+has "$("$CB" dump "$d")" 'reward = 8000'
+# by itself it is no change
+echo 'migrate state(old, new) { new.reward = 1; }' > "$mig"
+out=$("$CB" apply "$d" --quick)
+has "$out" 'nothing changed'
+has "$out" 'it runs with a change of the source'
+test -f "$mig"
+has "$("$CB" dump "$d")" 'reward = 8000'
 echo 'checked migrations passed'
