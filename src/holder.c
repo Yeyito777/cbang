@@ -414,6 +414,8 @@ typedef struct {
     int64_t next;               /* next unclaimed index */
     int stop;                   /* a job returned an Error */
     int tickets;                /* workers still welcome to join */
+    int uncalled;               /* of those, the ones nobody has woken yet */
+    uint64_t busy;              /* ns all its threads have spent on its pieces */
     CbCtx *parent;
     int64_t err_at, min_budget;
     int err_code, err_line;
@@ -427,6 +429,24 @@ static ParJob *par_job;
 static int par_started, par_active;
 static uint32_t *par_depth[PAR_MAX];
 static int par_depth_n[PAR_MAX];
+
+static uint64_t par_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+/* What the pieces of each parallel statement took together, of late (ns): the
+ * next run of it most likely takes as long. Only the program's own thread looks. */
+typedef struct { ParBody body; uint64_t busy; } ParSite;
+static ParSite par_sites[1024];
+enum { PAR_WORTH = 25000 };     /* ns of work that make waking one more thread at once worth it */
+
+static ParSite *par_site(ParBody body) {
+    ParSite *s = &par_sites[((uintptr_t)body >> 4) * 0x9e3779b1u >> 7 & 1023];
+    if (s->body != body) { s->body = body; s->busy = 0; }
+    return s;
+}
 
 static void par_work(ParJob *j, int who) {
     CbCtx w = *j->parent;
@@ -443,7 +463,7 @@ static void par_work(ParJob *j, int who) {
         memset(par_depth[who], 0, sizeof(uint32_t) * (size_t)n);
         w.depth = par_depth[who];
     }
-    uint64_t done = 0;
+    uint64_t done = 0, from = par_ns();
     for (;;) {
         if (__atomic_load_n(&j->stop, __ATOMIC_ACQUIRE)) break;
         int64_t b = __atomic_fetch_add(&j->next, j->grain, __ATOMIC_ACQ_REL);
@@ -466,19 +486,26 @@ static void par_work(ParJob *j, int who) {
     }
     pthread_mutex_lock(&par_mu);
     if (w.budget < j->min_budget) j->min_budget = w.budget;
+    if (done) j->busy += par_ns() - from;
     par_chunks += done;
     if (who) par_chunks_elsewhere += done;
     pthread_mutex_unlock(&par_mu);
 }
 
 /* Wake up to n workers while pieces are left (par_mu is held). The caller wakes
- * one, and every worker that joins wakes two more: a long loop soon has them
- * all, and a short one is over before more than one or two have been woken.
- * Waking all of them each time cost more than the work of a short loop.
- * One that is not asleep needs no waking: it looks at par_job before it waits. */
+ * as many as the work this statement had last time is worth, at least one, and
+ * every worker that joins wakes two more. So a short loop is over before more
+ * than one or two have been woken, a long one has them all from the start, and
+ * one that has grown long since soon has them too. Waking all of them each time
+ * cost more than the work of a short loop.
+ * One that is not asleep needs no waking: it looks at par_job before it waits.
+ * Each is woken once: the calls hold up those on their way in. */
 static void par_call(ParJob *j, int n) {
-    if (n > j->tickets) n = j->tickets;
+    if (n > j->uncalled) n = j->uncalled;
+    if (!n) return;                     /* before looking at `next`, which every core at work is writing */
     if (__atomic_load_n(&j->next, __ATOMIC_ACQUIRE) >= j->end) return;
+    j->uncalled -= n;
+    if (n >= par_threads - 1) { pthread_cond_broadcast(&par_wake); return; }
     while (n-- > 0) pthread_cond_signal(&par_wake);
 }
 
@@ -553,10 +580,13 @@ static int h_par_run(CbCtx *c, int64_t begin, int64_t end, int64_t grain, ParBod
     j.min_budget = c->budget;
     int64_t chunks = (n + grain - 1) / grain;
     j.tickets = chunks - 1 < par_threads - 1 ? (int)(chunks - 1) : par_threads - 1;
+    j.uncalled = j.tickets;
+    ParSite *site = par_site(body);
+    uint64_t worth = site->busy / PAR_WORTH;
     pthread_mutex_lock(&par_mu);
     par_job = &j;
     par_runs++;
-    par_call(&j, 1);
+    par_call(&j, worth < 1 ? 1 : worth > PAR_MAX ? PAR_MAX : (int)worth);
     pthread_mutex_unlock(&par_mu);
     par_work(&j, 0);
     pthread_mutex_lock(&par_mu);
@@ -564,6 +594,7 @@ static int h_par_run(CbCtx *c, int64_t begin, int64_t end, int64_t grain, ParBod
     par_job = NULL;
     while (par_active) pthread_cond_wait(&par_idle, &par_mu);
     pthread_mutex_unlock(&par_mu);
+    site->busy = (site->busy + j.busy) / 2;
     c->budget = j.min_budget;
     if (j.err_code) {
         c->err_code = j.err_code;

@@ -219,6 +219,7 @@ int floor_wait_vblank(double timeout_ms) {
 }
 
 /* the refresh period of the display pacing the game, or 0 when a timer must */
+int floor_headless(void) { return headless; }
 double floor_refresh_ms(void) { return headless ? 0 : __atomic_load_n(&display_us, __ATOMIC_RELAXED) / 1000.0; }
 
 void floor_window_stats(Buf *b, double frame) {
