@@ -33,6 +33,9 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <mach/mach_time.h>
+#include <mach/thread_policy.h>
+#include <mach/mach_init.h>
+#include <mach/thread_act.h>
 #include <pthread/qos.h>
 #include <sys/resource.h>
 #endif
@@ -148,6 +151,10 @@ static uint64_t displayed, repeated, replaced, never_shown;     /* replaced: by 
 static unsigned displayed_after[256];   /* from the start of its tick to the display, in quarters of a ms */
 static double displayed_at;
 
+#ifdef CB_DISPLAYLINK
+static int64_t told_later;              /* how long after the refresh the game is told of it, in ns */
+#endif
+
 /* the display's refreshes, as a signal the game thread can wait for */
 static pthread_mutex_t vb_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t vb_cv = PTHREAD_COND_INITIALIZER;
@@ -165,8 +172,8 @@ static int later_first(const void *a, const void *b) {
     return x > y ? -1 : x < y;
 }
 
-/* n refreshes have passed, the last at `at` by the system's word (0 if it gives none), as of `now` */
-static void vblank_signal(int n, int64_t at, int64_t now) {
+/* when the refresh was that the system says is at `at` (0 if it does not say), as heard of now */
+static int64_t vblank_when(int64_t at, int64_t now) {
     if (at) {
         int64_t sorted[32];
         vb_ahead[vb_told++ % 32] = at - now;
@@ -176,7 +183,11 @@ static void vblank_signal(int n, int64_t at, int64_t now) {
         vb_lead = sorted[have / 4];
         at -= vb_lead;
     }
-    if (!at || now - at > 1000000000 || at - now > 1000000000) at = now;
+    return !at || now - at > 1000000000 || at - now > 1000000000 ? now : at;
+}
+
+/* the game is told that n refreshes have passed, the last at `at` */
+static void vblank_tell(int n, int64_t at) {
     pthread_mutex_lock(&vb_mu);
     vb_count += (uint64_t)n;
     vb_time = (struct timespec){ (time_t)(at / 1000000000), (long)(at % 1000000000) };
@@ -184,6 +195,11 @@ static void vblank_signal(int n, int64_t at, int64_t now) {
     pthread_mutex_unlock(&vb_mu);
     cb_refreshed();
 }
+
+#ifndef CB_DISPLAYLINK
+/* n refreshes have passed, the last at `at` by the system's word (0 if it gives none), as of `now` */
+static void vblank_signal(int n, int64_t at, int64_t now) { vblank_tell(n, vblank_when(at, now)); }
+#endif
 
 /* whether there was a refresh the game has not been told of */
 int floor_refresh_new(void) {
@@ -260,6 +276,9 @@ void floor_window_stats(Buf *b, double frame) {
     if (displayed) buf_printf(b, "on it     %llu pictures shown, %llu refreshes repeated one, %llu pictures never came on (%llu replaced by the next); shown after their tick began: p50 %.1f, p99 %.1f ms (%.1f and %.1f refreshes)\n",
                               (unsigned long long)displayed, (unsigned long long)repeated, (unsigned long long)(never_shown + replaced), (unsigned long long)replaced,
                               displayed_within(0.5), displayed_within(0.99), display_us ? displayed_within(0.5) * 1000 / display_us : 0, display_us ? displayed_within(0.99) * 1000 / display_us : 0);
+#ifdef CB_DISPLAYLINK
+    if (told_later) buf_printf(b, "          the ticks begin %.1f ms after the news of a refresh, for a picture to wait no longer than it must\n", told_later / 1e6);
+#endif
     buf_printf(b, "window    the longest the window thread was away from the OS event loop: %.3f\n", window_busy_max);
     if (window_at > 0)
         buf_printf(b, "start     after the process began: window open at %.0f ms, boot picture shown at %.0f ms, the program's first frame at %.0f ms\n",
@@ -1713,12 +1732,97 @@ static int map_position(SDL_Scancode sc) {
 static CVDisplayLinkRef display_link;
 static int display_link_on;
 
+/* A program's pictures may be seen sooner if its ticks begin some time after the news of a refresh (queue.h says how much,
+ * a little at a time). The news then goes through this thread, which keeps it until then. Once that is a whole refresh,
+ * the ticks begin with the news again, of the refresh after: one is not told of, and no tick begins out of step. */
+static pthread_mutex_t later_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t later_cv = PTHREAD_COND_INITIALIZER;
+static int telling;                     /* the news goes through the thread */
+static uint64_t later_news;
+static int64_t later_at;                /* when the refresh last heard of was */
+static double later_by, later_step;     /* ns: how long the news is kept; how much longer each time than the last */
+static double later_word;               /* when that was last said, in ms */
+
+static void sleep_to(int64_t at) {
+    static mach_timebase_info_data_t base;
+    if (!base.denom) mach_timebase_info(&base);
+    int64_t left = at - mono_ns();
+    if (left > 0) mach_wait_until(mach_absolute_time() + (uint64_t)left * base.denom / base.numer);
+}
+
+static void *tell_main(void *arg) {
+    (void)arg;
+    pthread_setname_np("cbang refreshes");
+    /* as the system's own thread for this: woken when it asks to be, for next to no work */
+    mach_timebase_info_data_t base;
+    mach_timebase_info(&base);
+    double ms = 1e6 * base.denom / base.numer;
+    thread_time_constraint_policy_data_t when = { (uint32_t)(8 * ms), (uint32_t)(0.1 * ms), (uint32_t)(0.5 * ms), 1 };
+    thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&when, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    uint64_t seen = 0;
+    pthread_mutex_lock(&later_mu);
+    for (;;) {
+        while (!telling || later_news == seen) {
+            if (!telling) seen = later_news;
+            pthread_cond_wait(&later_cv, &later_mu);
+        }
+        int n = later_news - seen < 100 ? (int)(later_news - seen) : 1;
+        seen = later_news;
+        int64_t at = later_at, period = (int64_t)__atomic_load_n(&display_us, __ATOMIC_RELAXED) * 1000;
+        int again = 0;
+        if (period <= 0 || mono_ms() - later_word > 500) {
+            /* nothing is shown any more, or not one picture a refresh: the news goes straight to the game again */
+            telling = 0;
+            later_by = later_step = 0;
+            __atomic_store_n(&told_later, 0, __ATOMIC_RELAXED);
+        } else {
+            later_by += later_step;
+            if (later_by >= period) {               /* this one's time has just been told of, as that of the one before */
+                later_by -= period;
+                if (!--n) continue;
+            }
+            if (later_by < 0) { later_by += period; again = 1; }    /* it is told of now, and the next one before it is heard of */
+            __atomic_store_n(&told_later, (int64_t)later_by, __ATOMIC_RELAXED);
+        }
+        int64_t by = (int64_t)later_by;
+        pthread_mutex_unlock(&later_mu);
+        if (again) vblank_tell(1, at);
+        sleep_to(at + by);
+        vblank_tell(n, at + by);
+        pthread_mutex_lock(&later_mu);
+    }
+    return NULL;
+}
+
+void floor_slide(double later, int steady) {
+    static int off = -1, started;
+    static pthread_t thread;
+    pthread_mutex_lock(&later_mu);
+    if (off < 0) off = getenv("CBANG_TEST_KEEP_QUEUE") != NULL;
+    if (steady && !off && (telling || later != 0)) {
+        if (!started && !pthread_create(&thread, NULL, tell_main, NULL)) started = 1;
+        if (started && !telling) { telling = 1; later_by = 0; }
+        later_step = later * 1e9;
+        later_word = mono_ms();
+    } else if (telling) later_step = 0;
+    pthread_mutex_unlock(&later_mu);
+}
+
 static CVReturn on_refresh(CVDisplayLinkRef link, const CVTimeStamp *now, const CVTimeStamp *out, CVOptionFlags in, CVOptionFlags *flags, void *user) {
     (void)link; (void)now; (void)in; (void)flags; (void)user;
     mach_timebase_info_data_t base;
     mach_timebase_info(&base);
     int64_t now_ns = mono_ns(), ahead = out ? (int64_t)(out->hostTime - mach_absolute_time()) * base.numer / base.denom : 0;
-    vblank_signal(1, ahead > -1000000000 && ahead < 1000000000 ? now_ns + ahead : 0, now_ns);
+    int64_t at = vblank_when(ahead > -1000000000 && ahead < 1000000000 ? now_ns + ahead : 0, now_ns);
+    pthread_mutex_lock(&later_mu);
+    int hand = telling;
+    if (hand) {
+        later_at = at;
+        later_news++;
+        pthread_cond_signal(&later_cv);
+    }
+    pthread_mutex_unlock(&later_mu);
+    if (!hand) vblank_tell(1, at);
     return kCVReturnSuccess;
 }
 
