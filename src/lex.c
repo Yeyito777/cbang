@@ -121,13 +121,11 @@ Token *cb_lex(const char *file, const char *src, int *ntok) {
                     default: diag(t.loc, "unknown escape \\%c", e); ch = e;
                     }
                 }
-                char tmp[2] = { ch, 0 };
-                if (ch) buf_puts(&b, tmp);
-                else if (q == '\'') { b.n = 0; b.p[0] = 0; t.ival = 0; }
+                buf_putn(&b, &ch, 1);
             }
             if (*p != q) diag(t.loc, "unterminated %s literal", q == '"' ? "string" : "character");
             else p++;
-            if (q == '"') { t.kind = T_STR; t.text = b.p; }
+            if (q == '"') { t.kind = T_STR; t.text = b.p; t.ival = (int64_t)b.n; }
             else {
                 t.kind = T_INT;
                 if (b.n > 1) diag(t.loc, "character literal must be one character");

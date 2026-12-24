@@ -168,6 +168,7 @@ static Expr *parse_primary(void) {
         advance();
         e = new_expr(EX_STR, t->loc);
         e->name = t->text;
+        e->ival = t->ival;              /* its length: there may be zeros in it */
         return e;
     case T_IDENT:
         advance();

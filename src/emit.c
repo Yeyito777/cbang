@@ -90,9 +90,9 @@ static void emit_int(int64_t v) {
     else O("(%d)", (int32_t)v);
 }
 
-static void emit_cstring(const char *s) {
+static void emit_cstring(const char *s, size_t n) {
     O("\"");
-    for (; *s; s++) {
+    for (const char *end = s + n; s < end; s++) {
         unsigned char ch = (unsigned char)*s;
         if (ch == '"' || ch == '\\') O("\\%c", ch);
         else if (ch == '\n') O("\\n");
@@ -352,8 +352,8 @@ static void ee(Expr *e) {
     case EX_NULL: O("((CbHandle){ 0, 0 })"); break;
     case EX_STR: {
         O("((CbSlice){ (void *)");
-        emit_cstring(e->name);
-        O(", %uu })", (unsigned)strlen(e->name));
+        emit_cstring(e->name, (size_t)e->ival);
+        O(", %uu })", (unsigned)e->ival);
         break;
     }
     case EX_VIEW:
