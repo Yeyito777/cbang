@@ -1917,12 +1917,24 @@ static void watch_wheel(void) {
         int mods = (flags & 1ul << 17 ? MOD_SHIFT : 0) | (flags & 1ul << 18 ? MOD_CTRL : 0) | (flags & 1ul << 19 ? MOD_ALT : 0) |
                    (flags & 1ul << 20 ? MOD_CMD : 0) | (flags & 1ul << 16 ? MOD_CAPS : 0);
         if (dx == 0 && dy == 0 && how != WHEEL_END && !(phase & MAY_BEGIN)) return e;
+        /* the place is the event's own: a move just before it may still be in SDL's queue */
+        CGPoint at = ((CGPoint (*)(id, SEL))objc_msgSend)(e, sel_registerName("locationInWindow"));
+        int ww, wh, relative = SDL_GetRelativeMouseMode();
+        SDL_GetWindowSize(win, &ww, &wh);
         pthread_mutex_lock(&in_mu);
+        if (!relative) window_pixel(at.x, wh - at.y, &at_x, &at_y);
         in_event(EV_WHEEL, thousandths(-dx * scale), thousandths(dy * scale), mods, how, at_x, at_y);
         pthread_mutex_unlock(&in_mu);
         cb_notify();
-        return e;
+        return glide ? NULL : e;            /* wheel_y() counts what fingers do */
     };
+    /* SDL turns momentum off for the whole program: the system would then not even show it here */
+    CFStringRef key = CFSTR("AppleMomentumScrollSupported");
+    CFTypeRef on = kCFBooleanTrue;
+    CFDictionaryRef yes = CFDictionaryCreate(NULL, (const void **)&key, (const void **)&on, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    id defaults = ((id (*)(Class, SEL))objc_msgSend)(objc_getClass("NSUserDefaults"), sel_registerName("standardUserDefaults"));
+    if (yes && defaults) ((void (*)(id, SEL, CFDictionaryRef))objc_msgSend)(defaults, sel_registerName("registerDefaults:"), yes);
+    if (yes) CFRelease(yes);
     id token = ((id (*)(Class, SEL, unsigned long long, id))objc_msgSend)(cls, sel_registerName("addLocalMonitorForEventsMatchingMask:handler:"),
                                                                          1ull << 22, (id)see);      /* NSEventMaskScrollWheel */
     wheel_watched = token != NULL;
