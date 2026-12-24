@@ -41,7 +41,7 @@ ifeq ($(UNAME_S),Darwin)
 SRC += src/paste_mac.m src/menu_mac.m
 LIBS += -framework AppKit -framework ImageIO -framework CoreGraphics
 endif
-HDR = src/speaker.h src/spare.h src/paste_mac.h src/menu_mac.h src/prewarm.h src/upgrade.h src/islands.h src/dump.h src/generic.inc src/cbang.h src/rt.h src/floor.h src/gpu_cuda.h src/gpu_host.h
+HDR = src/queue.h src/speaker.h src/spare.h src/paste_mac.h src/menu_mac.h src/prewarm.h src/upgrade.h src/islands.h src/dump.h src/generic.inc src/cbang.h src/rt.h src/floor.h src/gpu_cuda.h src/gpu_host.h
 
 # The direct graphics drivers share Naga for validated WGSL translation.
 # CUDA compute uses the dynamically loaded driver API and needs no SDK.

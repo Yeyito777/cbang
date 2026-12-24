@@ -4,9 +4,11 @@
 #include "cbang.h"
 #include "rt.h"
 #include "floor.h"
+#include "queue.h"
 #include "gpu_shader.h"
 #import <Metal/Metal.h>
 #import <dispatch/dispatch.h>
+#import <QuartzCore/CABase.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <math.h>
 #include <pthread.h>
@@ -129,6 +131,12 @@ static pthread_mutex_t canvas_mu = PTHREAD_MUTEX_INITIALIZER;   /* the presenter
  * They change places when a tick that drew ends, so the window never shows a
  * frame the program is halfway through, and nothing is copied. */
 static int front_ready;     /* front holds a finished frame */
+static double front_begun;  /* when its tick was due to begin (CACurrentMediaTime) */
+/* the pictures on their way to the display, and from how long each waited there when the ticks should begin (queue.h) */
+static pthread_mutex_t queue_mu = PTHREAD_MUTEX_INITIALIZER;
+static Queue shown_queue;
+static double ready_at[64];     /* by the number of the picture: when the GPU was done with it */
+static unsigned pictures_sent;
 static int carry;           /* the canvas does not hold the last frame's picture: a pass that keeps what is there must fetch it first */
 static int canvas_aa, canvas_made_aa;   /* antialiased: passes on the screen draw four samples a pixel, averaged into the canvas */
 static int surface_ok;
@@ -2104,6 +2112,7 @@ static void frame_over(void) {
         canvas = front;
         front = t;
         front_ready = 1;
+        front_begun = CACurrentMediaTime() - (ms_now() - floor_refresh_at()) / 1000;
         pthread_mutex_unlock(&canvas_mu);
         carry = !canvas_aa;     /* antialiased passes write every pixel of the canvas from their own picture */
     }
@@ -2288,7 +2297,12 @@ static int present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
     int wh = MIN(MAX_CANVAS,__atomic_load_n(&window_h,__ATOMIC_RELAXED));
     if (!surface_ok || ww < 1 || wh < 1) return 0;
     CGSize size = CGSizeMake(ww,wh);
-    if (!CGSizeEqualToSize(layer.drawableSize,size)) layer.drawableSize = size;
+    if (!CGSizeEqualToSize(layer.drawableSize,size)) {
+        layer.drawableSize = size;
+        pthread_mutex_lock(&queue_mu);
+        queue_anew(&shown_queue);
+        pthread_mutex_unlock(&queue_mu);
+    }
     /* The only display wait. No lock, no outstanding encoder or command. */
     id<CAMetalDrawable> drawable = [layer nextDrawable];
     if (!drawable) return 0;
@@ -2297,8 +2311,10 @@ static int present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     if (!cb) return 0;
     id<MTLTexture> src;
+    double begun = 0;
     if (show_canvas) {
         pthread_mutex_lock(&canvas_mu);
+        begun = front_begun;
         src = front_ready ? [[front retain] autorelease] : nil;
         pthread_mutex_unlock(&canvas_mu);
         if (!src) return 0;
@@ -2340,7 +2356,13 @@ static int present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
     [rp setFragmentSamplerState:show_canvas && fabs(scale-round(scale)) > 0.001 ? linear : nearest atIndex:0];
     [rp drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [rp endEncoding];
+    unsigned number = show_canvas ? pictures_sent++ % 64 : 0;
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (show_canvas) {
+            pthread_mutex_lock(&queue_mu);
+            ready_at[number] = done.GPUEndTime;
+            pthread_mutex_unlock(&queue_mu);
+        }
         if (done.status == MTLCommandBufferStatusError) __atomic_add_fetch(&present_errors,1,__ATOMIC_RELAXED);
         else __atomic_add_fetch(&present_us,(uint64_t)((done.GPUEndTime-done.GPUStartTime)*1e6),__ATOMIC_RELAXED);
     }];
@@ -2353,6 +2375,15 @@ static int present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
         pthread_mutex_unlock(&canvas_mu);
         if (!current) return 0;
     }
+    if (show_canvas) [drawable addPresentedHandler:^(id<MTLDrawable> d) {
+        double at = d.presentedTime;
+        floor_displayed(begun, at);
+        int steady;
+        pthread_mutex_lock(&queue_mu);
+        double later = queue_shown(&shown_queue,cb_waiting() ? 0 : floor_refresh_ms()/1000,begun,ready_at[number],at,&steady);
+        pthread_mutex_unlock(&queue_mu);
+        floor_slide(later,steady);
+    }];
     [cb presentDrawable:drawable];
     [cb commit];
     return 1;

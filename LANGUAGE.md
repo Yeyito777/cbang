@@ -552,6 +552,9 @@ The last of these calls in a tick is the one that counts. `frame_us()` is when t
 refresh was that this tick belongs to, as a `long` on `time_us()`'s clock. It is by the system's
 own word, however late the news of it came, so it moves on
 evenly from frame to frame: reckon movement by it, and not by the time it is now.
+On macOS a program that draws at every refresh has its ticks begin some milliseconds after it, as late as its
+pictures still come in time, so that they show what the keyboard and mouse did last (`cbang perf` says how many, and how long a picture took
+to the display); `frame_us()` is then when the tick was due to begin.
 
 ```c
 void tick() {
@@ -661,9 +664,10 @@ when to give one up for lost is the program's business.
 | `opus_close(o)` | *can fail.* |
 
 What is decoded is 312 samples (6.5 ms) later in its packet than what was
-encoded. On Linux libopus does it, if it is there; on macOS the system does,
-whose encoder takes the nearest of 18 bit rates (such as 60000 or 100000) and
-finds out by itself whether it hears a voice.
+encoded. libopus does it, if it is there: on a Mac, Homebrew's (`brew install
+opus`; its ffmpeg brings it too). Without it a Mac's own does, whose encoder
+takes the nearest of 18 bit rates (such as 60000 or 100000) and finds out by
+itself whether it hears a voice. `cbang decoder DIR` tells which it is.
 
 **The microphone**
 
