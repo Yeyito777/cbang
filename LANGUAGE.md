@@ -970,7 +970,7 @@ ones unused longest; a forgotten handle is `BadHandle`, never someone else.
 | Local sockets: other programs on the same machine, named by a path | |
 |---|---|
 | `local_connect(path)` | *can fail.* Connect to a program listening at that path; `NotFound` if none is. Returns a connection, used with `tcp_state`, `tcp_send`, `tcp_recv` and `net_close` like any other |
-| `local_listen(path)` | *can fail.* Listen at a path; `Busy` if another program already is. Returns a listener for `tcp_accept` |
+| `local_listen(path)` | *can fail.* Listen at a path; `Busy` if another program already is. Returns a listener for `tcp_accept`. The directory it is in is made if only that is missing, and both go when it is closed. Only the same user can connect |
 | `env_read(name, dst)` | the value of an environment variable as text; returns its length, 0 if it is not set. Many programs say where their socket is this way |
 
 This is how a game reaches helper programs installed beside it, such as an AI
@@ -1103,6 +1103,7 @@ no window).
 | `window_resize(w, h)`, `window_move(x, y)` | ask for another size or place, in real pixels. A window manager that lays windows out itself may not listen; `window_width()` says what became of it |
 | `screen_width()`, `screen_height()` | how large the desktop is, all displays together, in real pixels (0 with no window) |
 | `window_min_size(w, h)`, `window_resizable(on)` | the least the user can make of it; whether they can change its size at all |
+| `window_steps(w, h)` | whoever resizes it by hand does so in steps of this many pixels, counted from the least size |
 | `window_class(instance, class)` | *can fail.* What window managers know its kind by, on X11 (`WM_CLASS`). They look when it comes on the screen: `cbang --class INSTANCE,CLASS DIR` gives it from the start, `--class CLASS` only the second |
 
 `cbang --bare DIR` is for a program that is no game but a window among others:
@@ -1126,7 +1127,7 @@ fail*, copies one and returns its length. A directory can run several times
 at once, each with a window and memory of its own, if each is started with
 `--many`; `copy_number()` is which of them this one is, from 1 up, and
 `copy_running(n)` whether there is an `n`th one now. They share
-`data/`.
+`data/`. `process_id()` is the number the system knows this one by.
 
 `cbang --many --spare DIR` makes starting it a matter of milliseconds: it leaves
 a copy waiting, hidden, its window and GPU made and its `init` run, and the next

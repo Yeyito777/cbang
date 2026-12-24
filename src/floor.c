@@ -772,8 +772,8 @@ static void f_window_attention(CbCtx *c) {
 
 /* ---- the window's place and kind ----
  * Sizes and places are in the display's real pixels, as window_width gives them. */
-enum { ASK_SIZE = 1, ASK_MOVE = 2, ASK_FIXED = 4, ASK_MIN = 8, ASK_CLASS = 16, ASK_AREA = 32, ASK_OPTION = 64, ASK_OPACITY = 128 };
-typedef struct { int what, w, h, x, y, fixed, min_w, min_h, option, clear; int32_t area[4]; char instance[64], kind[64]; } Asks;
+enum { ASK_SIZE = 1, ASK_MOVE = 2, ASK_FIXED = 4, ASK_MIN = 8, ASK_CLASS = 16, ASK_AREA = 32, ASK_OPTION = 64, ASK_OPACITY = 128, ASK_STEPS = 256 };
+typedef struct { int what, w, h, x, y, fixed, min_w, min_h, step_w, step_h, option, clear; int32_t area[4]; char instance[64], kind[64]; } Asks;
 static Asks asks;                       /* guarded by title_mu; `what` says which the window thread has yet to do */
 static int want_shown = 1;
 static int seen = 1;                    /* whether any of the window can be seen, as far as the window system says */
@@ -788,6 +788,7 @@ static void ask(int what, void (*set)(Asks *, const int32_t *), const int32_t *v
 static void ask_size(Asks *a, const int32_t *v) { a->w = v[0]; a->h = v[1]; }
 static void ask_move(Asks *a, const int32_t *v) { a->x = v[0]; a->y = v[1]; }
 static void ask_min(Asks *a, const int32_t *v) { a->min_w = v[0]; a->min_h = v[1]; }
+static void ask_steps(Asks *a, const int32_t *v) { a->step_w = v[0]; a->step_h = v[1]; }
 static void ask_fixed(Asks *a, const int32_t *v) { a->fixed = v[0]; }
 static void ask_option(Asks *a, const int32_t *v) { a->option = v[0]; }
 static void ask_opacity(Asks *a, const int32_t *v) { a->clear = v[0]; }
@@ -797,6 +798,7 @@ static int within(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v;
 static void f_window_resize(CbCtx *c, int32_t w, int32_t h) { (void)c; ask(ASK_SIZE, ask_size, (int32_t[]){ within(w, 1, 16384), within(h, 1, 16384) }); }
 static void f_window_move(CbCtx *c, int32_t x, int32_t y) { (void)c; ask(ASK_MOVE, ask_move, (int32_t[]){ within(x, -32768, 32767), within(y, -32768, 32767) }); }
 static void f_window_min_size(CbCtx *c, int32_t w, int32_t h) { (void)c; ask(ASK_MIN, ask_min, (int32_t[]){ within(w, 1, 16384), within(h, 1, 16384) }); }
+static void f_window_steps(CbCtx *c, int32_t w, int32_t h) { (void)c; ask(ASK_STEPS, ask_steps, (int32_t[]){ within(w, 1, 16384), within(h, 1, 16384) }); }
 static void f_window_resizable(CbCtx *c, int32_t on) { (void)c; ask(ASK_FIXED, ask_fixed, (int32_t[]){ !on }); }
 static void f_option_is_alt(CbCtx *c, int32_t on) { (void)c; ask(ASK_OPTION, ask_option, (int32_t[]){ on != 0 }); }
 static void f_window_opacity(CbCtx *c, float a) { (void)c; ask(ASK_OPACITY, ask_opacity, (int32_t[]){ 1000 - (a > 0 ? a < 1 ? (int32_t)(a * 1000 + 0.5f) : 1000 : 0) }); }
@@ -1178,6 +1180,7 @@ void floor_fill_host(CbHost *h) {
     h->window_id = f_window_id;
     h->window_show = f_window_show;
     h->window_opacity = f_window_opacity;
+    h->window_steps = f_window_steps;
     h->screen_width = f_screen_width;
     h->screen_height = f_screen_height;
     h->window_visible = f_window_visible;
@@ -2030,6 +2033,27 @@ static void window_asks(const Asks *a) {
 #endif
     }
     if (a->what & ASK_MIN) SDL_SetWindowMinimumSize(win, points(a->min_w), points(a->min_h));
+    if (a->step_w && a->what & (ASK_STEPS | ASK_MIN)) {     /* counted from the least size */
+#ifdef CB_X11
+        SDL_SysWMinfo wm;
+        SDL_VERSION(&wm.version);
+        XSizeHints *hints = SDL_GetWindowWMInfo(win, &wm) && wm.subsystem == SDL_SYSWM_X11 ? XAllocSizeHints() : NULL;
+        if (hints) {
+            long told;
+            XGetWMNormalHints(wm.info.x11.display, wm.info.x11.window, hints, &told);
+            hints->flags |= PResizeInc | PBaseSize;
+            hints->width_inc = a->step_w;
+            hints->height_inc = a->step_h;
+            hints->base_width = a->min_w > a->step_w ? a->min_w - a->step_w : 0;
+            hints->base_height = a->min_h > a->step_h ? a->min_h - a->step_h : 0;
+            XSetWMNormalHints(wm.info.x11.display, wm.info.x11.window, hints);
+            XFree(hints);
+        }
+#endif
+#ifdef __APPLE__
+        if (nswindow) ((void (*)(id, SEL, CGSize))objc_msgSend)((id)nswindow, sel_registerName("setContentResizeIncrements:"), CGSizeMake(points(a->step_w), points(a->step_h)));
+#endif
+    }
     if (a->what & ASK_OPACITY) SDL_SetWindowOpacity(win, (float)(1000 - a->clear) / 1000.0f);
     if (a->what & ASK_FIXED) SDL_SetWindowResizable(win, a->fixed ? SDL_FALSE : SDL_TRUE);
     if (a->what & ASK_SIZE) {

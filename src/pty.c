@@ -275,6 +275,8 @@ static void run_child(int slave, const char *dir, const char *file, char **argv,
     sigset_t none;
     sigemptyset(&none);
     sigprocmask(SIG_SETMASK, &none, NULL);
+    struct rlimit files;
+    if (cb_files_before && !getrlimit(RLIMIT_NOFILE, &files)) { files.rlim_cur = (rlim_t)cb_files_before; setrlimit(RLIMIT_NOFILE, &files); }
     setsid();
     if (ioctl(slave, TIOCSCTTY, 0) < 0) _exit(126);
     dup2(slave, 0);

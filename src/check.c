@@ -321,6 +321,8 @@ static const Builtin builtins[] = {
     { "window_opacity", "vf", NULL, "window_opacity", 0, 29 },
     { "screen_width", "i", NULL, "screen_width", 0, 29 },
     { "screen_height", "i", NULL, "screen_height", 0, 29 },
+    { "process_id", "i", NULL, "process_id", 0, 29 },
+    { "window_steps", "vii", NULL, "window_steps", 0, 29 },
     { NULL, NULL, NULL }
 };
 

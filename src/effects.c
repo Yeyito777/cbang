@@ -246,7 +246,7 @@ static int device_of(const char *name, int *write) {
     if (!strcmp(name, "clear") || !strcmp(name, "pixel") || !strcmp(name, "rect") || !strcmp(name, "blit")) return DEV_SCREEN;
     if (!strcmp(name, "rand")) return DEV_RNG;
     if (!strcmp(name, "mouse_capture") || !strcmp(name, "mouse_show") || !strcmp(name, "window_title") || !strcmp(name, "mouse_shape") || !strcmp(name, "window_attention") ||
-        !strcmp(name, "window_show") || !strcmp(name, "window_opacity") || !strcmp(name, "window_resize") || !strcmp(name, "window_move") || !strcmp(name, "window_resizable") || !strcmp(name, "window_min_size") ||
+        !strcmp(name, "window_show") || !strcmp(name, "window_opacity") || !strcmp(name, "window_steps") || !strcmp(name, "window_resize") || !strcmp(name, "window_move") || !strcmp(name, "window_resizable") || !strcmp(name, "window_min_size") ||
         !strcmp(name, "window_class") || !strcmp(name, "window_text_area") || !strcmp(name, "option_is_alt") || !strcmp(name, "exit_status") ||
         !strncmp(name, "prop_", 5) || !strncmp(name, "tick_wait", 9)) return DEV_WINDOW;
     if (!strncmp(name, "pty_", 4)) return DEV_PTY;

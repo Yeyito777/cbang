@@ -328,6 +328,8 @@ typedef struct CbHost {
     void (*window_opacity)(CbCtx *, float a);
     int32_t (*screen_width)(CbCtx *);
     int32_t (*screen_height)(CbCtx *);
+    int32_t (*process_id)(CbCtx *);
+    void (*window_steps)(CbCtx *, int32_t w, int32_t h);
 } CbHost;
 
 struct CbCtx {

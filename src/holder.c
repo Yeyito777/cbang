@@ -1636,6 +1636,7 @@ static int prepare(const char *dir);
 #include "upgrade.h"
 #include "spare.h"
 static int32_t h_spare(CbCtx *c) { (void)c; return spare_waits; }
+static int32_t h_process_id(CbCtx *c) { (void)c; return (int32_t)getpid(); }
 
 static void shot_reply(int fd, const char *path, int failed) {
     Buf reply = { 0 };
@@ -2260,6 +2261,7 @@ static int prepare(const char *dir) {
     host.exit_status = h_exit_status;
     host.copy_running = h_copy_running;
     host.spare = h_spare;
+    host.process_id = h_process_id;
     host.file_names = h_file_names;
     host.copy_number = h_copy_number;
     host.file_size = h_file_size;
