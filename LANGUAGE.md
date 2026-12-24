@@ -552,6 +552,9 @@ The last of these calls in a tick is the one that counts. `frame_us()` is when t
 refresh was that this tick belongs to, as a `long` on `time_us()`'s clock. It is by the system's
 own word, however late the news of it came, so it moves on
 evenly from frame to frame: reckon movement by it, and not by the time it is now.
+On macOS a program that draws at every refresh has its ticks begin some milliseconds after it, as late as its
+pictures still come in time, so that they show what the keyboard and mouse did last (`cbang perf` says how many, and how long a picture took
+to the display); `frame_us()` is then when the tick was due to begin.
 
 ```c
 void tick() {
