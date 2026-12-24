@@ -291,6 +291,7 @@ typedef struct Chunk Chunk;
 struct Chunk {
     Buffer staging;
     VkDeviceSize used, size;
+    unsigned rested;    /* how many batches it has not been used for */
     Chunk *next;
 };
 
@@ -323,6 +324,43 @@ static int readback_w, readback_h, capture_state;
 static void free_chunk(Chunk *k) {
     free_buffer(&k->staging);
     free(k);
+}
+
+/* Further chunks wait here for any batch: a program that writes the same textures each frame, as with a video, needs
+ * as many each time, and mapping memory now and then keeps a driver busy for several milliseconds (NVIDIA's). */
+#define SPARE_BYTES (32 * 1024 * 1024)
+#define SPARE_RESTS 120
+static Chunk *spares;
+static VkDeviceSize spare_bytes;
+
+static Chunk *take_spare(size_t n) {
+    Chunk **best = NULL;
+    for (Chunk **at = &spares; *at; at = &(*at)->next)
+        if ((*at)->size >= n && ((*at)->size == CHUNK || (*at)->size / 2 <= n) && (!best || (*at)->size < (*best)->size)) best = at;
+    if (!best) return NULL;
+    Chunk *k = *best;
+    *best = k->next;
+    spare_bytes -= k->size;
+    return k;
+}
+
+static void leave_spare(Chunk *k) {
+    if (spare_bytes + k->size > SPARE_BYTES) { free_chunk(k); return; }
+    k->used = k->rested = 0;
+    k->next = spares;
+    spares = k;
+    spare_bytes += k->size;
+}
+
+/* once a batch; those that were not needed for `rests` of them go */
+static void rest_spares(unsigned rests) {
+    for (Chunk **at = &spares; *at; ) {
+        Chunk *k = *at;
+        if (++k->rested <= rests) { at = &k->next; continue; }
+        *at = k->next;
+        spare_bytes -= k->size;
+        free_chunk(k);
+    }
 }
 
 /* what a batch keeps for its next use */
@@ -366,8 +404,9 @@ static void recycle(Batch *b) {
             k->used = 0;
             k->next = NULL;
             b->kept = k;
-        } else free_chunk(k);
+        } else leave_spare(k);
     }
+    rest_spares(SPARE_RESTS);
     if (b->capture) capture_state = 2;
     if (b->frame) frames_finished++;
     *b = (Batch){ .pool = b->pool, .cmd = b->cmd, .passes = b->passes, .npasses = b->npasses, .fence = b->fence, .kept = b->kept };
@@ -462,7 +501,7 @@ static int stage(const void *src, size_t n, VkBuffer *buffer, VkDeviceSize *offs
         if (active->kept && n <= CHUNK) {
             k = active->kept;
             active->kept = NULL;
-        } else {
+        } else if (!(k = take_spare(n))) {
             k = calloc(1, sizeof *k);
             if (!k) return 0;
             k->size = n < CHUNK ? CHUNK : (n + 15) & ~(size_t)15;
@@ -2047,6 +2086,7 @@ static void g_shutdown(void) {
         }
         if (active) recycle(active);
         for (int i = 0; i < MAX_BATCHES; i++) free_batch(&batches[i]);
+        rest_spares(0);
         for (uint32_t i = 1; i < res_top; i++) if (res[i].obj) release(res[i].obj);
         while (retired) {
             Res *r = retired;
