@@ -656,7 +656,17 @@ begin 2 -- fifth
 printed 2 "edited 1 fifth env 2"
 has "$(cat "$d/out2")" "^init false"
 i=0; until "$cb" status "$d" | grep -q " waits$"; do i=$((i+1)); [ "$i" -lt 500 ] || fail "none waits after a kill"; sleep 0.02; done
-for n in 1 2 3 4; do "$cb" quit "$d@$n" >/dev/null 2>&1 || true; done
+# a start that finds none waiting has the one that is on its way
+export CBANG_TEST_SPARE_SLOW_MS=900
+begin 3 -- sixth
+printed 3 "edited 1 sixth env 3"
+if grep -q init "$d/out3"; then fail "it did not take the copy that waits"; fi
+i=0; until ls /tmp/cbang-*.spare.next 2>/dev/null | while read -r f; do read -r _ p < "$f" && ps -o args= -p "$p"; done | grep -qF "$real"; do i=$((i+1)); [ "$i" -lt 500 ] || fail "none is on its way"; sleep 0.01; done
+unset CBANG_TEST_SPARE_SLOW_MS
+begin 4 -- seventh
+printed 4 "edited 1 seventh env 4"
+if grep -q init "$d/out4"; then fail "it did not wait for the copy on its way"; fi
+for n in 1 2 3 4 5 6; do "$cb" quit "$d@$n" >/dev/null 2>&1 || true; done
 wait
 if "$cb" "$d" --headless --spare >/dev/null 2>&1; then fail "--spare without --many"; fi
 echo "devices: ok"

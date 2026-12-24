@@ -287,7 +287,10 @@ static void run_child(int slave, const char *dir, const char *file, char **argv,
     closed = syscall(SYS_close_range, 3u, ~0u, 0u) == 0;
 #endif
     for (int fd = 3; !closed && fd < max_fd; fd++) close(fd);
-    if (*dir && chdir(dir) < 0) { }     /* a directory that is gone leaves the child where the program is */
+    if (*dir && chdir(dir) < 0) {       /* one that is gone: at home, else where the program is */
+        const char *home = env_get(env, "HOME");
+        if (home && chdir(home) < 0) { }
+    }
     execve(file, argv, env);
     static const char why[] = "cbang: cannot run this program\r\n";
     if (write(2, why, sizeof why - 1) < 0) { }
