@@ -77,6 +77,8 @@ static int wake_pipe[2] = { -1, -1 };
 static int news, dozing;                /* something happened that no tick has seen; the game's thread sleeps */
 static int wait_asked, wait_frame;      /* by the tick under way; the second: until the display's next refresh */
 static double wait_len;                 /* in ms; for ever if below 0 */
+static double stirred = -1e9;           /* when the program was last woken by something that happened, not by the clock */
+#define STIRRED 250.0                   /* ms from then on in which its waits are exact */
 static int came_early;                  /* the tick under way came before the time the last one asked for */
 static double frame_base;               /* when the last frame's time began, to go on from by the clock where no display says */
 static int base_by_clock;
@@ -2055,14 +2057,17 @@ void cb_leave_game_group(void) { }
  * change under way is seen through, without a tick. */
 enum { MAX_WAITS = 1100 };
 
-/* poll(), but for a time that is not in whole milliseconds */
-static int poll_ms(struct pollfd *p, int n, double ms) {
+/* poll(), but for a time that is not in whole milliseconds. macOS lets a short one run up to half as long again while the
+ * program is not in front, to wake for several things at once; not one that must be exact. */
+static int poll_ms(struct pollfd *p, int n, double ms, int exact) {
     if (ms > 3600000) ms = 3600000;
     if (ms < 0) ms = 0;
 #ifdef __linux__
+    (void)exact;
     struct timespec t = { (time_t)(ms / 1000), (long)(fmod(ms, 1000) * 1e6) };
     return ppoll(p, (nfds_t)n, &t, NULL);
 #else
+    (void)exact;
     int top = 0;
     for (int i = 0; i < n; i++) if (p[i].fd > top) top = p[i].fd;
     if (ms > 100 || top >= FD_SETSIZE) return poll(p, (nfds_t)n, (int)ceil(ms));
@@ -2077,12 +2082,11 @@ static int poll_ms(struct pollfd *p, int n, double ms) {
     }
     int most = ms > 0 ? (int)(ms * 1000) : 0;
 #ifdef __APPLE__
-    /* The system lets a timeout run up to half as long again for a program that is not in front; not a timer that is asked for so. */
     static int timer = -1;
     struct kevent at;
-    if (most > 0 && timer < 0 && (timer = kqueue()) >= 0) fcntl(timer, F_SETFD, FD_CLOEXEC);
+    if (exact && timer < 0 && (timer = kqueue()) >= 0) fcntl(timer, F_SETFD, FD_CLOEXEC);
     EV_SET(&at, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_USECONDS | NOTE_CRITICAL, most, NULL);
-    int timed = most > 0 && timer >= 0 && timer < FD_SETSIZE && kevent(timer, &at, 1, NULL, 0, NULL) == 0;
+    int timed = exact && most > 0 && timer >= 0 && timer < FD_SETSIZE && kevent(timer, &at, 1, NULL, 0, NULL) == 0;
     if (timed) {
         FD_SET(timer, &rd);
         if (timer > top) top = timer;
@@ -2169,6 +2173,7 @@ static int doze(void) {
         if (__atomic_load_n(&news, __ATOMIC_SEQ_CST)) {
             swap_poll(0);                       /* the news may be of a change ready to go in */
             came_early = 1;
+            stirred = now_ms();
             break;
         }
         double now = now_ms();
@@ -2200,12 +2205,13 @@ static int doze(void) {
         int n = 2, listen_now = now >= soonest;
         if (listen_now) n += net_poll(p + 2, MAX_WAITS - 2);
         else if (net_poll(p + 2, 1)) left = fmin(left, soonest - now);
-        int got = poll_ms(p, n, left);
+        /* only where somebody may be watching: the window can be seen, and something happened just now */
+        int got = poll_ms(p, n, left, !by_frame && now - stirred < STIRRED && floor_window_seen());
         if (got > 0) {
             int ready = 0;
             for (int i = 2; i < n; i++) ready |= p[i].revents;
             if (p[0].revents) server_poll();
-            if (ready) { came_early = 1; break; }
+            if (ready) { came_early = 1; stirred = now_ms(); break; }
         }
 #if defined(__APPLE__) && defined(CB_NATIVE_GPU)
         movie_poll();

@@ -1032,6 +1032,7 @@ static int32_t screen_w, screen_h;      /* all displays together, in real pixels
 static int32_t f_screen_width(CbCtx *c) { (void)c; return __atomic_load_n(&screen_w, __ATOMIC_RELAXED); }
 static int32_t f_screen_height(CbCtx *c) { (void)c; return __atomic_load_n(&screen_h, __ATOMIC_RELAXED); }
 
+int floor_window_seen(void) { return !headless && __atomic_load_n(&seen, __ATOMIC_RELAXED); }
 static int32_t f_window_visible(CbCtx *c) { (void)c; return headless || __atomic_load_n(&seen, __ATOMIC_RELAXED); }
 
 /* what window managers know the window by (X11's WM_CLASS) */
@@ -1756,14 +1757,14 @@ static void sleep_to(int64_t at) {
 }
 
 /* The same for a thread that has asked the system for nothing: it would be woken up to half as late again as it asked
- * while the program is not in front. For one thread only. */
+ * while the program is not in front, which is right only where nobody looks. For one thread only. */
 static void nap(double ms) {
     static int timer = -1;
     struct kevent at;
     if (timer < 0 && (timer = kqueue()) >= 0) fcntl(timer, F_SETFD, FD_CLOEXEC);
     EV_SET(&at, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_USECONDS | NOTE_CRITICAL, (int64_t)(ms * 1000) + 1, NULL);
     struct timespec most = { (time_t)(ms / 1000), (long)(fmod(ms, 1000) * 1e6) };
-    if (timer < 0 || kevent(timer, &at, 1, &at, 1, &most) < 0) nanosleep(&most, NULL);
+    if (!floor_window_seen() || timer < 0 || kevent(timer, &at, 1, &at, 1, &most) < 0) nanosleep(&most, NULL);
 }
 
 static void *tell_main(void *arg) {
