@@ -26,6 +26,7 @@ int floor_wait_vblank(double timeout_ms);
 int floor_refresh_new(void);
 void floor_skip_refreshes(void);
 double floor_refresh_at(void);
+double floor_refresh_last(void);
 void cb_refreshed(void);                /* the display refreshed (holder.c) */
 void cb_pictured(void);                 /* a picture of the program's own is on the window (holder.c) */
 void floor_window_stats(Buf *b, double frame);

@@ -144,7 +144,7 @@ static struct timespec vb_time;         /* when the last one came */
 /* The system tells of a refresh by its own clock, evenly, though the news of it may arrive late on a busy
  * machine. The time it gives is that of the picture, somewhat after the news: how much is learnt from the last
  * few, of which most were neither early nor late, and taken off, so that a refresh is when it is usually heard of. */
-static int64_t vb_ahead[32];
+static int64_t vb_ahead[32], vb_lead;  /* the last: what was taken off last */
 static unsigned vb_told;
 
 static int later_first(const void *a, const void *b) {
@@ -160,7 +160,8 @@ static void vblank_signal(int n, int64_t at, int64_t now) {
         unsigned have = vb_told < 32 ? vb_told : 32;
         memcpy(sorted, vb_ahead, have * sizeof *sorted);
         qsort(sorted, have, sizeof *sorted, later_first);
-        at -= sorted[have / 4];
+        vb_lead = sorted[have / 4];
+        at -= vb_lead;
     }
     if (!at || now - at > 1000000000 || at - now > 1000000000) at = now;
     pthread_mutex_lock(&vb_mu);
@@ -1649,6 +1650,46 @@ static void stop_drm_link(void) {
 #endif
 
 #endif
+
+/* When the display last refreshed, in ms by the clock, for a program that has not listened for a while; 0 if nobody knows. */
+double floor_refresh_last(void) {
+    double at = 0;
+#ifdef CB_DRMLINK
+    /* the kernel says at once, by a file of this thread's own */
+    static int fd = -1, pipe, x, y;
+    int wx = __atomic_load_n(&drm_want_x, __ATOMIC_RELAXED), wy = __atomic_load_n(&drm_want_y, __ATOMIC_RELAXED);
+    if (!link_on) return 0;
+    if (fd >= 0 && (wx != x || wy != y)) { close(fd); fd = -1; }
+    if (fd < 0) {
+        uint32_t us;
+        x = wx;
+        y = wy;
+        if ((fd = drm_find(x, y, &pipe, &us)) < 0) return 0;
+    }
+    union drm_wait_vblank v;
+    memset(&v, 0, sizeof v);
+    v.request.type = _DRM_VBLANK_RELATIVE | (((uint32_t)pipe << _DRM_VBLANK_HIGH_CRTC_SHIFT) & _DRM_VBLANK_HIGH_CRTC_MASK);
+    if (ioctl(fd, DRM_IOCTL_WAIT_VBLANK, &v)) { close(fd); fd = -1; return 0; }
+    pthread_mutex_lock(&vb_mu);
+    at = (double)v.reply.tval_sec * 1000.0 + (double)v.reply.tval_usec / 1000.0 - (double)vb_lead / 1e6;
+    pthread_mutex_unlock(&vb_mu);
+#endif
+#ifdef CB_DISPLAYLINK
+    /* counted on from the last one heard: true enough for some seconds */
+    pthread_mutex_lock(&vb_mu);
+    if (vb_count) at = (double)vb_time.tv_sec * 1000.0 + (double)vb_time.tv_nsec / 1e6;
+    pthread_mutex_unlock(&vb_mu);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    double period = display_link ? CVDisplayLinkGetActualOutputVideoRefreshPeriod(display_link) * 1000.0 : 0, now = (double)mono_ns() / 1e6;
+    static double exact;                /* it knows while it runs */
+    if (period > 0) exact = period;
+#pragma clang diagnostic pop
+    if (at <= 0 || exact <= 0 || now - at > 30000) return 0;
+    if (now > at) at += floor((now - at) / exact) * exact;
+#endif
+    return at;
+}
 
 /* The program sleeps between ticks (tick_wait), or no longer does: meanwhile
  * the threads that look around now and then do so less often. */

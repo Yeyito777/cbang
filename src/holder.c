@@ -82,7 +82,7 @@ static double frame_base;               /* when the last frame's time began, to 
 static int base_by_clock;
 static double frame_due;                /* when the clock says the frame began that the tick under way is for; 0 if it does not say */
 static int link_quiet;                  /* the display let a refresh go by without a word: go by the clock until it speaks again */
-static int link_rests, frame_run;       /* nobody listens to the display; how many refreshes in a row were slept for */
+static int link_rests;                  /* nobody listens to the display */
 static double frame_slept;              /* when the program last woke from sleeping until a refresh, or did not sleep */
 static int sleeper;                     /* the program sleeps between ticks (floor_doze) */
 static int waiting;                     /* as of the last tick (read by the presenter) */
@@ -2040,8 +2040,8 @@ static int poll_ms(struct pollfd *p, int n, double ms) {
 #endif
 }
 
-/* The display is listened to while the program goes by its refreshes, one after another. A frame now and then
- * can go by the clock, and every refresh heard for nobody is a thread woken for nothing. */
+/* The display is listened to while the program goes by its refreshes, and a little longer:
+ * every refresh heard for nobody is a thread woken for nothing. */
 #define LINK_LINGERS 100
 static void link_rest(int on) {
     if (link_rests == on) return;
@@ -2066,8 +2066,15 @@ static int doze(void) {
     if (!sleeper) frame_slept = begun;
     sleeps_between(1);
     if (by_frame) {
-        frame_run = begun - frame_slept < LINK_LINGERS / 2 ? frame_run + 1 : 1;
-        if (frame_run >= 3) link_rest(0);
+        if (link_rests) {
+            /* The clock goes on from the display's last refresh, so nothing jumps when it is heard again. */
+            double last = floor_refresh_last(), period = refresh_period();
+            if (last > 0 && last <= begun) {
+                frame_base = last + floor((begun - last) / period) * period;
+                base_by_clock = 1;
+            }
+            link_rest(0);
+        }
         /* Until the display says so. In case it does not, the clock does: a little later than expected
          * once, and on time from then on until the display is heard again. */
         double period = refresh_period();
