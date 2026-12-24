@@ -119,7 +119,7 @@ static id<MTLDepthStencilState> depths[5];
 static int64_t total_bytes;
 static const int max_layers = 2048;
 static _Atomic int lost;
-static uint64_t presents, present_skips, present_errors;
+static uint64_t presents, present_skips, present_errors, present_us;     /* us: the GPU's time for them */
 static CAMetalLayer *layer;
 static id<MTLTexture> canvas, canvas_depth, front, canvas_smooth;
 /* the canvas: what a pass on the screen draws into */
@@ -1605,6 +1605,8 @@ static int begin_targets(CbCtx *c, CbSlice targets, int32_t depth, int clear, in
     int n = 0;
     while (n <= MAX_TARGETS && (uint32_t)n < targets.n && t[n] != 0) n++;
     if (n > MAX_TARGETS) return fail(CB_E_BOUNDS, "a pass draws to at most 4 targets");
+    /* { GPU_SCREEN }: only here over an old depth, as the rest have a form that takes the screen. */
+    if (n == 0 && targets.n == 1 && clear == CLEAR_COLOR) n = 1;
     if (n == 0) return fail(CB_E_BOUNDS, "this takes textures; use gpu_begin for the screen");
     return begin_pass(t, n, depth, clear, color);
 }
@@ -2023,6 +2025,8 @@ static int g_run(CbCtx *c, int32_t compute, int32_t bindings, int32_t x, int32_t
         if (!cp) return fail(CB_E_GPU,"could not create Metal compute encoder");
         [cp setComputePipelineState:p->compute];
         if (bg) bind_stage(p->stages[0],bg,0,cp);
+        CbShader *sh = &p->stages[0]->info;
+        for (uint32_t i = 0; i < sh->nshared; i++) [cp setThreadgroupMemoryLength:sh->shared[i] atIndex:i];
         const uint32_t *g = p->stages[0]->info.workgroup;
         [cp dispatchThreadgroups:MTLSizeMake(x,y,z) threadsPerThreadgroup:MTLSizeMake(g[0],g[1],g[2])];
         [cp endEncoding];
@@ -2336,6 +2340,7 @@ static int present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
     [rp endEncoding];
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
         if (done.status == MTLCommandBufferStatusError) __atomic_add_fetch(&present_errors,1,__ATOMIC_RELAXED);
+        else __atomic_add_fetch(&present_us,(uint64_t)((done.GPUEndTime-done.GPUStartTime)*1e6),__ATOMIC_RELAXED);
     }];
     /* Establish queue order before the game may recycle this front texture.
      * Schedule presentation only after letting go of the canvas lock. */
@@ -2393,7 +2398,8 @@ static void g_stats(Buf *b) {
     if (surface_ok) {
         uint64_t shown = __atomic_load_n(&presents, __ATOMIC_RELAXED), skipped = __atomic_load_n(&present_skips, __ATOMIC_RELAXED),
                  errors = __atomic_load_n(&present_errors, __ATOMIC_RELAXED);
-        buf_printf(b, "  shown straight from the GPU: %llu frames, %llu skipped, window %dx%d pixels%s\n", (unsigned long long)shown, (unsigned long long)skipped,
+        buf_printf(b, "  shown straight from the GPU: %llu frames, %.3f ms of its time each, %llu skipped, window %dx%d pixels%s\n", (unsigned long long)shown,
+                   shown ? __atomic_load_n(&present_us, __ATOMIC_RELAXED) / (1000.0 * shown) : 0.0, (unsigned long long)skipped,
                    __atomic_load_n(&window_w, __ATOMIC_RELAXED), __atomic_load_n(&window_h, __ATOMIC_RELAXED),
                    errors ? xfmt(", %llu display errors", (unsigned long long)errors) : "");
     }

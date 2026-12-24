@@ -1705,7 +1705,7 @@ void init() {
     int r[] = { GPU_NO_SAMPLER, pic };
     bind = try gpu_bind(all, r);
     gpu_forget(pic) catch (e) { if (e == Busy) { refused += 1; } }
-    int none[1];
+    int none[2];
     gpu_begin_over(none, deep, 0) catch (e) { if (e == OutOfBounds) { refused += 1; } }
 }
 void tick() {

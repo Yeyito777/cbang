@@ -49,6 +49,8 @@ pub struct CbShader {
     bytes: usize,
     entry: [u8; 128],
     workgroup: [u32; 3],
+    nshared: u32,
+    shared: [u32; 16],
     nbindings: u32,
     nsizes: u32,
     bindings: [Resource; 64],
@@ -235,10 +237,17 @@ fn resources(module: &Module, info: &ModuleInfo, target: c_int, out: &mut CbShad
             continue;
         }
         if var.space == AddressSpace::WorkGroup {
-            shared += u64::from(ty.size(module.to_ctx())).next_multiple_of(16);
+            let bytes = u64::from(ty.size(module.to_ctx())).next_multiple_of(16);
+            shared += bytes;
             if shared > 16384 {
                 return Err("compute shader needs more than 16 KiB of workgroup storage".into());
             }
+            // Naga makes each a threadgroup argument of the Metal kernel, in
+            // module order, and Metal reads one without a length as zeros.
+            *out.shared
+                .get_mut(out.nshared as usize)
+                .ok_or("too many workgroup variables")? = bytes as u32;
+            out.nshared += 1;
         }
         let Some(key) = var.binding else { continue };
         if key.group != 0 || key.binding >= 64 {
