@@ -71,7 +71,7 @@ void tick() {
             int c = try got[i];
             if (c == 'q') { quit(); try say("<last words>"); return; }
             if (c == 'b') { fill(big, '.'); try term_write(big, 300000); try say("<big>"); }
-            else if (c == 'w') { try say("<slept "); try number(slept); try say(">"); }
+            else if (c == 'w') { try say("<slept "); try number(slept); try say("ticks>"); }
             else { try say("<byte "); try number(c); try say(">"); }
         }
     }
@@ -106,7 +106,7 @@ tr -d '\n' < "$d/out" | grep -qF "a<byte" && fail "typed text was echoed"
 [ "$(tr -cd . < "$d/out" | wc -c)" -ge 300000 ] || fail "some of a large write went missing"
 # asleep in between: ticks come from events only
 sleep 0.5
-"$cb" type "$d/outer" "w" >/dev/null; wait_for "<slept "
+"$cb" type "$d/outer" "w" >/dev/null; wait_for "ticks>"
 n=$(tr -d '\n' < "$d/out" | sed -n 's/.*<slept \([0-9]*\) .*/\1/p')
 [ "$n" -lt 40 ] || fail "it ticked $n times with nothing to do"
 wait_for "this goes to the log" "$d/inner/binary/terminal.log"

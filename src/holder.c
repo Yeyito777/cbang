@@ -82,6 +82,7 @@ static double frame_base;               /* when the last frame's time began, to 
 static int base_by_clock;
 static double frame_due;                /* when the clock says the frame began that the tick under way is for; 0 if it does not say */
 static int link_quiet;                  /* the display let a refresh go by without a word: go by the clock until it speaks again */
+static int first_word;                  /* it has not been heard since it is listened to again, which on a Mac can take it more than a refresh and a half */
 static int link_rests;                  /* nobody listens to the display */
 static double frame_slept;              /* when the program last woke from sleeping until a refresh, or did not sleep */
 static int sleeper;                     /* the program sleeps between ticks (floor_doze) */
@@ -2113,7 +2114,7 @@ static int doze(void) {
     if (by_frame) {
         if (link_rests) {
             /* The clock goes on from the display's last refresh, so nothing jumps when it is heard again.
-             * Where that is not known, the first word of it is waited for a little longer. */
+             * Where that is not known, the first word of it is waited for longer: up to a refresh more. */
             double last = floor_refresh_last(), period = refresh_period();
             int known = last > 0 && last <= begun;
             if (known) {
@@ -2121,14 +2122,18 @@ static int doze(void) {
                 base_by_clock = 1;
             }
             link_rest(0);
-            if (!known) link_quiet = 0;
+            if (!known) { link_quiet = 0; first_word = 1; }
         }
         /* Until the display says so. In case it does not, the clock does: a little later than expected
          * once, and on time from then on until the display is heard again. */
-        double period = refresh_period();
-        end = frame_base + period;
-        if (floor_refresh_ms() > 0 && !link_quiet) end += period / 2;
-        if (end < begun - period || end > begun + 2 * period) end = begun + period;
+        double period = refresh_period(), grace = floor_refresh_ms() > 0 && !link_quiet ? first_word ? period : period / 2 : 0;
+        end = frame_base + period + grace;
+        if (end < begun - period || end > begun + 2 * period) {
+            /* The last tick at a refresh is long ago: it is counted from now, and from now on. Counted anew each time
+             * the program is woken early, the wait would never end where something happens more often than that. */
+            if (!floor_refresh_new()) { frame_base = begun; base_by_clock = 0; }
+            end = begun + period + grace;
+        }
     }
     came_early = 0;
     __atomic_store_n(&frame_dozing, by_frame, __ATOMIC_SEQ_CST);
@@ -2137,7 +2142,7 @@ static int doze(void) {
         char drain[64];
         while (read(wake_pipe[0], drain, sizeof drain) > 0) { }
         if (by_frame && floor_refresh_new()) {
-            link_quiet = 0;
+            link_quiet = first_word = 0;
             refreshes = floor_wait_vblank(0);
             if (floor_refresh_at() > frame_base + (base_by_clock ? refresh_period() / 2 : 0)) break;
             refreshes = 0;                      /* late word of a refresh from before the last tick, or that the clock has given a tick */
@@ -2152,6 +2157,7 @@ static int doze(void) {
             if (by_frame) {
                 double period = refresh_period();
                 link_quiet = 1;
+                first_word = 0;
                 frame_due = frame_base + period;
                 if (now - frame_due > period || now < frame_due) frame_due = now;
             }
