@@ -224,8 +224,9 @@ static int listener(int fd, int load) {
     return sendmsg(fd, &msg, 0) == 1 ? 0 : -1;
 }
 
+/* Long enough for a busy machine to make a large game's textures and pipelines anew; one that dies is known of at once. */
 static void upgrade_timeout(int fd) {
-    struct timeval tv = { 15, 0 };
+    struct timeval tv = { 45, 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 }
