@@ -294,10 +294,15 @@ struct Chunk {
     Chunk *next;
 };
 
+/* A batch's pool, command buffers, fence and first chunk are made once and used again after the GPU is done with
+ * them: making them takes a driver longer than recording a small frame. */
+#define CHUNK 262144
 typedef struct {
     VkCommandPool pool;
-    VkCommandBuffer cmd;
+    VkCommandBuffer cmd, *passes;
+    int npasses, passes_used;
     VkFence fence;
+    Chunk *kept;
     Chunk *chunks;
     VkDeviceSize stage_bytes;
     unsigned joined_ticks;
@@ -315,6 +320,20 @@ static uint32_t head, pending;
 static Buffer readback;
 static int readback_w, readback_h, capture_state;
 
+static void free_chunk(Chunk *k) {
+    free_buffer(&k->staging);
+    free(k);
+}
+
+/* what a batch keeps for its next use */
+static void free_batch(Batch *b) {
+    if (b->pool) vkDestroyCommandPool(dev, b->pool, NULL);      /* and its command buffers with it */
+    if (b->fence) vkDestroyFence(dev, b->fence, NULL);
+    if (b->kept) free_chunk(b->kept);
+    free(b->passes);
+    *b = (Batch){0};
+}
+
 static void recycle(Batch *b) {
     /* Only read results behind an already signalled fence. Each slot owns
      * its two timestamps until the batch retires, including on wraparound. */
@@ -326,8 +345,6 @@ static void recycle(Batch *b) {
             if (us > 0 && us < 60000000) frame_us = (int)(us + 0.5);
         }
     }
-    if (b->pool) vkDestroyCommandPool(dev, b->pool, NULL);
-    if (b->fence) vkDestroyFence(dev, b->fence, NULL);
     while (b->reads) {
         Res *r = b->reads;
         b->reads = r->next_read;
@@ -345,12 +362,15 @@ static void recycle(Batch *b) {
     while (b->chunks) {
         Chunk *k = b->chunks;
         b->chunks = k->next;
-        free_buffer(&k->staging);
-        free(k);
+        if (!b->kept && k->size == CHUNK) {
+            k->used = 0;
+            k->next = NULL;
+            b->kept = k;
+        } else free_chunk(k);
     }
     if (b->capture) capture_state = 2;
     if (b->frame) frames_finished++;
-    *b = (Batch){0};
+    *b = (Batch){ .pool = b->pool, .cmd = b->cmd, .passes = b->passes, .npasses = b->npasses, .fence = b->fence, .kept = b->kept };
 }
 
 static void pump(void) {
@@ -375,13 +395,13 @@ static int start_batch(void) {
     VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandBufferCount = 1 };
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    if (vkCreateCommandPool(dev, &pc, NULL, &b->pool)) { b->pool = VK_NULL_HANDLE; return 0; }
-    ai.commandPool = b->pool;
-    if (vkAllocateCommandBuffers(dev, &ai, &b->cmd) || vkBeginCommandBuffer(b->cmd, &bi) || vkCreateFence(dev, &fi, NULL, &b->fence)) {
-        b->fence = VK_NULL_HANDLE;
-        recycle(b);
-        return 0;
-    }
+    if (!b->pool) {
+        if (vkCreateCommandPool(dev, &pc, NULL, &b->pool)) { b->pool = VK_NULL_HANDLE; return 0; }
+        ai.commandPool = b->pool;
+        if (vkCreateFence(dev, &fi, NULL, &b->fence)) { b->fence = VK_NULL_HANDLE; free_batch(b); return 0; }
+        if (vkAllocateCommandBuffers(dev, &ai, &b->cmd)) { free_batch(b); return 0; }
+    } else if (vkResetCommandPool(dev, b->pool, 0) || vkResetFences(dev, 1, &b->fence)) { free_batch(b); return 0; }
+    if (vkBeginCommandBuffer(b->cmd, &bi)) { free_batch(b); return 0; }
     if (timestamps) {
         uint32_t i = 2 * (b - batches);
         vkCmdResetQueryPool(b->cmd, timestamps, i, 2);
@@ -412,6 +432,22 @@ static int submit_batch(int frame) {
     return 1;
 }
 
+/* a command buffer for a pass of the active batch */
+static int batch_pass(VkCommandBuffer *out) {
+    Batch *b = active;
+    if (b->passes_used == b->npasses) {
+        VkCommandBuffer *more = realloc(b->passes, (size_t)(b->npasses + 1) * sizeof *more);
+        if (!more) return -1;
+        b->passes = more;
+        VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = b->pool,
+            .level = VK_COMMAND_BUFFER_LEVEL_SECONDARY, .commandBufferCount = 1 };
+        if (vkAllocateCommandBuffers(dev, &ai, &b->passes[b->npasses])) return -1;
+        b->npasses++;
+    }
+    *out = b->passes[b->passes_used++];
+    return 0;
+}
+
 /* Match the order of floor operations, also across submissions. */
 static void barrier(VkCommandBuffer cmd) {
     VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -423,13 +459,14 @@ static int stage(const void *src, size_t n, VkBuffer *buffer, VkDeviceSize *offs
     if (!start_batch()) return 0;
     Chunk *k = active->chunks;
     if (!k || k->size - k->used < n) {
-        k = calloc(1, sizeof *k);
-        if (!k) return 0;
-        k->size = n < 262144 ? 262144 : (n + 15) & ~(size_t)15;
-        if (!make_buffer(&k->staging, k->size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1)) {
-            free_buffer(&k->staging);
-            free(k);
-            return 0;
+        if (active->kept && n <= CHUNK) {
+            k = active->kept;
+            active->kept = NULL;
+        } else {
+            k = calloc(1, sizeof *k);
+            if (!k) return 0;
+            k->size = n < CHUNK ? CHUNK : (n + 15) & ~(size_t)15;
+            if (!make_buffer(&k->staging, k->size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1)) { free_chunk(k); return 0; }
         }
         k->next = active->chunks;
         active->chunks = k;
@@ -1445,9 +1482,7 @@ static int begin_pass(const int32_t *targets, int ntargets, int32_t depth, int c
     VkCommandBufferInheritanceInfo inherit = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO, .pNext = &ri };
     VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .pInheritanceInfo = &inherit,
         .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT | VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
-    VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = active->pool,
-        .level = VK_COMMAND_BUFFER_LEVEL_SECONDARY, .commandBufferCount = 1 };
-    if (vkAllocateCommandBuffers(dev, &ai, &pass) || vkBeginCommandBuffer(pass, &begin)) return fail(CB_E_GPU, "could not open a Vulkan render pass");
+    if (batch_pass(&pass) || vkBeginCommandBuffer(pass, &begin)) return fail(CB_E_GPU, "could not open a Vulkan render pass");
     vkCmdSetViewport(pass, 0, 1, &(VkViewport){0, 0, w, h, 0, 1});
     vkCmdSetScissor(pass, 0, 1, &rendering.renderArea);
     pass_id++;
@@ -2011,6 +2046,7 @@ static void g_shutdown(void) {
             pending--;
         }
         if (active) recycle(active);
+        for (int i = 0; i < MAX_BATCHES; i++) free_batch(&batches[i]);
         for (uint32_t i = 1; i < res_top; i++) if (res[i].obj) release(res[i].obj);
         while (retired) {
             Res *r = retired;
