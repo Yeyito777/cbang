@@ -28,7 +28,7 @@ The candidate receives a duplicate of the listening socket. Only after
 successful restore does it signal readiness and wait for the old holder's
 commit before taking commands or ticking. Failure to compile, load, allocate,
 transfer, restore devices or get ready in time leaves the old holder running.
-A stalled transfer or readiness wait times out after 15 seconds of inactivity.
+A stalled transfer or readiness wait times out after 45 seconds of inactivity.
 The two copies need enough host and GPU memory to coexist. As with ordinary
 startup, OS termination or a device or driver failure cannot be recovered
 from by the protocol. After commit the original exits. The command reports
