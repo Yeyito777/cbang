@@ -413,6 +413,7 @@ typedef struct {
     int64_t next;               /* next unclaimed index */
     int stop;                   /* a job returned an Error */
     int tickets;                /* workers still welcome to join */
+    int uncalled;               /* of those, the ones nobody has woken yet */
     uint64_t busy;              /* ns all its threads have spent on its pieces */
     CbCtx *parent;
     int64_t err_at, min_budget;
@@ -496,10 +497,12 @@ static void par_work(ParJob *j, int who) {
  * than one or two have been woken, a long one has them all from the start, and
  * one that has grown long since soon has them too. Waking all of them each time
  * cost more than the work of a short loop.
- * One that is not asleep needs no waking: it looks at par_job before it waits. */
+ * One that is not asleep needs no waking: it looks at par_job before it waits.
+ * Each is woken once: the calls hold up those on their way in. */
 static void par_call(ParJob *j, int n) {
-    if (n > j->tickets) n = j->tickets;
+    if (n > j->uncalled) n = j->uncalled;
     if (__atomic_load_n(&j->next, __ATOMIC_ACQUIRE) >= j->end) return;
+    j->uncalled -= n;
     if (n >= par_threads - 1) { pthread_cond_broadcast(&par_wake); return; }
     while (n-- > 0) pthread_cond_signal(&par_wake);
 }
@@ -575,6 +578,7 @@ static int h_par_run(CbCtx *c, int64_t begin, int64_t end, int64_t grain, ParBod
     j.min_budget = c->budget;
     int64_t chunks = (n + grain - 1) / grain;
     j.tickets = chunks - 1 < par_threads - 1 ? (int)(chunks - 1) : par_threads - 1;
+    j.uncalled = j.tickets;
     ParSite *site = par_site(body);
     uint64_t worth = site->busy / PAR_WORTH;
     pthread_mutex_lock(&par_mu);
