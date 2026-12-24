@@ -67,6 +67,9 @@ static int tex_gpu_w, tex_gpu_h;
 static Uint32 wake_event;
 static int direct;                      /* the GPU draws onto the window itself; no SDL renderer */
 static void *metal_view;
+#ifdef CB_X11
+static Display *present_x;
+#endif
 static int win_visible = 1;
 static int event_wait = 50;             /* how long the window thread and the presenter sleep with nothing to do; longer while the program sleeps */
 #ifdef __APPLE__
@@ -1379,7 +1382,16 @@ int floor_init(RunOpts *o, const char *title) {
 #else
     if (want_direct && have_wm) {
 #if defined(SDL_VIDEO_DRIVER_X11)
-        if (wm.subsystem == SDL_SYSWM_X11) direct = gpu_window_attach(2, wm.info.x11.display, (void *)(uintptr_t)wm.info.x11.window, hidden);
+        if (wm.subsystem == SDL_SYSWM_X11) {
+            void *d = wm.info.x11.display;
+#ifdef CB_X11
+            /* over a connection of its own: what the server tells the driver about each frame would wake the window's thread */
+            XSync(d, False);
+            present_x = XOpenDisplay(DisplayString(d));
+            if (present_x) d = present_x;
+#endif
+            direct = gpu_window_attach(2, d, (void *)(uintptr_t)wm.info.x11.window, hidden);
+        }
 #endif
 #if defined(SDL_VIDEO_DRIVER_WAYLAND)
         if (wm.subsystem == SDL_SYSWM_WAYLAND) direct = gpu_window_attach(3, wm.info.wl.display, wm.info.wl.surface, hidden);
@@ -2683,6 +2695,10 @@ void floor_shutdown(void) {
     movie_shutdown();
 #endif
     gpu_shutdown();
+#ifdef CB_X11
+    if (present_x) XCloseDisplay(present_x);
+    present_x = NULL;
+#endif
 #ifdef CB_SDL
     if (!mic_shutdown()) return;        /* stuck in the system's sound, where the rest would get stuck too */
     if (au_running) {
