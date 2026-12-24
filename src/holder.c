@@ -501,6 +501,7 @@ static void par_work(ParJob *j, int who) {
  * Each is woken once: the calls hold up those on their way in. */
 static void par_call(ParJob *j, int n) {
     if (n > j->uncalled) n = j->uncalled;
+    if (!n) return;                     /* before looking at `next`, which every core at work is writing */
     if (__atomic_load_n(&j->next, __ATOMIC_ACQUIRE) >= j->end) return;
     j->uncalled -= n;
     if (n >= par_threads - 1) { pthread_cond_broadcast(&par_wake); return; }
