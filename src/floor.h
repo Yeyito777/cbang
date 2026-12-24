@@ -22,6 +22,7 @@ int floor_init(RunOpts *o, const char *title);
 void floor_publish(void);
 void floor_wake(void);
 void floor_window_loop(int *quit);
+int floor_headless(void);                                 /* there is no window */
 int floor_wait_vblank(double timeout_ms);
 int floor_refresh_new(void);
 void floor_skip_refreshes(void);

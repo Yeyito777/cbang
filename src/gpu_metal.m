@@ -2114,10 +2114,12 @@ uint64_t gpu_frame_count(void) { return frames_sent; }
 /* gpu_show(): the tick's frame goes to the window now, not at the tick's end,
  * so that what the tick still has to do cannot make it late. Only where the
  * GPU draws onto the window itself; elsewhere, and with nothing drawn, it
- * does nothing and the frame is shown at the tick's end as ever. */
+ * does nothing and the frame is shown at the tick's end as ever. With no
+ * window the GPU gets it now as well, so that a measurement of a program that
+ * runs headless is one of what a player's window would do. */
 static int32_t g_show(CbCtx *c) {
     (void)c;
-    if (state != 1 || in_pass || !tick_drew || !surface_ok) return 0;
+    if (state != 1 || in_pass || !tick_drew || !(surface_ok || floor_headless())) return 0;
     frame_over();
     floor_publish();
     return 1;
