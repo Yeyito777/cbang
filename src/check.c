@@ -317,6 +317,8 @@ static const Builtin builtins[] = {
     { "pty_queued", "ii", NULL, "pty_queued", 0, 27 },
     { "frame_us", "l", NULL, "frame_us", 0, 27 },
     { "audio_unqueue", "i", NULL, "audio_unqueue", 0, 27 },
+    { "file_write_later", "vssi", NULL, "file_write_later", 1, 28 },
+    { "file_writes_left", "i", NULL, "file_writes_left", 1, 28 },
     { NULL, NULL, NULL }
 };
 

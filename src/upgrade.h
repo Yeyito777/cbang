@@ -257,6 +257,7 @@ static void offer_upgrade(int fd, char *arg, Buf *reply) {
         buf_puts(reply, "refused: busy or changed since upgrade began\n");
         return;
     }
+    later_settle();
     DeviceState *d = calloc(1, sizeof *d);
     if (!d) { buf_puts(reply, "refused: out of memory\n"); return; }
     int live = gpu_resume_devices(d, 0);

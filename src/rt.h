@@ -323,6 +323,9 @@ typedef struct CbHost {
     int32_t (*pty_queued)(CbCtx *, int32_t p);
     int32_t (*audio_unqueue)(CbCtx *);
     int64_t (*frame_us)(CbCtx *);
+    /* floor level 28: files written beside the program */
+    int (*file_write_later)(CbCtx *, CbSlice name, CbSlice src, int32_t n);
+    int (*file_writes_left)(CbCtx *, int32_t *out);
 } CbHost;
 
 struct CbCtx {

@@ -915,6 +915,8 @@ void tick() {
 |---|---|
 | `file_read(name, dst)` | *can fail.* As `asset_read` |
 | `file_write(name, src, n)` | *can fail.* Replace the file with the first `n` bytes of `src` |
+| `file_write_later(name, src, n)` | *can fail.* As `file_write`, but written beside the program: it returns at once, with the bytes copied. A disk that is busy with something else can take tens of milliseconds over a small file, several frames of a game that saves while it is played. Files are written in the order they were asked for, and the other file functions, a restart and the end of the program wait for them. Only a crash loses those still on their way |
+| `file_writes_left()` | *can fail.* how many of those are not in place yet. Fails once with `IoError` after one that could not be written. A save of several files writes the one that names the others when this is 0 |
 | `file_remove(name)` | *can fail.* Delete the file; `NotFound` if there is none |
 | `file_size(name)` | *can fail.* |
 | `file_names(dst)` | the names of all there are, in subdirectories too, one on each line and in no order. Returns the length of the whole list: if that is more than `dst` holds, only the names that fit are in it |
