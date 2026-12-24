@@ -26,6 +26,8 @@ static void usage(void) {
         "                         INSTANCE,CLASS for both of X11's\n"
         "      --hidden           do not show the window until the program does (window_show)\n"
         "      --bare             an ordinary window that is all picture, for what is not a game\n"
+        "      --spare            start by taking a copy that waits, all set up but for this; and\n"
+        "                         leave another one waiting for next time (with --many)\n"
         "      -- ARG ...         arguments for the program itself (arg_read)\n"
         "  cbang apply DIR        swap the running program to the current source, then report\n"
         "                         whether the new code is returning Errors (--quick: do not wait)\n"
@@ -128,6 +130,14 @@ static const char *one(const char *dir) {
     char *plain = cb_plain_dir(dir, &n);
     if (n) return dir;
     n = cb_copies(plain, copies, CB_MAX_COPIES);
+    if (n > 1)                          /* one that waits (--spare) is not meant while there are others */
+        for (int i = 0; i < n; i++) {
+            char *reply = NULL;
+            if (cb_client(xfmt("%s@%d", plain, copies[i]), "status", 1, &reply) || !strstr(reply, " waits")) continue;
+            memmove(copies + i, copies + i + 1, (size_t)(n - i - 1) * sizeof *copies);
+            n--;
+            break;
+        }
     if (n == 1) return copies[0] == 1 ? dir : xfmt("%s@%d", dir, copies[0]);
     if (n > 1) {
         fprintf(stderr, "cbang: %d copies of %s are running; say which:", n, dir);
@@ -471,8 +481,11 @@ int main(int argc, char **argv) {
     o.height = 240;
     o.scale = 3;
     const char *dir = NULL;
-    for (int i = 1; i < argc; i++) {
+    o.own = calloc((size_t)argc + 1, sizeof *o.own);
+    if (!o.own) return 1;
+    for (int i = 1, n = 0; i < argc; i++) {
         const char *a = argv[i];
+        int first = i;
         if (!strcmp(a, "--headless")) o.headless = 1;
         else if (!strcmp(a, "--terminal")) o.headless = o.terminal = 1;
         else if (!strcmp(a, "--paused")) o.paused = 1;
@@ -482,6 +495,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--size") && i + 1 < argc) {
             if (sscanf(argv[++i], "%dx%d", &o.width, &o.height) != 2) { usage(); return 1; }
         } else if (!strcmp(a, "--many")) o.many = 1;
+        else if (!strcmp(a, "--spare")) o.spare = 1;
+        else if (!strcmp(a, "--spare-waits")) o.spare = 2;      /* what --spare starts */
         else if (!strcmp(a, "--bare")) o.bare = 1;
         else if (!strcmp(a, "--hidden")) o.hidden = 1;
         else if (!strcmp(a, "--allow") && i + 1 < argc) {
@@ -496,9 +511,11 @@ int main(int argc, char **argv) {
             o.argv = argv + i + 1;
             break;
         } else if (a[0] == '-') { fprintf(stderr, "cbang: unknown option %s\n", a); usage(); return 1; }
-        else if (!dir) dir = a;
+        else if (!dir) { dir = a; continue; }
         else { usage(); return 1; }
+        for (; first <= i; first++) o.own[n++] = argv[first];
     }
+    if (o.spare && (!o.many || o.terminal || o.paused || o.ticks)) { fprintf(stderr, "cbang: --spare goes with --many, and not with --terminal, --paused or --ticks\n"); return 1; }
     if (!dir) { usage(); return 1; }
     if (o.width < 1 || o.height < 1 || o.width > 8192 || o.height > 8192 || o.scale < 1 || o.scale > 32 || o.fps < 0) {
         fprintf(stderr, "cbang: size, scale or fps out of range\n");

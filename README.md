@@ -65,7 +65,8 @@ are at the top of `changeable/main.cbang`.
 
 A directory runs once at a time, unless each start says `--many`: then every
 copy has its own window and memory, `apply` changes them all, and `DIR@2` names
-the second. What follows `--` is given to the program. `--allow pty` lets it
+the second. With `--spare` too, a copy waits hidden, ready, for the next start to take: that
+one is there in milliseconds. What follows `--` is given to the program. `--allow pty` lets it
 start other programs in terminals of its own, `--allow clipboard` lets it read
 the clipboard, `--allow files` lets it read any file you can and `--allow microphone` lets it
 listen. `--hidden` starts it with its window

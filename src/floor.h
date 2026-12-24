@@ -119,6 +119,7 @@ void desk_prop(char *arg, Buf *reply);
 int desk_prop_at(int i, const char **name, const char **text);
 void desk_prop_put(const char *name, const char *text, int version);
 void desk_args(int n, char **v);
+extern unsigned long long cb_files_before;      /* net.c: the limit on open files that programs started from here get back; 0: not raised */
 int desk_arg_count(void);
 const char *desk_arg(int i);
 void desk_restart(void);

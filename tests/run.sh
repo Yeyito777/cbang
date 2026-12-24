@@ -2534,8 +2534,8 @@ start "$d" && {
 
 d=$(mkprog localsock)
 cat > "$d/changeable/main.cbang" <<'X'
-int lis; int cli; int srv; int got; int phase; int refused; int envLen; int noEnv; int knocks;
-byte path[300]; byte inb[32]; byte val[32];
+int lis; int cli; int srv; int got; int phase; int refused; int envLen; int noEnv; int knocks; int own; int pid;
+byte path[300]; byte deep[300]; byte inb[32]; byte val[32];
 void run() {
     if (phase == 0) {
         envLen = env_read("CBANG_TEST_SOCK", path);
@@ -2544,6 +2544,9 @@ void run() {
         lis = try local_listen(path);
         int twice = local_listen(path) catch (e) { if (e == Busy) { refused += 1; } }
         cli = try local_connect(path);
+        int deepLen = env_read("CBANG_TEST_DEEP", deep);
+        own = try local_listen(deep);
+        pid = process_id();
         int n = try tcp_send(cli, "local", 5);
         phase = 1;
     } else if (phase == 1) {
@@ -2560,7 +2563,8 @@ void init() { }
 void tick() { try run(); }
 X
 CBANG_TEST_SOCK="$T/l.sock"
-export CBANG_TEST_SOCK
+CBANG_TEST_DEEP="$T/deep/er/own.sock"
+export CBANG_TEST_SOCK CBANG_TEST_DEEP
 start "$d" && {
     "$CB" step "$d" 8 >/dev/null
     out=$("$CB" dump "$d")
@@ -2569,9 +2573,13 @@ start "$d" && {
     has "a local socket carries bytes" "$out" "got = 108"
     has "nothing listening is NotFound; a path in use is Busy" "$out" "refused = 2"
     has "no Error reached the top of tick" "$("$CB" errors "$d")" "no uncaught Errors"
+    has "directories a listener needs are made, for this user alone" "$(ls -ld "$T/deep/er")" "^drwx------"
+    kill -0 "$(echo "$out" | sed -n 's/^pid = //p')" 2>/dev/null && ok || bad "process_id is the program's own" "$out"
     "$CB" quit "$d" >/dev/null
+    i=0; while [ -d "$T/deep/er" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+    [ -d "$T/deep" ] && [ ! -d "$T/deep/er" ] && ok || bad "the listener's own directory goes with it" "$(ls -lR "$T/deep")"
 }
-unset CBANG_TEST_SOCK
+unset CBANG_TEST_SOCK CBANG_TEST_DEEP
 
 # a program directory copied from another kind of machine brings that machine's library with it
 d=$(mkprog foreign)

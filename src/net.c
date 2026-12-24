@@ -34,7 +34,8 @@ typedef struct {
     int kind, fd, state;
     uint32_t gen;
     int v4;                 /* the machine gave us no IPv6: an IPv4-only socket */
-    int local;              /* a listener on a path, not a port */
+    char *local;            /* a listener on this path, not on a port */
+    int made;               /* its directory was made for it */
     int32_t from;           /* UDP: who sent the packet last received. TCP: the other end */
 } Sock;
 
@@ -62,12 +63,15 @@ typedef struct {
 static Lookup lookups[LOOKUPS];
 static pthread_mutex_t lookup_mu = PTHREAD_MUTEX_INITIALIZER;
 
+unsigned long long cb_files_before;     /* the limit it had, for the programs it starts; 0: as it is */
+
 static void net_start(void) {
     if (started) return;
     started = 1;
     signal(SIGPIPE, SIG_IGN);       /* writing to a connection the other end closed is an Error, not a signal */
     struct rlimit rl;               /* a server holds many connections */
     if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < 4096) {
+        cb_files_before = rl.rlim_cur;
         rl.rlim_cur = rl.rlim_max < 4096 ? rl.rlim_max : 4096;
         setrlimit(RLIMIT_NOFILE, &rl);
     }
@@ -99,6 +103,12 @@ static int take_sock(int kind, int fd, Sock **out, int32_t *handle) {
 
 static void drop_sock(Sock *s) {
     if (s->fd >= 0) close(s->fd);
+    if (s->kind == S_LISTEN && s->local) {
+        unlink(s->local);
+        char *slash = strrchr(s->local, '/');
+        if (s->made && slash) { *slash = 0; rmdir(s->local); }
+        free(s->local);
+    }
     uint32_t gen = s->gen;
     memset(s, 0, sizeof *s);
     s->gen = gen;
@@ -618,13 +628,28 @@ static int l_listen(CbCtx *c, CbSlice path, int32_t *out) {
         if (in_use) return CB_E_BUSY;
         unlink(a.sun_path);
     }
-    int fd = local_fd();
-    if (fd < 0) return CB_E_IO;
-    if (bind(fd, (struct sockaddr *)&a, sizeof a) || listen(fd, 64)) { close(fd); return CB_E_IO; }
+    char *name = strdup(a.sun_path), *slash = name ? strrchr(name, '/') : NULL;
+    if (!name) return CB_E_NOMEM;
+    int made = 0, fd = local_fd();
+    for (char *p = name; slash > name && (p = strchr(p + 1, '/')); ) {     /* the directories that are missing */
+        *p = 0;
+        int new = mkdir(name, 0700) == 0;
+        if (p == slash) made = new;
+        *p = '/';
+    }
+    if (fd < 0) { free(name); return CB_E_IO; }
+    if (bind(fd, (struct sockaddr *)&a, sizeof a) || listen(fd, 64)) {
+        int none = errno == ENOENT || errno == ENOTDIR;
+        close(fd);
+        free(name);
+        return none ? CB_E_NOTFOUND : CB_E_IO;
+    }
+    chmod(name, 0600);
     Sock *s;
     int e = take_sock(S_LISTEN, fd, &s, out);
-    if (e) { close(fd); return e; }
-    s->local = 1;
+    if (e) { close(fd); unlink(name); free(name); return e; }
+    s->local = name;
+    s->made = made;
     return 0;
 }
 

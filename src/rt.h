@@ -339,6 +339,13 @@ typedef struct CbHost {
     void (*mic_close)(CbCtx *);
     int32_t (*mic_count)(CbCtx *);
     int (*mic_name)(CbCtx *, int32_t i, CbSlice dst, int32_t *out);
+    /* floor level 29: started ahead of need */
+    int32_t (*spare)(CbCtx *);
+    void (*window_opacity)(CbCtx *, float a);
+    int32_t (*screen_width)(CbCtx *);
+    int32_t (*screen_height)(CbCtx *);
+    int32_t (*process_id)(CbCtx *);
+    void (*window_steps)(CbCtx *, int32_t w, int32_t h);
 } CbHost;
 
 struct CbCtx {

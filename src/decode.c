@@ -984,7 +984,7 @@ static void one_unit(Decoder *d, const Unit *u) {
     int idr = 0, key = 1;
     if (d->codec == H264) {
         int ok = read_headers(d, u->data, u->n, &idr, &key);
-        if (d->big) return;
+        if (d->big) { if (!d->failed) set_failed(d, ST_TOO_BIG); return; }
         if (!ok) { bad_unit(d); return; }
         if (!d->started && !key) return;
     }
@@ -1019,7 +1019,6 @@ static void *work(void *arg) {
             start_over(d);
             pthread_mutex_lock(&d->mu);
             if (!ok) d->failed = ST_FAILED;
-            else if (d->big) d->failed = ST_TOO_BIG;
             continue;
         }
         if (!d->head || full(d)) {
