@@ -1519,6 +1519,8 @@ static int begin_targets(CbCtx *c, CbSlice targets, int32_t depth, int clear, in
     int n = 0;
     while ((uint32_t)n < targets.n && t[n] != 0) n++;
     if (n > MAX_TARGETS) return fail(CB_E_BOUNDS, "a pass draws to at most 4 targets");
+    /* { GPU_SCREEN }: only here over an old depth, as the rest have a form that takes the screen. */
+    if (n == 0 && targets.n == 1 && clear == CLEAR_COLOR) n = 1;
     if (n == 0) return fail(CB_E_BOUNDS, "this takes textures; use gpu_begin for the screen");
     return begin_pass(t, n, depth, clear, color);
 }
