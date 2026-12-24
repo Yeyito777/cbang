@@ -135,6 +135,7 @@ static double front_begun;  /* when its tick was due to begin (CACurrentMediaTim
 /* the pictures on their way to the display, and from how long each waited there when the ticks should begin (queue.h) */
 static pthread_mutex_t queue_mu = PTHREAD_MUTEX_INITIALIZER;
 static Queue shown_queue;
+static Line line;              /* the same of a program that sleeps between its ticks */
 static double ready_at[64];     /* by the number of the picture: when the GPU was done with it */
 static unsigned pictures_sent;
 static int carry;           /* the canvas does not hold the last frame's picture: a pass that keeps what is there must fetch it first */
@@ -2282,6 +2283,15 @@ int gpu_window_attach(int kind, void *a, void *b, int hidden) {
 
 int gpu_window_shown(void) { return surface_ok; }
 
+/* One that goes by the refreshes makes one picture for each, and they go as they come. */
+double gpu_window_early(void) {
+    if (!surface_ok || cb_waiting() != 1) return 0;
+    pthread_mutex_lock(&queue_mu);
+    double wait = line_wait(&line, CACurrentMediaTime());
+    pthread_mutex_unlock(&queue_mu);
+    return wait * 1000;
+}
+
 /* the size of the picture being shown, for placing the pointer */
 void gpu_picture_size(int show_canvas, int fbw, int fbh, int *w, int *h) {
     pthread_mutex_lock(&canvas_mu);
@@ -2375,12 +2385,20 @@ static int present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
         pthread_mutex_unlock(&canvas_mu);
         if (!current) return 0;
     }
+    int sleeps = show_canvas && cb_waiting();
+    unsigned in_line = 0;
+    if (sleeps) {
+        pthread_mutex_lock(&queue_mu);
+        in_line = line_sent(&line, floor_refresh_ms() > 0 ? floor_refresh_ms() / 1000 : 1 / 60.0, CACurrentMediaTime());
+        pthread_mutex_unlock(&queue_mu);
+    }
     if (show_canvas) [drawable addPresentedHandler:^(id<MTLDrawable> d) {
         double at = d.presentedTime;
         floor_displayed(begun, at);
         int steady;
         pthread_mutex_lock(&queue_mu);
         double later = queue_shown(&shown_queue,cb_waiting() ? 0 : floor_refresh_ms()/1000,begun,ready_at[number],at,&steady);
+        if (sleeps) line_shown(&line, in_line, ready_at[number], at);
         pthread_mutex_unlock(&queue_mu);
         floor_slide(later,steady);
     }];

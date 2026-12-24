@@ -72,6 +72,7 @@ const uint8_t *gpu_capture(int *w, int *h, int wait_ms) { (void)w; (void)h; (voi
 int gpu_window_attach(int kind, void *a, void *b, int hidden) { (void)kind; (void)a; (void)b; (void)hidden; return 0; }
 int gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) { (void)fb; (void)fbw; (void)fbh; (void)show_canvas; return 0; }
 int gpu_window_shown(void) { return 0; }
+double gpu_window_early(void) { return 0; }
 void gpu_picture_size(int show_canvas, int fbw, int fbh, int *w, int *h) { (void)show_canvas; *w = fbw; *h = fbh; }
 
 static void g_restart(void) { }

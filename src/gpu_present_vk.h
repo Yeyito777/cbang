@@ -177,6 +177,7 @@ fail:
 }
 
 int gpu_window_shown(void) { return surface_ok; }
+double gpu_window_early(void) { return 0; }
 
 static int wsi_upload(const uint32_t *fb, int w, int h) {
     if (!fb || w < 1 || h < 1 || w > MAX_CANVAS || h > MAX_CANVAS) return 0;

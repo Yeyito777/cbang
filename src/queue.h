@@ -102,4 +102,62 @@ static inline double queue_shown(Queue *q, double period, double begun, double r
     q->away = 1;
     return off > step ? step : off * 0.2;
 }
+
+/* ---- a program that makes pictures when something happens (tick_wait) ----
+ * It may make them faster than the display takes them, and the queue would fill and stay full: what it shows of a flood
+ * of news would be seen a refresh later than it could be. So it is known at which refresh each picture on its way should
+ * be seen, and the next one goes only shortly before the display takes the one for the refresh after that: whatever is
+ * newest then. A picture that comes late moves the ones after it, and the queue is as short again one refresh later. */
+#define LINE_SPARE 0.0035               /* a picture goes so much before it would have to, besides what it takes to be ready */
+enum { LINE_KEEPS = 16 };
+typedef struct {
+    double period, shown;               /* when a picture was last seen: every refresh is so many periods from there; 0: none yet */
+    double need;                        /* as above; learnt again if a picture is not taken that was ready so early */
+    double took, before, longest;       /* from being sent to being ready: the last one, the one before, the longest lately */
+    double sent[LINE_KEEPS], ready[LINE_KEEPS], at[LINE_KEEPS];         /* at: when it should be seen, and then when it was */
+    unsigned n;                         /* pictures sent */
+} Line;
+
+static inline void line_place(Line *l, unsigned k) {
+    double at = l->ready[k % LINE_KEEPS] + l->need;
+    if (l->shown > 0) at = l->shown + ceil((at - l->shown) / l->period) * l->period;
+    if (k > 0) at = fmax(at, l->at[(k - 1) % LINE_KEEPS] + l->period);
+    l->at[k % LINE_KEEPS] = at;
+}
+
+/* A picture goes to the display now; returns its number. */
+static inline unsigned line_sent(Line *l, double period, double now) {
+    if (fabs(period - l->period) > 0.02 * period) { memset(l, 0, sizeof *l); l->period = period; l->need = 2 * period + QUEUE_TAKES; }
+    unsigned k = l->n++;
+    l->sent[k % LINE_KEEPS] = now;
+    l->ready[k % LINE_KEEPS] = now + fmin(l->took, l->before);          /* one slow one says nothing of the next */
+    line_place(l, k);
+    return k;
+}
+
+/* Picture k was ready at `ready` and seen at `shown` (0: never, or nobody says). */
+static inline void line_shown(Line *l, unsigned k, double ready, double shown) {
+    if (k >= l->n || l->n - k > LINE_KEEPS) return;                     /* of before a change of displays */
+    double took = ready - l->sent[k % LINE_KEEPS];
+    if (took > 0 && took < 1) {
+        l->before = l->took;
+        l->took = took;
+        l->longest = fmax(took, l->longest + (took - l->longest) * 0.05);
+    }
+    if (shown <= 0) return;
+    double due = shown - l->period, last = k > 0 ? l->at[(k - 1) % LINE_KEEPS] : 0;
+    l->need += (2 * l->period + QUEUE_TAKES - l->need) * 0.001;
+    /* It had the refresh before to itself, and was not taken. That happens now and then; a display that always wants them earlier is met in steps. */
+    if (due - ready > l->need && due - last > 0.5 * l->period) l->need = fmin(l->need + 0.00025, 2.6 * l->period);
+    l->shown = l->at[k % LINE_KEEPS] = shown;
+    for (unsigned j = k + 1; j < l->n; j++) line_place(l, j);
+}
+
+/* how long the next picture should wait from now on */
+static inline double line_wait(const Line *l, double now) {
+    if (!l->n || l->shown <= 0) return 0;
+    double last = l->at[(l->n - 1) % LINE_KEEPS] - l->need;         /* when the display takes the last one */
+    double wait = last + fmax(l->period - LINE_SPARE - l->longest, 0) - now;
+    return wait <= 0 ? 0 : fmin(wait, 2 * l->period);
+}
 #endif

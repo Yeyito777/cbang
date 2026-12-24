@@ -39,6 +39,9 @@
 #include <mach/thread_act.h>
 #include <pthread/qos.h>
 #include <sys/resource.h>
+#include <sys/event.h>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 #ifdef CB_X11
 #include <X11/Xutil.h>
@@ -1752,6 +1755,17 @@ static void sleep_to(int64_t at) {
     if (left > 0) mach_wait_until(mach_absolute_time() + (uint64_t)left * base.denom / base.numer);
 }
 
+/* The same for a thread that has asked the system for nothing: it would be woken up to half as late again as it asked
+ * while the program is not in front. For one thread only. */
+static void nap(double ms) {
+    static int timer = -1;
+    struct kevent at;
+    if (timer < 0 && (timer = kqueue()) >= 0) fcntl(timer, F_SETFD, FD_CLOEXEC);
+    EV_SET(&at, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_USECONDS | NOTE_CRITICAL, (int64_t)(ms * 1000) + 1, NULL);
+    struct timespec most = { (time_t)(ms / 1000), (long)(fmod(ms, 1000) * 1e6) };
+    if (timer < 0 || kevent(timer, &at, 1, &at, 1, &most) < 0) nanosleep(&most, NULL);
+}
+
 static void *tell_main(void *arg) {
     (void)arg;
     pthread_setname_np("cbang refreshes");
@@ -2728,6 +2742,15 @@ static void *present_main(void *arg) {
         pthread_mutex_lock(&shown_mu);
         if (!shown_dirty && !(owed && cb_waiting())) pthread_cond_timedwait(&shown_cv, &shown_mu, &until);
         if (owed && cb_waiting()) shown_dirty = 1;
+#ifdef CB_DISPLAYLINK
+        /* The next picture may come too soon after the last. It waits here, and what is newest goes then. */
+        double early = shown_dirty && shown_is_gpu && !shown_boot ? gpu_window_early() : 0;
+        if (early > 0) {
+            pthread_mutex_unlock(&shown_mu);
+            nap(early);
+            pthread_mutex_lock(&shown_mu);
+        }
+#endif
         int dirty = shown_dirty, is_gpu = shown_is_gpu, is_boot = shown_boot;
         if (dirty && !is_gpu && !is_boot) memcpy(mine, shown_fb, (size_t)fbw * (size_t)fbh * sizeof *mine);
         shown_dirty = 0;

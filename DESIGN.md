@@ -144,6 +144,11 @@ below exists to keep the two cleanly separable.
   locks. Vulkan uses a separate presentation queue for direct display.
   Waiting on the display while holding the game queue or canvas lock
   could stop a hidden game.
+- A program that sleeps until something happens can make pictures faster than
+  the display takes them. On macOS the presenter then sends one a refresh, as
+  late as is safe, and whatever is newest (`src/queue.h`): a full queue would
+  show each a refresh later. A program that ticks, or waits for refreshes,
+  makes one picture for each, and nothing holds those back.
 - The main thread must never wait anywhere but the event loop. An app that
   waits for the display there answers the OS once per frame, and every
   accessibility client (window managers, screen readers) feels it.

@@ -162,6 +162,7 @@ void movie_shutdown(void);
 int gpu_capture_async(void (^done)(const uint8_t *, int, int, size_t));
 #endif
 int gpu_window_attach(int kind, void *a, void *b, int hidden);
+double gpu_window_early(void);          /* for how many ms yet the next picture should not go to the window */
 int gpu_window_shown(void);
 uint64_t gpu_frame_count(void);
 void gpu_window_size(int w, int h);

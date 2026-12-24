@@ -82,6 +82,37 @@ static Result run(const Case *c, int on, int n) {
     return r;
 }
 
+/* A program that sleeps between its ticks, and makes a picture of each piece of news: one every `every`, faster than the
+ * display takes them. Returns how old, in ms, what a picture shows is when it is seen, for half of them. */
+static double flood(double p, double every, double gpu, double jitter, double slow_every, double slow, double need, int on, int *repeats, int *late) {
+    enum { N = 6000 };
+    static double ready[N], seen[N], age[N];
+    Line l = { 0 };
+    int told = 0;
+    double news = 0, t = 0, next = slow_every;
+    srand(11);
+    *repeats = *late = 0;
+    for (int m = 0; m < N; m++) {
+        double from = t;
+        if (news + every > t) t = news += every;                        /* nothing new yet */
+        for (; told < m && seen[told] + 0.0003 <= t; told++) line_shown(&l, (unsigned)told, ready[told], seen[told]);
+        double wait = on ? line_wait(&l, t) : 0;
+        if (wait > 0) t += wait + 0.0003 * rand() / RAND_MAX;
+        if (m >= 3) t = fmax(t, seen[m - 3] - 0.0015);                  /* so many are on their way at most */
+        while (news + every <= t) news += every;                        /* what is newest goes */
+        ready[m] = t + gpu + jitter * fabs(gauss());
+        if (slow_every && t > next) { ready[m] += slow; next += slow_every; ++*late; }
+        seen[m] = ceil((ready[m] + need - 0.0025) / p) * p + 0.0025;
+        if (m && seen[m] < seen[m - 1] + p * 0.5) seen[m] = seen[m - 1] + p;
+        if (m) *repeats += (int)((seen[m] - seen[m - 1]) / p + 0.5) - 1;
+        age[m] = seen[m] - news;
+        line_sent(&l, p, t);
+        t = fmax(t + 0.0003, from);
+    }
+    qsort(age, N, sizeof *age, by_size);
+    return age[N / 2] * 1000;
+}
+
 int main(void) {
     static const Case all[] = {
         { "light, a window",                     0.0010, 0.0001, 0,   0,     0.0169, 3, 23.0, 0 },
@@ -110,6 +141,25 @@ int main(void) {
     for (int i = 0; i < 1000; i++) if (queue_shown(&q, P, i * P, i * P + 0.005, 0, &steady) || steady) bad = 1;
     for (int i = 0; i < 1000; i++) if (queue_shown(&q, 0, i * P, i * P + 0.005, i * P + 0.03, &steady) || steady) bad = 1;
     for (int i = 0; i < 400; i++) if (queue_shown(&q, P, i * 0.2, i * 0.2 + 0.005, i * 0.2 + 0.03, &steady) || steady) bad = 1;
+    static const struct { const char *name; double p, every, gpu, jitter, slow_every, slow, need, most_ms; } floods[] = {
+        { "a flood at 120 Hz",                  1 / 120.0, 0.0040, 0.0007, 0.0002, 0,   0,      0.0169, 24.2 },
+        { "a flood at 60 Hz",                   1 / 60.0,  0.0040, 0.0007, 0.0002, 0,   0,      0.0336, 40.8 },
+        { "a flood at 165 Hz",                  1 / 165.0, 0.0040, 0.0007, 0.0002, 0,   0,      0.0124, 19.6 },
+        { "news just faster than the display",  1 / 120.0, 0.0080, 0.0007, 0.0002, 0,   0,      0.0169, 26.0 },
+        { "a flood, 5 ms on the GPU",           1 / 120.0, 0.0040, 0.0050, 0.0003, 0,   0,      0.0169, 27.6 },
+        { "a flood, one 9 ms late every 1 s",   1 / 120.0, 0.0040, 0.0007, 0.0002, 1,   0.009,  0.0169, 25.0 },
+        { "a flood, one 20 ms late every 2 s",  1 / 120.0, 0.0040, 0.0007, 0.0002, 2,   0.020,  0.0169, 25.0 },
+        { "a display that wants them earlier",  1 / 120.0, 0.0040, 0.0007, 0.0002, 0,   0,      0.0205, 25.0 },
+        { "straight to the display",            1 / 120.0, 0.0040, 0.0007, 0.0002, 0,   0,      0.0086, 24.2 },
+    };
+    for (size_t i = 0; i < sizeof floods / sizeof floods[0]; i++) {
+        int r0, r1, late;
+        double a = flood(floods[i].p, floods[i].every, floods[i].gpu, floods[i].jitter, floods[i].slow_every, floods[i].slow, floods[i].need, 0, &r0, &late);
+        double b = flood(floods[i].p, floods[i].every, floods[i].gpu, floods[i].jitter, floods[i].slow_every, floods[i].slow, floods[i].need, 1, &r1, &late);
+        int most = late * (int)ceil(floods[i].slow / floods[i].p) + 15;
+        printf("%-36s as they come: %5.1f ms old, %3d repeated | one a refresh: %5.1f ms old, %3d repeated (%d late)\n", floods[i].name, a, r0, b, r1, late);
+        if (b > floods[i].most_ms || b > a + 0.2 || r1 > most) { printf("    too much: at most %.1f ms and %d repeated\n", floods[i].most_ms, most); bad = 1; }
+    }
     if (bad) printf("the start of the ticks is not where it should be\n");
     return bad;
 }

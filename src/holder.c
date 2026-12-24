@@ -86,7 +86,7 @@ static int first_word;                  /* it has not been heard since it is lis
 static int link_rests;                  /* nobody listens to the display */
 static double frame_slept;              /* when the program last woke from sleeping until a refresh, or did not sleep */
 static int sleeper;                     /* the program sleeps between ticks (floor_doze) */
-static int waiting;                     /* as of the last tick (read by the presenter) */
+static int waiting;                     /* as of the last tick (read by the presenter): 1 it sleeps until something happens, 2 until a refresh */
 static double asleep_ms;                /* in all, and how many times, for `cbang perf` */
 static uint64_t sleeps;
 static double slept_ms;                 /* without a window: what sleeping has added to the program's clock */
@@ -1862,7 +1862,7 @@ static void run_tick(void) {
     wait_asked = 0;
     floor_input_tick();
     run_entry(cur.m->tick, "tick");
-    __atomic_store_n(&waiting, wait_asked, __ATOMIC_RELAXED);
+    __atomic_store_n(&waiting, wait_asked ? 1 + wait_frame : 0, __ATOMIC_RELAXED);
 }
 
 static void server_poll(void) {
