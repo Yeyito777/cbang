@@ -2574,7 +2574,7 @@ start "$d" && {
     has "nothing listening is NotFound; a path in use is Busy" "$out" "refused = 2"
     has "no Error reached the top of tick" "$("$CB" errors "$d")" "no uncaught Errors"
     has "directories a listener needs are made, for this user alone" "$(ls -ld "$T/deep/er")" "^drwx------"
-    kill -0 "$(echo "$out" | sed -n 's/^pid = //p')" 2>/dev/null && ok || bad "process_id is the program's own" "$out"
+    kill -0 "$(echo "$out" | sed -n 's/^ *pid = \([1-9]\)/\1/p' | grep . || echo none)" 2>/dev/null && ok || bad "process_id is the program's own" "$out"
     "$CB" quit "$d" >/dev/null
     i=0; while [ -d "$T/deep/er" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
     [ -d "$T/deep" ] && [ ! -d "$T/deep/er" ] && ok || bad "the listener's own directory goes with it" "$(ls -lR "$T/deep")"

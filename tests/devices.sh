@@ -94,6 +94,16 @@ has "$out" "^state 0 -1 0 0$"
 for what in read write resize close; do has "$out" "^$what: BadHandle$"; done
 has "$out" "^scale ok 0$"
 if "$cb" "$d" --headless --allow everything >/dev/null 2>&1; then fail "--allow everything was taken"; fi
+# a copy of cbang as a program's own command
+mkdir "$d/own"
+cp "$cb" "$d/own/mine"
+printf '%s\n' --headless "~/${d##*/}" -- first > "$d/own/mine.start"
+out=$(HOME=${d%/*} "$d/own/mine" "-e x" --cbang 2>/dev/null) || fail "a command of its own"
+has "$out" "^args 3 copy 1$"
+has "$out" "^arg 0 5 first$"
+has "$out" "^arg 1 4 -e x$"
+has "$("$d/own/mine" --cbang check "$d" 2>&1)" "^ok: compiles"
+rm -r "$d/own"
 
 # ---- files elsewhere: read, and only when that is allowed
 mkdir "$d/elsewhere"

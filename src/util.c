@@ -1,6 +1,9 @@
 #include "cbang.h"
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 void *xalloc(size_t n) {
     void *p = calloc(1, n ? n : 1);
@@ -147,6 +150,21 @@ void hash_hex(uint64_t h, char out[17]) {
 }
 
 int cb_nerrors;
+/* the path of the cbang that is running, to start another of */
+const char *self_path(void) {
+    static char path[4096];
+    if (path[0]) return path;
+#ifdef __APPLE__
+    uint32_t size = sizeof path;
+    if (_NSGetExecutablePath(path, &size)) path[0] = 0;
+#else
+    ssize_t n = readlink("/proc/self/exe", path, sizeof path - 1);
+    path[n > 0 ? n : 0] = 0;
+#endif
+    if (!path[0]) snprintf(path, sizeof path, "cbang");
+    return path;
+}
+
 Buf cb_diag;
 
 void diag_reset(void) {

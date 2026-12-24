@@ -798,21 +798,6 @@ static int apply_fd = -1, apply_state;      /* 0 never asked, 1 under way, 2 app
 static char apply_text[8192];
 static size_t apply_len;
 
-/* the path of the cbang that is running, to start another of */
-static const char *self_path(void) {
-    static char path[4096];
-    if (path[0]) return path;
-#ifdef __APPLE__
-    uint32_t size = sizeof path;
-    if (_NSGetExecutablePath(path, &size)) path[0] = 0;
-#else
-    ssize_t n = readlink("/proc/self/exe", path, sizeof path - 1);
-    path[n > 0 ? n : 0] = 0;
-#endif
-    if (!path[0]) snprintf(path, sizeof path, "cbang");
-    return path;
-}
-
 /* takes what the compiler has said so far, and notices when it is done */
 static void apply_poll(void) {
     if (apply_state != 1) return;
@@ -848,7 +833,7 @@ static int h_source_apply(CbCtx *c) {
     posix_spawn_file_actions_adddup2(&fa, fds[1], 1);
     posix_spawn_file_actions_adddup2(&fa, fds[1], 2);
     posix_spawn_file_actions_addclose(&fa, fds[1]);
-    char *argv[] = { (char *)self_path(), "apply", (char *)prog_dir, "--quick", NULL };
+    char *argv[] = { (char *)self_path(), "--cbang", "apply", (char *)prog_dir, "--quick", NULL };
     int rc = posix_spawn(&apply_pid, self_path(), &fa, NULL, argv, environ);
     posix_spawn_file_actions_destroy(&fa);
     close(fds[1]);

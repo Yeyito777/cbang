@@ -344,9 +344,43 @@ static int allowed(const char *list) {
     return all ? all : -1;
 }
 
+/* A copy of cbang that is some program's own, under that program's name: with NAME.start beside it (in
+ * Resources, for an application on macOS), what is in that file, an argument on each line, comes before what
+ * it is given. `--cbang` first makes it cbang all the same. */
+static void own_start(int *argc, char ***argv) {
+    if (*argc > 1 && !strcmp((*argv)[1], "--cbang")) {
+        (*argv)[1] = (*argv)[0];
+        (*argc)--;
+        (*argv)++;
+        return;
+    }
+    const char *self = self_path(), *slash = strrchr(self, '/');
+    FILE *f = fopen(xfmt("%s.start", self), "r");
+#ifdef __APPLE__
+    if (!f && slash) f = fopen(xfmt("%.*s/../Resources/%s.start", (int)(slash - self), self, slash + 1), "r");
+#endif
+    (void)slash;
+    if (!f) return;
+    char line[4096];
+    char **all = xalloc(((size_t)*argc + 66) * sizeof *all);
+    int n = 0;
+    all[n++] = (*argv)[0];
+    const char *home = getenv("HOME");
+    while (n < 65 && fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (line[0]) all[n++] = home && !strncmp(line, "~/", 2) ? xfmt("%s%s", home, line + 1) : xstrdup(line);
+    }
+    fclose(f);
+    for (int i = 1; i < *argc; i++) all[n++] = (*argv)[i];
+    all[n] = NULL;
+    *argc = n;
+    *argv = all;
+}
+
 int main(int argc, char **argv) {
     struct timespec began;
     clock_gettime(CLOCK_MONOTONIC, &began);
+    own_start(&argc, &argv);
     if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) { usage(); return argc < 2; }
     const char *cmd = argv[1];
     /* these are about one running copy */

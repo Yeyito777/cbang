@@ -83,11 +83,12 @@ static void spare_know(char **options, int n) {
 
 /* starts the copy that waits next: with a session, input and output of its own, in no hurry */
 static void spare_start(void) {
-    char *argv[72], *log = xfmt("%s/binary/spare.log", prog_dir);
+    char *argv[80], *log = xfmt("%s/binary/spare.log", prog_dir);
     int n = 0;
     argv[n++] = (char *)self_path();
+    argv[n++] = "--cbang";
     argv[n++] = (char *)prog_dir;
-    for (int i = 0; own_options[i] && n < 70; i++) argv[n++] = !strcmp(own_options[i], "--spare") ? "--spare-waits" : own_options[i];
+    for (int i = 0; own_options[i] && n < 78; i++) argv[n++] = !strcmp(own_options[i], "--spare") ? "--spare-waits" : own_options[i];
     argv[n] = NULL;
     posix_spawn_file_actions_t fa;
     posix_spawnattr_t at;

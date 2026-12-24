@@ -73,6 +73,11 @@ listen. `--hidden` starts it with its window
 off the screen, for it to show itself, and `--bare` with an ordinary window that is all
 picture, for programs that are not games.
 
+A copy of cbang can be a program's own command. Put `NAME.start` beside the copy called `NAME` (or in
+`Contents/Resources` of a macOS application), an argument on each line, `~/` for your home; they come
+before what `NAME` is given, so end with the directory and `--` to pass that on to the program.
+`NAME --cbang ...` is cbang itself.
+
 `--terminal` runs a program inside the terminal, with no window: it reads what
 is typed there and draws with what it writes.
 

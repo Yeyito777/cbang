@@ -20,6 +20,7 @@ void *xalloc(size_t n);
 char *xstrdup(const char *s);
 char *xstrndup(const char *s, size_t n);
 char *xfmt(const char *fmt, ...);
+const char *self_path(void);
 void buf_printf(Buf *b, const char *fmt, ...);
 void buf_puts(Buf *b, const char *s);
 void buf_putn(Buf *b, const char *s, size_t n);

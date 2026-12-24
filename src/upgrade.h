@@ -353,7 +353,7 @@ int cb_upgrade(const char *dir, int report) {
         posix_spawn_file_actions_adddup2(&fa, out, 1);
         posix_spawn_file_actions_adddup2(&fa, out, 2);
         posix_spawn_file_actions_addclose(&fa, out);
-        char *argv[] = {(char *)self_path(), "--receive-upgrade", (char *)dir, xfmt("%d", fds[1]), NULL};
+        char *argv[] = {(char *)self_path(), "--cbang", "--receive-upgrade", (char *)dir, xfmt("%d", fds[1]), NULL};
         pid_t pid;
         int rc = posix_spawn(&pid, self_path(), &fa, NULL, argv, environ);
         posix_spawn_file_actions_destroy(&fa);
