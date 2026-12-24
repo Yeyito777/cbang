@@ -619,6 +619,8 @@ int seen;
 int total;
 int level;
 int misses;
+int parts;
+int rowSum;
 byte code = 200;
 
 int sum(const int[] xs) {
@@ -646,6 +648,11 @@ void init() {
     total = try sum(screen);
     code += 100;
     try file_write("saves/slot1.txt", "hello", 5);
+    int row[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    parts = copy(row, 3, row, 0, 5) * 1000 + copy(row, 8, row, 1, 9) * 100 + copy(row, 11, row, 0, 1) * 10 + copy(row, 0, row, -1, 3);
+    fill(row, 40 + parts % 10, 9, 5);
+    fill(row, 9, -1, 5);
+    for (int i = 0; i < len(row); i++) { rowSum = rowSum * 3 + try row[i]; }
     int got = try file_read("saves/slot1.txt", buf);
     print("file", got, buf);
     file_read("nope.txt", buf) catch (e) { if (e == NotFound) { misses += 1; } }
@@ -681,6 +688,8 @@ start "$d" && {
     has "string copied into bytes and changed in place" "$out" 'title = "WIZARD"'
     has "text inside a struct" "$out" 'hero = { name = "Mal", hp = 3 }'
     has "views read and write the caller's array" "$out" "total = 24336"
+    has "copy takes a part of an array, up to where either ends" "$out" "parts = 5200"
+    has "copy within an array, and fill of a part of one" "$out" "rowSum = 11500"
     has "byte arithmetic wraps" "$out" "code = 44"
     has "every bad file, asset and blit request is an Error" "$out" "misses = 6"
     has "asset read at start" "$out" "level = 10"

@@ -13,6 +13,7 @@ typedef struct { char stamp[64], options[17], source[17], assets[17]; } SpareKin
 static SpareKind spare_kind;
 static int spare_waits;                 /* this copy waits to be taken */
 static int taken_by = -1;               /* the connection to the start that took this copy */
+static int tell_shown;                  /* it waits to hear of the first picture on the window */
 static double spare_looked;
 static char **own_options;              /* cbang's own arguments of this start, without the directory and the program's */
 
@@ -209,11 +210,12 @@ static int spare_taken(int fd, const char *line) {
     desk_args(nargs, v);
     spare_waits = 0;
     taken_by = fd;
-    if (!run_opts->hidden) floor_window_show(1);
-    cb_notify();
     char ok[32];
     int n = snprintf(ok, sizeof ok, "ok %d\n", copy_no);
     if (write(fd, ok, (size_t)n) < 0) { }
+    __atomic_store_n(&tell_shown, 1, __ATOMIC_SEQ_CST);
+    if (!run_opts->hidden) floor_window_show(1);
+    cb_notify();
     return 1;
 }
 
@@ -222,6 +224,12 @@ static void spare_look(void) {
     if (!spare_waits || now_ms() - spare_looked < 60000) return;
     spare_looked = now_ms();
     if (!slot_mine()) { spare_waits = 0; set_quit(); }
+}
+
+/* called when a picture of the program's own is on the window (floor.c) */
+void cb_pictured(void) {
+    if (__atomic_load_n(&tell_shown, __ATOMIC_RELAXED) && __atomic_exchange_n(&tell_shown, 0, __ATOMIC_SEQ_CST) &&
+        write(taken_by, "shown\n", 6) < 0) { }
 }
 
 static void spare_ended(int status) {
@@ -295,23 +303,33 @@ static int spare_use(RunOpts *o) {
         struct sigaction was;
         if (!sigaction(ends[i], NULL, &was) && was.sa_handler != SIG_IGN) sigaction(ends[i], &act, NULL);
     }
-    spare_start();
-    signal(SIGCHLD, SIG_IGN);                           /* nobody asks how that one ended */
+    signal(SIGCHLD, SIG_IGN);                           /* nobody asks how the next one ended */
     const char *name = xfmt("%s@%d", prog_dir, copy);
     char left[32];
-    int k = 0;
+    int k = 0, next = 0, status = 1;                    /* 1: it went without a word */
+    /* The next copy to wait is started once this one's first picture is on the screen, and a little after:
+     * not while it still needs the machine. At the latest after a second. */
+    double begins = now_ms() + 1000;
     for (;;) {
         if (told_to_end) { told_to_end = 0; cb_client(name, "quit", 1, NULL); }
+        double wait = begins - now_ms();
+        if (!next && wait <= 0) { spare_start(); next = 1; }
         struct pollfd p = { .fd = fd, .events = POLLIN };
-        if (poll(&p, 1, -1) <= 0) continue;
+        if (poll(&p, 1, next ? -1 : (int)wait + 1) <= 0) continue;
         ssize_t r = read(fd, left + k, sizeof left - 1 - (size_t)k);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;
         k += (int)r;
+        left[k] = 0;
+        char *line = left, *end;
+        for (; (end = strchr(line, '\n')); line = end + 1) {
+            if (!strncmp(line, "shown", 5)) begins = fmin(begins, now_ms() + 200);
+            sscanf(line, "exit %d", &status);
+        }
+        k = (int)strlen(line);
+        memmove(left, line, (size_t)k + 1);
         if (k == sizeof left - 1) break;
     }
-    left[k] = 0;
-    int status = 1;                                     /* it went without a word */
-    sscanf(left, "exit %d", &status);
+    if (!next) spare_start();
     return status;
 }

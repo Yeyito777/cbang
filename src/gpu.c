@@ -69,7 +69,7 @@ void gpu_tick_end(int patient) { (void)patient; }
 void gpu_warm(const char *old_hash, const char *new_hash, const void *text, size_t n) { (void)old_hash; (void)new_hash; (void)text; (void)n; }
 void gpu_set_default_size(int w, int h) { (void)w; (void)h; }
 const uint8_t *gpu_capture(int *w, int *h, int wait_ms) { (void)w; (void)h; (void)wait_ms; return NULL; }
-int gpu_window_attach(int kind, void *a, void *b) { (void)kind; (void)a; (void)b; return 0; }
+int gpu_window_attach(int kind, void *a, void *b, int hidden) { (void)kind; (void)a; (void)b; (void)hidden; return 0; }
 int gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) { (void)fb; (void)fbw; (void)fbh; (void)show_canvas; return 0; }
 int gpu_window_shown(void) { return 0; }
 void gpu_picture_size(int show_canvas, int fbw, int fbh, int *w, int *h) { (void)show_canvas; *w = fbw; *h = fbh; }

@@ -521,6 +521,12 @@ static inline int32_t cb_f2i(double f) {
     if (f <= -2147483648.0f) return (int32_t)(-2147483647 - 1);
     return (int32_t)f;
 }
+/* n elements of a view from `at` on: fewer where it ends, none from outside it */
+static inline CbSlice cb_part(CbSlice s, int32_t at, int32_t n, size_t elem) {
+    if (at < 0 || n < 0 || (uint32_t)at > s.n) at = n = 0;
+    uint32_t left = s.n - (uint32_t)at;
+    return (CbSlice){ (char *)s.p + (size_t)at * elem, (uint32_t)n < left ? (uint32_t)n : left };
+}
 /* copies as many elements as fit; the views may overlap */
 static inline int32_t cb_copy(CbCtx *c, CbSlice dst, CbSlice src, size_t elem) {
     uint32_t n = dst.n < src.n ? dst.n : src.n;

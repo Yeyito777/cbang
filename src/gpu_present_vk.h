@@ -149,7 +149,7 @@ static void vk_present_shutdown(void) {
     surface_ok = 0;
 }
 
-int gpu_window_attach(int kind, void *a, void *b) {
+int gpu_window_attach(int kind, void *a, void *b, int hidden) {
     if (surface_ok || (kind != 2 && kind != 3) || !a || !b || !gpu_start() || !swapchain_ok ||
         !present_queue || present_queue == queue ||
         !wsi_blit_format(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ||
@@ -164,6 +164,7 @@ int gpu_window_attach(int kind, void *a, void *b) {
      * Some compositors advertise formats but cannot import the images.
      * Until SDL reports the pixel size, use the X11 extent or Wayland minimum. */
     if (!wsi_open() || !wsi_resize(0, 0)) goto fail;
+    if (hidden) wsi_drop_chain();       /* it will have another size by the time it is shown */
     if (vkCreateCommandPool(dev, &pi, NULL, &wsi.pool) != VK_SUCCESS) { wsi.pool = VK_NULL_HANDLE; goto fail; }
     ai.commandPool = wsi.pool;
     if (vkAllocateCommandBuffers(dev, &ai, &wsi.cmd) != VK_SUCCESS) goto fail;

@@ -205,6 +205,17 @@ static void emit_call(Expr *e) {
         ee(e->args[0]);
         O("; CbSlice __s%d = ", id);
         ee(e->args[1]);
+        if (e->nargs == 5) {
+            O("; int32_t __at%d = ", id);
+            ee(e->args[2]);
+            O("; int32_t __from%d = ", id);
+            ee(e->args[3]);
+            O("; int32_t __n%d = ", id);
+            ee(e->args[4]);
+            O("; cb_copy(c, cb_part(__d%d, __at%d, __n%d, sizeof(%s)), cb_part(__s%d, __from%d, __n%d, sizeof(%s)), sizeof(%s)); })",
+              id, id, id, ctype(e->args[0]->type->elem), id, id, id, ctype(e->args[0]->type->elem), ctype(e->args[0]->type->elem));
+            return;
+        }
         O("; cb_copy(c, __d%d, __s%d, sizeof(%s)); })", id, id, ctype(e->args[0]->type->elem));
         return;
     }
@@ -214,6 +225,13 @@ static void emit_call(Expr *e) {
         ee(e->args[0]);
         O("; %s __v%d = ", et, id);
         ee(e->args[1]);
+        if (e->nargs == 4) {
+            O("; int32_t __at%d = ", id);
+            ee(e->args[2]);
+            O("; int32_t __n%d = ", id);
+            ee(e->args[3]);
+            O("; __d%d = cb_part(__d%d, __at%d, __n%d, sizeof(%s))", id, id, id, id, et);
+        }
         O("; c->budget -= __d%d.n / 16 + 1; for (uint32_t __k = 0; __k < __d%d.n; __k++) ((%s *)__d%d.p)[__k] = __v%d; (void)0; })", id, id, et, id, id);
         return;
     }

@@ -2237,7 +2237,8 @@ static id<MTLRenderPipelineState> presenter_pipe;
 static id<MTLSamplerState> nearest, linear;
 static id<MTLTexture> framebuffer;
 
-int gpu_window_attach(int kind, void *a, void *b) {
+int gpu_window_attach(int kind, void *a, void *b, int hidden) {
+    (void)hidden;
     (void)b;
     if (state || kind != 1 || !a) return 0;
     @autoreleasepool {

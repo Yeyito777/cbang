@@ -82,6 +82,9 @@ static double frame_base;               /* when the last frame's time began, to 
 static int base_by_clock;
 static double frame_due;                /* when the clock says the frame began that the tick under way is for; 0 if it does not say */
 static int link_quiet;                  /* the display let a refresh go by without a word: go by the clock until it speaks again */
+static int link_rests, frame_run;       /* nobody listens to the display; how many refreshes in a row were slept for */
+static double frame_slept;              /* when the program last woke from sleeping until a refresh, or did not sleep */
+static int sleeper;                     /* the program sleeps between ticks (floor_doze) */
 static int waiting;                     /* as of the last tick (read by the presenter) */
 static double asleep_ms;                /* in all, and how many times, for `cbang perf` */
 static uint64_t sleeps;
@@ -1944,12 +1947,34 @@ static int poll_ms(struct pollfd *p, int n, double ms) {
 #endif
 }
 
+/* The display is listened to while the program goes by its refreshes, one after another. A frame now and then
+ * can go by the clock, and every refresh heard for nobody is a thread woken for nothing. */
+#define LINK_LINGERS 100
+static void link_rest(int on) {
+    if (link_rests == on) return;
+    link_rests = on;
+    link_quiet = 1;                     /* the display's own signal takes a moment to come back */
+    floor_link_rest(on);
+}
+
+/* the program ticks on without sleeping, or sleeps from now on */
+static void sleeps_between(int on) {
+    if (sleeper == on) return;
+    sleeper = on;
+    floor_doze(on);
+    if (!on) link_rest(0);
+}
+
 /* Returns how many of the display's refreshes the next tick is being told of: some, only if it was waiting for one. */
 static int doze(void) {
     static struct pollfd p[MAX_WAITS];
     double begun = now_ms(), end = wait_len < 0 ? INFINITY : begun + wait_len, soonest = begun + frame_ms;
-    int deep = 0, by_frame = wait_frame, refreshes = 0;
+    int by_frame = wait_frame, refreshes = 0;
+    if (!sleeper) frame_slept = begun;
+    sleeps_between(1);
     if (by_frame) {
+        frame_run = begun - frame_slept < LINK_LINGERS / 2 ? frame_run + 1 : 1;
+        if (frame_run >= 3) link_rest(0);
         /* Until the display says so. In case it does not, the clock does: a little later than expected
          * once, and on time from then on until the display is heard again. */
         double period = refresh_period();
@@ -1985,8 +2010,10 @@ static int doze(void) {
             break;
         }
         double left = end - now;
-        if (!deep && now - begun >= 500) { floor_doze(1); deep = 1; }
-        if (!deep) left = fmin(left, begun + 500 - now);
+        if (!by_frame && !link_rests) {
+            if (now - frame_slept >= LINK_LINGERS) link_rest(1);
+            else left = fmin(left, frame_slept + LINK_LINGERS - now);
+        }
         /* these have no way to say that they are done, or have work between ticks */
         if (apply_state == 1) left = fmin(left, 20);
         if (spare_waits) { left = fmin(left, 60000); spare_look(); }
@@ -2015,7 +2042,7 @@ static int doze(void) {
     }
     __atomic_store_n(&dozing, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&frame_dozing, 0, __ATOMIC_SEQ_CST);
-    if (deep) { floor_doze(0); link_quiet = 1; }        /* the display's own signal takes a moment to come back */
+    if (by_frame) frame_slept = now_ms();
     /* A refresh that came while it slept is over: the next to wait for is one still to come. */
     if (!by_frame) floor_skip_refreshes();
     double slept = now_ms() - begun;
@@ -2052,7 +2079,7 @@ static void *game_main(void *arg) {
     double T = o->fps > 0 ? 1000.0 / o->fps : 0;
     if (T > 0) frame_ms = T;
     double acc = 0, last = now_ms(), grid = last, timer_until = 0;
-    int misses = 0, woken = 0, woken_by = 0;
+    int misses = 0, woken = 1, woken_by = 0;            /* the first tick follows at once */
     while (!quitting() && (!o->ticks || tick_no < o->ticks)) {
         /* wait for the display's next refresh, if a display is pacing us */
         int by_display = woken_by;  /* how many refreshes the game is being told of now (one, unless it ran long) */
@@ -2142,6 +2169,7 @@ static void *game_main(void *arg) {
             woken = 1;
             continue;
         }
+        if (due > 0) sleeps_between(0);
 
         double n = now_ms();
         if (by_display) { grid = n; continue; }

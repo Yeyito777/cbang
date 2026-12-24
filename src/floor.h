@@ -27,6 +27,7 @@ int floor_refresh_new(void);
 void floor_skip_refreshes(void);
 double floor_refresh_at(void);
 void cb_refreshed(void);                /* the display refreshed (holder.c) */
+void cb_pictured(void);                 /* a picture of the program's own is on the window (holder.c) */
 void floor_window_stats(Buf *b, double frame);
 void floor_window_stats_reset(void);
 void floor_shutdown(void);
@@ -64,6 +65,7 @@ void net_restart(void);
 int net_poll(struct pollfd *p, int max);
 int cb_waiting(void);                   /* the program asked to sleep until something happens (holder.c) */
 void floor_doze(int on);
+void floor_link_rest(int on);
 const char *floor_title(void);
 int floor_hidden(void);
 const char *floor_asked(int i);
@@ -145,7 +147,7 @@ void movie_shutdown(void);
 /* On success, call back once on a worker with RGBA rows (NULL on GPU failure). */
 int gpu_capture_async(void (^done)(const uint8_t *, int, int, size_t));
 #endif
-int gpu_window_attach(int kind, void *a, void *b);
+int gpu_window_attach(int kind, void *a, void *b, int hidden);
 int gpu_window_shown(void);
 uint64_t gpu_frame_count(void);
 void gpu_window_size(int w, int h);

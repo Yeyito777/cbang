@@ -123,6 +123,7 @@ static uint8_t *shown_gpu;              /* ... or GPU canvas */
 static int shown_gw, shown_gh, shown_is_gpu, shown_dirty;
 static int shown_kind;                  /* 1 while the picture on the window is the GPU's; read by the window thread */
 static int shown_boot;                  /* the window shows the boot picture: the program has not drawn a frame yet */
+static int no_boot;                     /* started hidden: the program shows the window itself, with a picture of its own */
 static int booting;                     /* the program has not drawn a frame since it started: the window keeps what it shows */
 static uint64_t booting_frames;         /* GPU frames finished before it started */
 static size_t shown_gpu_cap;
@@ -130,6 +131,7 @@ static uint32_t display_us;             /* refresh period of the display that pa
 static pthread_mutex_t stats_mu = PTHREAD_MUTEX_INITIALIZER;
 static double started_ms, window_at, boot_at, first_at;     /* start-up: the process began; the window opened; the boot picture, the first frame were shown */
 static uint64_t presents, slow_presents, skipped_presents;
+static uint64_t pictures;               /* of the presents: a boot picture, or one the program drew; not the empty window */
 static uint64_t missed_refreshes, shown_at;    /* refreshes that went by without a new frame; the refresh count as the last frame was shown */
 static double present_sum, present_max, window_busy_max;
 
@@ -725,14 +727,12 @@ static int32_t f_window_focused(CbCtx *c) { (void)c; return in.focused; }
 
 static void f_mouse_capture(CbCtx *c, int32_t on) {
     (void)c;
-    __atomic_store_n(&want_capture, on != 0, __ATOMIC_RELAXED);
-    floor_wake();
+    if (__atomic_exchange_n(&want_capture, on != 0, __ATOMIC_RELAXED) != (on != 0)) floor_wake();
 }
 
 static void f_mouse_show(CbCtx *c, int32_t on) {
     (void)c;
-    __atomic_store_n(&want_cursor, on != 0, __ATOMIC_RELAXED);
-    floor_wake();
+    if (__atomic_exchange_n(&want_cursor, on != 0, __ATOMIC_RELAXED) != (on != 0)) floor_wake();
 }
 
 /* ---- the window's title, the pointer's shape, asking for attention ----
@@ -820,7 +820,15 @@ static void f_window_text_area(CbCtx *c, int32_t x, int32_t y, int32_t w, int32_
     pthread_mutex_lock(&title_mu);
     int same = !memcmp(asks.area, v, sizeof v);         /* a program says so whenever its cursor may have moved */
     pthread_mutex_unlock(&title_mu);
-    if (!same) ask(ASK_AREA, ask_area, v);
+    if (same) return;
+    /* While text runs by, the window thread is not woken for each: it hears of the last with whatever wakes it next. */
+    static double told;
+    double now = (double)mono_ns() / 1e6;
+    pthread_mutex_lock(&title_mu);
+    ask_area(&asks, v);
+    asks.what |= ASK_AREA;
+    pthread_mutex_unlock(&title_mu);
+    if (now - told > 50) { told = now; floor_wake(); }
 }
 
 static void f_window_show(CbCtx *c, int32_t on) {
@@ -1248,6 +1256,12 @@ static void menu_key(int letter) {
     }
 }
 
+/* the window thread looks whether the window can be seen when the system says that may have changed */
+static void on_occlusion(CFNotificationCenterRef center, void *us, CFNotificationName name, const void *of, CFDictionaryRef info) {
+    (void)center; (void)us; (void)name; (void)of; (void)info;
+    floor_wake();
+}
+
 /* a window started hidden belongs to an application nobody knows of: now it is one like any other */
 static void step_forward(int focus) {
     id app = ((id (*)(Class, SEL))objc_msgSend)(objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
@@ -1280,7 +1294,9 @@ int floor_init(RunOpts *o, const char *title) {
     started_ms = o->started_ms > 0 ? o->started_ms : mono_ms();
     boot_tell = getenv("CBANG_TEST_BOOT") != NULL;
     boot_load(title);
-    booting = shown_boot = shown_dirty = 1;
+    no_boot = o->hidden;
+    booting = shown_boot = 1;
+    shown_dirty = !no_boot;
     rng ^= (uint32_t)t0.tv_nsec;
     if (!rng) rng = 1;
 #ifdef CB_SDL
@@ -1356,16 +1372,16 @@ int floor_init(RunOpts *o, const char *title) {
     if (want_direct) {
         metal_view = SDL_Metal_CreateView(win);
         void *layer = metal_view ? SDL_Metal_GetLayer(metal_view) : NULL;
-        direct = layer && gpu_window_attach(1, layer, NULL);
+        direct = layer && gpu_window_attach(1, layer, NULL, hidden);
         if (!direct && metal_view) { SDL_Metal_DestroyView(metal_view); metal_view = NULL; }
     }
 #else
     if (want_direct && have_wm) {
 #if defined(SDL_VIDEO_DRIVER_X11)
-        if (wm.subsystem == SDL_SYSWM_X11) direct = gpu_window_attach(2, wm.info.x11.display, (void *)(uintptr_t)wm.info.x11.window);
+        if (wm.subsystem == SDL_SYSWM_X11) direct = gpu_window_attach(2, wm.info.x11.display, (void *)(uintptr_t)wm.info.x11.window, hidden);
 #endif
 #if defined(SDL_VIDEO_DRIVER_WAYLAND)
-        if (wm.subsystem == SDL_SYSWM_WAYLAND) direct = gpu_window_attach(3, wm.info.wl.display, wm.info.wl.surface);
+        if (wm.subsystem == SDL_SYSWM_WAYLAND) direct = gpu_window_attach(3, wm.info.wl.display, wm.info.wl.surface, hidden);
 #endif
         /* The display's refreshes pace the game where the kernel reports them. Where it does not, the
          * game's timer does: the present call does not wait for the display, so it cannot say when one was. */
@@ -1394,6 +1410,8 @@ int floor_init(RunOpts *o, const char *title) {
     if (!shown_fb) return -1;
 #ifdef __APPLE__
     if (nswindow) {
+        CFNotificationCenterAddObserver(CFNotificationCenterGetLocalCenter(), &win, on_occlusion, CFSTR("NSWindowDidChangeOcclusionStateNotification"), NULL,
+                                        CFNotificationSuspensionBehaviorDeliverImmediately);
         window_number = (int32_t)((long (*)(id, SEL))objc_msgSend)((id)nswindow, sel_registerName("windowNumber"));
         desk_start(2, 0);
         watch_wheel();
@@ -1571,7 +1589,7 @@ static void *drm_main(void *arg) {
     int fd = -1, pipe = 0, n = 0, x = 0, y = 0;
     unsigned before = 0;
     while (!__atomic_load_n(&drm_stop, __ATOMIC_RELAXED)) {
-        if (__atomic_load_n(&drm_rest, __ATOMIC_RELAXED)) {     /* the program sleeps: nobody listens (floor_doze) */
+        if (__atomic_load_n(&drm_rest, __ATOMIC_RELAXED)) {     /* nobody listens (floor_link_rest) */
             pthread_mutex_lock(&vb_mu);
             while (__atomic_load_n(&drm_rest, __ATOMIC_RELAXED) && !__atomic_load_n(&drm_stop, __ATOMIC_RELAXED)) pthread_cond_wait(&vb_cv, &vb_mu);
             pthread_mutex_unlock(&vb_mu);
@@ -1632,13 +1650,20 @@ static void stop_drm_link(void) {
 
 #endif
 
-/* The program has been asleep for a while (tick_wait), or is awake again: the
- * display's refreshes are of no use to anyone meanwhile, and the threads that
- * look around now and then do so less often. */
+/* The program sleeps between ticks (tick_wait), or no longer does: meanwhile
+ * the threads that look around now and then do so less often. */
 void floor_doze(int on) {
 #ifdef CB_SDL
-    if (headless) return;
     __atomic_store_n(&event_wait, on ? 1000 : 50, __ATOMIC_RELAXED);
+#else
+    (void)on;
+#endif
+}
+
+/* Nobody listens for the display's refreshes, or somebody does again. */
+void floor_link_rest(int on) {
+#ifdef CB_SDL
+    if (headless) return;
 #ifdef CB_DISPLAYLINK
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -1933,7 +1958,7 @@ static void picture_to_window(float x, float y, int32_t *px, int32_t *py) {
 /* asks for the last picture to be drawn again, as after the window changed size */
 static void show_again(void) {
     pthread_mutex_lock(&shown_mu);
-    shown_dirty = 1;
+    if (!shown_boot || !no_boot) shown_dirty = 1;
     pthread_cond_signal(&shown_cv);
     pthread_mutex_unlock(&shown_mu);
 }
@@ -2005,7 +2030,7 @@ static void handle_event(SDL_Event *ev, int *quit) {
         int32_t px, py;
         if (!ren) { wx = ev->motion.x; wy = ev->motion.y; }     /* where it was then; the copying renderer has made picture pixels of it */
         window_pixel(wx, wy, &px, &py);
-        in_event(EV_MOUSE, ev->motion.xrel, ev->motion.yrel, mods_of(SDL_GetModState()), 0, px, py);
+        in_event(EV_MOUSE, ev->motion.xrel, ev->motion.yrel, now_mods, 0, px, py);
         at_x = px;
         at_y = py;
         break;
@@ -2014,7 +2039,7 @@ static void handle_event(SDL_Event *ev, int *quit) {
     case SDL_MOUSEBUTTONUP:
         in_button(ev->button.button, ev->type == SDL_MOUSEBUTTONDOWN);
         if (!ren) window_pixel(ev->button.x, ev->button.y, &at_x, &at_y);
-        in_event(ev->type == SDL_MOUSEBUTTONDOWN ? EV_BUTTON : EV_BUTTON_UP, ev->button.button, 0, mods_of(SDL_GetModState()), ev->button.clicks, at_x, at_y);
+        in_event(ev->type == SDL_MOUSEBUTTONDOWN ? EV_BUTTON : EV_BUTTON_UP, ev->button.button, 0, now_mods, ev->button.clicks, at_x, at_y);
         break;
     case SDL_MOUSEWHEEL: {
         float flip = ev->wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1.0f : 1.0f;
@@ -2023,7 +2048,7 @@ static void handle_event(SDL_Event *ev, int *quit) {
 #ifdef __APPLE__
         if (wheel_watched) break;
 #endif
-        in_event(EV_WHEEL, thousandths(ev->wheel.preciseX * flip), thousandths(ev->wheel.preciseY * flip), mods_of(SDL_GetModState()), WHEEL_STEPS, at_x, at_y);
+        in_event(EV_WHEEL, thousandths(ev->wheel.preciseX * flip), thousandths(ev->wheel.preciseY * flip), now_mods, WHEEL_STEPS, at_x, at_y);
         break;
     }
     case SDL_WINDOWEVENT:
@@ -2056,7 +2081,83 @@ static int points(int px) {
     return s <= 1000 ? px : (int)(((int64_t)px * 1000 + (px < 0 ? 0 : s - 1)) / s);
 }
 
-static void window_asks(const Asks *a) {
+#ifdef CB_X11
+static void size_hints(Display *d, Window w, const Asks *a) {
+    XSizeHints *hints = XAllocSizeHints();
+    long told;
+    if (!hints) return;
+    XGetWMNormalHints(d, w, hints, &told);
+    if (a->what & ASK_MIN) {
+        hints->flags |= PMinSize;
+        hints->min_width = a->min_w;
+        hints->min_height = a->min_h;
+    }
+    if (a->step_w && a->what & (ASK_STEPS | ASK_MIN)) {     /* counted from the least size */
+        hints->flags |= PResizeInc | PBaseSize;
+        hints->width_inc = a->step_w;
+        hints->height_inc = a->step_h;
+        hints->base_width = a->min_w > a->step_w ? a->min_w - a->step_w : 0;
+        hints->base_height = a->min_h > a->step_h ? a->min_h - a->step_h : 0;
+    }
+    XSetWMNormalHints(d, w, hints);
+    XFree(hints);
+}
+
+/* A window that is not on the screen is no window manager's business yet, so what is asked of it can be done at
+ * once: SDL would wait each time for one to have its say, 10 ms or more. It hears of the changes by their events.
+ * Returns what of it is done. */
+static int asks_unseen(const Asks *a) {
+    SDL_SysWMinfo wm;
+    SDL_VERSION(&wm.version);
+    int what = a->what & (ASK_MIN | ASK_STEPS | ASK_SIZE | ASK_MOVE), sw = 0, sh = 0;
+    if (!what || !(SDL_GetWindowFlags(win) & SDL_WINDOW_HIDDEN) || !SDL_GetWindowWMInfo(win, &wm) || wm.subsystem != SDL_SYSWM_X11) return 0;
+    Display *d = wm.info.x11.display;
+    Window w = wm.info.x11.window;
+    XWindowAttributes is;
+    XWindowChanges to;
+    unsigned mask = 0;
+    if (!XGetWindowAttributes(d, w, &is) || is.map_state != IsUnmapped) return 0;
+    if (what & (ASK_MIN | ASK_STEPS)) size_hints(d, w, a);
+    SDL_GetWindowSize(win, &sw, &sh);
+    if (what & ASK_SIZE) sw = points(a->w), sh = points(a->h);
+    if (a->min_w > sw) sw = a->min_w;
+    if (a->min_h > sh) sh = a->min_h;
+    if (sw != is.width || sh != is.height) mask |= CWWidth | CWHeight, to.width = sw, to.height = sh;
+    if (what & ASK_MOVE) mask |= CWX | CWY, to.x = points(a->x), to.y = points(a->y);
+    if (mask) {
+        XSetWindowAttributes ours = { .override_redirect = True }, theirs = { .override_redirect = False };
+        XChangeWindowAttributes(d, w, CWOverrideRedirect, &ours);
+        XConfigureWindow(d, w, mask, &to);
+        XChangeWindowAttributes(d, w, CWOverrideRedirect, &theirs);
+        XSync(d, False);
+        SDL_PumpEvents();
+        update_window_pixels();
+        show_again();
+    }
+    return what;
+}
+#endif
+
+/* Puts the window on the screen. SDL would wait until the window manager is done with it, in steps of 10 ms;
+ * the window thread has better to do, and SDL hears of it when it has happened. */
+static void show_window(void) {
+#ifdef CB_X11
+    SDL_SysWMinfo wm;
+    SDL_VERSION(&wm.version);
+    if (SDL_GetWindowWMInfo(win, &wm) && wm.subsystem == SDL_SYSWM_X11) {
+        XMapRaised(wm.info.x11.display, wm.info.x11.window);
+        XFlush(wm.info.x11.display);
+        return;
+    }
+#endif
+    SDL_ShowWindow(win);
+}
+
+static void window_asks(const Asks *all) {
+    Asks left = *all, *a = &left;
+#ifdef CB_X11
+    a->what &= ~asks_unseen(a);
+#endif
     if (a->what & ASK_CLASS) {
 #ifdef CB_X11
         SDL_SysWMinfo wm;
@@ -2073,18 +2174,7 @@ static void window_asks(const Asks *a) {
 #ifdef CB_X11
         SDL_SysWMinfo wm;
         SDL_VERSION(&wm.version);
-        XSizeHints *hints = SDL_GetWindowWMInfo(win, &wm) && wm.subsystem == SDL_SYSWM_X11 ? XAllocSizeHints() : NULL;
-        if (hints) {
-            long told;
-            XGetWMNormalHints(wm.info.x11.display, wm.info.x11.window, hints, &told);
-            hints->flags |= PResizeInc | PBaseSize;
-            hints->width_inc = a->step_w;
-            hints->height_inc = a->step_h;
-            hints->base_width = a->min_w > a->step_w ? a->min_w - a->step_w : 0;
-            hints->base_height = a->min_h > a->step_h ? a->min_h - a->step_h : 0;
-            XSetWMNormalHints(wm.info.x11.display, wm.info.x11.window, hints);
-            XFree(hints);
-        }
+        if (SDL_GetWindowWMInfo(win, &wm) && wm.subsystem == SDL_SYSWM_X11) size_hints(wm.info.x11.display, wm.info.x11.window, a);
 #endif
 #ifdef __APPLE__
         if (nswindow) ((void (*)(id, SEL, CGSize))objc_msgSend)((id)nswindow, sel_registerName("setContentResizeIncrements:"), CGSizeMake(points(a->step_w), points(a->step_h)));
@@ -2314,6 +2404,7 @@ static void *present_main(void *arg) {
         pthread_mutex_lock(&stats_mu);
         if (shown) {
             presents++;
+            pictures += !is_boot || boot_px;
             present_sum += took;
             if (took > present_max) present_max = took;
             if (took > 1000.0 / 60) slow_presents++;
@@ -2322,6 +2413,7 @@ static void *present_main(void *arg) {
             shown_at = vb_now;
         } else skipped_presents++;
         pthread_mutex_unlock(&stats_mu);
+        if (shown && !is_boot) cb_pictured();
         if (shown && __atomic_load_n(&veiled, __ATOMIC_RELAXED)) floor_wake();
         if (!shown && took > 100) holdoff = p0 + took + 300;    /* the display is not taking frames: stop offering for a moment */
 #ifndef CB_DISPLAYLINK
@@ -2394,21 +2486,22 @@ void floor_window_loop(int *quit) {
         if (busy0 - checked > 1000) { update_display_period(); update_window_pixels(); checked = busy0; }
         int shown_now = __atomic_load_n(&want_shown, __ATOMIC_RELAXED);
         window_wishes();                /* before it is shown: window managers look then */
-        if (shown_now != have_shown) {
+        /* one asked for but not on the screen yet cannot be taken off it: when it is */
+        if (shown_now != have_shown && (shown_now || !(SDL_GetWindowFlags(win) & SDL_WINDOW_HIDDEN))) {
 #ifdef __APPLE__
             static int forward;
             if (shown_now && !forward++) step_forward(solid > 0);
             SDL_SetHint("SDL_WINDOW_ACTIVATE_WHEN_SHOWN", solid > 0 ? "1" : "0");
             if (shown_now) {
                 pthread_mutex_lock(&stats_mu);
-                veil_shown = presents;
+                veil_shown = pictures;
                 pthread_mutex_unlock(&stats_mu);
                 veil_until = wall_ms() + 300;
                 __atomic_store_n(&veiled, 1, __ATOMIC_RELAXED);
                 SDL_SetWindowOpacity(win, 0);
             }
 #endif
-            if (shown_now) SDL_ShowWindow(win); else SDL_HideWindow(win);
+            if (shown_now) show_window(); else SDL_HideWindow(win);
 #ifdef __APPLE__
             /* the window of an application that is not in front would go behind the others */
             if (shown_now && nswindow && solid <= 0) ((void (*)(id, SEL))objc_msgSend)((id)nswindow, sel_registerName("orderFrontRegardless"));
@@ -2418,7 +2511,7 @@ void floor_window_loop(int *quit) {
 #ifdef __APPLE__
         if (veiled) {
             pthread_mutex_lock(&stats_mu);
-            uint64_t n = presents;
+            uint64_t n = pictures;
             pthread_mutex_unlock(&stats_mu);
             if (n != veil_shown || wall_ms() > veil_until) {
                 __atomic_store_n(&veiled, 0, __ATOMIC_RELAXED);
@@ -2487,8 +2580,10 @@ void floor_window_loop(int *quit) {
                 SDL_RenderPresent(ren);
                 boot_shown(is_boot);
                 double took = wall_ms() - p0;
+                if (!is_boot) cb_pictured();
                 pthread_mutex_lock(&stats_mu);
                 presents++;
+                pictures += !is_boot || boot_px;
                 present_sum += took;
                 if (took > present_max) present_max = took;
                 if (took > 1000.0 / 60) slow_presents++;

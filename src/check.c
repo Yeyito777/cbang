@@ -959,8 +959,19 @@ static Type *check_call(Expr *e, int cov) {
     }
     if ((!strcmp(e->name, "copy") && !find_func("copy")) || (!strcmp(e->name, "fill") && !find_func("fill"))) {
         int is_copy = e->name[0] == 'c';
-        if (e->nargs != 2) { diag(e->loc, is_copy ? "copy takes a destination and a source" : "fill takes a destination and a value"); return &t_int; }
+        int part = is_copy ? e->nargs == 5 : e->nargs == 4;     /* a part: copy(dst, at, src, from, n), fill(dst, v, at, n) */
+        if (e->nargs != 2 && !part) {
+            diag(e->loc, is_copy ? "copy takes a destination and a source, or for a part copy(dst, at, src, from, n)"
+                                 : "fill takes a destination and a value, or for a part fill(dst, value, at, n)");
+            return &t_int;
+        }
+        if (part && is_copy && e->special != SP_COPY) { e->special = SP_COPY; Expr *at = e->args[1]; e->args[1] = e->args[2]; e->args[2] = at; }   /* the views come first */
         Type *td = cx(e->args[0], cov), *ts = cx(e->args[1], cov);
+        for (int i = 2; i < e->nargs; i++) {
+            Type *t = cx(e->args[i], cov);
+            if (t->kind == TY_BAD) return &t_int;
+            if (!coerce(&e->args[i], &t_int)) { diag(e->args[i]->loc, "places and counts are int, not %s", type_str(t)); return &t_int; }
+        }
         if (td->kind == TY_BAD || ts->kind == TY_BAD) return &t_int;
         if (td->kind != TY_ARRAY && td->kind != TY_SLICE) { diag(e->args[0]->loc, "the destination must be an array or a view, not %s", type_str(td)); return &t_int; }
         if (td->elem->kind == TY_ARRAY) { diag(e->loc, "pass a single row to %s", e->name); return &t_int; }

@@ -323,8 +323,12 @@ static void fx_call(Expr *e) {
         else fx_path(e->args[0]);
         return;
     }
-    if (e->special == SP_COPY) { touch(e->args[1], 0); touch(e->args[0], 1); return; }
-    if (e->special == SP_FILL) { fx_expr(e->args[1]); touch(e->args[0], 1); return; }
+    if (e->special == SP_COPY || e->special == SP_FILL) {
+        for (int i = 2; i < e->nargs; i++) fx_expr(e->args[i]);
+        if (e->special == SP_COPY) touch(e->args[1], 0); else fx_expr(e->args[1]);
+        touch(e->args[0], 1);
+        return;
+    }
     if (e->sd && !e->fn && !e->bi) { record(pool_region(e->sd), 0, ABS, NULL, e->loc); return; }       /* count(T) */
     if (e->bi) {
         const char *sig = e->bi->sig;

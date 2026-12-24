@@ -156,7 +156,13 @@ Three built-ins work on one-dimensional fixed arrays and views of any element ty
 int n = len(xs);                    // number of elements
 int copied = copy(dst, src);        // as many as fit; returns the count
 fill(dst, 0);                       // set every element
+
+copy(dst, at, src, from, n);        // n elements from src[from] on, to dst[at] on: as many as are there and fit
+fill(dst, 0, at, n);                // the same for setting them
 ```
+
+One large copy costs far less than the loop that does the same, and the two may be parts of one array.
+A place outside the array copies nothing.
 
 A local array can list its values where it is declared. With `[]` the list
 sets the length; with a length, the elements not listed are zero:
