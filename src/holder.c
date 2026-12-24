@@ -2075,8 +2075,27 @@ static int poll_ms(struct pollfd *p, int n, double ms) {
         if (p[i].events & POLLIN) FD_SET(p[i].fd, &rd);
         if (p[i].events & POLLOUT) FD_SET(p[i].fd, &wr);
     }
-    struct timeval t = { 0, (int)(ms * 1000) };
+    int most = ms > 0 ? (int)(ms * 1000) : 0;
+#ifdef __APPLE__
+    /* The system lets a timeout run up to half as long again for a program that is not in front; not a timer that is asked for so. */
+    static int timer = -1;
+    struct kevent at;
+    if (most > 0 && timer < 0 && (timer = kqueue()) >= 0) fcntl(timer, F_SETFD, FD_CLOEXEC);
+    EV_SET(&at, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_USECONDS | NOTE_CRITICAL, most, NULL);
+    int timed = most > 0 && timer >= 0 && timer < FD_SETSIZE && kevent(timer, &at, 1, NULL, 0, NULL) == 0;
+    if (timed) {
+        FD_SET(timer, &rd);
+        if (timer > top) top = timer;
+    }
+#endif
+    struct timeval t = { 0, most };
     int got = select(top + 1, &rd, &wr, NULL, &t);
+#ifdef __APPLE__
+    if (got > 0 && timed && FD_ISSET(timer, &rd)) {
+        got--;
+        if (kevent(timer, NULL, 0, &at, 1, &(struct timespec){ 0, 0 }) < 0) { }      /* or it would be there still the next time */
+    }
+#endif
     for (int i = 0; got > 0 && i < n; i++) {
         if (p[i].fd < 0) continue;
         if (FD_ISSET(p[i].fd, &rd)) p[i].revents |= POLLIN;
