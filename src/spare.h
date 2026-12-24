@@ -7,8 +7,8 @@
  * a signal to it ends the program. It also starts the copy that waits next.
  *
  * Which copy waits is in one small file. On Linux there is one for each display and cgroup: a window can't move
- * to another display, and what ends or limits all that somebody started (a service, an agent's turn) must not
- * reach the window of somebody else. Whoever takes it renames that file first, so nobody else can. */
+ * to another display, and what ends or limits all that somebody started (a service) must not reach the window
+ * of somebody else. A start in a service or scope of its own has none: no other start could take it. Whoever takes it renames that file first, so nobody else can. */
 
 typedef struct { char stamp[64], options[17], source[17], assets[17]; } SpareKind;      /* a start and a copy have to agree on these */
 
@@ -18,6 +18,20 @@ static int taken_by = -1;               /* the connection to the start that took
 static int tell_shown;                  /* it waits to hear of the first picture on the window */
 static double spare_looked;
 static char **own_options;              /* cbang's own arguments of this start, without the directory and the program's */
+
+static void cgroup_read(char *out, size_t n) {
+    int fd = open("/proc/self/cgroup", O_RDONLY | O_CLOEXEC);
+    ssize_t got = fd < 0 ? 0 : read(fd, out, n - 1);
+    if (fd >= 0) close(fd);
+    out[got > 0 ? got : 0] = 0;
+}
+
+/* whether other starts come from where this one does: a login's session, or no systemd at all */
+static int spare_shared(void) {
+    char text[4096];
+    cgroup_read(text, sizeof text);
+    return getenv("CBANG_TEST_SPARE") || (!strstr(text, ".service") && (!strstr(text, ".scope") || strstr(text, "/session-")));    /* test hook: wherever it runs */
+}
 
 static void spare_slot(char *out, size_t n) {
     sock_name(prog_dir, 1, out, n);
@@ -30,10 +44,8 @@ static void spare_slot(char *out, size_t n) {
         const char *v = getenv(names[i]);
         h = fnv1a(v ? v : "", v ? strlen(v) + 1 : 1, h);
     }
-    int fd = open("/proc/self/cgroup", O_RDONLY | O_CLOEXEC);
-    ssize_t got = fd < 0 ? 0 : read(fd, text, sizeof text);
-    if (fd >= 0) close(fd);
-    if (got > 0) h = fnv1a(text, (size_t)got, h);
+    cgroup_read(text, sizeof text);
+    h = fnv1a(text, strlen(text), h);
     *place = '-';
     hash_hex(h, place + 1);
 #endif

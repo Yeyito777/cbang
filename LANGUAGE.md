@@ -1201,8 +1201,9 @@ at once, each with a window and memory of its own, if each is started with
 
 `cbang --many --spare DIR` makes starting it a matter of milliseconds: it leaves
 a copy waiting, hidden, its window and GPU made and its `init` run, and the next
-start with the same options takes that copy and leaves another (on Linux, a
-start on the same display). `spare()` is
+start with the same options takes that copy and leaves another. On Linux that
+is for starts on the same display and from the same login session; a start in a systemd service or
+scope of its own runs as without `--spare`. `spare()` is
 true while a copy waits. Then it turns false: from that tick on `arg_read`,
 `env_read`, the directory and the environment of `pty_open`, and where `print` goes
 are those of the start that took it, and its window is shown (unless there is `--hidden` too:

@@ -594,6 +594,7 @@ if "$cb" dump "$d" can | grep -q "can = 0"; then fail "ptys after an upgrade: $(
 wait
 
 # ---- copies started ahead of need
+export CBANG_TEST_SPARE=1       # also from a service, where there would be none
 cat > "$main" <<'CB'
 bool begun; int ticks;
 void init() { print("init", spare(), arg_count(), screen_width()); }
@@ -710,7 +711,25 @@ if [ "$(uname -s)" != Darwin ]; then
     for f in /tmp/cbang-*.spare; do read -r _ p < "$f" && [ "$p" = "$there" ] && still=1; done
     [ -n "$still" ] || fail "the copy on the first display was taken"
 fi
-for n in 1 2 3 4 5 6 7 8 9 10; do "$cb" quit "$d@$n" >/dev/null 2>&1 || true; done
+wait_none() {   # ends every copy; one that ends may have started another to wait
+    i=0
+    while "$cb" status "$d" >/dev/null 2>&1; do
+        for n in 1 2 3 4 5 6 7 8 9 10; do "$cb" quit "$d@$n" >/dev/null 2>&1 || true; done
+        i=$((i+1)); [ "$i" -lt 100 ] || fail "copies that do not end: $("$cb" status "$d")"
+        sleep 0.1
+    done
+}
+wait_none
 wait
+wait_none
+unset CBANG_TEST_SPARE
+if grep -q "\.service" /proc/self/cgroup 2>/dev/null; then
+    begin 1 -- tenth
+    printed 1 " tenth env 1"
+    sleep 0.5
+    if "$cb" status "$d" | grep -q " waits$"; then fail "a copy waits in a service of its own"; fi
+    "$cb" quit "$d" >/dev/null
+    wait
+fi
 if "$cb" "$d" --headless --spare >/dev/null 2>&1; then fail "--spare without --many"; fi
 echo "devices: ok"

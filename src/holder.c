@@ -2529,6 +2529,7 @@ int cb_run(const char *dir, RunOpts *o) {
     desk_args(o->argc, o->argv);
     prog_dir = dir;
     run_opts = o;
+    if (o->spare == 1 && !spare_shared()) o->spare = 0;
     if (report_fd < 0 && o->spare) {
         char *whole = realpath(dir, NULL);
         if (whole) dir = prog_dir = whole;
