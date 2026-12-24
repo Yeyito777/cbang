@@ -151,6 +151,8 @@ static void spare_start(void) {
 static void spare_ready(void) {
     if (run_opts->spare == 1) { spare_start(); return; }
     if (run_opts->spare != 2) return;
+    const char *slow = getenv("CBANG_TEST_SPARE_SLOW_MS");      /* test hook: one that takes its time to start */
+    if (slow) usleep((useconds_t)atoi(slow) * 1000);
     if (!slot_take()) { fprintf(stderr, "cbang: another copy of %s waits already\n", prog_dir); spare_waits = 0; set_quit(); return; }
     spare_coming(0);
     spare_looked = now_ms();
