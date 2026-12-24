@@ -2,7 +2,7 @@
 set -eu
 export CBANG=${CBANG:-$PWD/cbang}
 export CBANG_NO_BACKGROUND_BUILD=1
-for feature in stack scheduler generics modules startup migrations islands devices terminal recovery collections dump decode opus mic upgrade numeric parallel-affine composition gpu-backends gpu-counted gpu-strips gpu-uniform cuda; do
+for feature in stack scheduler generics modules startup migrations islands devices terminal recovery collections dump decode opus mic upgrade numeric files-later parallel-affine composition gpu-backends gpu-counted gpu-strips gpu-uniform cuda; do
     echo "== $feature"
     sh "tests/$feature.sh"
 done

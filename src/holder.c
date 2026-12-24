@@ -596,7 +596,9 @@ static int read_into(CbCtx *c, const char *path, CbSlice dst, int32_t *out) {
     return 0;
 }
 
+static void later_settle(void);
 static int h_file_read(CbCtx *c, CbSlice name, CbSlice dst, int32_t *out) {
+    later_settle();
     char rel[256];
     if (!take_name(name, rel)) return CB_E_BADNAME;
     return read_into(c, xfmt_tmp("%s/data/%s", prog_dir, rel), dst, out);
@@ -633,6 +635,7 @@ static void list_names(Names *l, const char *sub, int depth) {
 }
 
 static int32_t h_file_names(CbCtx *c, CbSlice dst) {
+    later_settle();
     Names l = { dst.p, dst.n, 0, 100, 0 };
     list_names(&l, "", 0);
     if (!l.cut) memset(l.p + l.n, 0, l.room - l.n);
@@ -642,6 +645,7 @@ static int32_t h_file_names(CbCtx *c, CbSlice dst) {
 
 static int h_file_size(CbCtx *c, CbSlice name, int32_t *out) {
     (void)c;
+    later_settle();
     char rel[256];
     if (!take_name(name, rel)) return CB_E_BADNAME;
     return size_of_file(xfmt_tmp("%s/data/%s", prog_dir, rel), out);
@@ -697,16 +701,10 @@ static int h_disk_read(CbCtx *c, CbSlice name, int64_t at, CbSlice dst, int32_t 
     return 0;
 }
 
-/* writes the file whole, or not at all, under one of the program's directories */
-static int write_under(CbCtx *c, const char *sub, CbSlice name, CbSlice src, int32_t n) {
-    if (cb_restoring()) return CB_E_BUSY;
-    char rel[256];
-    if (!take_name(name, rel)) return CB_E_BADNAME;
-    if (n < 0 || (uint32_t)n > src.n) return CB_E_BOUNDS;
-    if (n > 64 * 1024 * 1024) return CB_E_TOOBIG;
-    char path[2048], tmp[2100];
-    snprintf(path, sizeof path, "%s/%s/%s", prog_dir, sub, rel);
-    for (char *p = path + strlen(prog_dir) + 1; *p; p++) {      /* make the directories on the way */
+/* Writes the file whole, or not at all. Makes the directories on the way: `root` characters of the path are there already. */
+static int put_file(char *path, size_t root, const void *data, size_t n) {
+    char tmp[2100];
+    for (char *p = path + root + 1; *p; p++) {
         if (*p != '/') continue;
         *p = 0;
         mkdir(path, 0755);
@@ -715,16 +713,111 @@ static int write_under(CbCtx *c, const char *sub, CbSlice name, CbSlice src, int
     snprintf(tmp, sizeof tmp, "%s.%ld.tmp", path, (long)getpid());      /* other copies of the program may be writing it too */
     FILE *f = fopen(tmp, "wb");
     if (!f) return CB_E_IO;
-    size_t put = fwrite(src.p, 1, (size_t)n, f);
-    if (fclose(f) || put != (size_t)n || rename(tmp, path)) { unlink(tmp); return CB_E_IO; }
+    size_t put = fwrite(data, 1, n, f);
+    if (fclose(f) || put != n || rename(tmp, path)) { unlink(tmp); return CB_E_IO; }
+    return 0;
+}
+
+/* Files written beside the program (file_write_later): copies of what they are to hold, in the order they were asked for.
+ * A disk that others keep busy can take tens of milliseconds over a file that takes a third of one otherwise. */
+typedef struct Later { struct Later *next; size_t n; char path[2048]; uint8_t data[]; } Later;
+enum { LATER_BYTES = 256 * 1024 * 1024 };
+static pthread_mutex_t later_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t later_more = PTHREAD_COND_INITIALIZER, later_none = PTHREAD_COND_INITIALIZER;
+static Later *later_first, **later_end = &later_first;
+static size_t later_bytes;
+static int later_left, later_failed, later_running;
+
+static void *later_main(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&later_mu);
+    for (;;) {
+        while (!later_first) pthread_cond_wait(&later_more, &later_mu);
+        Later *l = later_first;
+        pthread_mutex_unlock(&later_mu);
+        int e = put_file(l->path, strlen(prog_dir), l->data, l->n);
+        pthread_mutex_lock(&later_mu);
+        if (e) later_failed = e;
+        later_first = l->next;
+        if (!later_first) later_end = &later_first;
+        later_bytes -= l->n;
+        free(l);
+        if (!__atomic_sub_fetch(&later_left, 1, __ATOMIC_RELEASE)) pthread_cond_broadcast(&later_none);
+    }
+    return NULL;
+}
+
+/* Waits for them: before the program's files are looked at in any other way, and before it ends. */
+static void later_settle(void) {
+    if (!__atomic_load_n(&later_left, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&later_mu);
+    while (later_left) pthread_cond_wait(&later_none, &later_mu);
+    pthread_mutex_unlock(&later_mu);
+}
+
+static int write_name(const char *sub, CbSlice name, CbSlice src, int32_t n, char path[2048]) {
+    if (cb_restoring()) return CB_E_BUSY;
+    char rel[256];
+    if (!take_name(name, rel)) return CB_E_BADNAME;
+    if (n < 0 || (uint32_t)n > src.n) return CB_E_BOUNDS;
+    if (n > 64 * 1024 * 1024) return CB_E_TOOBIG;
+    snprintf(path, 2048, "%s/%s/%s", prog_dir, sub, rel);
+    return 0;
+}
+
+/* under one of the program's directories */
+static int write_under(CbCtx *c, const char *sub, CbSlice name, CbSlice src, int32_t n) {
+    char path[2048];
+    int e = write_name(sub, name, src, n, path);
+    if (!e) e = put_file(path, strlen(prog_dir), src.p, (size_t)n);
+    if (!e) c->budget -= n / 64 + 16;
+    return e;
+}
+
+static int h_file_write(CbCtx *c, CbSlice name, CbSlice src, int32_t n) { later_settle(); return write_under(c, "data", name, src, n); }
+
+static int h_file_write_later(CbCtx *c, CbSlice name, CbSlice src, int32_t n) {
+    char path[2048];
+    int e = write_name("data", name, src, n, path);
+    if (e) return e;
+    pthread_mutex_lock(&later_mu);
+    pthread_t t;
+    if (!later_running && !pthread_create(&t, NULL, later_main, NULL)) { pthread_detach(t); later_running = 1; }
+    int runs = later_running, full = later_bytes + (size_t)n > LATER_BYTES;
+    pthread_mutex_unlock(&later_mu);
+    if (!runs) return write_under(c, "data", name, src, n);
+    if (full) later_settle();
+    Later *l = malloc(sizeof *l + (size_t)n);
+    if (!l) return CB_E_NOMEM;
+    l->next = NULL;
+    l->n = (size_t)n;
+    memcpy(l->path, path, sizeof l->path);
+    memcpy(l->data, src.p, (size_t)n);
+    pthread_mutex_lock(&later_mu);
+    *later_end = l;
+    later_end = &l->next;
+    later_bytes += l->n;
+    __atomic_add_fetch(&later_left, 1, __ATOMIC_RELEASE);
+    pthread_cond_signal(&later_more);
+    pthread_mutex_unlock(&later_mu);
     c->budget -= n / 64 + 16;
     return 0;
 }
 
-static int h_file_write(CbCtx *c, CbSlice name, CbSlice src, int32_t n) { return write_under(c, "data", name, src, n); }
+/* How many are not in place yet. Says once that one could not be written. */
+static int h_file_writes_left(CbCtx *c, int32_t *out) {
+    (void)c;
+    pthread_mutex_lock(&later_mu);
+    int e = later_failed;
+    later_failed = 0;
+    *out = later_left;
+    pthread_mutex_unlock(&later_mu);
+    return e;
+}
 
 static int h_file_remove(CbCtx *c, CbSlice name) {
     if (cb_restoring()) return CB_E_BUSY;
+    later_settle();
     char rel[256];
     if (!take_name(name, rel)) return CB_E_BADNAME;
     c->budget -= 100;
@@ -2214,6 +2307,7 @@ static void *game_main(void *arg) {
 /* restart(): the program starts again as on a fresh start, with the code it has
  * now: new memory, and everything it held in the floor let go. Between ticks. */
 static void do_restart(void) {
+    later_settle();
     __atomic_store_n(&want_restart, 0, __ATOMIC_RELAXED);
     if (fresh_memory()) { fprintf(stderr, "cbang: no memory to restart %s in; it carries on as it was\n", prog_dir); return; }
     islands_reset(NULL);
@@ -2256,6 +2350,8 @@ static int prepare(const char *dir) {
     floor_fill_host(&host);
     host.file_read = h_file_read;
     host.file_write = h_file_write;
+    host.file_write_later = h_file_write_later;
+    host.file_writes_left = h_file_writes_left;
     host.file_remove = h_file_remove;
     host.tick_rate = h_tick_rate;
     host.source_write = h_source_write;
@@ -2422,6 +2518,7 @@ int cb_run(const char *dir, RunOpts *o) {
     }
     swap_poll(1);
     close(srv);
+    later_settle();
     if (report_fd < 0 && !retired) unlink(sock_path);
     net_shutdown();
     pty_shutdown();

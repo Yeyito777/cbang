@@ -323,7 +323,10 @@ typedef struct CbHost {
     int32_t (*pty_queued)(CbCtx *, int32_t p);
     int32_t (*audio_unqueue)(CbCtx *);
     int64_t (*frame_us)(CbCtx *);
-    /* floor level 28: Opus and the microphone */
+    /* floor level 28: files written beside the program */
+    int (*file_write_later)(CbCtx *, CbSlice name, CbSlice src, int32_t n);
+    int (*file_writes_left)(CbCtx *, int32_t *out);
+    /* floor level 29: Opus and the microphone */
     int (*opus_decoder)(CbCtx *, int32_t *out);
     int (*opus_decode)(CbCtx *, int32_t decoder, CbSlice data, int32_t at, int32_t n, CbSlice dst, int32_t *out);
     int (*opus_lost)(CbCtx *, int32_t decoder, int32_t frames, CbSlice dst, int32_t *out);
@@ -339,7 +342,7 @@ typedef struct CbHost {
     void (*mic_close)(CbCtx *);
     int32_t (*mic_count)(CbCtx *);
     int (*mic_name)(CbCtx *, int32_t i, CbSlice dst, int32_t *out);
-    /* floor level 29: started ahead of need */
+    /* floor level 30: started ahead of need */
     int32_t (*spare)(CbCtx *);
     void (*window_opacity)(CbCtx *, float a);
     int32_t (*screen_width)(CbCtx *);
