@@ -661,9 +661,10 @@ when to give one up for lost is the program's business.
 | `opus_close(o)` | *can fail.* |
 
 What is decoded is 312 samples (6.5 ms) later in its packet than what was
-encoded. On Linux libopus does it, if it is there; on macOS the system does,
-whose encoder takes the nearest of 18 bit rates (such as 60000 or 100000) and
-finds out by itself whether it hears a voice.
+encoded. libopus does it, if it is there: on a Mac, Homebrew's (`brew install
+opus`; its ffmpeg brings it too). Without it a Mac's own does, whose encoder
+takes the nearest of 18 bit rates (such as 60000 or 100000) and finds out by
+itself whether it hears a voice. `cbang decoder DIR` tells which it is.
 
 **The microphone**
 

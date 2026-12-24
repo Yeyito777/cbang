@@ -1,6 +1,7 @@
 #!/bin/sh
 # Opus: tones through an encoder and a decoder and back, packets of every
-# length, lost and damaged ones, and the handles.
+# length, lost and damaged ones, and the handles. On a Mac twice, if it has libopus: with that and with the
+# system's own.
 # Run from the repo root, with CBANG set to the holder to test.
 set -eu
 cb=${CBANG:-$PWD/cbang}
@@ -138,6 +139,29 @@ void loss() {
     try opus_close(e); try opus_close(d);
 }
 
+// a tone over a line that loses one packet in twenty: no click, not at its beginning either, and no gap
+void line() {
+    int e = try opus_encoder(1, OPUS_MUSIC, 64000);
+    int d = try opus_decoder();
+    int seed = 7; int lost = 0; int gaps = 0; float steepest = 0.0; float before = 0.0;
+    for (int k = 0; k < 400; k++) {
+        for (int i = 0; i < 960; i++) { try sent[i] = (float)(0.3d * sin(6.283185307179586d * 440.0d * (double)((k * 960 + i) % 48000) / 48000.0d)); }
+        int n = try opus_encode(e, sent, packet);
+        seed = seed * 1103515245 + 12345;
+        if (k > 2 && try (((seed >> 16) & 0x7fff) % 20) == 0) { lost += 1; n = try opus_lost(d, 960, pcm); }
+        else { n = try opus_decode(d, packet, 0, n, pcm); }
+        for (int i = 0; i < 960; i++) {
+            float step = fabs(try pcm[i * 2] - before);
+            if (step > steepest) { steepest = step; }
+            before = try pcm[i * 2];
+        }
+        if (k > 0 && (try loud(pcm, 0, 480, 0) < 0.1d || try loud(pcm, 480, 480, 0) < 0.1d)) { gaps += 1; }
+    }
+    print("line", lost > 10, "gaps", gaps, "clicks", steepest > 0.03);
+    if (steepest > 0.03) { print("steepest", steepest); }
+    try opus_close(e); try opus_close(d);
+}
+
 void rules() {
     int d = try opus_decoder(); int e = try opus_encoder(1, OPUS_VOICE, 32000);
     fill(sent, 0.0);
@@ -236,35 +260,41 @@ void tick() {
     else if (stage == 4) { try delay(); }
     else if (stage == 5) { try lengths(); }
     else if (stage == 6) { try loss(); }
-    else if (stage == 7) { try rules(); }
-    else if (stage == 8) { try garbage(); }
+    else if (stage == 7) { try line(); }
+    else if (stage == 8) { try rules(); }
+    else if (stage == 9) { try garbage(); }
     else { print("done"); quit(); }                     // with two still open
     stage += 1;
 }
 CB
-CBANG_BUDGET=2000000000 "$cb" "$d" --headless > "$d/out" 2>&1 || fail "it crashed"
-if grep -q "^no Opus here" "$d/out"; then echo "opus: skipped, this machine has none"; exit 0; fi
-for what in voice "low voice" music "stereo voice"; do has "^$what left true right true nothing else true bytes true$"; done
-has "^music apart true true$"
-has "^delay under 10 ms true$"
-has "^lengths 108 wrong 0$"
-has "^made up true$"
-has "^on again true$"
-has "^fades true$"
-for what in "lost 0" "lost 100" "lost 5880" channels kind "few samples" "past the end" "before it"; do has "^$what: OutOfBounds$"; done
-for what in "lost small" "little room" small; do has "^$what: TooBig$"; done
-grep -q "^lost fits\|^lost length" "$d/out" && fail "a lost packet has the wrong length"
-has "^reset true$"
-has "^reset goes on 960$"
-for what in "encode with a decoder" "decode with an encoder" "lose with an encoder" "a decoder's bitrate" "closed encoder" "closed twice" "closed decoder" \
-    "closed, lost" "closed, reset" "no handle" "no such handle"; do has "^$what: BadHandle$"; done
-has "^no bytes: IoError$"
-has "^then 960$"
-has "^numbers true$"
-has "^bitrate true$"
-has "^too many: TooMany$"
-[ "$(grep -c "^open 64 true$" "$d/out")" = 2 ] || fail "64 at once"
-has "^garbage true true$"
-has "^after it 960 true$"
-has "^done$"
+all_well() {
+    CBANG_BUDGET=2000000000 "$cb" "$d" --headless > "$d/out" 2>&1 || fail "it crashed"
+    if grep -q "^no Opus here" "$d/out"; then echo "opus: skipped, this machine has none"; exit 0; fi
+    for what in voice "low voice" music "stereo voice"; do has "^$what left true right true nothing else true bytes true$"; done
+    has "^music apart true true$"
+    has "^delay under 10 ms true$"
+    has "^lengths 108 wrong 0$"
+    has "^made up true$"
+    has "^on again true$"
+    has "^fades true$"
+    has "^line true gaps 0 clicks false$"
+    for what in "lost 0" "lost 100" "lost 5880" channels kind "few samples" "past the end" "before it"; do has "^$what: OutOfBounds$"; done
+    for what in "lost small" "little room" small; do has "^$what: TooBig$"; done
+    grep -q "^lost fits\|^lost length" "$d/out" && fail "a lost packet has the wrong length"
+    has "^reset true$"
+    has "^reset goes on 960$"
+    for what in "encode with a decoder" "decode with an encoder" "lose with an encoder" "a decoder's bitrate" "closed encoder" "closed twice" "closed decoder" \
+        "closed, lost" "closed, reset" "no handle" "no such handle"; do has "^$what: BadHandle$"; done
+    has "^no bytes: IoError$"
+    has "^then 960$"
+    has "^numbers true$"
+    has "^bitrate true$"
+    has "^too many: TooMany$"
+    [ "$(grep -c "^open 64 true$" "$d/out")" = 2 ] || fail "64 at once"
+    has "^garbage true true$"
+    has "^after it 960 true$"
+    has "^done$"
+}
+all_well
+if [ "$(uname)" = Darwin ]; then export CBANG_OPUS=system; all_well; fi
 echo "opus: ok"
