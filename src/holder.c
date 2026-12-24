@@ -470,6 +470,17 @@ static void par_work(ParJob *j, int who) {
     pthread_mutex_unlock(&par_mu);
 }
 
+/* Wake up to n workers while pieces are left (par_mu is held). The caller wakes
+ * one, and every worker that joins wakes two more: a long loop soon has them
+ * all, and a short one is over before more than one or two have been woken.
+ * Waking all of them each time cost more than the work of a short loop.
+ * One that is not asleep needs no waking: it looks at par_job before it waits. */
+static void par_call(ParJob *j, int n) {
+    if (n > j->tickets) n = j->tickets;
+    if (__atomic_load_n(&j->next, __ATOMIC_ACQUIRE) >= j->end) return;
+    while (n-- > 0) pthread_cond_signal(&par_wake);
+}
+
 static void *par_worker(void *arg) {
     int who = (int)(intptr_t)arg;
 #ifdef __APPLE__
@@ -482,6 +493,7 @@ static void *par_worker(void *arg) {
         ParJob *j = par_job;
         j->tickets--;
         par_active++;
+        par_call(j, 2);
         pthread_mutex_unlock(&par_mu);
         par_work(j, who);
         pthread_mutex_lock(&par_mu);
@@ -543,7 +555,7 @@ static int h_par_run(CbCtx *c, int64_t begin, int64_t end, int64_t grain, ParBod
     pthread_mutex_lock(&par_mu);
     par_job = &j;
     par_runs++;
-    pthread_cond_broadcast(&par_wake);
+    par_call(&j, 1);
     pthread_mutex_unlock(&par_mu);
     par_work(&j, 0);
     pthread_mutex_lock(&par_mu);
