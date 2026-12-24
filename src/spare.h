@@ -130,6 +130,7 @@ static void spare_start(void) {
     sigaddset(&usual, SIGINT);
     sigaddset(&usual, SIGTERM);
     sigaddset(&usual, SIGHUP);
+    sigaddset(&usual, SIGCHLD);                         /* spare_use() ignores it: the copy would never learn how a program in a pty ended */
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
     posix_spawn_file_actions_addopen(&fa, 1, log, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0600);
