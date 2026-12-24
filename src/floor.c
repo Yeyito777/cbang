@@ -1659,13 +1659,22 @@ static void update_display_period(void) {
 static int uncovered = 1;
 void floor_uncovered(int on) { if (__atomic_exchange_n(&uncovered, on, __ATOMIC_RELAXED) != on) floor_wake(); }
 
+/* On macOS a window comes in sight with its first picture, not black before it (veiled: until then, or for
+ * lack of one). `solid` is how opaque the program wants it. */
+static int veiled;
+#ifdef __APPLE__
+static float solid = 1;
+static uint64_t veil_shown;
+static double veil_until;
+#endif
+
 /* whether anything of the window can be seen; drawing into one that cannot is wasted and can stall */
 static int window_shows(void) {
     if (SDL_GetWindowFlags(win) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) return 0;
 #ifdef __APPLE__
     if (nswindow) {
         unsigned long occlusion = ((unsigned long (*)(id, SEL))objc_msgSend)((id)nswindow, sel_registerName("occlusionState"));
-        if (!(occlusion & 2)) return 0;         /* NSWindowOcclusionStateVisible */
+        if (!(occlusion & 2) && !veiled && solid > 0) return 0;     /* NSWindowOcclusionStateVisible */
     }
 #endif
     return 1;
@@ -2054,7 +2063,13 @@ static void window_asks(const Asks *a) {
         if (nswindow) ((void (*)(id, SEL, CGSize))objc_msgSend)((id)nswindow, sel_registerName("setContentResizeIncrements:"), CGSizeMake(points(a->step_w), points(a->step_h)));
 #endif
     }
-    if (a->what & ASK_OPACITY) SDL_SetWindowOpacity(win, (float)(1000 - a->clear) / 1000.0f);
+    if (a->what & ASK_OPACITY) {
+#ifdef __APPLE__
+        solid = (float)(1000 - a->clear) / 1000.0f;
+        if (!veiled)
+#endif
+        SDL_SetWindowOpacity(win, (float)(1000 - a->clear) / 1000.0f);
+    }
     if (a->what & ASK_FIXED) SDL_SetWindowResizable(win, a->fixed ? SDL_FALSE : SDL_TRUE);
     if (a->what & ASK_SIZE) {
         SDL_SetWindowSize(win, points(a->w), points(a->h));
@@ -2280,6 +2295,7 @@ static void *present_main(void *arg) {
             shown_at = vb_now;
         } else skipped_presents++;
         pthread_mutex_unlock(&stats_mu);
+        if (shown && __atomic_load_n(&veiled, __ATOMIC_RELAXED)) floor_wake();
         if (!shown && took > 100) holdoff = p0 + took + 300;    /* the display is not taking frames: stop offering for a moment */
 #ifndef CB_DISPLAYLINK
         if (shown && vsync_on && !link_on) vblank_signal(1, 0, mono_ns());
@@ -2339,7 +2355,7 @@ void floor_window_loop(int *quit) {
             stalled = wall_ms();
         }
 #ifdef CB_DISPLAYLINK
-        int got = SDL_WaitEventTimeout(&ev, __atomic_load_n(&event_wait, __ATOMIC_RELAXED));
+        int got = SDL_WaitEventTimeout(&ev, veiled ? 20 : __atomic_load_n(&event_wait, __ATOMIC_RELAXED));
 #else
         int got = direct ? SDL_WaitEventTimeout(&ev, __atomic_load_n(&event_wait, __ATOMIC_RELAXED)) : SDL_PollEvent(&ev);
 #endif
@@ -2354,18 +2370,35 @@ void floor_window_loop(int *quit) {
         if (shown_now != have_shown) {
 #ifdef __APPLE__
             static int forward;
-            float opacity = 1;
-            SDL_GetWindowOpacity(win, &opacity);
-            if (shown_now && !forward++) step_forward(opacity > 0);
-            SDL_SetHint("SDL_WINDOW_ACTIVATE_WHEN_SHOWN", opacity > 0 ? "1" : "0");
+            if (shown_now && !forward++) step_forward(solid > 0);
+            SDL_SetHint("SDL_WINDOW_ACTIVATE_WHEN_SHOWN", solid > 0 ? "1" : "0");
+            if (shown_now) {
+                pthread_mutex_lock(&stats_mu);
+                veil_shown = presents;
+                pthread_mutex_unlock(&stats_mu);
+                veil_until = wall_ms() + 300;
+                __atomic_store_n(&veiled, 1, __ATOMIC_RELAXED);
+                SDL_SetWindowOpacity(win, 0);
+            }
 #endif
             if (shown_now) SDL_ShowWindow(win); else SDL_HideWindow(win);
 #ifdef __APPLE__
             /* the window of an application that is not in front would go behind the others */
-            if (shown_now && nswindow && opacity <= 0) ((void (*)(id, SEL))objc_msgSend)((id)nswindow, sel_registerName("orderFrontRegardless"));
+            if (shown_now && nswindow && solid <= 0) ((void (*)(id, SEL))objc_msgSend)((id)nswindow, sel_registerName("orderFrontRegardless"));
 #endif
             have_shown = shown_now;
         }
+#ifdef __APPLE__
+        if (veiled) {
+            pthread_mutex_lock(&stats_mu);
+            uint64_t n = presents;
+            pthread_mutex_unlock(&stats_mu);
+            if (n != veil_shown || wall_ms() > veil_until) {
+                __atomic_store_n(&veiled, 0, __ATOMIC_RELAXED);
+                SDL_SetWindowOpacity(win, solid);
+            }
+        }
+#endif
         int visible = window_visible(), was = __atomic_exchange_n(&win_visible, visible, __ATOMIC_RELAXED);
         if (visible && !was) show_again();      /* what was drawn meanwhile was not shown */
         if (direct) {

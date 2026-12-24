@@ -970,7 +970,7 @@ ones unused longest; a forgotten handle is `BadHandle`, never someone else.
 | Local sockets: other programs on the same machine, named by a path | |
 |---|---|
 | `local_connect(path)` | *can fail.* Connect to a program listening at that path; `NotFound` if none is. Returns a connection, used with `tcp_state`, `tcp_send`, `tcp_recv` and `net_close` like any other |
-| `local_listen(path)` | *can fail.* Listen at a path; `Busy` if another program already is. Returns a listener for `tcp_accept`. The directory it is in is made if only that is missing, and both go when it is closed. Only the same user can connect |
+| `local_listen(path)` | *can fail.* Listen at a path; `Busy` if another program already is. Returns a listener for `tcp_accept`. Directories that are missing are made; the last of them goes again with the socket when it is closed. Only the same user can connect |
 | `env_read(name, dst)` | the value of an environment variable as text; returns its length, 0 if it is not set. Many programs say where their socket is this way |
 
 This is how a game reaches helper programs installed beside it, such as an AI
@@ -1098,7 +1098,7 @@ no window).
 | Function | |
 |---|---|
 | `window_visible()` | whether any of it can be seen: not hidden, off the screen or wholly behind others, as far as the system says. A program that draws for its own sake can stop while it is false (true with no window) |
-| `window_show(on)` | take it off the screen or put it there. Started with `cbang --hidden DIR`, a program has a window that nobody sees until this |
+| `window_show(on)` | take it off the screen or put it there. Started with `cbang --hidden DIR`, a program has a window that nobody sees until this. On macOS it comes in sight with the first picture after this, not black before it |
 | `window_opacity(a)` | how solid it is, from 0 (not to be seen) to 1. On Linux only a compositor makes it so. On macOS a window shown while it is at 0 leaves the focus where it is |
 | `window_resize(w, h)`, `window_move(x, y)` | ask for another size or place, in real pixels. A window manager that lays windows out itself may not listen; `window_width()` says what became of it |
 | `screen_width()`, `screen_height()` | how large the desktop is, all displays together, in real pixels (0 with no window) |

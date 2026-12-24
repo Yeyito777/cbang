@@ -631,7 +631,12 @@ static int l_listen(CbCtx *c, CbSlice path, int32_t *out) {
     char *name = strdup(a.sun_path), *slash = name ? strrchr(name, '/') : NULL;
     if (!name) return CB_E_NOMEM;
     int made = 0, fd = local_fd();
-    if (slash && slash > name) { *slash = 0; made = mkdir(name, 0700) == 0; *slash = '/'; }
+    for (char *p = name; slash > name && (p = strchr(p + 1, '/')); ) {     /* the directories that are missing */
+        *p = 0;
+        int new = mkdir(name, 0700) == 0;
+        if (p == slash) made = new;
+        *p = '/';
+    }
     if (fd < 0) { free(name); return CB_E_IO; }
     if (bind(fd, (struct sockaddr *)&a, sizeof a) || listen(fd, 64)) {
         int none = errno == ENOENT || errno == ENOTDIR;
