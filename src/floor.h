@@ -49,13 +49,22 @@ void floor_ticks_at(double ms);
 void floor_set_behind(int n);
 void floor_publish(void);
 int floor_has_sound(void);
-extern pthread_mutex_t sound_mu;       /* held while SDL opens or closes a sound device: two threads do (floor.c, mic.c) */
 void floor_audio_tick(void);
 void floor_audio_stats(Buf *b);
 int floor_audio_wav(const char *path);
 void floor_after_tick(int patient);
 void floor_show_gpu(int on);
 int floor_window_show(int show);
+
+/* sound.c: SDL's sound devices; mic: 0 for the speakers, 1 for the microphone; callers hold sound_mu */
+enum { SOUND_NONE, SOUND_OPEN, SOUND_EARLY };           /* early: open it again, and soon */
+struct SDL_AudioSpec;
+extern pthread_mutex_t sound_mu;
+int64_t sound_ms(void);
+int sound_ready(void);
+int sound_open(const char *name, int mic, const struct SDL_AudioSpec *want, uint32_t *dev);     /* NULL: the system's choice */
+int sound_there(uint32_t dev, int mic, int64_t last);   /* last: when it last did something, ms; early: close it first */
+void sound_close(uint32_t dev);
 
 /* net.c */
 void net_fill_host(CbHost *h);

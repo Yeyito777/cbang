@@ -1,0 +1,18 @@
+// Plays a tone, 60 ms ahead, and with an argument also listens to the microphone, which it opens again when it is gone.
+float wave[1920]; int at; float s[48000]; bool call; int since;
+void init() { call = arg_count() > 0; if (call) { try mic_open(""); } }
+void tick() {
+    if (call) {
+        int n = try mic_read(s);
+        if (mic_state() == MIC_GONE && time_ms() - since > 500) { since = time_ms(); print("gone"); try mic_open(""); }
+    }
+    if (audio_queued() <= 2880) {
+        for (int i = 0; i < 960; i++) {
+            float v = sin((float)((at + i) % 48000) * 6.2831853 * 440.0 / 48000.0) * 0.25;
+            try wave[i * 2] = v; try wave[i * 2 + 1] = v;
+        }
+        at += audio_push(wave);
+    }
+    int spare = audio_queued() - 2880;
+    tick_wait(spare > 0 ? spare / 48 : 1);
+}

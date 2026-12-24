@@ -9,7 +9,6 @@
 #include "rt.h"
 #include "floor.h"
 #include <pthread.h>
-#include <time.h>
 #ifdef CB_SDL
 #include <SDL.h>
 #ifdef __APPLE__
@@ -48,14 +47,7 @@ void mic_allow(int on) { allowed = on; }
 
 static pthread_cond_t more = PTHREAD_COND_INITIALIZER;
 static int running, leaving, look;      /* under mu; look: at which devices there are */
-static double last_piece;               /* under mu */
-static SDL_AudioDeviceID unplugged;     /* atomic: the last device the system said is gone */
-
-static double now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (double)t.tv_sec * 1000 + (double)t.tv_nsec / 1e6;
-}
+static int64_t last_piece;              /* under mu; ms */
 
 /* a piece from the microphone, on SDL's thread */
 static void piece(void *mine, Uint8 *bytes, int len) {
@@ -68,39 +60,13 @@ static void piece(void *mine, Uint8 *bytes, int len) {
         heard += n;
         if (heard - taken > KEEP) { dropped += heard - taken - KEEP; taken = heard - KEEP; }
     }
-    last_piece = now_ms();
+    last_piece = sound_ms();
     pthread_mutex_unlock(&mu);
     if (ok) cb_notify();
 }
 
-/* It is told of twice: as the open device it was, and as 0, one that could be opened. */
-static int SDLCALL device_event(void *arg, SDL_Event *e) {
-    (void)arg;
-    if (e->type == SDL_AUDIODEVICEREMOVED && e->adevice.iscapture && e->adevice.which) __atomic_store_n(&unplugged, e->adevice.which, __ATOMIC_RELEASE);
-    return 0;
-}
-
-/* SDL finds out what was plugged in or out when its events are asked for. The window's thread does that. */
-static void hear_events(void) {
-    if (!term_in_use()) return;
-    SDL_PumpEvents();
-    SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
-}
-
-/* callers hold sound_mu */
-static int sdl_ready(void) {
-    static int ok;
-    if (!ok && !SDL_InitSubSystem(SDL_INIT_AUDIO)) { ok = 1; SDL_AddEventWatch(device_event, NULL); }
-    return ok;
-}
-
-static void close_device(SDL_AudioDeviceID dev) {
-    pthread_mutex_lock(&sound_mu);
-    SDL_CloseAudioDevice(dev);
-    pthread_mutex_unlock(&sound_mu);
-}
-
-/* May this process listen? 1 yes, 0 no, -1 the user is being asked, and `more` is signalled when they have answered. */
+/* May this process listen? 1 yes, 0 no, -1 the user is being asked, and `more` is signalled when they have
+ * answered. Callers hold sound_mu. */
 static int permission(void) {
 #ifdef __APPLE__
     static int asked;
@@ -138,13 +104,9 @@ static int permission(void) {
 #endif
 }
 
-/* OPEN, or why not; OPENING if the user has yet to answer. Callers hold sound_mu. */
-static int try_open(const char *name, uint32_t mine, SDL_AudioDeviceID *dev) {
-    if (!sdl_ready()) return GONE;
-    int may = permission();
-    if (may <= 0) return may ? OPENING : REFUSED;
-    hear_events();                      /* it may just have been plugged in */
-    SDL_AudioSpec want, have;
+/* OPEN, or why not; OPENING if it is too early to say */
+static int open_device(const char *name, uint32_t mine, SDL_AudioDeviceID *dev) {
+    SDL_AudioSpec want;
     SDL_zero(want);
     want.freq = RATE;
     want.format = AUDIO_F32SYS;
@@ -152,24 +114,26 @@ static int try_open(const char *name, uint32_t mine, SDL_AudioDeviceID *dev) {
     want.samples = PIECE;
     want.callback = piece;
     want.userdata = (void *)(uintptr_t)mine;
-    __atomic_store_n(&unplugged, 0, __ATOMIC_RELAXED);
-    *dev = SDL_OpenAudioDevice(*name ? name : NULL, 1, &want, &have, 0);
-    return *dev ? OPEN : GONE;
+    pthread_mutex_lock(&sound_mu);
+    int may = sound_ready() ? permission() : 1, is = may > 0 ? sound_open(*name ? name : NULL, 1, &want, dev) : SOUND_NONE;
+    pthread_mutex_unlock(&sound_mu);
+    return !may ? REFUSED : may < 0 || is == SOUND_EARLY ? OPENING : is == SOUND_OPEN ? OPEN : GONE;
 }
 
-static int open_device(const char *name, uint32_t mine, SDL_AudioDeviceID *dev) {
+static void close_device(SDL_AudioDeviceID dev) {
     pthread_mutex_lock(&sound_mu);
-    int is = try_open(name, mine, dev);
+    sound_close(dev);
     pthread_mutex_unlock(&sound_mu);
-    return is;
 }
 
 static int still_there(SDL_AudioDeviceID dev) {
-    hear_events();
     pthread_mutex_lock(&mu);
-    double silent = now_ms() - last_piece;
+    int64_t last = last_piece;
     pthread_mutex_unlock(&mu);
-    return __atomic_load_n(&unplugged, __ATOMIC_ACQUIRE) != dev && SDL_GetAudioDeviceStatus(dev) == SDL_AUDIO_PLAYING && silent < 3000;
+    pthread_mutex_lock(&sound_mu);
+    int there = sound_there(dev, 1, last);
+    pthread_mutex_unlock(&sound_mu);
+    return there;
 }
 
 /* says so if there are others than before */
@@ -177,8 +141,7 @@ static void look_around(void) {
     static char seen[MAX_NAMES][NAME];
     int n = 0;
     pthread_mutex_lock(&sound_mu);
-    if (sdl_ready()) {
-        hear_events();
+    if (sound_ready()) {
         int all = SDL_GetNumAudioDevices(1);
         for (int i = 0; i < all && n < MAX_NAMES; i++) {
             const char *s = SDL_GetAudioDeviceName(i, 1);
@@ -196,10 +159,20 @@ static void look_around(void) {
     if (!same) cb_notify();
 }
 
+/* for `more`, or 100 ms; callers hold mu */
+static void wait_a_little(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    t.tv_nsec += 100000000;
+    if (t.tv_nsec >= 1000000000) { t.tv_nsec -= 1000000000; t.tv_sec++; }
+    pthread_cond_timedwait(&more, &mu, &t);
+}
+
 static void *work(void *arg) {
     (void)arg;
     SDL_AudioDeviceID dev = 0;
     uint32_t done = 0;                  /* the wish that `dev` answers */
+    int again = 0;                      /* it is to be opened once more, for the same */
     pthread_mutex_lock(&mu);
     while (!leaving) {
         if (look) {
@@ -207,40 +180,38 @@ static void *work(void *arg) {
             pthread_mutex_unlock(&mu);
             look_around();
             pthread_mutex_lock(&mu);
-        } else if (done != wish) {
+        } else if (done != wish || again) {
             uint32_t mine = wish;
             char name[NAME];
             memcpy(name, wanted, NAME);
-            int was = state == OPENING ? OPENING : CLOSED, is = was;
+            int was = state == OPENING || (again && state == OPEN) ? OPENING : CLOSED, is = was;
             pthread_mutex_unlock(&mu);
             if (dev) close_device(dev);
             dev = 0;
             if (was == OPENING) is = open_device(name, mine, &dev);
             pthread_mutex_lock(&mu);
-            if (is == OPENING && mine == wish) {        /* the user is being asked */
-                if (!look && !leaving) pthread_cond_wait(&more, &mu);
+            if (is == OPENING && mine == wish) {        /* the user is being asked, or it was just plugged in */
+                if (!look && !leaving) wait_a_little();
                 continue;
             }
             done = mine;
+            again = 0;
             if (mine != wish || is == CLOSED) continue;
             state = is;
-            last_piece = now_ms();
+            last_piece = sound_ms();
             pthread_mutex_unlock(&mu);
             if (dev) SDL_PauseAudioDevice(dev, 0);
             cb_notify();
             pthread_mutex_lock(&mu);
         } else if (dev) {
-            struct timespec t;
-            clock_gettime(CLOCK_REALTIME, &t);
-            t.tv_nsec += 100000000;
-            if (t.tv_nsec >= 1000000000) { t.tv_nsec -= 1000000000; t.tv_sec++; }
-            pthread_cond_timedwait(&more, &mu, &t);
+            wait_a_little();
             if (look || done != wish || leaving) continue;
             pthread_mutex_unlock(&mu);
             int there = still_there(dev);
-            if (!there) { close_device(dev); dev = 0; }
+            if (there != SOUND_OPEN) { close_device(dev); dev = 0; }
             pthread_mutex_lock(&mu);
-            if (!there && done == wish) {
+            again = there == SOUND_EARLY;
+            if (there == SOUND_NONE && done == wish) {
                 state = GONE;
                 pthread_mutex_unlock(&mu);
                 cb_notify();
@@ -353,8 +324,8 @@ static int32_t m_count(CbCtx *c) {
     c->budget -= 100;
     pthread_mutex_lock(&mu);
 #ifdef CB_SDL
-    static double looked;
-    double now = now_ms();
+    static int64_t looked;
+    int64_t now = sound_ms();
     if (floor_has_sound() && (!looked || now - looked >= 1000)) {
         looked = now;
         look = 1;
