@@ -6,7 +6,9 @@
  * shown. The start stays until the program ends, as if it were the program: it returns what it returned, and
  * a signal to it ends the program. It also starts the copy that waits next.
  *
- * Which copy waits is in one small file, on Linux one for each display: a window can't move to another. Whoever takes it renames that file first, so nobody else can. */
+ * Which copy waits is in one small file. On Linux there is one for each display and cgroup: a window can't move
+ * to another display, and what ends or limits all that somebody started (a service, an agent's turn) must not
+ * reach the window of somebody else. Whoever takes it renames that file first, so nobody else can. */
 
 typedef struct { char stamp[64], options[17], source[17], assets[17]; } SpareKind;      /* a start and a copy have to agree on these */
 
@@ -19,19 +21,23 @@ static char **own_options;              /* cbang's own arguments of this start, 
 
 static void spare_slot(char *out, size_t n) {
     sock_name(prog_dir, 1, out, n);
-    char *end = strrchr(out, '.'), display[17] = "";
-#ifndef __APPLE__                       /* there it says nothing of where windows go */
+    char *end = strrchr(out, '.'), place[18] = "";
+#ifdef __linux__
     static const char *const names[] = { "DISPLAY", "WAYLAND_DISPLAY" };
     uint64_t h = FNV_SEED;
-    int any = 0;
+    char text[4096];
     for (int i = 0; i < 2; i++) {
         const char *v = getenv(names[i]);
-        if (v && *v) any = 1;
         h = fnv1a(v ? v : "", v ? strlen(v) + 1 : 1, h);
     }
-    if (any) hash_hex(h, display);
+    int fd = open("/proc/self/cgroup", O_RDONLY | O_CLOEXEC);
+    ssize_t got = fd < 0 ? 0 : read(fd, text, sizeof text);
+    if (fd >= 0) close(fd);
+    if (got > 0) h = fnv1a(text, (size_t)got, h);
+    *place = '-';
+    hash_hex(h, place + 1);
 #endif
-    if (end) snprintf(end, n - (size_t)(end - out), "%s%s.spare", *display ? "-" : "", display);
+    if (end) snprintf(end, n - (size_t)(end - out), "%s.spare", place);
 }
 
 /* the copy and the process a slot names; 0 if it is not there, or not ours */
@@ -256,6 +262,11 @@ static int spare_taken(int fd, const char *line) {
     desk_args(nargs, v);
     spare_waits = 0;
     taken_by = fd;
+#ifdef __linux__
+    struct ucred who;
+    socklen_t len = sizeof who;
+    if (!getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &len)) desk_started_by(who.pid);
+#endif
     char ok[32];
     int n = snprintf(ok, sizeof ok, "ok %d\n", copy_no);
     if (write(fd, ok, (size_t)n) < 0) { }

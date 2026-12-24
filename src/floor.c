@@ -2411,6 +2411,20 @@ static void window_asks(const Asks *all) {
 #endif
 }
 
+static void title_put(const char *t) {
+    SDL_SetWindowTitle(win, t);
+#ifdef CB_X11
+    /* SDL leaves the title as it was if the C library's locale can't say a character of it */
+    SDL_SysWMinfo wm;
+    SDL_VERSION(&wm.version);
+    if (!SDL_GetWindowWMInfo(win, &wm) || wm.subsystem != SDL_SYSWM_X11) return;
+    Display *d = wm.info.x11.display;
+    Atom utf8 = XInternAtom(d, "UTF8_STRING", False), names[] = { XInternAtom(d, "_NET_WM_NAME", False), XA_WM_NAME };
+    for (int i = 0; i < 2; i++) XChangeProperty(d, wm.info.x11.window, names[i], utf8, 8, PropModeReplace, (const unsigned char *)t, (int)strlen(t));
+    XFlush(d);
+#endif
+}
+
 /* what the program asked of the window since the last look (window thread) */
 static void window_wishes(void) {
     static int have_shape, x_events;
@@ -2419,7 +2433,7 @@ static void window_wishes(void) {
     char *t = title_new && title_text ? xstrdup(title_text) : NULL;
     title_new = 0;
     pthread_mutex_unlock(&title_mu);
-    if (t) SDL_SetWindowTitle(win, t);
+    if (t) title_put(t);
     free(t);
     int shape = __atomic_load_n(&want_shape, __ATOMIC_RELAXED);
     if (shape != have_shape) {

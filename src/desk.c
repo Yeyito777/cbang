@@ -475,6 +475,16 @@ static void *x_main(void *arg) {
     return NULL;
 }
 
+/* What started this window's program is another process, which took a copy that waited. Window managers put a
+ * window where whoever started it wants it, and find out by the process. There before the window is shown. */
+void desk_started_by(int pid) {
+    Display *d = target ? XOpenDisplay(NULL) : NULL;
+    if (!d) return;
+    long v = pid;
+    XChangeProperty(d, target, XInternAtom(d, "_CBANG_STARTED_BY", False), XA_CARDINAL, 32, PropModeReplace, (unsigned char *)&v, 1);
+    XCloseDisplay(d);
+}
+
 static int x_start(unsigned long window) {
     if (pipe(cmd)) return 0;
     for (int i = 0; i < 2; i++) {
@@ -499,6 +509,8 @@ static int x_start(unsigned long window) {
     x_running = pthread_create(&x_thread, NULL, x_main, NULL) == 0;
     return x_running;
 }
+#else
+void desk_started_by(int pid) { (void)pid; }
 #endif
 
 /* ---- macOS ---- */
