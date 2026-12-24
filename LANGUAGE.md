@@ -570,6 +570,7 @@ void tick() {
 | `audio_queued()` | frames waiting to be played |
 | `audio_push(samples)` | queue a `const float[]` of interleaved left, right samples from -1 to 1; returns the frames accepted |
 | `audio_unqueue()` | take back what is queued and has not been handed to the sound device yet, as when what plays is paused or jumps; returns the frames |
+| `audio_delay_us()` | how long it takes, in microseconds, from now until the last sample the sound device took is heard: a few hundredths of a second, and with wireless headphones several times that. It asks nothing and never waits; before a device is open it is a guess, or what it was with the last one, and 0 without a device |
 
 Each tick, if less than two or three ticks' worth is queued (a tick is 800
 frames), generate the next 800 frames and push them. A queue that runs empty
@@ -583,12 +584,13 @@ A decoder takes H.264 or AAC a piece at a time, each with the time it belongs
 to, and gives back pictures or samples in the order they are to be seen and
 heard. It works beside the program, on a thread of its own, and stops when 16
 pictures (64 MB of them, if that is fewer) or 64 pieces of sound wait to be
-taken. When to show a picture is the program's decision: usually when what has
-been heard, which is what was pushed less `audio_queued()`, reaches its time.
+taken. When to show a picture is the program's decision: usually when what is being
+heard, which is what was pushed less `audio_queued()` and less what
+`audio_delay_us()` amounts to, reaches its time.
 
 | Function | |
 |---|---|
-| `decoder_open(codec, setup, n)` | *can fail.* `DECODE_H264`, or `DECODE_AAC` with the `n` bytes of `setup` that say what kind (an AudioSpecificConfig, which MP4, Matroska and others keep beside the sound). H.264 needs no setup if the stream carries its own, as here it must to change size. Returns a handle; 16 at once. `NotFound` if there is no decoder for that |
+| `decoder_open(codec, setup, n)` | *can fail.* `DECODE_H264`, or `DECODE_AAC` with the `n` bytes of `setup` that say what kind (an AudioSpecificConfig, which MP4, Matroska and others keep beside the sound). H.264 needs no setup if the stream carries its own, as here it must to change size. Returns a handle; 16 at once. `NotFound` if there is no decoder for that. `DECODE_H264_LIVE` is for a stream that happens now and has no pictures shown in another order than they are sent (no B pictures), and does not say so: `DECODE_H264` must then keep some back, this gives each as soon as it is decoded, and leaves out what comes too late. It needs floor level 31 |
 | `decoder_send(d, data, at, n, us)` | *can fail.* Give it the `n` bytes of `data` from `at`: one whole picture with its start codes (Annex B), or one frame of AAC without a header. `us` is its time in microseconds, a `long`. In the order they are stored, which with H.264 is not always the order of their times. `Busy` when 64 MB wait |
 | `decoder_ready(d)` | how many pictures or pieces of sound wait to be taken |
 | `decoder_time(d, i)` | *can fail.* The time of the `i`-th of them, 0 the next one, as a `long` |
@@ -606,9 +608,10 @@ A stream can be begun only at certain pictures (in H.264, one that needs no
 other, or a recovery point). Until one comes, what is sent is passed over.
 
 On macOS the machine's video hardware decodes. On Linux libavcodec (part of
-FFmpeg) does, on the processor, and pictures larger than 1920 x 1088 come a few
-later than they could, because several are worked on at once. A cbang built
-without it has no decoders. `cbang decoder DIR` lists what a program has open.
+FFmpeg) does, on several cores of the processor, each with a picture of its
+own; with an FFmpeg older than 8.1 only for pictures larger than 1920 x 1088,
+which then come a few later than they could. A cbang built without it has no
+decoders. `cbang decoder DIR` lists what a program has open.
 
 To draw a picture, keep three `GPU_R8` textures of its planes' sizes:
 

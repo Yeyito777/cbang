@@ -7,7 +7,7 @@ UNAME_S := $(shell uname -s)
 FEATURES =
 LIBS = -lm -ldl -lpthread
 ifeq ($(UNAME_S),Darwin)
-LIBS += -framework Foundation -framework CoreFoundation -framework AudioToolbox -framework VideoToolbox -framework CoreMedia -framework CoreVideo
+LIBS += -framework Foundation -framework CoreFoundation -framework AudioToolbox -framework CoreAudio -framework VideoToolbox -framework CoreMedia -framework CoreVideo
 endif
 
 SDL_LIBS := $(shell sdl2-config --libs 2>/dev/null)
@@ -26,18 +26,22 @@ endif
 endif
 ifeq ($(UNAME_S),Linux)
 LIBS += -lutil
+# Sound that knows when it is heard. Only the headers here too: the library is loaded with the first sound.
+ifneq ($(shell pkg-config --exists libpulse 2>/dev/null && echo yes),)
+FEATURES += -DCB_PULSE $(shell pkg-config --cflags libpulse)
+endif
 # Video and AAC. Only the headers are used here: a running program loads the library when it first decodes something.
 ifneq ($(shell pkg-config --atleast-version=59.24 libavcodec 2>/dev/null && echo yes),)
 FEATURES += -DCB_AVCODEC $(shell pkg-config --cflags libavcodec libavutil)
 endif
 endif
 
-SRC = src/main.c src/util.c src/lex.c src/parse.c src/modules.c src/check.c src/emit.c src/compile.c src/holder.c src/floor.c src/assets.c src/gpu_cuda.c src/net.c src/effects.c src/keys.c src/pty.c src/term.c src/desk.c src/decode.c src/opus.c src/sound.c src/mic.c
+SRC = src/main.c src/util.c src/lex.c src/parse.c src/modules.c src/check.c src/emit.c src/compile.c src/holder.c src/floor.c src/assets.c src/gpu_cuda.c src/net.c src/effects.c src/keys.c src/pty.c src/term.c src/desk.c src/decode.c src/opus.c src/sound.c src/speaker.c src/mic.c
 ifeq ($(UNAME_S),Darwin)
 SRC += src/paste_mac.m src/menu_mac.m
 LIBS += -framework AppKit -framework ImageIO -framework CoreGraphics
 endif
-HDR = src/spare.h src/paste_mac.h src/menu_mac.h src/prewarm.h src/upgrade.h src/islands.h src/dump.h src/generic.inc src/cbang.h src/rt.h src/floor.h src/gpu_cuda.h src/gpu_host.h
+HDR = src/speaker.h src/spare.h src/paste_mac.h src/menu_mac.h src/prewarm.h src/upgrade.h src/islands.h src/dump.h src/generic.inc src/cbang.h src/rt.h src/floor.h src/gpu_cuda.h src/gpu_host.h
 
 # The direct graphics drivers share Naga for validated WGSL translation.
 # CUDA compute uses the dynamically loaded driver API and needs no SDK.

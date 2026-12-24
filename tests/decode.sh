@@ -19,6 +19,8 @@ int d; int stage; int waited; int got; int wrong; int firstn; long before; long 
 byte y[8192]; byte u[2048]; byte v[2048]; int info[4]; float s[16384];
 int nsound; long at0; double left[10]; double right[10]; double both[10]; int count[10];
 
+int pass; int alone; byte held[30];              // how many it was still keeping after each picture
+
 int kind(int r) { return try clip[try recs[r]]; }
 long time_of(int r) { return (long)try get_int(clip, try recs[r] + 1); }
 void send(int r) {
@@ -171,6 +173,24 @@ void tick() {
         try take(64, 48);
         if (try finished()) {
             try next("after damage:");
+            stage = 11;
+        }
+    } else if (stage == 11) {                           // each alone: what can come out does, before the next is sent
+        try take(64, 48);
+        if (try finished()) {
+            if (alone > 0) { try held[alone - 1] = (byte)('0' + alone - got); }
+            if (alone < 30) {
+                int n = alone;
+                for (int r = 0; r < nrecs; r++) { if (try kind(r) == (pass == 0 ? 1 : 6)) { if (n == 0) { try send(r); } n -= 1; } }
+                alone += 1; waited = 0;
+                return;
+            }
+            print(pass == 0 ? "held" : pass == 1 ? "unsaid" : "live", held, "wrong", wrong, "errors", decoder_errors(d));
+            pass += 1;
+            try decoder_close(d);
+            d = try decoder_open(pass == 2 ? DECODE_H264_LIVE : DECODE_H264, "", 0);
+            if (pass < 3) { alone = 0; got = 0; wrong = 0; firstn = -1; waited = 0; return; }
+            got = 0; wrong = 0; firstn = -1; stage = 10; waited = 0;
             try send_from(1, 0);
             try decoder_close(d);                       // while it is at work
             d = try open_sound();
@@ -218,40 +238,54 @@ void tick() {
     tick_wait(stage == 2 ? 10 : 5000);         // a decoder wakes the program: without that this would take minutes
 }
 CB
-"$cb" "$d" --headless > "$d/out" 2>&1 & pid=$!
-i=0
-while kill -0 $pid 2>/dev/null; do
-    i=$((i+1))
-    [ "$i" -lt 600 ] || { kill $pid; fail "did not end"; }
-    sleep 0.1
-done
-wait $pid || fail "it crashed"
-if grep -q "^no decoder here" "$d/out"; then echo "decode: skipped, this machine has no decoder"; exit 0; fi
-has "^codec: NotFound$"
-has "^setup: NotFound$"
-has "^setup length: OutOfBounds$"
-has "^no decoder: BadHandle$"
-has "^nothing 0 0 0 0$"
-for what in "past the end" "before it" time picture read "too far" "too near" plane; do has "^$what: OutOfBounds$"; done
-has "^too many: TooMany$"
-has "^opened 15$"
-has "^closed: BadHandle$"
-has "^whole: first 0 got 30 wrong 0 errors 0 state 2$"
-has "^middle: first 15 got 15 wrong 0 errors 0 state 2$"
-has "^small: TooBig$"
-has "^behind true$"
-has "^flushed 0 0$"
-has "^behind: first -1 got 0 wrong 0 "
-has "^flushed: first 15 got 15 wrong 0 errors 0 state 2$"
-has "^other size: first 0 got 5 wrong 0 errors 0 state 2$"
-has "^both: first 0 got 35 wrong 0 errors 0 state 2$"
-has "^too big: first -1 got 0 wrong 0 errors 0 state 4$"
-has "^after too big: first 0 got 30 wrong 0 errors 0 state 2$"
-has "^after damage: first 0 got 30 wrong 0 errors 0 state 2$"
-has "^sound: wrong 0 errors 0 seconds ok true$"
-has "^in step true true true true$"
-has "^tenth 2 left 0 right 0$"
-has "^tenth 9 left 0 right 0$"
-has "^no picture: OutOfBounds$"
-has "^done$"
+skipped=
+run() {
+    "$cb" "$d" --headless > "$d/out" 2>&1 & pid=$!
+    i=0
+    while kill -0 $pid 2>/dev/null; do
+        i=$((i+1))
+        [ "$i" -lt 600 ] || { kill $pid; fail "did not end"; }
+        sleep 0.1
+    done
+    wait $pid || fail "it crashed"
+    if grep -q "^no decoder here" "$d/out"; then echo "decode: skipped, this machine has no decoder"; skipped=1; return; fi
+    has "^codec: NotFound$"
+    has "^setup: NotFound$"
+    has "^setup length: OutOfBounds$"
+    has "^no decoder: BadHandle$"
+    has "^nothing 0 0 0 0$"
+    for what in "past the end" "before it" time picture read "too far" "too near" plane; do has "^$what: OutOfBounds$"; done
+    has "^too many: TooMany$"
+    has "^opened 15$"
+    has "^closed: BadHandle$"
+    has "^whole: first 0 got 30 wrong 0 errors 0 state 2$"
+    has "^middle: first 15 got 15 wrong 0 errors 0 state 2$"
+    has "^small: TooBig$"
+    has "^behind true$"
+    has "^flushed 0 0$"
+    has "^behind: first -1 got 0 wrong 0 "
+    has "^flushed: first 15 got 15 wrong 0 errors 0 state 2$"
+    has "^other size: first 0 got 5 wrong 0 errors 0 state 2$"
+    has "^both: first 0 got 35 wrong 0 errors 0 state 2$"
+    has "^too big: first -1 got 0 wrong 0 errors 0 state 4$"
+    has "^after too big: first 0 got 30 wrong 0 errors 0 state 2$"
+    has "^after damage: first 0 got 30 wrong 0 errors 0 state 2$"
+    has "^sound: wrong 0 errors 0 seconds ok true$"
+    has "^in step true true true true$"
+    has "^tenth 2 left 0 right 0$"
+    has "^tenth 9 left 0 right 0$"
+    has "^no picture: OutOfBounds$"
+    has "^unsaid 123.*122.* wrong 0 errors 0$"
+    has "^live 0\{30\} wrong 0 errors 0$"
+    has "^done$"
+}
+# With one thread and with four, where the decoder has threads at all; none of it may show.
+run
+[ -z "$skipped" ] || exit 0
+one=$(grep -E "^(held|unsaid|live) " "$d/out")
+if [ "$(uname)" != Darwin ]; then
+    export CBANG_TEST_DECODE_THREADS=4
+    run
+    [ "$(grep -E "^(held|unsaid|live) " "$d/out")" = "$one" ] || fail "with threads, pictures are kept back: $one"
+fi
 echo "decode: ok"

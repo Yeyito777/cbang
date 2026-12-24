@@ -340,6 +340,7 @@ static const Builtin builtins[] = {
     { "screen_height", "i", NULL, "screen_height", 0, 30 },
     { "process_id", "i", NULL, "process_id", 0, 30 },
     { "window_steps", "vii", NULL, "window_steps", 0, 30 },
+    { "audio_delay_us", "i", NULL, "audio_delay_us", 0, 31 },
     { NULL, NULL, NULL }
 };
 
@@ -374,7 +375,7 @@ static const struct { const char *name; int value; } builtin_consts[] = {
     { "NET_CONNECTING", 0 }, { "NET_OPEN", 1 }, { "NET_CLOSED", 2 },
     { "SOURCE_IDLE", 0 }, { "SOURCE_APPLYING", 1 }, { "SOURCE_APPLIED", 2 }, { "SOURCE_REFUSED", 3 },
     { "PTY_RUNNING", 1 }, { "PTY_EXITED", 2 },
-    { "DECODE_H264", 1 }, { "DECODE_AAC", 2 },
+    { "DECODE_H264", 1 }, { "DECODE_AAC", 2 }, { "DECODE_H264_LIVE", 3 },
     { "DECODER_BUSY", 1 }, { "DECODER_IDLE", 2 }, { "DECODER_FAILED", 3 }, { "DECODER_TOO_BIG", 4 },
     { "OPUS_VOICE", 1 }, { "OPUS_MUSIC", 2 },
     { "MIC_CLOSED", 0 }, { "MIC_OPENING", 1 }, { "MIC_OPEN", 2 }, { "MIC_GONE", 3 }, { "MIC_REFUSED", 4 },

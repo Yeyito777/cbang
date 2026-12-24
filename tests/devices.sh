@@ -501,13 +501,13 @@ void tick() {
     n += 1;
     if (n == 1) { print("pushed", audio_push(s), audio_push(s), audio_queued()); tick_wait(50); return; }
     int left = audio_queued();
-    print("some played", left <= 6450, "the rest back", audio_unqueue() == left, audio_queued(), audio_unqueue());
+    print("some played", left <= 6450, "the rest back", audio_unqueue() == left, audio_queued(), audio_unqueue(), "delay", audio_delay_us());
     tick_wait(-1);
 }
 CB
 start 1
 printed 1 "pushed 4800 4800 9600"
-printed 1 "some played true the rest back true 0 0"
+printed 1 "some played true the rest back true 0 0 delay 0"
 "$cb" quit "$d" >/dev/null
 wait
 # a signal is the end as well; the program's own quit() is not news to it

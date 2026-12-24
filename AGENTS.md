@@ -43,7 +43,8 @@ describes the language as implemented; keep it in step with the compiler.
   `src/floor.c`, `src/net.c`, `src/pty.c`, `src/desk.c` (clipboard, window
   properties, arguments), `src/decode.c` (video and AAC), `src/opus.c`
   (the sound of calls), `src/mic.c` (the microphone), `src/sound.c` (opening
-  sound devices, for it and the speakers in `floor.c`), `src/gpu_metal.m`,
+  sound devices, for it and the speakers in `floor.c`), `src/speaker.c` (the
+  speakers without SDL, which says how far away the ear is), `src/gpu_metal.m`,
   `src/gpu_vulkan.c` and `src/gpu_cuda.c`. Builds without graphics use
   `src/gpu.c`.
 - The graphics drivers share `src/gpu_host.h`. Validate handles and resource
