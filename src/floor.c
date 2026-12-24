@@ -1492,6 +1492,8 @@ int floor_init(RunOpts *o, const char *title) {
 #ifdef CB_X11
     if (have_wm && wm.subsystem == SDL_SYSWM_X11) {
         window_number = (int32_t)wm.info.x11.window;
+        /* sdl2-compat has SDL 3 wait for the window manager after each change, in steps of 10 ms, two of them when it is shown */
+        SDL_SetHint("SDL_VIDEO_SYNC_WINDOW_OPERATIONS", "0");
         if (comma) {
             CbSlice instance = { (void *)o->class, (uint32_t)(comma - o->class) }, kind = { (void *)class, (uint32_t)strlen(class) };
             if (!f_window_class(NULL, instance, kind)) window_asks(&asks), asks.what = 0;
