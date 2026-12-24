@@ -2025,6 +2025,8 @@ static int g_run(CbCtx *c, int32_t compute, int32_t bindings, int32_t x, int32_t
         if (!cp) return fail(CB_E_GPU,"could not create Metal compute encoder");
         [cp setComputePipelineState:p->compute];
         if (bg) bind_stage(p->stages[0],bg,0,cp);
+        CbShader *sh = &p->stages[0]->info;
+        for (uint32_t i = 0; i < sh->nshared; i++) [cp setThreadgroupMemoryLength:sh->shared[i] atIndex:i];
         const uint32_t *g = p->stages[0]->info.workgroup;
         [cp dispatchThreadgroups:MTLSizeMake(x,y,z) threadsPerThreadgroup:MTLSizeMake(g[0],g[1],g[2])];
         [cp endEncoding];

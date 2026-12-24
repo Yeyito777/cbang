@@ -136,6 +136,16 @@ fn rejected_before_driver() {
 }
 
 #[test]
+fn workgroup_memory() {
+    // Metal's kernel takes each used variable as an argument whose length we set, in the same order.
+    let source = "var<workgroup> a: array<u32,5>; var<workgroup> unused: array<u32,9>; var<workgroup> b: atomic<u32>; @group(0) @binding(0) var<storage,read_write> o: array<u32>; @compute @workgroup_size(4) fn cs_main(@builtin(local_invocation_index) i: u32) { a[i] = i; atomicAdd(&b, i); workgroupBarrier(); o[i] = a[i] + atomicLoad(&b); }";
+    let (shader, code) = compile(source, MSL, COMPUTE).unwrap();
+    assert_eq!((shader.nshared, &shader.shared[..3]), (2, &[32, 16, 0][..]));
+    let text = str::from_utf8(&code).unwrap();
+    assert_eq!(text.matches(", threadgroup ").count(), 2, "{text}");
+}
+
+#[test]
 fn bounded_diagnostics() {
     let mut msg = [42; 9];
     unsafe {

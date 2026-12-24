@@ -25,6 +25,7 @@ typedef struct {
     size_t bytes;     /* bytes, excluding trailing zero for MSL */
     char entry[128];  /* actual translated entry point */
     uint32_t workgroup[3];
+    uint32_t nshared, shared[16]; /* bytes of each var<workgroup> used, for Metal, whose kernels take them as arguments */
     uint32_t nbindings, nsizes;
     CbShaderBinding bindings[64]; /* statically used by this entry only */
     uint32_t inputs[16];  /* vertex attr code by location (0 absent, 1..4 f32, 11 u32, 12 i32) */
