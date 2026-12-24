@@ -5,6 +5,10 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/resource.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#include <spawn.h>
+#endif
 
 static void usage(void) {
     fputs(
@@ -377,6 +381,33 @@ static void own_start(int *argc, char ***argv) {
     *argv = all;
 }
 
+#ifdef __APPLE__
+extern char **environ;
+int posix_spawnattr_setprocesstype_np(posix_spawnattr_t *, const int);      /* libsystem's, declared nowhere public */
+
+/* What a background service starts is a background process too, and so is all that one starts: slow threads and
+ * late timers for as long as it lives. A program with a window begins again in place, as an application. */
+static void be_an_app(int argc, char **argv) {
+    static const char *mark = "CBANG_LEFT_BACKGROUND";
+    int again = getenv(mark) != NULL;
+    unsetenv(mark);
+    if (again || qos_class_self() > QOS_CLASS_UTILITY) return;
+    char **all = xalloc(((size_t)argc + 2) * sizeof *all);
+    all[0] = argv[0];
+    all[1] = "--cbang";
+    memcpy(all + 2, argv + 1, (size_t)argc * sizeof *all);      /* with the NULL */
+    setenv(mark, "1", 1);
+    posix_spawnattr_t at;
+    posix_spawnattr_init(&at);
+    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETEXEC);
+    posix_spawnattr_setprocesstype_np(&at, 0x100);              /* POSIX_SPAWN_PROC_TYPE_APP_DEFAULT */
+    posix_spawn(NULL, self_path(), NULL, &at, all, environ);
+    posix_spawnattr_destroy(&at);                               /* it cannot: go on as this is */
+    unsetenv(mark);
+    free(all);
+}
+#endif
+
 int main(int argc, char **argv) {
     struct timespec began;
     clock_gettime(CLOCK_MONOTONIC, &began);
@@ -555,5 +586,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cbang: size, scale or fps out of range\n");
         return 1;
     }
+#ifdef __APPLE__
+    if (!o.headless) be_an_app(argc, argv);
+#endif
     return cb_run(dir, &o);
 }

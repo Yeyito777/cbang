@@ -40,6 +40,7 @@
 #endif
 #if defined(CB_SDL) && defined(__APPLE__)
 #include <Carbon/Carbon.h>              /* what a key types in the current layout */
+#include "menu_mac.h"
 #endif
 
 static uint32_t *fb;
@@ -1233,6 +1234,20 @@ static void dress_nswindow(id w, int bare, int width, int height) {
     SDL_SetWindowPosition(win, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
 }
 
+/* chosen in the menu bar: as if typed with cmd */
+static void menu_key(int letter) {
+    for (int down = 1; down >= 0; down--) {
+        SDL_Event ev;
+        SDL_zero(ev);
+        ev.type = down ? SDL_KEYDOWN : SDL_KEYUP;
+        ev.key.state = down ? SDL_PRESSED : SDL_RELEASED;
+        ev.key.keysym.sym = letter;
+        ev.key.keysym.scancode = (SDL_Scancode)(SDL_SCANCODE_A + letter - 'a');
+        ev.key.keysym.mod = down ? KMOD_LGUI : KMOD_NONE;
+        SDL_PushEvent(&ev);
+    }
+}
+
 /* a window started hidden belongs to an application nobody knows of: now it is one like any other */
 static void step_forward(int focus) {
     id app = ((id (*)(Class, SEL))objc_msgSend)(objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
@@ -1286,6 +1301,7 @@ int floor_init(RunOpts *o, const char *title) {
     }
     if (SDL_Init(SDL_INIT_VIDEO)) { fprintf(stderr, "cbang: SDL: %s\n", SDL_GetError()); return -1; }
 #ifdef __APPLE__
+    if (o->bare) menu_mac(menu_key);
     if (o->spare == 2) step_forward(0);                 /* known to window managers before it is needed; its window shows at once then */
 #endif
     /* CBANG_PRESENT=copy has SDL show the frames, GPU frames being copied back
