@@ -493,6 +493,34 @@ rc=0; wait $! || rc=$?
 [ $rc = 4 ] || fail "exit status $rc"
 printed 1 "closing at stage 4 early true copy 1 true copy 2 false copy 0 false"
 [ "$(cat "$d/data/deep/last")" = bye ] || fail "what the last tick wrote"
+# a program that slept long and then goes by frames gets them, also if something happens more often than they come
+cat > "$main" <<'CB'
+int p; int woken; int waited; int most; int rounds;
+void run(const byte[] line) {
+    byte args[64];
+    for (int i = 0; i < len(line); i++) { try args[i] = try line[i]; if (try args[i] == '|') { try args[i] = 0; } }
+    p = try pty_open(args, len(line), "", 0, "", 80, 24);
+}
+void init() { try run("sh|-c|while :; do echo; sleep 0.003; done|"); }
+void tick() {
+    byte b[256];
+    while (try pty_read(p, b) > 0) { }
+    if (woken < 20) { woken++; tick_wait(60000); return; }
+    if (tick_early()) { waited++; }
+    else {
+        if (waited > most) { most = waited; }
+        waited = 0; woken = 0; rounds++;
+        if (rounds == 6) { print("a frame between others, soon:", most < 14); print("others at most", most); quit(); }
+        tick_wait(60000);
+        return;
+    }
+    tick_wait_frame();
+}
+CB
+rm -rf "$d/data"
+start 1 --allow pty
+printed 1 "a frame between others, soon: true"
+wait $! || true
 # sound is taken back, and goes on being played while the program sleeps
 cat > "$main" <<'CB'
 int n; float s[9600];
