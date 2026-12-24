@@ -1090,7 +1090,7 @@ goes on across swaps.
 | Function | |
 |---|---|
 | `pty_open(args, n, env, m, dir, cols, rows)` | *can fail.* Start a program. `args` holds its name and arguments as `n` bytes, with a zero byte between them; `n` = 0 starts the user's shell. `env` changes its environment the same way, in `m` bytes: `NAME=value` sets, `NAME` alone removes. `dir` is where it starts (`""`: where this program was started; the home directory if it is gone). `NotFound` if there is no such program |
-| `pty_read(pty, dst)` | *can fail.* What it has printed: how many bytes, 0 if nothing new, -1 once it has ended and everything was read. Read until 0 each tick; past 4 MB unread, the program waits |
+| `pty_read(pty, dst)` | *can fail.* What it has printed: how many bytes, 0 if nothing new, -1 once it has ended and everything was read. Read until 0 each tick; past 256 KB unread, the program waits |
 | `pty_write(pty, data, n)` | *can fail.* Type `n` bytes; returns how many were taken (all, until 48 MB wait to be read). `IoError` once it is over |
 | `pty_queued(pty)` | how much of what was written it has not read yet, in bytes |
 | `pty_resize(pty, cols, rows, xpixels, ypixels)` | *can fail.* Tell it the terminal's size changed |

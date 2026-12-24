@@ -35,7 +35,8 @@
 #endif
 
 #define MAX_PTY 64
-#define OUT_CAP (4u << 20)      /* what the child printed and the program has not read; the child waits when it is full */
+#define OUT_CAP (256u << 10)     /* what the child printed and the program has not read; the child waits when it is full. What a
+                                 * key does is seen after all of it: with 4 MB that was 0.15 s later while much was printed */
 #define IN_CAP (48u << 20)      /* what the program wrote and the child has not taken */
 #define MAX_ARGS 256
 #define MAX_ENV 256
@@ -162,7 +163,7 @@ static void *move_main(void *arg) {
         FD_ZERO(&wr);
         pthread_mutex_lock(&t->mu);
         int closing = t->closing || !buf, exited = t->exited;
-        size_t room = OUT_CAP - t->out.n, waiting = t->in.n;
+        size_t room = t->out.n < OUT_CAP ? OUT_CAP - t->out.n : 0, waiting = t->in.n;
         pthread_mutex_unlock(&t->mu);
         if (closing) break;
         FD_SET(t->wake[0], &rd);
@@ -421,7 +422,7 @@ static int p_read(CbCtx *c, int32_t h, CbSlice dst, int32_t *out) {
     Pty *t = get(h);
     if (!t) return CB_E_BADHANDLE;
     pthread_mutex_lock(&t->mu);
-    int was_full = t->out.n == OUT_CAP;
+    int was_full = t->out.n >= OUT_CAP;
     size_t n = ring_peek(&t->out, dst.p, dst.n);
     if (n) ring_drop(&t->out, n);
     int over = t->ended && !n && !t->out.n;
