@@ -302,19 +302,20 @@ static uint64_t au_pushed, au_underruns;
 static float au_peak;
 static double au_sumsq;
 enum { AU_NONE, AU_OPEN, AU_ABSENT, AU_CLOSED };
-pthread_mutex_t sound_mu = PTHREAD_MUTEX_INITIALIZER;
 static int au_state;                    /* the sound device: not asked for yet; open; there is none; closed until there is something to play */
 static int au_hz = 60;                  /* ticks per second, for a queue that drains by the tick */
-static int64_t au_clock;                /* how far a queue without a device has been drained, by the clock (ns) */
+static int64_t au_clock;                /* atomic: how far a queue without a device has been drained, by the clock (ns) */
 
 static uint32_t au_left(void) { return __atomic_load_n(&au_w, __ATOMIC_SEQ_CST) - __atomic_load_n(&au_r, __ATOMIC_SEQ_CST); }
 
 #ifdef CB_SDL
 static SDL_AudioDeviceID au_dev;
+static int64_t au_beat;                 /* atomic: when it last asked for sound, ms */
 
 static void au_callback(void *user, Uint8 *stream, int len) {
     (void)user;
     float *out = (float *)stream;
+    __atomic_store_n(&au_beat, sound_ms(), __ATOMIC_RELAXED);
     uint32_t frames = (uint32_t)len / (2 * sizeof(float)), r = __atomic_load_n(&au_r, __ATOMIC_ACQUIRE), n;
     /* they are its own from here on, and no longer to be taken back (audio_unqueue) */
     do {
@@ -335,33 +336,50 @@ static void au_callback(void *user, Uint8 *stream, int len) {
 
 /* The device is opened and closed on a thread of its own, for either can take a while. It is closed once
  * the program has slept for some time with nothing queued, or it would wake the machine a hundred times a
- * second for silence. One that ticks on keeps it, so that its next sound comes at once. */
+ * second for silence. One that ticks on keeps it, so that its next sound comes at once.
+ * While there is none it is tried again for as long as there is something to play: headphones come back,
+ * and the system's sound is started again. */
+#define AU_AGAIN 2000                   /* ms */
 static pthread_mutex_t au_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t au_cv = PTHREAD_COND_INITIALIZER;
-static pthread_t au_thread;
-static int au_running, au_stop;
+static int au_running, au_stop, au_wanted;      /* under au_mu; wanted: something was pushed since the last try */
 
 static void au_close(void) {
     pthread_mutex_lock(&sound_mu);
-    if (au_dev) SDL_CloseAudioDevice(au_dev);
+    if (au_dev) sound_close(au_dev);
     au_dev = 0;
     pthread_mutex_unlock(&sound_mu);
 }
 
 static int au_open(void) {
-    pthread_mutex_lock(&sound_mu);
-    if (!SDL_WasInit(SDL_INIT_AUDIO) && SDL_InitSubSystem(SDL_INIT_AUDIO)) { pthread_mutex_unlock(&sound_mu); return 0; }
-    SDL_AudioSpec want, have;
+    SDL_AudioSpec want;
     SDL_zero(want);
     want.freq = AU_RATE;
     want.format = AUDIO_F32SYS;
     want.channels = 2;
     want.samples = 512;
     want.callback = au_callback;
-    au_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    pthread_mutex_lock(&sound_mu);
+    int is = sound_open(NULL, 0, &want, &au_dev);
     pthread_mutex_unlock(&sound_mu);
-    if (au_dev) SDL_PauseAudioDevice(au_dev, 0);
-    return au_dev != 0;
+    if (is != SOUND_OPEN) return is;
+    __atomic_store_n(&au_beat, sound_ms(), __ATOMIC_RELAXED);
+    __atomic_store_n(&au_state, AU_OPEN, __ATOMIC_SEQ_CST);     /* from here on only the device drains the queue */
+    SDL_PauseAudioDevice(au_dev, 0);
+    return is;
+}
+
+static int au_there(void) {
+    pthread_mutex_lock(&sound_mu);
+    int there = sound_there(au_dev, 0, __atomic_load_n(&au_beat, __ATOMIC_RELAXED));
+    pthread_mutex_unlock(&sound_mu);
+    return there == SOUND_OPEN;
+}
+
+/* the queue drains by itself */
+static void au_absent(void) {
+    __atomic_store_n(&au_clock, mono_ns(), __ATOMIC_RELAXED);
+    __atomic_store_n(&au_state, AU_ABSENT, __ATOMIC_SEQ_CST);
 }
 
 static int au_needed(void) {
@@ -371,35 +389,65 @@ static int au_needed(void) {
     return au_left() || !cb_waiting();
 }
 
+/* callers hold au_mu */
+static void au_wait(int ms) {
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_nsec += ms * 1000000;
+    if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
+    pthread_cond_timedwait(&au_cv, &au_mu, &until);
+}
+
 static void *au_main(void *arg) {
     (void)arg;
     int still = 0;
+    int64_t next = 0;                   /* not to be tried before, ms */
     pthread_mutex_lock(&au_mu);
     while (!au_stop) {
-        int open = __atomic_load_n(&au_state, __ATOMIC_SEQ_CST) == AU_OPEN;
-        if (!open && !au_left()) { pthread_cond_wait(&au_cv, &au_mu); continue; }
-        if (open && (still = au_needed() ? 0 : still + 1) < 5) {
-            struct timespec until;
-            clock_gettime(CLOCK_REALTIME, &until);
-            until.tv_nsec += 500000000;
-            if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
-            pthread_cond_timedwait(&au_cv, &au_mu, &until);
+        int state = __atomic_load_n(&au_state, __ATOMIC_SEQ_CST);
+        if (state != AU_OPEN) {
+            if (state == AU_ABSENT ? !au_wanted : !au_left()) { au_wanted = 0; pthread_cond_wait(&au_cv, &au_mu); continue; }
+            if (sound_ms() < next) { au_wait(100); continue; }
+            au_wanted = 0;
+            pthread_mutex_unlock(&au_mu);
+            int is = au_open();
+            if (is == SOUND_NONE && state != AU_ABSENT) au_absent();
+            pthread_mutex_lock(&au_mu);
+            if (is == SOUND_EARLY) au_wanted = 1;
+            next = sound_ms() + (is == SOUND_EARLY ? 100 : is == SOUND_NONE ? AU_AGAIN : 0);
+            still = 0;
             continue;
         }
-        still = 0;
-        if (open) __atomic_store_n(&au_state, AU_CLOSED, __ATOMIC_SEQ_CST);     /* what is pushed from here on opens it again */
+        au_wait(500);
+        if (au_stop) break;
         pthread_mutex_unlock(&au_mu);
-        if (open) au_close();
-        else {
-            int ok = au_open();
-            if (!ok) __atomic_store_n(&au_clock, mono_ns(), __ATOMIC_RELAXED);
-            __atomic_store_n(&au_state, ok ? AU_OPEN : AU_ABSENT, __ATOMIC_SEQ_CST);
-            if (!ok) return NULL;
-        }
+        int there = au_there();
+        still = au_needed() ? 0 : still + 1;
+        if (there && still >= 5) __atomic_store_n(&au_state, AU_CLOSED, __ATOMIC_SEQ_CST);     /* what is pushed from here on opens it again */
+        if (!there || still >= 5) au_close();
+        if (!there) au_absent();
         pthread_mutex_lock(&au_mu);
+        if (!there) au_wanted = 1;
     }
+    au_running = 0;
     pthread_mutex_unlock(&au_mu);
     return NULL;
+}
+
+/* The process is about to end. 0 if the thread is stuck in the system's sound. */
+static int au_shutdown(void) {
+    pthread_mutex_lock(&au_mu);
+    au_stop = 1;
+    pthread_cond_signal(&au_cv);
+    int still = au_running;
+    pthread_mutex_unlock(&au_mu);
+    for (int i = 0; still && i < 1000; i++) {
+        nanosleep(&(struct timespec){ .tv_nsec = 1000000 }, NULL);
+        pthread_mutex_lock(&au_mu);
+        still = au_running;
+        pthread_mutex_unlock(&au_mu);
+    }
+    return !still;
 }
 #endif
 
@@ -409,36 +457,43 @@ int floor_has_sound(void) { return !headless || term_in_use(); }
 /* something is queued: see that it is played */
 static void au_begin(void) {
     int s = __atomic_load_n(&au_state, __ATOMIC_SEQ_CST);
-    if (s == AU_OPEN || s == AU_ABSENT) return;
+    if (s == AU_OPEN) return;
 #ifdef CB_SDL
     if (floor_has_sound()) {
         pthread_mutex_lock(&au_mu);
-        if (!au_running) au_running = pthread_create(&au_thread, NULL, au_main, NULL) == 0;
-        else pthread_cond_signal(&au_cv);
+        if (!au_running) {
+            pthread_t th;
+            au_running = pthread_create(&th, NULL, au_main, NULL) == 0;
+            if (au_running) pthread_detach(th);
+        } else if (!au_wanted) pthread_cond_signal(&au_cv);
+        au_wanted = 1;
         int ok = au_running;
         pthread_mutex_unlock(&au_mu);
         if (ok) return;
     }
 #endif
-    au_clock = mono_ns();
+    if (s == AU_ABSENT) return;
+    __atomic_store_n(&au_clock, mono_ns(), __ATOMIC_RELAXED);
     __atomic_store_n(&au_state, AU_ABSENT, __ATOMIC_SEQ_CST);
 }
 
 /* Without a device the queue drains as if there were one: as time goes by, or where that is counted in
  * ticks, by the tick and what was slept. */
 static void au_drain(uint32_t take) {
-    uint32_t r = au_r, avail = au_w - r;
-    if (take > avail) { if (au_w) au_underruns++; take = avail; }
-    __atomic_store_n(&au_r, r + take, __ATOMIC_SEQ_CST);
+    uint32_t r = __atomic_load_n(&au_r, __ATOMIC_ACQUIRE), n;
+    do n = take > au_w - r ? au_w - r : take;           /* a device may just have been opened, and take them itself */
+    while (!__atomic_compare_exchange_n(&au_r, &r, r + n, 0, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE));
+    if (n < take && au_w) __atomic_add_fetch(&au_underruns, 1, __ATOMIC_RELAXED);
 }
 
 static void au_elapse(void) {
     if (virtual_ms >= 0 || __atomic_load_n(&au_state, __ATOMIC_SEQ_CST) != AU_ABSENT) return;
-    int64_t now = mono_ns(), take = (now - au_clock) * AU_RATE / 1000000000;
+    int64_t now = mono_ns(), was = __atomic_load_n(&au_clock, __ATOMIC_RELAXED), take = (now - was) * AU_RATE / 1000000000;
     if (take <= 0) return;
-    au_clock += take * 1000000000 / AU_RATE;
-    if (!au_left()) au_clock = now;     /* the next sound begins when it is pushed */
-    else au_drain(take > AU_CAP ? AU_CAP : (uint32_t)take);
+    /* the next sound begins when it is pushed */
+    __atomic_store_n(&au_clock, au_left() ? was + take * 1000000000 / AU_RATE : now, __ATOMIC_RELAXED);
+    if (!au_left()) return;
+    au_drain(take > AU_CAP ? AU_CAP : (uint32_t)take);
 }
 
 static int32_t f_audio_rate(CbCtx *c) { (void)c; return AU_RATE; }
@@ -486,16 +541,17 @@ static int32_t f_audio_push(CbCtx *c, CbSlice samples) {
 /* after each tick */
 void floor_audio_tick(void) {
     if (virtual_ms < 0) { au_elapse(); return; }
-    if (au_state == AU_ABSENT) au_drain((uint32_t)(AU_RATE / au_hz));
+    if (__atomic_load_n(&au_state, __ATOMIC_SEQ_CST) == AU_ABSENT) au_drain((uint32_t)(AU_RATE / au_hz));
 }
 
 void floor_audio_stats(Buf *b) {
     double secs = (double)au_pushed / AU_RATE;
+    int state = __atomic_load_n(&au_state, __ATOMIC_SEQ_CST);
     buf_printf(b, "%llu frames pushed (%.2f s at %d Hz), %d queued, peak %.3f, rms %.3f, %llu underruns, %s\n", (unsigned long long)au_pushed, secs,
                AU_RATE, (int)(au_w - __atomic_load_n(&au_r, __ATOMIC_ACQUIRE)), (double)au_peak, au_pushed ? sqrt(au_sumsq / (double)(au_pushed * 2)) : 0.0,
                (unsigned long long)__atomic_load_n(&au_underruns, __ATOMIC_RELAXED),
-               au_state == AU_OPEN ? "playing on the sound device" : au_state == AU_ABSENT ? "no sound device, draining virtually" :
-               au_state == AU_CLOSED ? "the sound device is closed until there is something to play" : au_pushed ? "opening the sound device" : "nothing pushed yet");
+               state == AU_OPEN ? "playing on the sound device" : state == AU_ABSENT ? "no sound device, draining virtually" :
+               state == AU_CLOSED ? "the sound device is closed until there is something to play" : au_pushed ? "opening the sound device" : "nothing pushed yet");
 }
 
 /* writes the last few seconds that were pushed as a 16-bit WAV */
@@ -2684,14 +2740,7 @@ void floor_shutdown(void) {
 #endif
     gpu_shutdown();
 #ifdef CB_SDL
-    if (!mic_shutdown()) return;        /* stuck in the system's sound, where the rest would get stuck too */
-    if (au_running) {
-        pthread_mutex_lock(&au_mu);
-        au_stop = 1;
-        pthread_cond_signal(&au_cv);
-        pthread_mutex_unlock(&au_mu);
-        pthread_join(au_thread, NULL);
-    }
+    if (!mic_shutdown() || !au_shutdown()) return;      /* stuck in the system's sound, where the rest would get stuck too */
     au_close();
 #ifdef CB_DISPLAYLINK
     stop_display_link();
@@ -2731,7 +2780,7 @@ void floor_restart(void) {
 /* before each tick, where time is counted in them */
 void floor_set_virtual_ms(int64_t ms) {
     int64_t slept = ms - virtual_ms - (1000 + au_hz - 1) / au_hz;       /* beyond the last tick itself */
-    if (virtual_ms >= 0 && slept > 0 && au_state == AU_ABSENT) au_drain(slept > 1000 ? AU_CAP : (uint32_t)(slept * AU_RATE / 1000));
+    if (virtual_ms >= 0 && slept > 0 && __atomic_load_n(&au_state, __ATOMIC_SEQ_CST) == AU_ABSENT) au_drain(slept > 1000 ? AU_CAP : (uint32_t)(slept * AU_RATE / 1000));
     virtual_ms = ms;
 }
 

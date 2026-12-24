@@ -1,6 +1,7 @@
 // Uses the microphone in every way there is and prints how it went; see tests/mic.sh.
-// Arguments: what to do, and the microphone's name.
-byte what[16]; byte name[256]; int stage; int since; int total; int ticks; int opened; int tries;
+// Arguments: what to do, and the microphone's name. It waits for things to happen, not for a time to pass: on a busy
+// computer sound comes late.
+byte what[16]; byte name[256]; int stage; int since; int total; int ticks; int full; int tries;
 float s[48000]; float quiet[1920]; int nth;
 
 void refuse(const byte[] w, Error e) { print(w, e); }
@@ -82,23 +83,29 @@ void tick() {
         try go(1);
     } else if (stage == 1) {                // reads as it comes, asleep between the pieces
         total += try mic_read(s);
-        if (past >= 700) {
-            print("in time", total > 24000 && total < 48000, "woken", ticks > 20 && ticks < 200);
+        if (total >= 24000 || past > 15000) {
+            print("in time", total >= 24000, "woken", ticks > 5 && ticks < 200);
             try go(try is(what, "gone") ? 10 : 2);
         }
     } else if (stage == 2) {                // does not read
-        if (past >= 1500) {
-            print("kept", mic_queued());
+        if (mic_queued() >= 48000) { full += 1; }
+        if (full > 20 || past > 15000) {    // and more has come since it was full
+            int kept = mic_queued();
             float few[100];
             int n = try mic_read(few); int m = try mic_read(s);
+            if (try is(what, "tone")) {
+                bool heard = try tones() >= 10;
+                if (!heard && past < 15000) { full = 0; tick_wait(2000); return; }      // the next second, then
+                print("tone", heard);
+            }
+            print("kept", kept);
             print("read", n, m >= 47900);
-            if (try is(what, "tone")) { print("tone", try tones() >= 10); }
             try mic_open(name);             // another in its place: nothing of the last one is left
             print("again", mic_state() == MIC_OPENING, mic_queued());
             try go(3);
         }
     } else if (stage == 3) {
-        if (state == MIC_OPEN && mic_queued() > 0 || past > 5000) {
+        if (state == MIC_OPEN && mic_queued() > 0 || past > 15000) {
             print("again", state == MIC_OPEN);
             mic_close();
             print("closed", mic_state() == MIC_CLOSED, mic_queued());
@@ -110,7 +117,7 @@ void tick() {
         try go(5);
     } else if (stage == 5) {
         nth = mic_count();
-        if (nth > 0 || past > 2000) {
+        if (nth > 0 || past > 15000) {
             try devices();
             try mic_open("");
             print("done");

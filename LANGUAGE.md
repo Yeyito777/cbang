@@ -573,7 +573,9 @@ void tick() {
 
 Each tick, if less than two or three ticks' worth is queued (a tick is 800
 frames), generate the next 800 frames and push them. A queue that runs empty
-plays silence.
+plays silence. Without a sound device the queue drains all the same, and while
+there is something to play a device is tried every 2 seconds: sound comes back
+by itself when headphones do, or when the system's sound was started again.
 
 **Video and compressed sound**: decoders
 
@@ -676,7 +678,9 @@ For a program that was started with `cbang --allow microphone DIR`; otherwise
 
 Sound comes in pieces of about 10 ms, and each wakes a program that sleeps
 (`tick_wait`), as does a change of `mic_state()`. A device can take as long as
-it likes to open, so a program does not wait in `MIC_OPENING` for ever. With
+it likes to open, so a program does not wait in `MIC_OPENING` for ever; one
+that was just plugged in is given a second. When speakers are unplugged an open
+microphone may hear nothing for a second or two, and stays `MIC_OPEN`. With
 neither a window nor a terminal there are no microphones. `cbang audio DIR`
 tells how it is.
 
