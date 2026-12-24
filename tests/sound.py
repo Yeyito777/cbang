@@ -3,14 +3,16 @@
     sound.py CBANG sink       the speakers are taken away and come back
     sound.py CBANG restart    the server is started again
     sound.py CBANG mic        the microphone is taken away and comes back
-with "call-" before it: while it hears a microphone too."""
+with "call-" before it: while it hears a microphone too; with "own-" before all: through cbang's own output instead of SDL's."""
 import os, pty, re, shutil, signal, struct, subprocess, sys, tempfile, threading, time
 
-cb, what = sys.argv[1], sys.argv[2].replace('call-', ''); call = sys.argv[2] != what
+cb, what = sys.argv[1], sys.argv[2].split('-')[-1]; call = 'call-' in sys.argv[2]; own = 'own-' in sys.argv[2]
 top = tempfile.mkdtemp(prefix='cbang-sound.', dir='/tmp'); run = f'{top}/run'; program = f'{top}/p'
 os.mkdir(run, 0o700); os.makedirs(f'{program}/changeable')
 env = {k: v for k, v in os.environ.items() if k not in ('DISPLAY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS', 'PULSE_SERVER', 'PIPEWIRE_REMOTE')}
-env.update(XDG_RUNTIME_DIR=run, PIPEWIRE_RUNTIME_DIR=run, XDG_STATE_HOME=top, XDG_CONFIG_HOME=top, CBANG_NO_BACKGROUND_BUILD='1', TERM='xterm', SDL_AUDIODRIVER='pipewire')
+env.update(XDG_RUNTIME_DIR=run, PIPEWIRE_RUNTIME_DIR=run, XDG_STATE_HOME=top, XDG_CONFIG_HOME=top, CBANG_NO_BACKGROUND_BUILD='1', TERM='xterm')
+for k in ('PULSE_RUNTIME_PATH', 'SDL_AUDIODRIVER', 'CBANG_SOUND'): env.pop(k, None)
+if not own: env['SDL_AUDIODRIVER'] = 'pipewire'
 shutil.copy(os.path.join(os.path.dirname(os.path.realpath(__file__)), 'sound', 'main.cbang'), f'{program}/changeable')
 servers = []; mic = None
 
@@ -29,6 +31,7 @@ def until(f, why):
 def server():
     servers.append(start('pipewire')); until(lambda: 'core.name' in ask('pw-cli', 'info', '0'), 'the server does not start')
     servers.append(start('wireplumber', '-p', 'policy'))
+    if own: servers.append(start('pipewire-pulse')); until(lambda: os.path.exists(f'{run}/pulse/native'), 'no server for PulseAudio')
 def down():
     for p in reversed(servers): stop(p)
     servers.clear()
@@ -72,6 +75,7 @@ try:
     threading.Thread(target=drain, daemon=True).start()
     if what == 'late': until(lambda: 'no sound device' in audio(), 'it has a sound device without a server'); server(); sink()
     until(heard, 'nothing is heard')
+    if own and what != 'late' and '(PulseAudio)' not in audio() and not subprocess.run(['pkg-config', '--exists', 'libpulse']).returncode: raise SystemExit('sound: not its own output:\n' + audio())
     for r in range(0 if what == 'late' else 3):
         if what == 'sink': ask('pw-cli', 'destroy', 'speakers'); time.sleep(0.5 + r * 1.5); sink()
         elif what == 'mic': source()

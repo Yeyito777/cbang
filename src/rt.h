@@ -349,6 +349,8 @@ typedef struct CbHost {
     int32_t (*screen_height)(CbCtx *);
     int32_t (*process_id)(CbCtx *);
     void (*window_steps)(CbCtx *, int32_t w, int32_t h);
+    /* floor level 31 */
+    int32_t (*audio_delay_us)(CbCtx *);
 } CbHost;
 
 struct CbCtx {

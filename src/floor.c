@@ -3,6 +3,7 @@
 #include "cbang.h"
 #include "rt.h"
 #include "floor.h"
+#include "speaker.h"
 #include <math.h>
 #include <time.h>
 #include <pthread.h>
@@ -312,14 +313,12 @@ static int64_t au_clock;                /* atomic: how far a queue without a dev
 static uint32_t au_left(void) { return __atomic_load_n(&au_w, __ATOMIC_SEQ_CST) - __atomic_load_n(&au_r, __ATOMIC_SEQ_CST); }
 
 #ifdef CB_SDL
-static SDL_AudioDeviceID au_dev;
+static SDL_AudioDeviceID au_dev;        /* 0: the system's own output is used (speaker.c) */
 static int64_t au_beat;                 /* atomic: when it last asked for sound, ms */
 
-static void au_callback(void *user, Uint8 *stream, int len) {
-    (void)user;
-    float *out = (float *)stream;
+static void au_fill(float *out, uint32_t frames) {
     __atomic_store_n(&au_beat, sound_ms(), __ATOMIC_RELAXED);
-    uint32_t frames = (uint32_t)len / (2 * sizeof(float)), r = __atomic_load_n(&au_r, __ATOMIC_ACQUIRE), n;
+    uint32_t r = __atomic_load_n(&au_r, __ATOMIC_ACQUIRE), n;
     /* they are its own from here on, and no longer to be taken back (audio_unqueue) */
     do {
         n = __atomic_load_n(&au_w, __ATOMIC_ACQUIRE) - r;
@@ -337,6 +336,14 @@ static void au_callback(void *user, Uint8 *stream, int len) {
     if (n < frames && r + n) __atomic_add_fetch(&au_underruns, 1, __ATOMIC_RELAXED);
 }
 
+/* SDL does not say what lies behind it: about another buffer is taken for that. */
+static void au_callback(void *user, Uint8 *stream, int len) {
+    (void)user;
+    uint32_t frames = (uint32_t)len / (2 * sizeof(float));
+    au_fill((float *)stream, frames);
+    speaker_handed(mono_ns() + 2 * (int64_t)frames * 1000000000 / AU_RATE);
+}
+
 /* The device is opened and closed on a thread of its own, for either can take a while. It is closed once
  * the program has slept for some time with nothing queued, or it would wake the machine a hundred times a
  * second for silence. One that ticks on keeps it, so that its next sound comes at once.
@@ -352,9 +359,16 @@ static void au_close(void) {
     if (au_dev) sound_close(au_dev);
     au_dev = 0;
     pthread_mutex_unlock(&sound_mu);
+    speaker_close();
 }
 
 static int au_open(void) {
+    const char *how = getenv("CBANG_SOUND");            /* "sdl": by SDL, as where there is no other way */
+    if (!(how && !strcmp(how, "sdl")) && !getenv("SDL_AUDIODRIVER") && speaker_open(au_fill)) {
+        __atomic_store_n(&au_beat, sound_ms(), __ATOMIC_RELAXED);
+        __atomic_store_n(&au_state, AU_OPEN, __ATOMIC_SEQ_CST);
+        return SOUND_OPEN;
+    }
     SDL_AudioSpec want;
     SDL_zero(want);
     want.freq = AU_RATE;
@@ -373,6 +387,7 @@ static int au_open(void) {
 }
 
 static int au_there(void) {
+    if (!au_dev) return speaker_there(__atomic_load_n(&au_beat, __ATOMIC_RELAXED));
     pthread_mutex_lock(&sound_mu);
     int there = sound_there(au_dev, 0, __atomic_load_n(&au_beat, __ATOMIC_RELAXED));
     pthread_mutex_unlock(&sound_mu);
@@ -514,6 +529,13 @@ static int32_t f_audio_unqueue(CbCtx *c) {
     return (int32_t)(au_w - __atomic_exchange_n(&au_r, au_w, __ATOMIC_SEQ_CST));
 }
 
+/* from now until the last sample the device took is heard, in microseconds */
+static int32_t f_audio_delay_us(CbCtx *c) {
+    (void)c;
+    if (virtual_ms >= 0 || (headless && !term_in_use()) || __atomic_load_n(&au_state, __ATOMIC_SEQ_CST) == AU_ABSENT) return 0;
+    return (int32_t)(speaker_delay_ns() / 1000);
+}
+
 /* queues interleaved left/right samples; returns the frames accepted */
 static int32_t f_audio_push(CbCtx *c, CbSlice samples) {
     au_elapse();
@@ -553,7 +575,7 @@ void floor_audio_stats(Buf *b) {
     buf_printf(b, "%llu frames pushed (%.2f s at %d Hz), %d queued, peak %.3f, rms %.3f, %llu underruns, %s\n", (unsigned long long)au_pushed, secs,
                AU_RATE, (int)(au_w - __atomic_load_n(&au_r, __ATOMIC_ACQUIRE)), (double)au_peak, au_pushed ? sqrt(au_sumsq / (double)(au_pushed * 2)) : 0.0,
                (unsigned long long)__atomic_load_n(&au_underruns, __ATOMIC_RELAXED),
-               state == AU_OPEN ? "playing on the sound device" : state == AU_ABSENT ? "no sound device, draining virtually" :
+               state == AU_OPEN ? speaker_name() : state == AU_ABSENT ? "no sound device, draining virtually" :
                state == AU_CLOSED ? "the sound device is closed until there is something to play" : au_pushed ? "opening the sound device" : "nothing pushed yet");
 }
 
@@ -1251,6 +1273,7 @@ void floor_fill_host(CbHost *h) {
     h->audio_queued = f_audio_queued;
     h->audio_push = f_audio_push;
     h->audio_unqueue = f_audio_unqueue;
+    h->audio_delay_us = f_audio_delay_us;
     h->local_time = f_local_time;
     h->input_next = f_input_next;
     h->window_title = f_window_title;

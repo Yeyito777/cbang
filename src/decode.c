@@ -44,7 +44,7 @@
 #define NPPS 256
 #define SOUND_RATE 48000
 
-enum { H264 = 1, AAC = 2 };
+enum { H264 = 1, AAC = 2, H264_LIVE = 3 };
 enum { ST_BUSY = 1, ST_IDLE, ST_FAILED, ST_TOO_BIG };
 
 typedef struct Unit { struct Unit *next; int64_t us; size_t n; int end; uint8_t data[]; } Unit;
@@ -59,7 +59,7 @@ typedef struct {
 } Out;
 
 /* what a sequence parameter set says about the pictures that follow */
-typedef struct { int id, w, h, matrix, full, reorder; } Sps;
+typedef struct { int id, w, h, matrix, full, reorder, vui; uint32_t refs, tail; } Sps;     /* `tail`: see sps_in_order */
 typedef struct { uint8_t *p; size_t n; } Nal;
 
 /* one sampling rate to another; `up` steps of the output are `down` of the input */
@@ -89,6 +89,7 @@ typedef struct {
     uint64_t taken, made;
     /* set once */
     int codec, id, rate, channels, aot;
+    int as_sent;                /* pictures are shown in the order they are sent in */
     /* the thread's own */
     uint32_t now;               /* the epoch it works in */
     int started, big;
@@ -223,8 +224,10 @@ static int parse_sps(const uint8_t *nal, size_t n, Sps *s) {
     int cx = !separate && (chroma == 1 || chroma == 2) ? 2 : 1, cy = (!separate && chroma == 1 ? 2 : 1) * (progressive ? 1 : 2);
     int64_t w = (int64_t)mw * 16 - ((int64_t)cut[0] + cut[1]) * cx, h = (int64_t)mh * 16 - ((int64_t)cut[2] + cut[3]) * cy;
     if (w < 1 || h < 1 || b.at > b.n * 8) return 0;
-    int matrix = 2, full = 0, reorder = -1;
+    int matrix = 2, full = 0, reorder = -1, vui = 0;
+    uint32_t tail = b.at;
     if (get_bits(&b, 1)) {
+        vui = 1;
         if (get_bits(&b, 1) && get_bits(&b, 8) == 255) get_bits(&b, 32);
         if (get_bits(&b, 1)) get_bits(&b, 1);
         if (get_bits(&b, 1)) {
@@ -240,6 +243,7 @@ static int parse_sps(const uint8_t *nal, size_t n, Sps *s) {
         if (vcl_hrd) skip_hrd(&b);
         if (nal_hrd || vcl_hrd) get_bits(&b, 1);
         get_bits(&b, 1);
+        tail = b.at;
         if (get_bits(&b, 1)) {
             get_bits(&b, 1);
             for (int i = 0; i < 4; i++) get_ue(&b);
@@ -262,7 +266,52 @@ static int parse_sps(const uint8_t *nal, size_t n, Sps *s) {
         if (refs < 16 && reorder > (int)refs) reorder = (int)refs;
     }
     *s = (Sps){ .id = (int)id, .w = w > 1 << 20 ? 1 << 20 : (int)w, .h = h > 1 << 20 ? 1 << 20 : (int)h,
-                .matrix = matrix_of(matrix, h > 576 ? 577 : 576), .full = full, .reorder = reorder < 16 ? reorder : 16 };
+                .matrix = matrix_of(matrix, h > 576 ? 577 : 576), .full = full, .reorder = reorder < 16 ? reorder : 16,
+                .vui = vui, .refs = refs, .tail = tail };
+    return 1;
+}
+
+typedef struct { uint8_t p[1600]; size_t n; uint32_t bits; int nbits, zeros; } BitsOut;
+
+static void put_bits(BitsOut *o, uint32_t v, int n) {
+    while (n-- > 0) {
+        o->bits = o->bits << 1 | (v >> n & 1);
+        if (++o->nbits < 8) continue;
+        uint8_t c = (uint8_t)o->bits;
+        if (o->zeros >= 2 && c <= 3) { o->p[o->n++] = 3; o->zeros = 0; }
+        o->p[o->n++] = c;
+        o->zeros = c ? 0 : o->zeros + 1;
+        o->nbits = 0;
+    }
+}
+static void put_ue(BitsOut *o, uint32_t v) {
+    int z = 0;
+    while ((v + 1) >> (z + 1)) z++;
+    put_bits(o, v + 1, 2 * z + 1);
+}
+
+/* The same parameter set, but saying that no picture is shown before one sent earlier (max_num_reorder_frames is 0).
+ * Without that word a decoder must keep as many back as there is room for. It is among the last things in the set,
+ * and before `tail` nothing changes. 0 if it cannot be done. */
+static int sps_in_order(const uint8_t *nal, size_t n, BitsOut *o) {
+    Sps s;
+    Bits b;
+    if (n < 4 || n > sizeof b.p || !parse_sps(nal, n, &s) || !s.reorder) return 0;
+    bits_open(&b, nal, n);
+    if (s.tail > b.n * 8 || s.refs > 16) return 0;
+    *o = (BitsOut){ .n = 1 };
+    o->p[0] = nal[0];
+    while (b.at < s.tail) put_bits(o, get_bits(&b, 1), 1);
+    if (!s.vui) put_bits(o, 0x100, 9);  /* there is more, and of its first eight parts none */
+    put_bits(o, 3, 2);                  /* the limits follow; motion may reach over the edges */
+    put_ue(o, 0);
+    put_ue(o, 0);
+    put_ue(o, 15);
+    put_ue(o, 15);
+    put_ue(o, 0);
+    put_ue(o, s.refs);
+    put_bits(o, 1, 1);
+    while (o->nbits) put_bits(o, 0, 1);
     return 1;
 }
 
@@ -759,6 +808,7 @@ static struct {
 #define X(lib, f) __typeof__(&f) f;
     AV_CALLS(X)
 #undef X
+    int (*receive_flags)(AVCodecContext *, AVFrame *, unsigned);    /* newer libraries have it: avcodec_receive_frame_flags */
     int ok;
 } av;
 
@@ -771,8 +821,21 @@ static void av_load(void) {
 #define X(lib, f) if (!(av.f = (__typeof__(av.f))dlsym(lib, #f))) return;
     AV_CALLS(X)
 #undef X
+    av.receive_flags = (__typeof__(av.receive_flags))dlsym(codec, "avcodec_receive_frame_flags");
     av.av_log_set_level(AV_LOG_QUIET);
     av.ok = 1;
+}
+
+/* Several threads each decode a picture of their own, side by side. The library then keeps as many pictures back
+ * until more is sent, unless it is told that nothing more is there yet (av_take); one that cannot be told has a
+ * single thread for all but the largest, which one core may not keep up with. */
+static int threads_for(const Decoder *d) {
+    const char *test = getenv("CBANG_TEST_DECODE_THREADS");
+    if (test && av.receive_flags) return atoi(test);
+    int64_t px = (int64_t)d->s.w * d->s.h;
+    if (px <= 640 * 480 || (!av.receive_flags && px <= 1920 * 1088)) return 1;
+    long cores = sysconf(_SC_NPROCESSORS_ONLN), most = px > 1920 * 1088 ? 8 : 4;
+    return cores < 1 ? 1 : cores < most ? (int)cores : (int)most;
 }
 
 static int open_codec(Decoder *d) {
@@ -797,13 +860,8 @@ static int open_codec(Decoder *d) {
             memcpy(p + 4, k->p, k->n);
             p += 4 + k->n;
         }
-        /* One core is enough for ordinary pictures, and gives each as soon as it can. Several working on
-         * pictures side by side keep up with larger ones, a few pictures late. */
-        if ((int64_t)d->s.w * d->s.h > 1920 * 1088) {
-            long cores = sysconf(_SC_NPROCESSORS_ONLN);
-            c->thread_type = FF_THREAD_FRAME;
-            c->thread_count = cores < 2 ? 1 : cores < 6 ? (int)cores : 6;
-        } else c->thread_count = 1;
+        c->thread_type = FF_THREAD_FRAME;
+        c->thread_count = threads_for(d);
         c->max_pixels = MAX_PIXELS + 4096 * 64;     /* rows and columns that are cut off */
         c->has_b_frames = d->s.reorder;
     } else memcpy(c->extradata, d->setup, n);
@@ -875,10 +933,15 @@ static void av_sound(Decoder *d, const AVFrame *f) {
     if (f->sample_rate > 0) d->last = (f->pts != AV_NOPTS_VALUE ? f->pts : d->last) + (int64_t)n * 1000000 / f->sample_rate;
 }
 
-static void av_take(Decoder *d) {
-    int e;
-    while ((e = av.avcodec_receive_frame(d->ctx, d->frame)) != AVERROR(EAGAIN) && e != AVERROR_EOF) {
-        if (e < 0) { bad_unit(d); break; }
+/* The pictures that are done; `all`: those the threads are at as well, for nothing more is there to be sent. */
+static void av_take(Decoder *d, int all) {
+    int e, bad = 0;
+    for (;;) {
+        e = all && av.receive_flags ? av.receive_flags(d->ctx, d->frame, 1 /* AV_CODEC_RECEIVE_FRAME_FLAG_SYNCHRONOUS */)
+                                    : av.avcodec_receive_frame(d->ctx, d->frame);
+        if (e == AVERROR(EAGAIN) || e == AVERROR_EOF) break;
+        /* with threads, the word of a damaged picture comes in the place of the picture, and others after it */
+        if (e < 0) { bad_unit(d); if (++bad < d->ctx->thread_count) continue; break; }
         if (d->codec == H264) av_picture(d, d->frame);
         else av_sound(d, d->frame);
         av.av_frame_unref(d->frame);
@@ -888,7 +951,7 @@ static void av_take(Decoder *d) {
 static void drain(Decoder *d) {
     if (!d->ctx) return;
     av.avcodec_send_packet(d->ctx, NULL);
-    av_take(d);
+    av_take(d, 0);
     av.avcodec_flush_buffers(d->ctx);
 }
 
@@ -912,7 +975,10 @@ static void decode(Decoder *d, const Unit *u, int idr) {
     d->pkt->dts = AV_NOPTS_VALUE;
     int e = av.avcodec_send_packet(d->ctx, d->pkt);
     if (e < 0 && e != AVERROR_EOF) bad_unit(d);
-    av_take(d);
+    pthread_mutex_lock(&d->mu);
+    int last = !d->head;
+    pthread_mutex_unlock(&d->mu);
+    av_take(d, last);
 }
 
 static int begin(Decoder *d) {
@@ -980,6 +1046,33 @@ static int read_headers(Decoder *d, const uint8_t *p, size_t len, int *idr, int 
     return !(changed || sized) || new_sets(d, sized);
 }
 
+/* A unit with its parameter sets as sps_in_order() has them; NULL if they are so already. */
+static Unit *in_order(const uint8_t *p, size_t len, int64_t us) {
+    const uint8_t *at = p, *end = p + len, *nal;
+    Unit *u = NULL;
+    size_t k, done = 0;
+    BitsOut o;
+    while ((nal = next_nal(&at, end, &k))) {
+        if (!k || (nal[0] & 31) != 7 || !sps_in_order(nal, k, &o)) continue;
+        size_t before = (size_t)(nal - p) - done, used = u ? u->n : 0;
+        Unit *more = realloc(u, sizeof *u + used + (len - done) + o.n + 64);
+        if (!more) break;
+        u = more;
+        memcpy(u->data + used, p + done, before);
+        memcpy(u->data + used + before, o.p, o.n);
+        u->n = used + before + o.n;
+        done += before + k;
+    }
+    if (!u) return NULL;
+    memcpy(u->data + u->n, p + done, len - done);       /* there was room for it from the start */
+    u->n += len - done;
+    memset(u->data + u->n, 0, 64);
+    u->next = NULL;
+    u->us = us;
+    u->end = 0;
+    return u;
+}
+
 static void one_unit(Decoder *d, const Unit *u) {
     int idr = 0, key = 1;
     if (d->codec == H264) {
@@ -1008,7 +1101,9 @@ static void *work(void *arg) {
     int ok = begin(d);
     if (ok && d->codec == H264 && d->nsetup) {
         int idr, key;
-        if (!read_headers(d, d->setup, d->nsetup, &idr, &key) && !d->big) ok = 0;
+        Unit *v = d->as_sent ? in_order(d->setup, d->nsetup, 0) : NULL;
+        if (!read_headers(d, v ? v->data : d->setup, v ? v->n : d->nsetup, &idr, &key) && !d->big) ok = 0;
+        free(v);
     }
     if (!ok) set_failed(d, ST_FAILED);
     pthread_mutex_lock(&d->mu);
@@ -1043,7 +1138,11 @@ static void *work(void *arg) {
         if (u->end) {
             if (ok) { drain(d); rate_end(d); }
             start_over(d);
-        } else if (ok) one_unit(d, u);
+        } else if (ok) {
+            Unit *v = d->as_sent ? in_order(u->data, u->n, u->us) : NULL;
+            one_unit(d, v ? v : u);
+            free(v);
+        }
         free(u);
         pthread_mutex_lock(&d->mu);
     }
@@ -1080,6 +1179,8 @@ static int d_open(CbCtx *c, int32_t codec, CbSlice setup, int32_t n, int32_t *ou
 #endif
     if (n < 0 || (uint32_t)n > setup.n) return CB_E_BOUNDS;
     if (n > 1 << 20) return CB_E_TOOBIG;
+    int as_sent = codec == H264_LIVE;
+    if (as_sent) codec = H264;
     if (codec != H264 && codec != AAC) return CB_E_NOTFOUND;
     int slot = 1, aot = 0, rate = 0, channels = 0;
     if (codec == AAC && !parse_asc(setup.p, (size_t)n, &aot, &rate, &channels)) return CB_E_NOTFOUND;
@@ -1093,6 +1194,7 @@ static int d_open(CbCtx *c, int32_t codec, CbSlice setup, int32_t n, int32_t *ou
     memcpy(d->setup, setup.p, (size_t)n);
     d->nsetup = (size_t)n;
     d->codec = codec;
+    d->as_sent = as_sent;
     d->aot = aot;
     d->rate = rate;
     d->channels = channels;

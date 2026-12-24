@@ -71,7 +71,7 @@ static void movie_started(int failed) {
     start_file = NULL;
 }
 
-/* SDL drains 512 stereo frames at a time, including silence. Copy only
+/* The device takes some hundred stereo frames at a time, including silence. Copy only
  * into free slots. The audio thread never allocates or waits for a lock. */
 enum { AUDIO_SLOTS = 128, AUDIO_FRAMES = 512 };
 typedef struct { uint64_t time; uint32_t frames; float samples[AUDIO_FRAMES*2]; } MovieSound;
