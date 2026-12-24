@@ -10,7 +10,7 @@ d=$(mktemp -d /tmp/cbang-devices.XXXXXX)
 mkdir "$d/changeable"
 main=$d/changeable/main.cbang
 cleanup() {
-    for n in 1 2 3 4; do "$cb" quit "$d@$n" >/dev/null 2>&1 || true; done
+    for n in 1 2 3 4 5 6 7 8 9 10; do "$cb" quit "$d@$n" >/dev/null 2>&1 || true; done
     wait
     rm -rf "$d"
 }
@@ -694,7 +694,23 @@ unset CBANG_TEST_SPARE_SLOW_MS
 begin 4 -- seventh
 printed 4 "edited 1 seventh env 4"
 if grep -q init "$d/out4"; then fail "it did not wait for the copy on its way"; fi
-for n in 1 2 3 4 5 6; do "$cb" quit "$d@$n" >/dev/null 2>&1 || true; done
+# a copy that waits on one display is not for a start on another
+if [ "$(uname -s)" != Darwin ]; then
+    i=0; until "$cb" status "$d" | grep -q " waits$"; do i=$((i+1)); [ "$i" -lt 500 ] || fail "none waits after the seventh"; sleep 0.02; done
+    there=$(copy_pid)
+    DISPLAY=:7654 begin 5 -- eighth
+    printed 5 " eighth env 5"
+    has "$(cat "$d/out5")" "^init false"
+    kill -0 "$there" || fail "the copy on the first display is gone"
+    i=0; until [ "$("$cb" status "$d" | grep -c " waits$")" = 2 ]; do i=$((i+1)); [ "$i" -lt 500 ] || fail "not one that waits on each display"; sleep 0.02; done
+    DISPLAY=:7654 begin 6 -- ninth
+    printed 6 " ninth env 6"
+    if grep -q init "$d/out6"; then fail "it did not take the copy on its display"; fi
+    still=
+    for f in /tmp/cbang-*.spare; do read -r _ p < "$f" && [ "$p" = "$there" ] && still=1; done
+    [ -n "$still" ] || fail "the copy on the first display was taken"
+fi
+for n in 1 2 3 4 5 6 7 8 9 10; do "$cb" quit "$d@$n" >/dev/null 2>&1 || true; done
 wait
 if "$cb" "$d" --headless --spare >/dev/null 2>&1; then fail "--spare without --many"; fi
 echo "devices: ok"

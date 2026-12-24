@@ -6,7 +6,7 @@
  * shown. The start stays until the program ends, as if it were the program: it returns what it returned, and
  * a signal to it ends the program. It also starts the copy that waits next.
  *
- * Which copy waits is in one small file. Whoever takes it renames that file first, so nobody else can. */
+ * Which copy waits is in one small file, on Linux one for each display: a window can't move to another. Whoever takes it renames that file first, so nobody else can. */
 
 typedef struct { char stamp[64], options[17], source[17], assets[17]; } SpareKind;      /* a start and a copy have to agree on these */
 
@@ -19,8 +19,19 @@ static char **own_options;              /* cbang's own arguments of this start, 
 
 static void spare_slot(char *out, size_t n) {
     sock_name(prog_dir, 1, out, n);
-    char *end = strrchr(out, '.');
-    if (end) snprintf(end, n - (size_t)(end - out), ".spare");
+    char *end = strrchr(out, '.'), display[17] = "";
+#ifndef __APPLE__                       /* there it says nothing of where windows go */
+    static const char *const names[] = { "DISPLAY", "WAYLAND_DISPLAY" };
+    uint64_t h = FNV_SEED;
+    int any = 0;
+    for (int i = 0; i < 2; i++) {
+        const char *v = getenv(names[i]);
+        if (v && *v) any = 1;
+        h = fnv1a(v ? v : "", v ? strlen(v) + 1 : 1, h);
+    }
+    if (any) hash_hex(h, display);
+#endif
+    if (end) snprintf(end, n - (size_t)(end - out), "%s%s.spare", *display ? "-" : "", display);
 }
 
 /* the copy and the process a slot names; 0 if it is not there, or not ours */
