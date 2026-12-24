@@ -360,6 +360,8 @@ static pthread_cond_t au_cv = PTHREAD_COND_INITIALIZER;
 static int au_running, au_stop, au_wanted;      /* under au_mu; wanted: something was pushed since the last try */
 static char au_name[64] = "cbang", au_role[64] = "game";       /* under au_mu: what mixers know the sound by */
 static int au_renamed;                  /* under au_mu: since the device was opened */
+#define AU_OWN 10000                    /* ms */
+static int64_t au_own = -AU_OWN;        /* when cbang's own output last worked; the sound's thread only */
 
 static void au_close(void) {
     pthread_mutex_lock(&sound_mu);
@@ -378,10 +380,13 @@ static int au_open(void) {
     pthread_mutex_unlock(&au_mu);
     const char *how = getenv("CBANG_SOUND");            /* "sdl": by SDL, as where there is no other way */
     if (!(how && !strcmp(how, "sdl")) && !getenv("SDL_AUDIODRIVER") && speaker_open(au_fill, name, role)) {
-        __atomic_store_n(&au_beat, sound_ms(), __ATOMIC_RELAXED);
+        __atomic_store_n(&au_beat, au_own = sound_ms(), __ATOMIC_RELAXED);
         __atomic_store_n(&au_state, AU_OPEN, __ATOMIC_SEQ_CST);
         return SOUND_OPEN;
     }
+    /* The sound server is going down, or up: SDL (3.4.4) waits for ever for a PipeWire that goes away while it
+     * says hello, and PulseAudio's end of it goes first. */
+    if (sound_ms() - au_own < AU_OWN) return SOUND_NONE;
     SDL_SetHint("SDL_AUDIO_DEVICE_APP_NAME", name);
     SDL_SetHint("SDL_AUDIO_DEVICE_STREAM_ROLE", role);
     SDL_AudioSpec want;
@@ -402,7 +407,11 @@ static int au_open(void) {
 }
 
 static int au_there(void) {
-    if (!au_dev) return speaker_there(__atomic_load_n(&au_beat, __ATOMIC_RELAXED));
+    if (!au_dev) {
+        int there = speaker_there(__atomic_load_n(&au_beat, __ATOMIC_RELAXED));
+        if (there) au_own = sound_ms();
+        return there;
+    }
     pthread_mutex_lock(&sound_mu);
     int there = sound_there(au_dev, 0, __atomic_load_n(&au_beat, __ATOMIC_RELAXED));
     pthread_mutex_unlock(&sound_mu);

@@ -31,7 +31,7 @@ def until(f, why):
 def server():
     servers.append(start('pipewire')); until(lambda: 'core.name' in ask('pw-cli', 'info', '0'), 'the server does not start')
     servers.append(start('wireplumber', '-p', 'policy'))
-    if own: servers.append(start('pipewire-pulse')); until(lambda: os.path.exists(f'{run}/pulse/native'), 'no server for PulseAudio')
+    if own: servers.append(start('pipewire-pulse')); until(lambda: 'Server Name' in ask('pactl', 'info') if shutil.which('pactl') else os.path.exists(f'{run}/pulse/native'), 'no server for PulseAudio')
 def down():
     for p in reversed(servers): stop(p)
     servers.clear()
