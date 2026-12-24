@@ -7,6 +7,7 @@
 #include "gpu_shader.h"
 #import <Metal/Metal.h>
 #import <dispatch/dispatch.h>
+#import <QuartzCore/CABase.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <math.h>
 #include <pthread.h>
@@ -129,6 +130,7 @@ static pthread_mutex_t canvas_mu = PTHREAD_MUTEX_INITIALIZER;   /* the presenter
  * They change places when a tick that drew ends, so the window never shows a
  * frame the program is halfway through, and nothing is copied. */
 static int front_ready;     /* front holds a finished frame */
+static double front_begun;  /* when its tick was due to begin (CACurrentMediaTime) */
 static int carry;           /* the canvas does not hold the last frame's picture: a pass that keeps what is there must fetch it first */
 static int canvas_aa, canvas_made_aa;   /* antialiased: passes on the screen draw four samples a pixel, averaged into the canvas */
 static int surface_ok;
@@ -2104,6 +2106,7 @@ static void frame_over(void) {
         canvas = front;
         front = t;
         front_ready = 1;
+        front_begun = CACurrentMediaTime() - (ms_now() - floor_refresh_at()) / 1000;
         pthread_mutex_unlock(&canvas_mu);
         carry = !canvas_aa;     /* antialiased passes write every pixel of the canvas from their own picture */
     }
@@ -2297,8 +2300,10 @@ static int present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     if (!cb) return 0;
     id<MTLTexture> src;
+    double begun = 0;
     if (show_canvas) {
         pthread_mutex_lock(&canvas_mu);
+        begun = front_begun;
         src = front_ready ? [[front retain] autorelease] : nil;
         pthread_mutex_unlock(&canvas_mu);
         if (!src) return 0;
@@ -2353,6 +2358,7 @@ static int present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
         pthread_mutex_unlock(&canvas_mu);
         if (!current) return 0;
     }
+    if (show_canvas) [drawable addPresentedHandler:^(id<MTLDrawable> d) { floor_displayed(begun, d.presentedTime); }];
     [cb presentDrawable:drawable];
     [cb commit];
     return 1;

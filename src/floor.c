@@ -143,6 +143,10 @@ static uint64_t presents, slow_presents, skipped_presents;
 static uint64_t pictures;               /* of the presents: a boot picture, or one the program drew; not the empty window */
 static uint64_t missed_refreshes, shown_at;    /* refreshes that went by without a new frame; the refresh count as the last frame was shown */
 static double present_sum, present_max, window_busy_max;
+/* what the display itself says of the pictures it was given (floor_displayed) */
+static uint64_t displayed, repeated, replaced, never_shown;     /* replaced: by the next one, before the window could take it */
+static unsigned displayed_after[256];   /* from the start of its tick to the display, in quarters of a ms */
+static double displayed_at;
 
 /* the display's refreshes, as a signal the game thread can wait for */
 static pthread_mutex_t vb_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -189,6 +193,31 @@ int floor_refresh_new(void) {
     return yes;
 }
 
+/* A picture of the program's came on the display at `at` (0: never), of the ticks that were due to begin at `begun`, both
+ * in seconds by the same clock. Called from a thread of the system's. */
+void floor_displayed(double begun, double at) {
+    double period = __atomic_load_n(&display_us, __ATOMIC_RELAXED) / 1e6;
+    pthread_mutex_lock(&stats_mu);
+    if (at <= 0) never_shown++;
+    else {
+        displayed++;
+        double n = period > 0 && displayed_at > 0 && at > displayed_at ? floor((at - displayed_at) / period + 0.5) : 0;
+        if (n > 1 && n < 60 && !cb_waiting()) repeated += (uint64_t)n - 1;
+        if (at > displayed_at) displayed_at = at;
+        int q = (int)((at - begun) * 4000);
+        displayed_after[q < 0 ? 0 : q > 255 ? 255 : q]++;
+    }
+    pthread_mutex_unlock(&stats_mu);
+}
+
+/* the time within which `part` of the pictures came on the display, in ms */
+static double displayed_within(double part) {
+    uint64_t left = (uint64_t)ceil(displayed * part);
+    int q = 0;
+    while (q < 255 && left > displayed_after[q]) left -= displayed_after[q++];
+    return (q + 1) / 4.0;
+}
+
 void floor_skip_refreshes(void) {
     pthread_mutex_lock(&vb_mu);
     vb_seen = vb_count;
@@ -228,6 +257,9 @@ void floor_window_stats(Buf *b, double frame) {
     buf_printf(b, "present   n %-8llu avg %-7.3f max %-8.3f %llu longer than one frame, %llu skipped while hidden or stalled\n", (unsigned long long)presents,
                present_sum / (double)presents, present_max, (unsigned long long)slow_presents, (unsigned long long)skipped_presents);
     if (display_us) buf_printf(b, "display   %llu of its refreshes went by without a new frame\n", (unsigned long long)missed_refreshes);
+    if (displayed) buf_printf(b, "on it     %llu pictures shown, %llu refreshes repeated one, %llu pictures never came on (%llu replaced by the next); shown after their tick began: p50 %.1f, p99 %.1f ms (%.1f and %.1f refreshes)\n",
+                              (unsigned long long)displayed, (unsigned long long)repeated, (unsigned long long)(never_shown + replaced), (unsigned long long)replaced,
+                              displayed_within(0.5), displayed_within(0.99), display_us ? displayed_within(0.5) * 1000 / display_us : 0, display_us ? displayed_within(0.99) * 1000 / display_us : 0);
     buf_printf(b, "window    the longest the window thread was away from the OS event loop: %.3f\n", window_busy_max);
     if (window_at > 0)
         buf_printf(b, "start     after the process began: window open at %.0f ms, boot picture shown at %.0f ms, the program's first frame at %.0f ms\n",
@@ -242,6 +274,8 @@ void floor_window_stats(Buf *b, double frame) {
 void floor_window_stats_reset(void) {
     pthread_mutex_lock(&stats_mu);
     presents = slow_presents = skipped_presents = 0;
+    displayed = repeated = replaced = never_shown = 0;
+    memset(displayed_after, 0, sizeof displayed_after);
     missed_refreshes = 0;
     present_sum = present_max = window_busy_max = 0;
     pthread_mutex_unlock(&stats_mu);
@@ -2471,12 +2505,14 @@ void floor_publish(void) {
             published = n;
         }
         pthread_mutex_lock(&shown_mu);
+        int late = shown_dirty && !shown_boot;
         if (!show_gpu) memcpy(shown_fb, fb, (size_t)fbw * (size_t)fbh * sizeof *fb);
         shown_is_gpu = show_gpu;
         shown_boot = 0;
         shown_dirty = 1;
         pthread_cond_signal(&shown_cv);
         pthread_mutex_unlock(&shown_mu);
+        if (late) { pthread_mutex_lock(&stats_mu); replaced++; pthread_mutex_unlock(&stats_mu); }
         return;
     }
     int gw = 0, gh = 0;
