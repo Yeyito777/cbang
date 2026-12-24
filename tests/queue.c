@@ -18,7 +18,7 @@ typedef struct { double p50; int repeats, left; double fastest; } Result;
 static double gauss(void) { double s = 0; for (int i = 0; i < 12; i++) s += rand() / (RAND_MAX + 1.0); return s - 6; }
 static int by_size(const void *a, const void *b) { double x = *(double *)a, y = *(double *)b; return x < y ? -1 : x > y; }
 
-static double begun[MOST], took[MOST], shown[MOST], wait[MOST];
+static double begun[MOST], took[MOST], shown[MOST], waited[MOST];
 static int picture[MOST];
 static int made;
 static double slid, start;      /* how much later than at first the ticks begin (src/floor.c's tell_main); when the next would without it */
@@ -73,12 +73,12 @@ static Result run(const Case *c, int on, int n) {
         if (m) { int gap = (int)((at - shown[m - 1]) / P + 0.5); if (gap > 1) r.repeats += gap - 1; }
         picture[m] = i;
         shown[m] = at;
-        wait[m++] = at - begun[i];
+        waited[m++] = at - begun[i];
         last = i;
         free_at = t + 0.0003;
     }
-    qsort(wait + m / 2, (size_t)(m - m / 2), sizeof *wait, by_size);
-    r.p50 = wait[m / 2 + (m - m / 2) / 2] * 1000;
+    qsort(waited + m / 2, (size_t)(m - m / 2), sizeof *waited, by_size);
+    r.p50 = waited[m / 2 + (m - m / 2) / 2] * 1000;
     return r;
 }
 
