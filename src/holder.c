@@ -1210,7 +1210,8 @@ static void copy_into_zeros(uint8_t *dst, const uint8_t *src, size_t n) {
     static const uint8_t zeros[4096];
     size_t at = 0;
     while (at < n) {
-        size_t k = n - at < sizeof zeros ? n - at : sizeof zeros;
+        size_t k = sizeof zeros - ((uintptr_t)(dst + at) & (sizeof zeros - 1));     /* up to the end of the new memory's page */
+        if (k > n - at) k = n - at;
         if (memcmp(src + at, zeros, k)) memcpy(dst + at, src + at, k);
         at += k;
     }
@@ -1234,7 +1235,7 @@ static int conv_struct(Mig *g, int ni, const uint8_t *op, uint8_t *np) {
              (nf->kind == CB_K_STRUCT && g->same[nf->ref]) || (nf->kind == CB_K_ENUM && enum_same(g, nf->ref)))) {
             size_t bytes = (size_t)n * nf->elem_size;
             /* a plain field with no default is still all zeros in the new value */
-            if (bytes >= 65536 && nf->kind != CB_K_STRUCT && !nf->has_default) copy_into_zeros(nq0, oq0, bytes);
+            if (bytes >= 65536 && (nf->kind == CB_K_STRUCT ? !needs_init(g->nm, &g->nm->types[nf->ref]) : !nf->has_default)) copy_into_zeros(nq0, oq0, bytes);
             else memcpy(nq0, oq0, bytes);
             continue;
         }
@@ -2338,7 +2339,16 @@ static void do_restart(void) {
 /* compiles the program and loads it: before the window opens with no window, after it with one */
 static int prepare(const char *dir) {
     CompileResult res;
-    if (cb_compile_cached(dir, &res) && cb_compile(dir, NULL, NULL, NULL, 0, &res)) {
+    int cached = !cb_compile_cached(dir, &res);
+    if (!cached) {                      /* by a process of its own: what the compiler takes, 60 MB and more, is not given back */
+        char *argv[] = { (char *)self_path(), "--cbang", "compile", (char *)dir, NULL };
+        pid_t pid;
+        if (!posix_spawn(&pid, self_path(), NULL, NULL, argv, environ)) {
+            while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) { }
+            cached = !cb_compile_cached(dir, &res);
+        }
+    }
+    if (!cached && cb_compile(dir, NULL, NULL, NULL, 0, &res)) {        /* here, where it says what is wrong */
         fputs(cb_diag.p ? cb_diag.p : "", stderr);
         fprintf(stderr, "cbang: %s does not compile\n", dir);
         return 1;

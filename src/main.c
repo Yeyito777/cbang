@@ -491,6 +491,10 @@ int main(int argc, char **argv) {
         if (argc != 3) { usage(); return 1; }
         return build_fresh(argv[2], 1);
     }
+    if (!strcmp(cmd, "compile") && argc == 3) {         /* for a start (holder.c), which says what is wrong itself */
+        CompileResult res;
+        return cb_compile(argv[2], NULL, NULL, NULL, 0, &res) != 0;
+    }
     if (!strcmp(cmd, "emit")) {
         if (argc != 3) { usage(); return 1; }
         char *c = cb_emit_only(argv[2]);
