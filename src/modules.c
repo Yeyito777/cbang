@@ -20,7 +20,9 @@ static void resolve_use(Program *p, ModuleRef ref) {
             if (f) e->name = f->name;
         } else {
             const char *full = nmap_get(&ref.scope->values, e->name);
+            Func *f = full ? NULL : nmap_get(&ref.scope->functions, e->name);
             if (full) e->name = full;
+            else if (f && f->is_export) e->name = f->name;      /* its address, for C */
         }
     } else {
         Module *owner = nmap_get(&p->private_names, e->name);

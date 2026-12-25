@@ -90,9 +90,14 @@ static void *cfiles_sweep(void *arg) {
 }
 
 /* before init, on the thread that runs it */
+static uintptr_t own_thread;
 static void cfiles_first(void) {
     const CbCFiles *c = cur.cfiles;
+#ifdef __linux__
+    own_thread = cb_self();
+#endif
     if (!c) return;
+    *c->env = (CbExportEnv){ &ctx, tick_budget, own_thread };
     cfiles_keep(c);
     cfiles_drop(base_of(c), 0);
     cfiles_construct(c);
@@ -108,6 +113,7 @@ static void cfiles_prepare(const Lib *l) {
         mprotect((void *)a, b - a, PROT_READ | PROT_WRITE);
     }
     if (!c) return;
+    *c->env = (CbExportEnv){ &ctx, tick_budget, own_thread };
     cfiles_drop(base_of(c), 0);
     uint32_t sum = 0;           /* read now, so that the swap need not wait for the disk */
     for (uint64_t i = 0; i < c->nslots; i += 64) sum += c->slots[i].slot;

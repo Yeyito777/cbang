@@ -22,6 +22,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "rt.h"
+extern const unsigned char cb_rt_h[];
+extern const unsigned int cb_rt_h_len;
 
 /* raised with every change of what cfront.c, cfemit.c or clayout.c write */
 #define CF_VERSION "cf9"
@@ -38,7 +41,11 @@ typedef struct {
     const char *plan, *mem_plan;
     const char *code_o, *mem_o;
     int need_code, need_mem, have_pp;
+    const char *gen;        /* its text, if the compiler wrote it: the functions of a C! file that knows C's names (cinc.c) */
+    const char *unit;       /* what its names for the linker are made of: x.cbang is what x.c was */
+    const char *su;         /* gen: how much stack its functions use, as the C compiler says */
 } Unit;
+typedef struct { const char *what, *flags; int skip; } FlagLine;
 struct CfBuild {
     const char *dir;        /* changeable/ */
     Src *src; int nsrc;
@@ -48,6 +55,7 @@ struct CfBuild {
     const char *from;       /* the version that is running, or NULL */
     LProg *prog;
     const char **clearing; int nclearing;       /* functions c.flags says return cleared memory */
+    FlagLine *fl; int nfl, flags_read;
     const char *cache, *tmp;
 };
 
@@ -90,12 +98,12 @@ static int flag_ok(const char *f) {
 static int under(const char *path, const char *dir) { size_t n = strlen(dir); while (n && dir[n - 1] == '/') n--; return !strncmp(path, dir, n) && (!path[n] || path[n] == '/'); }
 
 static int read_flags(CfBuild *b) {
+    if (b->flags_read) return b->flags_read < 0 ? -1 : 0;
+    b->flags_read = 1;
     char *text = read_file(xfmt("%s/c.flags", b->dir), NULL);
-    if (!text) text = xstrdup("");
-    int line = 0, bad = 0;
-    int *skip = xalloc(sizeof(int) * (size_t)(b->nu + 1));
-    for (int i = 0; i < b->nu; i++) b->u[i].flags = "-std=gnu11 -O2 -I.";
-    for (char *s = text; s && *s && !bad;) {
+    if (!text) return 0;
+    int line = 0;
+    for (char *s = text; s && *s;) {
         char *eol = strchr(s, '\n');
         if (eol) *eol = 0;
         line++;
@@ -115,20 +123,39 @@ static int read_flags(CfBuild *b) {
         buf_puts(&f, "");
         if (skips) { char *e = s + strlen(s); while (e > s && e[-1] == ' ') *--e = 0; }
         else for (char *w = strtok_r(s, " \t\r", &save); w; w = strtok_r(NULL, " \t\r", &save)) {
-            if (!flag_ok(w)) { diag(nowhere, "changeable/c.flags line %d: %s is not a flag that can be given here (-D -U -I -O -f -m -W -g -std= -pthread)", line, w); bad = 1; break; }
+            if (!flag_ok(w)) { diag(nowhere, "changeable/c.flags line %d: %s is not a flag that can be given here (-D -U -I -O -f -m -W -g -std= -pthread)", line, w); b->flags_read = -1; return -1; }
             buf_printf(&f, " '%s'", w);
         }
-        for (int i = 0; i < b->nu; i++) {
-            if (!under(b->u[i].path, what)) { if (*what) continue; }
-            if (skips) skip[i] = 1;
-            else if (f.n) b->u[i].flags = xfmt("%s%s", b->u[i].flags, f.p);
-        }
+        FlagLine l = { what, f.p, skips };
+        if (skips || f.n) PUSH(b->fl, b->nfl, l);
         s = eol ? eol + 1 : NULL;
     }
+    return 0;
+}
+
+/* for one file; NULL: it is not a part of the program */
+static const char *flags_of(CfBuild *b, const char *path) {
+    const char *f = "-std=gnu11 -O2 -I.";
+    for (int i = 0; i < b->nfl; i++) {
+        const FlagLine *l = &b->fl[i];
+        if (*l->what && !under(path, l->what)) continue;
+        if (l->skip) return NULL;
+        f = xfmt("%s%s", f, l->flags);
+    }
+    return f;
+}
+
+static int use_flags(CfBuild *b) {
+    if (read_flags(b)) return -1;
     int n = 0;
-    for (int i = 0; i < b->nu; i++) if (!skip[i]) b->u[n++] = b->u[i];
+    for (int i = 0; i < b->nu; i++) {
+        Unit *u = &b->u[i];
+        u->flags = flags_of(b, u->path);
+        if (!u->flags && u->gen) u->flags = "-std=gnu11 -O2 -I.";
+        if (u->flags) b->u[n++] = *u;
+    }
     b->nu = n;
-    return bad ? -1 : 0;
+    return 0;
 }
 
 static int any_in(const char *dir, int depth) {
@@ -147,8 +174,8 @@ static int any_in(const char *dir, int depth) {
 }
 int cfb_any(const char *changeable) { return any_in(changeable, 0); }
 
-CfBuild *cfb_open(const char *changeable) {
-    if (!cfb_any(changeable)) return NULL;
+CfBuild *cfb_open(const char *changeable, int also) {
+    if (!also && !cfb_any(changeable)) return NULL;
     CfBuild *b = xalloc(sizeof *b);
     b->dir = xstrdup(changeable);
     scan(b, "");
@@ -161,9 +188,22 @@ CfBuild *cfb_open(const char *changeable) {
         free(text);
         nmap_put(&b->by_path, b->src[i].path, &b->src[i]);
         b->names = fnv1a(b->src[i].path, strlen(b->src[i].path) + 1, b->names);
-        if (has_end(b->src[i].path, ".c")) { Unit u = { .path = b->src[i].path }; PUSH(b->u, b->nu, u); }
+        if (has_end(b->src[i].path, ".c")) { Unit u = { .path = b->src[i].path, .unit = b->src[i].path }; PUSH(b->u, b->nu, u); }
     }
     return b;
+}
+
+int cfb_units(const CfBuild *b) { return b->nu; }
+
+/* The functions of a C! file as C, one more file of the program. */
+int cfb_add(CfBuild *b, const char *path, const char *text, Loc loc) {
+    char *c = xstrdup(path);
+    c[strlen(c) - strlen("bang")] = 0;          /* x.cbang: x.c */
+    for (int i = 0; i < b->nu; i++)
+        if (!strcmp(b->u[i].path, c)) { diag(loc, "%s and %s are the same part of the program, in C and in C!: one of them has to go", c, path); return -1; }
+    Unit u = { .path = xstrdup(path), .unit = c, .gen = text };
+    PUSH(b->u, b->nu, u);
+    return 0;
 }
 
 uint64_t cfb_hash(const CfBuild *b) {
@@ -263,6 +303,7 @@ static uint64_t unit_key(const CfBuild *b, const Unit *u) {
     uint64_t h = fnv1a(CF_VERSION, strlen(CF_VERSION) + 1, cc_id());
     h = fnv1a(u->path, strlen(u->path) + 1, h);
     h = fnv1a(u->flags, strlen(u->flags) + 1, h);
+    if (u->gen) h = fnv1a(u->gen, strlen(u->gen) + 1, h);
     return fnv1a(&b->names, sizeof b->names, h);
 }
 
@@ -296,7 +337,14 @@ static uint64_t read_dep(const CfBuild *b, const Unit *u) {
 
 static const char *pp_path(const CfBuild *b, const Unit *u) { return xfmt("%s/%s.i", b->tmp, hex(fnv1a(u->path, strlen(u->path), FNV_SEED))); }
 
+static const char *gen_path(const CfBuild *b, const Unit *u) { return xfmt("%s/%s.gen.c", b->tmp, hex(fnv1a(u->path, strlen(u->path), FNV_SEED))); }
 static int preprocess(CfBuild *b, Unit *u, int i) {
+    if (u->gen) {
+        const char *slash = strrchr(u->path, '/'), *src = gen_path(b, u);
+        if (write_file(src, u->gen, strlen(u->gen))) return -1;
+        return sh(xfmt("cd '%s' && %s -E -D__CBANG__=1 -iquote '%.*s' %s -isystem '%s' '%s' -o '%s' 2> '%s/%d.err'", b->dir, cc_name(), slash ? (int)(slash - u->path) : 1, slash ? u->path : ".",
+                       u->flags, b->cache, src, pp_path(b, u), b->tmp, i));
+    }
     if (!sh(xfmt("cd '%s' && %s -E -D__CBANG__=1 %s '%s' -o '%s' 2> '%s/%d.err'", b->dir, cc_name(), u->flags, u->path, pp_path(b, u), b->tmp, i))) return 0;
     return -1;
 }
@@ -311,7 +359,7 @@ static int write_dep(CfBuild *b, Unit *u, const char *text, size_t n, int i) {
         const char *q = memchr(s, '"', 24), *e = q ? strchr(q + 1, '"') : NULL;
         if (!e || q[1] == '<') continue;
         char *name = xstrndup(q + 1, (size_t)(e - q - 1));
-        if (nmap_get(&seen, name)) { free(name); continue; }
+        if (nmap_get(&seen, name) || (u->gen && (!strcmp(name, u->path) || !strcmp(name, gen_path(b, u))))) { free(name); continue; }
         nmap_put(&seen, name, name);
         size_t len = strlen(name);
         if (len && name[len - 1] == '/') continue;              /* the directory it was compiled in */
@@ -335,7 +383,7 @@ static int write_dep(CfBuild *b, Unit *u, const char *text, size_t n, int i) {
 }
 
 static const char *sum_of(const CfBuild *b, const Unit *u, uint64_t pp) {
-    uint64_t h = fnv1a(u->path, strlen(u->path) + 1, fnv1a(CF_VERSION, strlen(CF_VERSION) + 1, FNV_SEED));
+    uint64_t h = fnv1a(u->unit, strlen(u->unit) + 1, fnv1a(CF_VERSION, strlen(CF_VERSION) + 1, FNV_SEED));
     return xfmt("%s/%s.sum", b->cache, hex(fnv1a(&pp, sizeof pp, h)));
 }
 
@@ -354,7 +402,7 @@ static int job_read(CfBuild *b, int i) {
     u->pp = hash_pp(u, text, n);
     const char *sum = sum_of(b, u, u->pp);
     if (!file_exists(sum)) {
-        CEmit o = { .unit = u->path };
+        CEmit o = { .unit = u->unit };
         CUnit *c = cf_open(u->path, text, n, &o);
         if (c->nerr) { fail(b, i, xfmt("%s\n(cbang could not read this C)", c->err)); return 1; }
         char *s = cf_summary(c, &o);
@@ -379,11 +427,15 @@ static const char *cg_flags(const char *flags) {        /* without what the prep
 /* -falign-functions: which cache line a hot loop shares with what is chance otherwise, and chance is worth 3 % either way */
 #define CG "-w -fPIC -fno-semantic-interposition -ftls-model=initial-exec -falign-functions=64 -fpreprocessed"
 
+/* what C!'s arithmetic and memory need besides (compile.c) */
+#define CG_GEN " -fwrapv -fno-strict-aliasing -fno-math-errno -fstack-usage"
+
 static int compile(CfBuild *b, const Unit *u, int i, const char *text, const char *o) {
     char *c = xfmt("%s/%d.c", b->tmp, i), *tmp = xfmt("%s/%d.o", b->tmp, i);
     if (write_file(c, text, strlen(text))) { fail(b, i, xfmt("cannot write %s", c)); return 1; }
-    if (sh(xfmt("%s %s " CG " -c '%s' -o '%s' 2> '%s/%d.err'", cc_name(), cg_flags(u->flags), c, tmp, b->tmp, i))) return 1;
+    if (sh(xfmt("%s %s " CG "%s -c '%s' -o '%s' 2> '%s/%d.err'", cc_name(), cg_flags(u->flags), u->gen ? CG_GEN : "", c, tmp, b->tmp, i))) return 1;
     if (!getenv("CBANG_KEEP_C")) unlink(c);
+    if (u->gen && o == u->code_o && rename(xfmt("%s/%d.su", b->tmp, i), u->su)) { fail(b, i, xfmt("cannot write %s", u->su)); return 1; }
     if (rename(tmp, o)) { fail(b, i, xfmt("cannot write %s", o)); return 1; }
     return 0;
 }
@@ -396,7 +448,7 @@ static int job_write(CfBuild *b, int k) {
     size_t n;
     char *text = read_file(pp_path(b, u), &n);
     if (!text || hash_pp(u, text, n) != u->pp) { fail(b, i, xfmt("%s changed while it was compiled; run this again", u->path)); return 1; }
-    CEmit o = { .unit = u->path, .plan = u->mem_plan ? xfmt("%s%s", u->plan, u->mem_plan) : u->plan };
+    CEmit o = { .unit = u->unit, .plan = u->mem_plan ? xfmt("%s%s", u->plan, u->mem_plan) : u->plan };
     CUnit *c = cf_open(u->path, text, n, &o);
     if (c->nerr) { fail(b, i, c->err); return 1; }
     if (u->need_code && compile(b, u, i, cf_code(c, &o), u->code_o)) return 1;
@@ -449,7 +501,8 @@ static void plan_unit(CfBuild *b, Unit *u) {
     uint64_t h = fnv1a(&u->pp, sizeof u->pp, unit_key(b, u) ^ b->names);
     h = fnv1a(CG, strlen(CG), fnv1a(code.p, code.n, h));
     u->code_o = xfmt("%s/%s.o", b->cache, hex(h));
-    u->need_code = !file_exists(u->code_o);
+    u->su = u->gen ? xfmt("%s/%s.su", b->cache, hex(h)) : NULL;
+    u->need_code = !file_exists(u->code_o) || (u->su && !file_exists(u->su));
     if (mem.n) {
         u->mem_o = xfmt("%s/%s.o", b->cache, hex(fnv1a(mem.p, mem.n, h)));
         u->need_mem = !file_exists(u->mem_o);
@@ -483,6 +536,7 @@ static char *stubs(CfBuild *b, const char *code, const char *from, LProg *was) {
         f->lib = code;
         f->slot = own++;
     }
+    buf_printf(&s, "\t.globl cb_export_env\n\t.hidden cb_export_env\n\t.type cb_export_env, %%object\n\t.size cb_export_env, %d\ncb_export_env:\n\t.zero %d\n", (int)sizeof(CbExportEnv), (int)sizeof(CbExportEnv));
     int slots = 0, images = 0, ctors = 0;
     /* as numbers, not as addresses: those would be memory of its own for every version, and a name to look up each */
     buf_puts(&s, "\t.section .rodata, \"a\", %progbits\n\t.p2align 2\n.Lslots:\n");
@@ -512,7 +566,7 @@ static char *stubs(CfBuild *b, const char *code, const char *from, LProg *was) {
         buf_printf(&s, "\t.quad %s\n", p->ctors[i]);
         ctors++;
     }
-    buf_printf(&s, "\t.globl cb_cfiles\n\t.type cb_cfiles, %%object\n\t.size cb_cfiles, %d\ncb_cfiles:\n\t.quad %d, .Lcode, .Lfrom, %d, .Lslots, %d, .Limages, %d, .Lctors, %d, .Llibs, %d, .Lown\n",
+    buf_printf(&s, "\t.globl cb_cfiles\n\t.type cb_cfiles, %%object\n\t.size cb_cfiles, %d\ncb_cfiles:\n\t.quad %d, .Lcode, .Lfrom, %d, .Lslots, %d, .Limages, %d, .Lctors, %d, .Llibs, %d, .Lown, cb_export_env\n",
                (int)sizeof(CbCFiles), CB_CFILES, slots, images, ctors, p->nlibs, own);
     buf_printf(&s, "\t.globl cb_code_id\n\t.type cb_code_id, %%object\n\t.size cb_code_id, 17\ncb_code_id:\n.Lcode:\t.asciz \"%s\"\n.Lfrom:\t.asciz \"%s\"\n\t.section .note.GNU-stack, \"\", %%progbits\n", code, from ? from : "");
     return s.p;
@@ -569,6 +623,62 @@ static void used(const char *path) {
     if (!stat(path, &st) && time(NULL) - st.st_mtime > 86400) utimensat(AT_FDCWD, path, NULL, 0);
 }
 
+/* What the C! files see of C: each text as the C preprocessor leaves it, kept as long as nothing it was made of changes. */
+static const char *kept_text(const CfBuild *b, const Unit *u) { return xfmt("%s/%s.names", b->cache, hex(unit_key(b, u))); }
+static int job_names(CfBuild *b, int i) {
+    Unit *u = &b->u[i];
+    if (read_dep(b, u) && file_exists(kept_text(b, u))) return 0;
+    if (preprocess(b, u, i)) return 1;
+    size_t n;
+    char *text = read_file(pp_path(b, u), &n);
+    if (!text) { fail(b, i, xfmt("%s: cannot be read", u->path)); return 1; }
+    u->pp = 1;
+    return write_dep(b, u, text, n, i) || put_file(kept_text(b, u), text, n);
+}
+static int make_cache(CfBuild *b, const char *bin) {
+    char root[4096];
+    mkdir(bin, 0755);
+    if (!realpath(bin, root)) { diag(nowhere, "cannot find %s", bin); return -1; }
+    b->cache = xfmt("%s/c", root);
+    mkdir(b->cache, 0755);
+    b->tmp = xfmt("%s/.tmp%d", b->cache, (int)getpid());
+    if (mkdir(b->tmp, 0700) && errno != EEXIST) { diag(nowhere, "cannot write into %s", b->cache); return -1; }
+    size_t n;           /* for what cfb_add gives; as it was, if it is the same: everything that includes it is compiled again otherwise */
+    char *rt = xfmt("%s/cbang_rt.h", b->cache), *was = read_file(rt, &n);
+    if ((!was || n != cb_rt_h_len || memcmp(was, cb_rt_h, n)) && put_file(rt, (const char *)cb_rt_h, cb_rt_h_len)) { diag(nowhere, "cannot write %s", rt); return -1; }
+    free(was);
+    return 0;
+}
+int cfb_names(CfBuild *b, const char *bin, int n, const char *const *paths, char **texts, int jobs) {
+    if (read_flags(b) || make_cache(b, bin)) return -1;
+    CfBuild x = *b;
+    x.u = xalloc(sizeof *x.u * (size_t)(n + 1));
+    x.nu = n;
+    for (int i = 0; i < n; i++) {
+        Unit *u = &x.u[i];
+        u->path = u->unit = paths[i];
+        u->gen = texts[i];
+        if (!(u->flags = flags_of(b, u->path))) u->flags = "-std=gnu11 -I.";
+        u->dep = xfmt("%s/%s.dep", b->cache, hex(unit_key(b, u)));
+    }
+    int bad = in_parallel(&x, n, jobs, job_names);
+    if (bad) say_failures(&x, n);
+    for (int i = 0; i < n && !bad; i++) {
+        const char *kept = kept_text(b, &x.u[i]);
+        if (!(texts[i] = read_file(kept, NULL))) { diag(nowhere, "%s changed while it was read; run this again", paths[i]); bad = 1; }
+        used(kept);
+        used(x.u[i].dep);
+    }
+    sh(xfmt("rm -rf '%s'", b->tmp));
+    return bad ? -1 : 0;
+}
+char *cfb_stack(const CfBuild *b) {
+    Buf s = { 0 };
+    buf_puts(&s, "");
+    for (int i = 0; i < b->nu; i++) if (b->u[i].su) { char *t = read_file(b->u[i].su, NULL); buf_puts(&s, t ? t : ""); }
+    return s.p;
+}
+
 static double secs(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec / 1e9; }
 static void took(const char *what) {
     static double last;
@@ -588,14 +698,11 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
     b->from = from;
     Buf note = { 0 };
     buf_puts(&note, "");
-    if (read_flags(b)) return -1;
+    if (use_flags(b)) return -1;
     if (!b->nu) { diag(nowhere, "changeable/c.flags skips every C file"); return -1; }
     char root[4096];
     if (!realpath(bin, root)) { diag(nowhere, "cannot find %s", bin); return -1; }
-    b->cache = xfmt("%s/c", root);
-    mkdir(b->cache, 0755);
-    b->tmp = xfmt("%s/.tmp%d", b->cache, (int)getpid());
-    if (mkdir(b->tmp, 0700) && errno != EEXIST) { diag(nowhere, "cannot write into %s", b->cache); return -1; }
+    if (make_cache(b, bin)) return -1;
     int bad = -1;
 
     /* read what changed */
@@ -662,6 +769,7 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
     for (int i = 0; i < b->nu; i++) {
         buf_printf(&l, "'%s'\n", b->u[i].code_o);
         used(b->u[i].code_o);
+        if (b->u[i].su) used(b->u[i].su);
         if (b->u[i].mem_o) { buf_printf(&l, "'%s'\n", b->u[i].mem_o); used(b->u[i].mem_o); }
     }
     buf_printf(&l, "'%s'\n", stubs_o);

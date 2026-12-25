@@ -205,6 +205,8 @@ void *cf_alloc(size_t n);
 char *cf_fmt(const char *fmt, ...);
 CId *cf_id(const char *s);
 CTy *cf_bytes(int64_t n);       /* unsigned char[n] */
+char *cf_spell(const CTy *t, const char *inner);        /* `T inner` as C writes it; NULL: it has no name */
+CEx *cf_value(const char *text);        /* an expression at the end of the unit read last, or NULL */
 
 
 /* ---------- writing it out again (cfemit.c) ---------- */

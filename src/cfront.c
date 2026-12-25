@@ -2578,6 +2578,74 @@ static int arg_only_called(CSym *f, int arg, int level) {
     return 1;
 }
 
+/* ---------- for C! files that know C's names (cinc.c), about the unit read last ---------- */
+
+/* C's own spelling of a type, around a name; NULL if it has none */
+char *cf_spell(const CTy *t, const char *inner) {
+    const char *q = t->qual & Q_CONST ? t->qual & Q_VOLATILE ? "const volatile " : "const " : t->qual & Q_VOLATILE ? "volatile " : "";
+    switch (t->kind) {
+    case K_PTR: {
+        const char *in = cf_fmt("*%s%s%s", q, t->qual & Q_ATOMIC ? "_Atomic " : "", inner);
+        return cf_spell(t->base, t->base->kind == K_ARRAY || t->base->kind == K_FUNC ? cf_fmt("(%s)", in) : in);
+    }
+    case K_ARRAY: return cf_spell(t->base, t->len < 0 ? cf_fmt("%s[]", inner) : cf_fmt("%s[%lld]", inner, (long long)t->len));
+    case K_FUNC: {
+        char *s = cf_fmt("%s(", inner);
+        for (int i = 0; i < t->nparams; i++) {
+            char *a = cf_spell(t->params[i], "");
+            if (!a) return NULL;
+            s = cf_fmt("%s%s%s", s, i ? ", " : "", a);
+        }
+        return cf_spell(t->base, cf_fmt("%s%s)", s, t->vararg ? ", ..." : t->nparams || t->oldstyle ? "" : "void"));
+    }
+    case K_VECTOR: { char *e = cf_spell(t->base, ""); return e ? cf_fmt("%s__attribute__((vector_size(%lld))) %s", e, (long long)cf_sizeof((CTy *)t), inner) : NULL; }
+    case K_VALIST: return cf_fmt("__builtin_va_list %s", inner);
+    case K_UNK: case K_COMPLEX: return NULL;
+    default: break;
+    }
+    const char *name = kind_words[t->kind];
+    if (t->kind == K_BOOL) name = "_Bool";
+    if (is_rec(t) || t->kind == K_ENUM) {
+        const CTag *g = t->tag;
+        if (g->name) name = cf_fmt("%s %s", kind_words[t->kind], g->name->s);
+        else if (g->tydef) name = g->tydef->id->s;
+        else if (t->kind == K_ENUM && g->ety) return cf_spell(g->ety, inner);
+        else return NULL;
+    }
+    return cf_fmt("%s%s%s %s", q, t->qual & Q_ATOMIC ? "_Atomic " : "", name, inner);
+}
+
+/* An expression read as if it stood at the end of the file; NULL if it means nothing there. */
+CEx *cf_value(const char *text) {
+    const char *src = u->src;
+    size_t n = u->n;
+    CTok *t = u->t;
+    int nt = u->nt, nerr = u->nerr;
+    jmp_buf was;
+    CEx *volatile e = NULL;
+    memcpy(&was, &fail, sizeof was);
+    u->src = text;
+    u->n = strlen(text);
+    u->t = NULL;
+    u->nt = 0;
+    if (!setjmp(fail)) {
+        lex();
+        P = 0;
+        if (T[P].kind != CT_EOF) {
+            e = expr();
+            if (T[P].kind != CT_EOF) e = NULL;
+        }
+    }
+    memcpy(&fail, &was, sizeof was);
+    free(u->t);
+    u->src = src;
+    u->n = n;
+    T = u->t = t;
+    u->nt = nt;
+    u->nerr = nerr;
+    return e;
+}
+
 CId *cf_id(const char *s) { return intern(cf_fmt("%s", s), (int)strlen(s)); }
 CTy *cf_bytes(int64_t n) { CTy *t = mk(K_ARRAY, B(K_UCHAR)); t->len = n; return t; }
 

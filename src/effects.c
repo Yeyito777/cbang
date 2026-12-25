@@ -347,7 +347,7 @@ static void fx_call(Expr *e) {
         return;
     }
     Func *g = e->fn;
-    if (!g) {
+    if (!g || !g->fx) {             /* or C's own */
         for (int i = 0; i < e->nargs; i++) fx_expr(e->args[i]);
         return;
     }
@@ -380,6 +380,7 @@ static void fx_expr(Expr *e) {
     case EX_DEREF: case EX_NEWMEM: fx_expr(e->a); break;
     case EX_RESIZE: for (int i = 0; i < 3; i++) fx_expr(e->args[i]); break;
     case EX_CALL: fx_call(e); break;
+    case EX_CALLP: fx_expr(e->a); for (int i = 0; i < e->nargs; i++) fx_expr(e->args[i]); break;
     case EX_UNARY: case EX_CAST: case EX_TRY: fx_expr(e->a); break;
     case EX_BINARY: case EX_CATCH: fx_expr(e->a); fx_expr(e->b); break;
     case EX_COND: fx_expr(e->a); fx_expr(e->b); fx_expr(e->c); break;
@@ -515,6 +516,24 @@ static void fx_stmt(Stmt *s) {
     if (s->catch_block) fx_stmt(s->catch_block);
 }
 
+/* A function that C may call on any thread, at any time, has only what it is
+ * given: nothing of the program's memory and none of the floor's devices, for
+ * the program's own thread may be at them. */
+static Func *does(Func *f, int r, int depth) {          /* the one it is in, for the person */
+    for (int i = 0; i < f->ncallees && depth < 32; i++)
+        if (f->callees[i] != f && f->callees[i]->fx && (set_has(f->callees[i]->fx->r, r) || set_has(f->callees[i]->fx->w, r))) return does(f->callees[i], r, depth + 1);
+    return f;
+}
+static void any_thread(Func *f) {
+    if (f->fx->has_parallel) diag(f->loc, "%s is a job of its own already, on any thread: it cannot use parallel", f->name);
+    for (int r = 0; r < nreg; r++) {
+        if (r == reg_view || (!set_has(f->fx->r, r) && !set_has(f->fx->w, r))) continue;
+        Func *g = does(f, r, 0);
+        diag(f->loc, "C may call %s on any thread, so it cannot use %s%s; say `main export` if only the program's own thread calls it", f->name, region_name(r), g == f ? "" : xfmt(" (in %s)", g->name));
+        return;
+    }
+}
+
 void cb_effects(Program *p) {
     P = p;
     struct_base = xalloc(sizeof(int) * (size_t)(p->nstructs + 1));
@@ -555,4 +574,5 @@ void cb_effects(Program *p) {
         fx_stmt(F->body);
     }
     F = NULL;
+    for (int i = 0; i < p->nfuncs; i++) if (p->funcs[i]->is_export && !p->funcs[i]->is_main) any_thread(p->funcs[i]);
 }
