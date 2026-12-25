@@ -226,7 +226,9 @@ static const char *err_name(const CbModule *m, int code) {
     return "Error";
 }
 
-static void log_entry_error(CbCtx *c, int code, const char *where) {
+/* They can come from any thread (h_export_error). */
+static pthread_mutex_t errlog_lock = PTHREAD_MUTEX_INITIALIZER;
+static void log_error(CbCtx *c, int code, const char *where) {
     err_total++;
     const char *fn = c->err_fn ? c->err_fn : "?";
     int line = c->err_code == code ? c->err_line : 0;
@@ -252,6 +254,17 @@ static void log_entry_error(CbCtx *c, int code, const char *where) {
     snprintf(e->fn, sizeof e->fn, "%s", fn);
     snprintf(e->where, sizeof e->where, "%s", where);
     fprintf(stderr, "cbang: %s returned Error %s, raised in %s at line %d (tick %ld)\n", where, e->name, e->fn, e->line, tick_no);
+}
+
+static void log_entry_error(CbCtx *c, int code, const char *where) {
+    pthread_mutex_lock(&errlog_lock);
+    log_error(c, code, where);
+    pthread_mutex_unlock(&errlog_lock);
+}
+static void h_export_error(CbCtx *c, int32_t code, const char *name) {
+    char where[80];
+    snprintf(where, sizeof where, "%s (called from C)", name);
+    log_entry_error(c, code, where);
 }
 
 /* Only the holder's tick entry may contain a phase. As for an uncaught
@@ -1667,6 +1680,7 @@ static void swap_finish(Lib nl, double load_ms, Buf *reply) {
         buf_puts(reply, "refused: this build was made against a different running version; run cbang apply again\n");
         return;
     }
+    cfiles_carry(&nl, cur.m, ctx.state, 1);
     const char *from = nl.m->from_schema_hash;
     if (migration_v2(nl.m)) from += sizeof CB_MIG_V2 - 1;
     int same = !strcmp(nl.m->schema_hash, cur.m->schema_hash);
@@ -1698,11 +1712,14 @@ static void swap_finish(Lib nl, double load_ms, Buf *reply) {
     }
     free(ctx.depth);
     ctx.depth = depth;
+    cfiles_carry(&nl, nl.m, ctx.state, 0);
     cfiles_swap(&nl);
     retire_module(cur.dl);
+    pthread_mutex_lock(&errlog_lock);
     cur = nl;
     nerrlog = 0;
     err_total = 0;
+    pthread_mutex_unlock(&errlog_lock);
     SwapRec *r = &swaps[nswaps++ % 8];
     r->tick = tick_no;
     r->load_ms = load_ms;
@@ -1797,13 +1814,15 @@ static void do_schema(Buf *b) {
 }
 
 static void do_errors(Buf *b) {
-    if (!nerrlog) { buf_puts(b, "no uncaught Errors since the last swap\n"); return; }
-    buf_printf(b, "%ld uncaught Errors since the last swap:\n", err_total);
+    pthread_mutex_lock(&errlog_lock);
+    if (!nerrlog) buf_puts(b, "no uncaught Errors since the last swap\n");
+    else buf_printf(b, "%ld uncaught Errors since the last swap:\n", err_total);
     for (int i = 0; i < nerrlog; i++) {
         ErrEntry *e = &errlog[i];
         buf_printf(b, "  %s raised in %s at line %d, returned from %s: %ld times (ticks %ld to %ld)\n", e->name, e->fn, e->line, e->where,
                    e->count, e->first_tick, e->last_tick);
     }
+    pthread_mutex_unlock(&errlog_lock);
 }
 
 /* ---------- control socket ---------- */
@@ -2625,6 +2644,7 @@ static int prepare(const char *dir) {
     host.tick_wait_frame = h_tick_wait_frame;
     host.tick_early = h_tick_early;
     host.tick_wait_fd = h_tick_wait_fd;
+    host.export_error = h_export_error;
     host.refresh_us = h_refresh_us;
     host.closing = h_closing;
     host.exit_status = h_exit_status;

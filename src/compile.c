@@ -1,6 +1,7 @@
 /* compile.c: source directory -> checked C -> shared library in binary/. */
 #include "cbang.h"
 #include "cfiles.h"
+#include "cinc.h"
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
@@ -200,6 +201,9 @@ static const char *platform(void) {
     return name;
 }
 
+/* Might it include C headers, or define functions for C? What C files there are is then part of what it is. */
+static int knows_c(const char *src) { return strstr(src, "include \"") != NULL || strstr(src, "export ") != NULL; }
+
 static Program *load_program(const char *dir, const char *from_text, char **main_path, char **migrate_src, uint64_t *src_hash) {
     char *changeable = xfmt("%s/changeable", dir);
     Loc none = { 0 };
@@ -218,6 +222,7 @@ static Program *load_program(const char *dir, const char *from_text, char **main
     h = fnv1a(cb_rt_h, cb_rt_h_len, h);
     h = fnv1a(cb_scheduler, strlen((const char *)cb_scheduler), h);
     *migrate_src = NULL;
+    int may = 0;
     for (int i = 0; i < nfiles; i++) {
         size_t len;
         char *src = read_file(files[i], &len);
@@ -226,11 +231,14 @@ static Program *load_program(const char *dir, const char *from_text, char **main
         const char *name = !strcmp(files[i], *main_path) ? *main_path : files[i];
         h = fnv1a(files[i] + strlen(changeable), strlen(files[i]) - strlen(changeable), h);
         h = fnv1a(src, len + 1, h);
+        may |= knows_c(src);
         cb_parse(p, name, src);
     }
     if (p->use_scheduler) cb_parse(p, "(scheduler)", (const char *)cb_scheduler);
-    cfiles = cfb_open(changeable);
-    if (cfiles) { h ^= cfb_hash(cfiles); p->uses_unsafe = 1; }
+    cfiles = cfb_open(changeable, may);
+    if (cfiles) h ^= cfb_hash(cfiles);
+    if (cfiles && !cfb_units(cfiles) && !p->nincs) cfiles = NULL;
+    if (cfiles) p->uses_unsafe = 1;
     *src_hash = h;
     if (p->nmigrates || p->nrenames)
         diag(none, "put one-shot migrations in changeable/migrate.cbang");
@@ -243,6 +251,8 @@ static Program *load_program(const char *dir, const char *from_text, char **main
         if (cb_nerrors) return NULL;
         p->old = p->running = old;
     }
+    size_t unit_min;
+    if (p->nincs && cinc_read(p, changeable, xfmt("%s/binary", dir), cfiles, cc_jobs(&unit_min))) return NULL;
     return p;
 }
 
@@ -265,6 +275,7 @@ int cb_compile_cached(const char *dir, CompileResult *res) {
     uint64_t h = fnv1a(CB_VERSION, strlen(CB_VERSION), FNV_SEED);
     h = fnv1a(cb_rt_h, cb_rt_h_len, h);
     h = fnv1a(cb_scheduler, strlen((const char *)cb_scheduler), h);
+    int may = 0;
     for (int i = 0; i < nfiles; i++) {
         if (!strcmp(files[i], migrate_path)) continue;
         size_t len;
@@ -272,9 +283,10 @@ int cb_compile_cached(const char *dir, CompileResult *res) {
         if (!src) return -1;
         h = fnv1a(files[i] + strlen(changeable), strlen(files[i]) - strlen(changeable), h);
         h = fnv1a(src, len + 1, h);
+        may |= knows_c(src);
         free(src);
     }
-    cfiles = cfb_open(changeable);
+    cfiles = cfb_open(changeable, may);
     if (cfiles) h ^= cfb_hash(cfiles);
     char hash[17];
     hash_hex(h, hash);
@@ -293,7 +305,7 @@ int cb_compile_cached(const char *dir, CompileResult *res) {
     res->stack_bound = atol(stack);
     if (res->stack_bound < 0 || res->stack_bound > stack_limit(0)) return -1;
     if (meta_get(meta, "tls", stack, sizeof stack)) res->tls = atol(stack);
-    res->has_c = cfiles != NULL;
+    res->has_c = strstr(meta, "\ncfiles=1\n") != NULL;
     res->cached = res->ok = 1;
     return 0;
 }
@@ -398,8 +410,6 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
     size_t unit_min;
     int jobs = cc_jobs(&unit_min), retry_whole;
     char *c_link = "", *notes = NULL;
-    if (cfiles && cfb_build(cfiles, bin, res->code_hash, from_code, jobs, &c_link, &notes)) return -1;
-    if (notes && *notes) res->notes = notes;
     /* Compiled in pieces, a function inlined in one file can be left out of line
      * (it is called from another piece), and the stack bound counts its frame
      * again; in a recursion, times its depth limit (AnyCraft, Nov 2026, Apple
@@ -409,6 +419,16 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
 again:
     retry_whole = 0;
     char *c_src = cb_emit_units(p, res->code_hash, res->source_hash, schema_hash, changed ? from_schema : "", jobs, unit_min);
+    if (cfiles && !*c_link) {
+        for (int i = 0; i < p->nincs; i++) if (p->incs[i]->text.n && cfb_add(cfiles, p->incs[i]->path, p->incs[i]->text.p, (Loc){ p->incs[i]->file, 1, 1 })) return -1;
+        for (int i = 0; i < nfiles; i++) cfb_cbang(cfiles, files[i] + strlen(dir) + strlen("/changeable/"));
+        for (int i = 0; i < p->state->nfields; i++) {
+            const Field *f = p->state->fields[i];
+            if (f->loc.file && strstr(f->loc.file, "/changeable/")) cfb_global(cfiles, f->loc.file + strlen(dir) + strlen("/changeable/"), cinc_short(f->name), f->type, i);
+        }
+        if (cb_nerrors || cfb_build(cfiles, bin, res->code_hash, from_code, jobs, &c_link, &notes)) return -1;
+        if (notes && *notes) res->notes = notes;
+    }
     /* the compiler's own files are this process's: two builds of one version at once (a start and
      * `cbang build`) each make their own, and the library is moved into place whole */
     int me = (int)getpid();
@@ -476,6 +496,7 @@ again:
             else have_su = 0;
             free(one);
         }
+        if (cfiles) buf_puts(&su, cfb_stack(cfiles));
         res->stack_bound = have_su ? cb_stack_bound(p, su.p) : -1;
         free(su.p);
         if (nunits && (!have_su || !su.n)) {

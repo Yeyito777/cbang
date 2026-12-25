@@ -90,9 +90,14 @@ static void *cfiles_sweep(void *arg) {
 }
 
 /* before init, on the thread that runs it */
+static uintptr_t own_thread;
 static void cfiles_first(void) {
     const CbCFiles *c = cur.cfiles;
+#ifdef __linux__
+    own_thread = cb_self();
+#endif
     if (!c) return;
+    *c->env = (CbExportEnv){ &ctx, tick_budget, own_thread };
     cfiles_keep(c);
     cfiles_drop(base_of(c), 0);
     cfiles_construct(c);
@@ -108,6 +113,7 @@ static void cfiles_prepare(const Lib *l) {
         mprotect((void *)a, b - a, PROT_READ | PROT_WRITE);
     }
     if (!c) return;
+    *c->env = (CbExportEnv){ &ctx, tick_budget, own_thread };
     cfiles_drop(base_of(c), 0);
     uint32_t sum = 0;           /* read now, so that the swap need not wait for the disk */
     for (uint64_t i = 0; i < c->nslots; i += 64) sum += c->slots[i].slot;
@@ -130,6 +136,19 @@ static int cfiles_fits(const Lib *l) {
         if (!have) return 0;
     }
     return !strcmp(c->from, cur.m->code_hash);
+}
+/* What x.c had in a static is in a global of x.cbang from now on, or the other way (clayout.c). out: before the
+ * running program's globals go; and in: once the new ones are there. Nobody else is at either: C's are of the
+ * program's own thread if C! has them. */
+static void cfiles_carry(const Lib *l, const CbModule *m, void *state, int out) {
+    const CbCFiles *c = l->cfiles;
+    for (uint64_t i = 0; c && i < c->ncarry; i++) {
+        const CbCarry *x = &c->carry[i];
+        if (!x->out != !out || x->field >= m->types[m->state_type].nfields) continue;
+        void *g = (char *)state + m->types[m->state_type].fields[x->field].offset;
+        if (out) memcpy(x->c, g, x->size);
+        else memcpy(g, x->c, x->size);
+    }
 }
 static void cfiles_swap(const Lib *l) {
     const CbCFiles *c = l->cfiles;

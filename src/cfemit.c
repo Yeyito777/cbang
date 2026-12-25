@@ -789,6 +789,7 @@ char *cf_summary(CUnit *unit, const CEmit *opt) {
             how |= 1;
             for (int t = f->i0; t < f->i1; t++) if (T[t].kind == CT_ID && !strncmp(T[t].id->s, "sizeof", 6)) how |= 2;
         }
+        if (s->uses & U_ADDR) how |= 4;
         buf_printf(&b, "V\t%s\t%d\t%d\t%d\t%lld\t%d\t%016llx\t%d\t", s->var->link, s->var->cls, s->var->constant, s->thread, (long long)cf_sizeof(s->ty), cf_alignof(s->ty), (unsigned long long)h, how);
         table(&b, s);
         buf_puts(&b, "\t");
