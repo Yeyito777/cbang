@@ -86,8 +86,7 @@ struct CTag {
     int sized;              /* SZ_* */
     int index;
     CDecl *decl;            /* the declaration it is defined in */
-    int64_t spare;          /* bytes added at its end */
-    struct CLay *lay;       /* how its members are really placed (cfemit.c), or NULL */
+    int moved;              /* its members are not in the order they are written in: initialisers need names */
 };
 
 /* ---------- names ---------- */
@@ -111,7 +110,9 @@ struct CSym {
     int defined;            /* function: has a body. variable: has a definition here */
     int taken;              /* function: its address is wanted (a stub's name is used) */
     int raw;                /* function: its address is wanted as it is */
-    int weak, ctor;
+    int weak;
+    int ctor;               /* the token of `constructor`, or 0 */
+    int refd;               /* named somewhere */
     CId *alias;
     int body;               /* function: the token of its `{` */
     int nparams; CSym **params;
@@ -160,7 +161,7 @@ struct CEx {
     int tok;                /* X_ID: the name itself */
 };
 
-/* one initialised place: an expression written for a member or element. For designators. */
+/* a value in a braced list that has no designator, and the one it would have: `.b[2].c` */
 typedef struct { int tok; const char *path; } CPlace;
 
 /* a use of a function's address that may be left as it is once the whole file is known */
@@ -184,20 +185,24 @@ typedef struct {
     CPass *passes; int npasses;
     CConv *convs; int nconvs;
     struct { CTag *a, *b; int tok; } *puns; int npuns;      /* casts between pointers to two structs */
+    int *dtors; int ndtors;         /* tokens of `destructor` */
+    CPlace *places; int nplaces;    /* in lists for structs that were laid out by hand */
     CSym **syms; int nsyms;         /* all of the file's scope */
     int nerr;
     char err[512];
 } CUnit;
 
-CUnit *cf_parse(const char *path, const char *src, size_t n);
+/* tag_done is told of every type as soon as it is known, and may set `moved` */
+CUnit *cf_parse(const char *path, const char *src, size_t n, void (*tag_done)(CUnit *u, CTag *g));
 const char *cf_type(const CTy *t);
 int64_t cf_sizeof(CTy *t);
 int cf_alignof(CTy *t);
 void cf_layout(CTag *t);
 void *cf_alloc(size_t n);
 char *cf_fmt(const char *fmt, ...);
+CId *cf_id(const char *s);
+CTy *cf_bytes(int64_t n);       /* unsigned char[n] */
 
-#endif
 
 /* ---------- writing it out again (cfemit.c) ---------- */
 enum { V_CODE, V_MEM, V_CONST };    /* stays in the code; program memory; a constant whose address is known by, one place for good */
@@ -208,14 +213,24 @@ typedef struct CVar {
     const char *name;       /* the name in the text, if it had to change */
 } CVar;
 
+/* What the rest of the program means for one file, a line each:
+ *   X name                 a library's, though the program declares it
+ *   C name                 a constant of the program whose address is known by somewhere
+ *   S key bytes            the type gets a last member of so many unused bytes
+ *   L key size align bit,bit,...       the type's members lie there, one for each in the order they are written
+ *   D link room            this variable is defined now, with so many bytes behind it
+ *   R link                 its initialiser is wanted beside the one that exists */
 typedef struct {
     const char *unit;       /* the file's name within the program */
     int own_stubs;          /* define the stubs of this file's functions here (for tests that link plain programs) */
-    const char *(*outside)(const char *name);   /* non-NULL: this name is some library's though the program declares it */
+    int all_memory;         /* define every variable, whatever the plan says */
+    const char *plan;
 } CEmit;
 
-void cf_classify(CUnit *u, const CEmit *o);
+CUnit *cf_open(const char *path, const char *src, size_t n, const CEmit *o);   /* cf_parse, told of the plan, and cf_classify */
 char *cf_code(CUnit *u, const CEmit *o);        /* the file, its memory declared but not defined */
-char *cf_memory(CUnit *u, const CEmit *o);      /* its memory, or NULL if it has none */
-const char *cf_stub_link(CUnit *u, const CEmit *o, CSym *f);
+char *cf_memory(CUnit *u, const CEmit *o);      /* its memory, or NULL if none of it is wanted */
 char *cf_summary(CUnit *u, const CEmit *o);     /* what clayout.c wants to know of it */
+const char *cf_link_part(const char *unit);     /* a file's name as a part of a linker name */
+
+#endif

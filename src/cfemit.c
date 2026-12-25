@@ -9,7 +9,6 @@ static const CEmit *o;
 static CTok *T;
 
 /* ---------- edits ---------- */
-static const char *join(const char *a, const char *b) { return a ? cf_fmt("%s%s", a, b) : b; }
 static char *cat(const char *a, const char *b) {
     size_t n = strlen(a), m = strlen(b);
     char *p = cf_alloc(n + m + 1);
@@ -39,7 +38,7 @@ static void put(Buf *b, int from, int to, int first_gap) {
 }
 
 /* ---------- names for the linker ---------- */
-static const char *link_part(const char *s) {
+const char *cf_link_part(const char *s) {
     char *p = cf_alloc(strlen(s) * 3 + 1), *q = p;
     for (; *s; s++) {
         if ((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') || (*s >= '0' && *s <= '9') || *s == '_' || *s == '.') *q++ = *s;
@@ -49,35 +48,189 @@ static const char *link_part(const char *s) {
     return p;
 }
 
-const char *cf_stub_link(CUnit *unit, const CEmit *opt, CSym *f) {
-    (void)unit;
-    if (f->st == ST_STATIC) return cf_fmt("cbs.%s.%s", link_part(opt->unit), f->id->s);
-    return cf_fmt("cbs.%s", f->id->s);
+static const char *fn_link(const CSym *f) { return f->st == ST_STATIC ? cf_fmt("%s.%s", cf_link_part(o->unit), f->id->s) : f->id->s; }
+
+/* ---------- the plan ---------- */
+typedef struct Item { char kind; const char *key, *rest; struct Item *next; } Item;
+static Item *plan[1024];
+static Item *planned(char kind, const char *key) {
+    for (Item *i = plan[fnv1a(key, strlen(key), FNV_SEED) % 1024]; i; i = i->next) if (i->kind == kind && !strcmp(i->key, key)) return i;
+    return NULL;
+}
+static void read_plan(const char *s) {
+    memset(plan, 0, sizeof plan);
+    while (s && *s) {
+        const char *eol = strchr(s, '\n'), *t = s + 2;
+        if (!eol) eol = s + strlen(s);
+        while (t < eol && *t != '\t') t++;
+        Item *i = cf_alloc(sizeof *i);
+        i->kind = *s;
+        i->key = cf_fmt("%.*s", (int)(t - s - 2), s + 2);
+        i->rest = t < eol ? cf_fmt("%.*s", (int)(eol - t - 1), t + 1) : "";
+        Item **at = &plan[fnv1a(i->key, strlen(i->key), FNV_SEED) % 1024];
+        i->next = *at;
+        *at = i;
+        s = *eol ? eol + 1 : eol;
+    }
+}
+
+/* ---------- types laid out by the plan ---------- */
+static const char *key_of(CTag *g);
+static int64_t bits_up(int64_t v, int64_t a) { return (v + a - 1) / a * a; }
+
+static CField filler(const char *name, int64_t bytes) { return (CField){ .name = cf_id(name), .ty = cf_bytes(bytes), .width = -1, .s0 = -1 }; }
+
+/* Told by the parser of a type that is complete now: its members are put in
+ * the order they lie in, with unused bytes between them, so that the C
+ * compiler puts each where the running program has it. */
+static void lay_out(CUnit *unit, CTag *g) {
+    u = unit;
+    if (g->sys || g->kind == K_ENUM) return;
+    const char *key = key_of(g);
+    if (!key) return;
+    Item *s = planned('S', key), *l = s ? NULL : planned('L', key);
+    if (s) {
+        PUSH(g->f, g->nf, filler("cb_spare", atoll(s->rest)));
+        return;
+    }
+    if (!l) return;
+    char *q;
+    int64_t size = strtoll(l->rest, &q, 10), align = strtoll(q, &q, 10);
+    int64_t *bit = cf_alloc(sizeof *bit * (size_t)(g->nf + 1));
+    int *order = cf_alloc(sizeof *order * (size_t)(g->nf + 1)), n = 0;
+    for (int i = 0; i < g->nf; i++) {
+        bit[i] = strtoll(q, &q, 10);
+        if (*q == ',') q++;
+        if (g->f[i].width >= 0 && !g->f[i].name) continue;       /* padding: there will be other */
+        int k = n++;
+        for (; k && bit[order[k - 1]] > bit[i]; k--) order[k] = order[k - 1];
+        order[k] = i;
+    }
+    CField *f = NULL;
+    int nf = 0, holes = 0;
+    int64_t pos = 0;
+    CField first = filler("cb_align", 0);
+    first.align = (int)align;
+    PUSH(f, nf, first);
+    for (int k = 0; k < n; k++) {
+        CField x = g->f[order[k]];
+        int64_t at = bit[order[k]], al = cf_alignof(x.ty);
+        if (x.align > al) al = x.align;
+        if (x.width < 0) {
+            if (bits_up(pos, 8 * al) != at) { PUSH(f, nf, filler(cf_fmt("cb_hole%d", holes++), at / 8 - bits_up(pos, 8) / 8)); }
+            pos = at + 8 * (cf_sizeof(x.ty) > 0 ? cf_sizeof(x.ty) : 0);
+        } else {
+            int64_t unit_bits = 8 * cf_sizeof(x.ty), start = at / unit_bits * unit_bits;
+            if (pos < start) { PUSH(f, nf, filler(cf_fmt("cb_hole%d", holes++), start / 8 - bits_up(pos, 8) / 8)); pos = start; }
+            if (pos < at) { CField pad = { .ty = x.ty, .width = (int)(at - pos), .s0 = x.s0, .s1 = x.s1, .d0 = -1 }; PUSH(f, nf, pad); }
+            pos = at + x.width;
+        }
+        PUSH(f, nf, x);
+    }
+    pos = bits_up(pos, 8) / 8;
+    if (pos < size && !g->flexible) PUSH(f, nf, filler("cb_spare", size - pos));
+    g->f = f;
+    g->nf = nf;
+    g->moved = 1;
+    cf_layout(g);
+    int bad = g->size != size;
+    for (int i = 0, k = 0; i < nf; i++) if (f[i].d0 >= 0 && f[i].s0 >= 0) bad |= f[i].bit != bit[order[k++]];
+    if (bad && !u->nerr++) snprintf(u->err, sizeof u->err, "%s:%d: cannot lay out %s as the running program has it (this is a cbang bug)", u->files[g->file], g->line, key);
+}
+
+/* tokens on one line, with the edits they have */
+static void put_flat(Buf *b, int from, int to) {
+    for (int i = from; i < to; i++) {
+        if (T[i].gone) { if (T[i].pre) buf_puts(b, T[i].pre); continue; }
+        if (T[i].pre) buf_puts(b, T[i].pre);
+        if (T[i].as) buf_puts(b, T[i].as);
+        else buf_putn(b, T[i].p, (size_t)T[i].n);
+        if (T[i].post) buf_puts(b, T[i].post);
+        buf_puts(b, " ");
+    }
+}
+
+static void edit_types(void) {
+    for (int i = 0; i < u->ntags; i++) {       /* those inside others come first */
+        CTag *g = u->tags[i];
+        if (g->kind == K_ENUM || !g->nf) continue;
+        CField *last = &g->f[g->nf - 1];
+        if (!g->moved) {
+            if (last->s0 < 0) before(g->close, cf_fmt("unsigned char cb_spare[%lld]; ", (long long)last->ty->len));
+            continue;
+        }
+        Buf b = { 0 };
+        buf_puts(&b, "");
+        for (int k = 0; k < g->nf; k++) {
+            CField *f = &g->f[k];
+            if (f->s0 < 0) {
+                buf_printf(&b, "unsigned char %s[%lld]", f->name->s, (long long)f->ty->len);
+                if (f->align) buf_printf(&b, " __attribute__((aligned(%d)))", f->align);
+            } else {
+                put_flat(&b, f->s0, f->s1);
+                if (f->d0 >= 0) put_flat(&b, f->d0, f->d1);
+                else buf_printf(&b, ": %d", f->width);
+            }
+            buf_puts(&b, "; ");
+        }
+        drop(g->open + 1, g->close);
+        before(g->close, b.p);
+    }
+    for (int i = 0; i < u->nplaces; i++) before(u->places[i].tok, u->places[i].path);
+}
+
+/* what the plan says a type's size and members are, for the C compiler to agree with */
+static void check_types(Buf *b, const CDecl *d) {
+    for (int i = 0; i < d->ntags; i++) {
+        CTag *g = d->tags[i];
+        if (g->depth || g->kind == K_ENUM || !g->nf || !(g->moved || g->f[g->nf - 1].s0 < 0)) continue;
+        const char *n = g->name ? cf_fmt("%s %s", g->kind == K_STRUCT ? "struct" : "union", g->name->s) : g->tydef ? g->tydef->id->s : NULL;
+        if (!n) continue;
+        cf_layout(g);
+        buf_printf(b, " _Static_assert(sizeof(%s) == %lld", n, (long long)g->size);
+        for (int k = 0; k < g->nf && g->moved; k++)
+            if (g->f[k].width < 0 && g->f[k].name) buf_printf(b, " && __builtin_offsetof(%s, %s) == %lld", n, g->f[k].name->s, (long long)g->f[k].off);
+        buf_puts(b, ", \"cbang: layout\");");
+    }
 }
 
 /* ---------- which variable is what ---------- */
 static int has_qual(const CTy *t, int q) { while (t->kind == K_ARRAY) t = t->base; return (t->qual & q) != 0; }
+
+static int known_by(const CSym *s) { return (s->ty->kind == K_ARRAY ? s->uses & U_CMP : s->uses & (U_ADDR | U_CMP)) != 0; }
 
 static void classify(CSym *s) {
     CVar *v = cf_alloc(sizeof *v);
     s->var = v;
     v->constant = !s->thread && !has_qual(s->ty, Q_VOLATILE | Q_ATOMIC) &&
                   (has_qual(s->ty, Q_CONST) || (s->st == ST_STATIC && !(s->uses & (U_WRITE | U_ADDRW))));
-    int known_by = s->ty->kind == K_ARRAY ? s->uses & U_CMP : s->uses & (U_ADDR | U_CMP);
-    v->cls = s->label_addr ? V_CODE : !v->constant ? V_MEM : known_by ? V_CONST : V_CODE;
-    if (s->st != ST_STATIC) { v->link = s->id->s; return; }
-    if (!s->depth) { v->link = cf_fmt("cbv.%s.%s", link_part(o->unit), s->id->s); return; }
+    v->cls = s->label_addr ? V_CODE : !v->constant ? V_MEM : known_by(s) ? V_CONST : V_CODE;
+    if (s->st != ST_STATIC) {
+        v->link = cf_fmt("cbv..%s", s->id->s);
+        if (v->cls == V_CODE && planned('C', v->link)) v->cls = V_CONST;
+        return;
+    }
+    if (!s->depth) { v->link = cf_fmt("cbv.%s.%s", cf_link_part(o->unit), s->id->s); return; }
     const char *n = s->nth ? cf_fmt("%s.%d", s->id->s, s->nth) : s->id->s;
-    v->link = cf_fmt("cbv.%s.%s.%s", link_part(o->unit), s->fn->id->s, n);
+    v->link = cf_fmt("cbv.%s.%s.%s", cf_link_part(o->unit), s->fn->id->s, n);
     v->name = cf_fmt("cbl_%s_%s_%d", s->fn->id->s, s->id->s, s->nth);
 }
 
 static int ours(const CSym *s) { return s->kind == S_VAR && s->defined && !s->sys && !s->weak && !s->asmname; }
+/* the linker's own names, and what the plan says is a library's */
+static int outside(const CSym *s) {
+    static const char *names[] = { "__executable_start", "etext", "_etext", "__etext", "edata", "_edata", "end", "_end", "__bss_start", "environ" };
+    if (s->weak || !strncmp(s->id->s, "__start_", 8) || !strncmp(s->id->s, "__stop_", 7)) return 1;
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) if (!s->defined && !strcmp(s->id->s, names[i])) return 1;
+    return planned('X', s->id->s) != NULL;
+}
 
-void cf_classify(CUnit *unit, const CEmit *opt) {
-    u = unit;
+CUnit *cf_open(const char *path, const char *src, size_t n, const CEmit *opt) {
     o = opt;
+    read_plan(opt->plan);
+    u = cf_parse(path, src, n, opt->plan ? lay_out : NULL);
     T = u->t;
+    if (u->nerr) return u;
     for (int i = 0; i < u->nvars; i++) if (ours(u->vars[i])) classify(u->vars[i]);
     /* one declaration is moved whole: `static int a, b[] = { 1 };` */
     for (int again = 1; again;) {
@@ -96,6 +249,7 @@ void cf_classify(CUnit *unit, const CEmit *opt) {
             }
         }
     }
+    return u;
 }
 
 /* ---------- edits for both ---------- */
@@ -104,10 +258,10 @@ static int first_word(int t, int end, const char *w) {
     return -1;
 }
 
-static int wants_stub(const CSym *f) { return f->taken && !f->sys && !f->asmname; }
+static int wants_stub(const CSym *f) { return f->taken && !f->sys && !f->asmname && !planned('X', f->id->s); }
 
 static const char *stub_decl(CSym *f) {
-    return cf_fmt(" extern __typeof__(%s) cbs_%s __asm__(\"%s\") __attribute__((visibility(\"default\")%s));", f->id->s, f->id->s, cf_stub_link(u, o, f), f->weak ? ", weak" : "");
+    return cf_fmt(" extern __typeof__(%s) cbs_%s __asm__(\"cbs.%s\") __attribute__((visibility(\"default\")%s));", f->id->s, f->id->s, fn_link(f), f->weak ? ", weak" : "");
 }
 
 static char *text(int a, int b) {
@@ -115,6 +269,15 @@ static char *text(int a, int b) {
     buf_puts(&s, "");
     put(&s, a, b, 0);
     return s.p;
+}
+
+/* `constructor(101)`: the holder calls them, once in a program's life; nothing calls destructors */
+static void forget_attr(int t) {
+    instead(t, "unused");
+    if (T[t + 1].kind != CT_P || T[t + 1].op != '(') return;
+    int end = t + 1;
+    while (!(T[end].kind == CT_P && T[end].op == ')')) end++;
+    drop(t + 1, end + 1);
 }
 
 static void edit_common(void) {
@@ -132,6 +295,9 @@ static void edit_common(void) {
             if (t >= 0) instead(t, s->var->name);
         }
     }
+    edit_types();
+    for (int i = 0; i < u->nfuncs && !o->own_stubs; i++) if (u->funcs[i]->ctor) forget_attr(u->funcs[i]->ctor);
+    for (int i = 0; i < u->ndtors && !o->own_stubs; i++) forget_attr(u->dtors[i]);
 }
 
 /* declares the stubs right behind each function's first declaration */
@@ -144,35 +310,47 @@ static void edit_stub_decls(void) {
     }
 }
 
-static void moved_declarator(CSym *s, const CDef *f, int define) {
-    int t = f->d1 - 1;
-    const char *label = s->st == ST_STATIC ? cf_fmt(" __asm__(\"%s\") __attribute__((visibility(\"default\")))", s->var->link) : " __attribute__((visibility(\"default\")))";
-    after(t, label);
-    if (define) return;
-    if (f->i0 >= 0) drop(f->i0 - 1, f->i1);
-    /* the length its initialiser gave it */
-    if (s->ty->kind == K_ARRAY && s->ty->len >= 0)
-        for (int i = f->d0; i + 1 < f->d1; i++)
-            if (T[i].kind == CT_P && T[i].op == '[' && T[i + 1].kind == CT_P && T[i + 1].op == ']') { after(i, cf_fmt("%lld", (long long)s->ty->len)); break; }
+/* a variable of the program that is known outside this file, or lives apart from it */
+static int constant(const CSym *s) { return !s->thread && !has_qual(s->ty, Q_VOLATILE | Q_ATOMIC) && has_qual(s->ty, Q_CONST); }
+static int labelled(const CSym *s) {
+    if (s->kind != S_VAR || s->sys || s->asmname || outside(s)) return 0;
+    return s->var ? s->st != ST_STATIC || s->var->cls != V_CODE : s->st != ST_STATIC && !s->depth;
 }
+static const char *link_of(const CSym *s) { return s->var ? s->var->link : cf_fmt("cbv..%s", s->id->s); }
+static int in_code(const CSym *s) { return s->var ? s->var->cls == V_CODE : constant(s) && !planned('C', link_of(s)); }
 
-static int moved(const CDecl *d) {
-    for (int j = 0; j < d->nsyms; j++) if (d->syms[j]->kind == S_VAR && d->syms[j]->var && d->syms[j]->var->cls != V_CODE) return 1;
-    return 0;
-}
-
-static void edit_decl(CDecl *d, int define, CSym *only) {
-    if (d->storage >= 0) { if (!strcmp(T[d->storage].id->s, "static")) instead(d->storage, define ? "" : "extern"); }
-    else if (!define) before(d->spec0, "extern ");
+/* A declaration of variables. Those that live apart from this text are only
+ * declared by it: `extern`, no initialiser. */
+static void edit_decl(CDecl *d, int memory) {
+    int apart = 0, here = 0;
+    for (int j = 0; j < d->nsyms; j++) {
+        const CSym *s = d->syms[j];
+        if (s->kind != S_VAR || !s->var) continue;
+        if (s->var->cls != V_CODE || (memory && s->st != ST_STATIC)) apart = 1;
+        else here = 1;
+    }
+    if (apart && here && !u->nerr++) snprintf(u->err, sizeof u->err, "%s:%d: declare the table of labels by itself", u->files[T[d->t0].file], T[d->t0].line);
+    if (apart) {
+        if (d->storage < 0) before(d->spec0, "extern ");
+        else if (!strcmp(T[d->storage].id->s, "static")) instead(d->storage, "extern");
+    }
     for (int j = 0; j < d->nsyms; j++) {
         CSym *s = d->syms[j];
-        if (s->kind != S_VAR || !s->var) continue;
         int seen = 0;
         for (int i = 0; i < j; i++) if (d->syms[i] == s) seen = 1;
-        if (seen) continue;
-        for (int k = 0; k < s->ndefs; k++) if (s->defs[k].decl == d) moved_declarator(s, &s->defs[k], define);
+        if (seen || s->kind != S_VAR) continue;
+        for (int k = 0; k < s->ndefs; k++) {
+            const CDef *f = &s->defs[k];
+            if (f->decl != d) continue;
+            if (labelled(s)) after(f->d1 - 1, cf_fmt(" __asm__(\"%s\")%s", link_of(s), in_code(s) ? "" : " __attribute__((visibility(\"default\")))"));
+            if (!apart) continue;
+            if (f->i0 >= 0) drop(f->i0 - 1, f->i1);
+            /* the length its initialiser gave it */
+            if (s->ty->kind == K_ARRAY && s->ty->len >= 0)
+                for (int i = f->d0; i + 1 < f->d1; i++)
+                    if (T[i].kind == CT_P && T[i].op == '[' && T[i + 1].kind == CT_P && T[i + 1].op == ']') { after(i, cf_fmt("%lld", (long long)s->ty->len)); break; }
+        }
     }
-    (void)only;
 }
 
 /* ---------- the code ---------- */
@@ -182,20 +360,29 @@ static void mark(Buf *b, int t) { buf_printf(b, "\n# %d \"%s\"%s\n", T[t].line, 
 static int is_outside(const CDecl *d) {
     for (int j = 0; j < d->nsyms; j++) {
         CSym *s = d->syms[j];
-        if (!s->defined && (s->kind == S_VAR || s->kind == S_FUNC) && (s->weak || (o->outside && o->outside(s->id->s)))) return 1;
+        if (!s->defined && (s->kind == S_VAR || s->kind == S_FUNC) && outside(s)) return 1;
     }
     return 0;
+}
+
+/* names by which the linker finds functions of one file: for the table behind the stubs, and constructors */
+static void name_statics(Buf *b) {
+    for (int i = 0; i < u->nfuncs; i++) {
+        CSym *f = u->funcs[i];
+        if (f->st != ST_STATIC || !f->defined || f->sys || f->asmname || !(f->taken || f->ctor)) continue;
+        buf_printf(b, "extern __typeof__(%s) cbf_%s __asm__(\"cbf.%s\") __attribute__((alias(\"%s\"), visibility(\"hidden\")));\n", f->id->s, f->id->s, fn_link(f), f->id->s);
+    }
 }
 
 static void own_stubs(Buf *b) {
     for (int i = 0; i < u->nfuncs; i++) {
         CSym *f = u->funcs[i];
         if (!f->defined || f->sys || f->asmname || (f->st == ST_STATIC ? !f->taken : f->inl && !f->alias)) continue;
-        const char *s = cf_stub_link(u, o, f), *bind = f->st == ST_STATIC || !f->weak ? ".globl" : ".weak";
+        const char *s = cf_fmt("cbs.%s", fn_link(f)), *bind = f->st == ST_STATIC || !f->weak ? ".globl" : ".weak";
         if (f->alias) {
             CSym *to = NULL;
             for (int k = 0; k < u->nfuncs; k++) if (u->funcs[k]->id == f->alias) to = u->funcs[k];
-            if (to && to->taken) { buf_printf(b, "__asm__(\"%s %s\\n.set %s, %s\");\n", bind, s, s, cf_stub_link(u, o, to)); continue; }
+            if (to && to->taken) { buf_printf(b, "__asm__(\"%s %s\\n.set %s, %s\");\n", bind, s, s, cf_fmt("cbs.%s", fn_link(to))); continue; }
         }
         buf_printf(b, "void *cbt_%s __asm__(\"%s.t\") __attribute__((used%s)) = (void *)%s;\n", f->id->s, s, f->weak ? ", weak" : "", f->id->s);
         buf_printf(b, "__asm__(\".pushsection .text.cbs,\\\"ax\\\",@progbits\\n.p2align 4\\n%s %s\\n.type %s,@function\\n%s: jmp *%s.t(%%rip)\\n.popsection\");\n", bind, s, s, s, s);
@@ -210,14 +397,19 @@ char *cf_code(CUnit *unit, const CEmit *opt) {
     edit_common();
     for (int i = 0; i < u->nvars; i++) {
         CSym *s = u->vars[i];
-        for (int k = 0; s->var && k < s->ndefs; k++) {
+        for (int k = 0; k < s->ndefs; k++) {
             CDecl *d = s->defs[k].decl;
-            if (d->need == -1 || !moved(d)) continue;
+            if (d->need == -1) continue;
             d->need = -1;
-            edit_decl(d, 0, NULL);
+            edit_decl(d, 0);
         }
     }
     for (int i = 0; i < u->nvars; i++) for (int k = 0; k < u->vars[i]->ndefs; k++) u->vars[i]->defs[k].decl->need = 0;
+    for (int i = 0; i < u->ndecls; i++) {
+        Buf c = { 0 };
+        check_types(&c, u->decls[i]);
+        if (c.p) after(u->decls[i]->t1 - 1, c.p);
+    }
     edit_stub_decls();
     /* what the program declares is in the same library as what uses it, and is reached directly */
     Buf b = { 0 };
@@ -239,6 +431,7 @@ char *cf_code(CUnit *unit, const CEmit *opt) {
     put(&b, at, u->nt, 1);
     if (hidden) buf_puts(&b, "\n#pragma GCC visibility pop\n");
     if (o->own_stubs) own_stubs(&b);
+    else name_statics(&b);
     return b.p;
 }
 
@@ -263,6 +456,16 @@ static void want(CDecl *d) {
 }
 static int cmp_decl(const void *a, const void *b) { return (*(CDecl *const *)a)->t0 - (*(CDecl *const *)b)->t0; }
 
+/* what is said about a variable: 1 define it, 2 only its initialiser, beside what exists */
+static int asked(const CSym *s, long *room) {
+    *room = 0;
+    if (!s->var || s->var->cls == V_CODE) return 0;
+    if (o->all_memory || o->own_stubs) return 1;
+    Item *d = planned('D', s->var->link);
+    if (d) { *room = atol(d->rest); return 1; }
+    return planned('R', s->var->link) ? 2 : 0;
+}
+
 char *cf_memory(CUnit *unit, const CEmit *opt) {
     u = unit;
     o = opt;
@@ -270,30 +473,57 @@ char *cf_memory(CUnit *unit, const CEmit *opt) {
     need = NULL;
     nneed = 0;
     int any = 0;
-    for (int i = 0; i < u->nvars; i++)
-        if (u->vars[i]->var && u->vars[i]->var->cls != V_CODE) { any = 1; want_sym(u->vars[i]); }
+    long room;
+    for (int i = 0; i < u->nvars; i++) if (asked(u->vars[i], &room)) { any = 1; want_sym(u->vars[i]); }
     if (!any) return NULL;
     qsort(need, (size_t)nneed, sizeof *need, cmp_decl);
     clear_edits();
     edit_common();
     edit_stub_decls();
-    for (int i = 0; i < nneed; i++) if (moved(need[i])) edit_decl(need[i], 1, NULL);
+    /* the definitions, each behind a declaration of the same name */
+    Buf defs = { 0 };
+    buf_puts(&defs, "");
+    for (int i = 0; i < u->nvars; i++) {
+        CSym *s = u->vars[i];
+        int what = asked(s, &room);
+        if (!what) continue;
+        const char *n = s->var->name ? s->var->name : s->id->s;
+        const CDef *f = NULL;
+        for (int k = 0; k < s->ndefs; k++) if (s->defs[k].i0 >= 0) f = &s->defs[k];
+        if (what == 2 && !f) f = &s->defs[0];
+        if (f) mark(&defs, f->i0 >= 0 ? f->i0 : f->d0);
+        else buf_puts(&defs, "\n");
+        if (what == 2) buf_printf(&defs, "__typeof__(%s) cbi_%d __asm__(\"cbi.%s\") __attribute__((visibility(\"hidden\"), used, aligned(__alignof__(%s))))", n, i, s->var->link + 4, n);
+        else if (room) buf_printf(&defs, "struct { __typeof__(%s) v; char room[%ld]; } cbd_%d __asm__(\"%s\") __attribute__((visibility(\"default\"), used, aligned(__alignof__(%s))))", n, room, i, s->var->link, n);
+        else buf_printf(&defs, "%s__typeof__(%s) %s", s->thread ? "__thread " : "", n, n);
+        if (f && f->i0 >= 0) {
+            buf_puts(&defs, what == 1 && room ? " = { .v = " : " = ");
+            put(&defs, f->i0, f->i1, 0);
+            if (what == 1 && room) buf_puts(&defs, " }");
+        }
+        buf_puts(&defs, ";");
+    }
+    for (int i = 0; i < nneed; i++) if (need[i]->fnbody < 0) edit_decl(need[i], 1);
     Buf b = { 0 };
-    buf_puts(&b, "");
+    buf_puts(&b, "#pragma GCC visibility push(hidden)\n");
     int pack = 0;
     for (int i = 0; i < nneed; i++) {
         CDecl *d = need[i];
         if (T[d->t0].pack != pack) { pack = T[d->t0].pack; if (pack) buf_printf(&b, "\n#pragma pack(%d)", pack); else buf_puts(&b, "\n#pragma pack()"); }
+        int lib = T[d->t0].sys || is_outside(d);
+        if (lib) buf_puts(&b, "\n#pragma GCC visibility push(default)");
         mark(&b, d->t0);
         if (d->fnbody >= 0) {
             /* only that it exists; its stub was declared before it if anybody wants it */
-            if (T[d->t0].pre) { put(&b, d->t0, d->t0, 0); buf_puts(&b, T[d->t0].pre); }
+            if (T[d->t0].pre) buf_puts(&b, T[d->t0].pre);
             else { put(&b, d->t0, d->fnbody, 0); buf_puts(&b, ";"); }
         } else put(&b, d->t0, d->t1, 0);
+        if (lib) buf_puts(&b, "\n#pragma GCC visibility pop\n");
         d->need = 0;
     }
-    buf_puts(&b, "\n");
-    (void)join;
+    if (pack) buf_puts(&b, "\n#pragma pack()");
+    buf_puts(&b, defs.p);
+    buf_puts(&b, "\n#pragma GCC visibility pop\n");
     return b.p;
 }
 
@@ -405,7 +635,14 @@ char *cf_summary(CUnit *unit, const CEmit *opt) {
     }
     for (int i = 0; i < u->nvars; i++) {
         CSym *s = u->vars[i];
-        if (!s->var || s->var->cls == V_CODE) continue;
+        if (!s->var) {
+            /* another file's, or a library's that the program declares itself */
+            if (s->sys || s->depth || s->asmname || s->weak || !s->refd) continue;
+            if (constant(s)) buf_printf(&b, "K\tcbv..%s\t%d\n", s->id->s, known_by(s));
+            buf_printf(&b, "U\t%s\n", s->id->s);
+            continue;
+        }
+        if (s->var->cls == V_CODE && s->st == ST_STATIC) continue;
         uint64_t h = FNV_SEED;
         for (int k = 0; k < s->ndefs; k++) if (s->defs[k].i0 >= 0) h = hash_tokens(s->defs[k].i0, s->defs[k].i1, h);
         buf_printf(&b, "V\t%s\t%d\t%d\t%d\t%lld\t%d\t%016llx\t", s->var->link, s->var->cls, s->var->constant, s->thread, (long long)cf_sizeof(s->ty), cf_alignof(s->ty), (unsigned long long)h);
@@ -416,8 +653,12 @@ char *cf_summary(CUnit *unit, const CEmit *opt) {
     for (int i = 0; i < u->nfuncs; i++) {
         CSym *f = u->funcs[i];
         if (!strcmp(f->id->s, "pthread_create") && f->nuse) threads = 1;
-        if (f->sys || !(f->taken || (f->defined && f->st != ST_STATIC))) continue;
-        buf_printf(&b, "F\t%s\t%d\t%d\t%d\t", f->st == ST_STATIC ? cf_stub_link(u, o, f) + 4 : f->id->s, f->defined, f->taken, f->st == ST_STATIC);
+        if (f->sys || f->asmname) continue;
+        if (!f->defined && f->refd && !f->weak) buf_printf(&b, "U\t%s\n", f->id->s);
+        if (f->ctor && f->defined) buf_printf(&b, "I\t%s\n", f->st == ST_STATIC ? cf_fmt("cbf.%s", fn_link(f)) : f->id->s);
+        if (f->alias) buf_printf(&b, "A\t%s\t%s\n", fn_link(f), f->alias->s);
+        if (!(f->taken || (f->defined && f->st != ST_STATIC))) continue;
+        buf_printf(&b, "F\t%s\t%d\t%d\t%d\t", fn_link(f), f->defined, f->taken, f->st == ST_STATIC);
         sig(&b, f->ty, 0);
         buf_puts(&b, "\n");
     }

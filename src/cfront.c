@@ -48,6 +48,7 @@ static CSym *cur_fn;
 static CDecl *cur_decl;         /* the declaration of the file being read */
 static int depth;
 static CTag *cur_outer;
+static void (*tag_done)(CUnit *, CTag *);
 
 static void err_at(int t, const char *fmt, ...) __attribute__((noreturn, format(printf, 2, 3)));
 static void err_at(int t, const char *fmt, ...) {
@@ -533,7 +534,8 @@ static void attributes(Attr *at) {
             if (is_id("packed")) at->packed = 1;
             else if (is_id("weak")) at->weak = 1;
             else if (is_id("noreturn")) at->noreturn = 1;
-            else if (is_id("constructor") || is_id("destructor")) at->ctor = 1;
+            else if (is_id("constructor")) at->ctor = P;
+            else if (is_id("destructor")) PUSH(u->dtors, u->ndtors, P);
             else if (is_id("aligned") && is_at(P + 1, '(')) {
                 P += 2;
                 int64_t v = const_int(cond_expr(), "an alignment");
@@ -716,6 +718,7 @@ static CTy *struct_spec(CTag **out) {
         PUSH(u->tags, u->ntags, g);
         if (cur_decl) PUSH(cur_decl->tags, cur_decl->ntags, g);
         if (out) *out = g;
+        if (tag_done && name) tag_done(u, g);
     } else {
         if (!name) err_at(P, "expected a name or `{`");
         g = name->tag;
@@ -1138,6 +1141,20 @@ static int find_lev(CTy *t, CId *id, Lev *st, int *n) {
     return 0;
 }
 
+/* the value at token t has no designator; if a struct on the way to it is laid out by hand it needs one */
+static void place(const Lev *st, int n, int t) {
+    int any = 0;
+    for (int i = 0; i < n; i++) any |= is_rec(st[i].ty) && st[i].ty->tag->moved;
+    if (!any) return;
+    char *s = cf_fmt("");
+    for (int i = 0; i < n; i++) {
+        if (is_rec(st[i].ty)) { CId *id = st[i].ty->tag->f[st[i].fi].name; if (id) s = cf_fmt("%s.%s", s, id->s); }
+        else s = cf_fmt("%s[%lld]", s, (long long)st[i].i);
+    }
+    CPlace p = { t, cf_fmt("%s = ", s) };
+    PUSH(u->places, u->nplaces, p);
+}
+
 static int64_t init(CTy *ty);
 static void init_value(CTy *ty, CEx *e) { walk(e, U_READ, ty); }
 
@@ -1197,6 +1214,7 @@ static int64_t braced(CTy *ty) {
             else {
                 CEx *e = assign_expr();
                 /* a value for a struct's first member, or for the whole struct */
+                int outer = n;
                 while ((is_rec(at) || at->kind == K_ARRAY) && !ty_same(at, e->ty) && !(e->ty->kind == K_UNK)) {
                     if (n >= 63) break;
                     st[n++] = (Lev){ at, 0, 0 };
@@ -1204,6 +1222,7 @@ static int64_t braced(CTy *ty) {
                     if (!in) break;
                     at = in;
                 }
+                for (int i = outer; i < n; i++) if (is_rec(st[i].ty) && st[i].ty->tag->moved) err_at(e->t0, "this value is for a member inside; put braces around it");
                 init_value(at, e);
             }
             lev_next(&st[n - 1]);
@@ -1218,10 +1237,8 @@ static int64_t braced(CTy *ty) {
             if (!at) {              /* more than fit: the compiler warns, and drops it */
                 if (is('{')) P = skip_group(P);
                 else walk(assign_expr(), U_READ, NULL);
-            } else if (is('{')) {
-                init(at);
-                lev_next(&st[n - 1]);
-            } else if (init_strfits(at)) {
+            } else if (is('{') || init_strfits(at)) {
+                place(st, n, P);
                 init(at);
                 lev_next(&st[n - 1]);
             } else {
@@ -1239,6 +1256,7 @@ static int64_t braced(CTy *ty) {
                         at = in;
                     }
                 }
+                place(st, n, from);
                 if (e) init_value(at, e);
                 else init(at);
                 lev_next(&st[n - 1]);
@@ -1488,6 +1506,7 @@ static CEx *primary(void) {
     if (s->kind == S_TYPEDEF) err_at(t0, "a type where a value is expected");
     ref_sym(s);
     if (s->kind == S_ENUMC) return num(s->val, s->ty, t0);
+    s->refd = 1;
     CEx *e = ex(X_ID, s->ty, t0);
     e->sym = s;
     e->tok = t0;
@@ -2322,7 +2341,10 @@ static void declaration(int local) {
         if (sp.st == ST_TYPEDEF) {
             CSym *s = id->sym && id->sym->depth == depth && id->sym->kind == S_TYPEDEF ? id->sym : declare(id, S_TYPEDEF, ST_TYPEDEF, ty, nt);
             if (ty->kind >= K_PTR || ty->align || ty->kind == K_ENUM) s->ty = ty;
-            if ((is_rec(ty) || ty->kind == K_ENUM) && ty->tag && !ty->tag->name && !ty->tag->tydef) ty->tag->tydef = s;
+            if ((is_rec(ty) || ty->kind == K_ENUM) && ty->tag && !ty->tag->name && !ty->tag->tydef) {
+                ty->tag->tydef = s;
+                if (tag_done && is_rec(ty)) tag_done(u, ty->tag);
+            }
             PUSH(d->syms, d->nsyms, s);
         } else if (ty->kind == K_FUNC) {
             CSym *s = id->sym;
@@ -2337,7 +2359,7 @@ static void declaration(int local) {
             if (local) ref_sym(s);
             s->inl |= sp.inl;
             s->weak |= at.weak;
-            s->ctor |= at.ctor;
+            if (at.ctor) s->ctor = at.ctor;
             s->asmname |= named;
             if (at.alias) { s->alias = at.alias; s->defined = 1; }
             PUSH(d->syms, d->nsyms, s);
@@ -2437,7 +2459,11 @@ static int arg_only_called(CSym *f, int arg, int level) {
     return 1;
 }
 
-CUnit *cf_parse(const char *path, const char *src, size_t n) {
+CId *cf_id(const char *s) { return intern(cf_fmt("%s", s), (int)strlen(s)); }
+CTy *cf_bytes(int64_t n) { CTy *t = mk(K_ARRAY, B(K_UCHAR)); t->len = n; return t; }
+
+CUnit *cf_parse(const char *path, const char *src, size_t n, void (*done)(CUnit *u, CTag *g)) {
+    tag_done = done;
     for (size_t i = 0; i < sizeof kws / sizeof *kws; i++) intern(kws[i].s, (int)strlen(kws[i].s))->kw = kws[i].kw;
     for (int i = 0; i <= K_VALIST; i++) ty_basic[i].kind = (uint8_t)i;
     u = NEW(CUnit);
