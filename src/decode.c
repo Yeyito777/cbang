@@ -30,7 +30,7 @@
 #include <libavutil/pixdesc.h>
 #endif
 
-#define MAX_DEC 16
+#define MAX_DEC 64
 #define QUEUE_BYTES (64u << 20) /* sent and not decoded yet */
 #define QUEUE_UNITS 8192
 #define UNIT_BYTES (16 << 20)

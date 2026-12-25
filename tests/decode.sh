@@ -81,8 +81,8 @@ void rules() {
     long t = decoder_time(d, 0) catch (e) { try refuse("time:", e); }
     decoder_picture(d, info) catch (e) { try refuse("picture:", e); }
     none = decoder_read(d, 0, y) catch (e) { try refuse("read:", e); }
-    int more[17]; int n = 0;
-    for (int i = 0; i < 17; i++) {
+    int more[65]; int n = 0;
+    for (int i = 0; i < 65; i++) {
         int x = decoder_open(DECODE_H264, "", 0) catch (e) { try refuse("too many:", e); break; }
         try more[i] = x; n += 1;
     }
@@ -256,7 +256,7 @@ run() {
     has "^nothing 0 0 0 0$"
     for what in "past the end" "before it" time picture read "too far" "too near" plane; do has "^$what: OutOfBounds$"; done
     has "^too many: TooMany$"
-    has "^opened 15$"
+    has "^opened 63$"
     has "^closed: BadHandle$"
     has "^whole: first 0 got 30 wrong 0 errors 0 state 2$"
     has "^middle: first 15 got 15 wrong 0 errors 0 state 2$"
