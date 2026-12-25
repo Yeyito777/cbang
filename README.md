@@ -93,7 +93,7 @@ finishes the file. The recorder never reads the desktop or microphone.
 
 ## What exists
 
-- Structs, enums, checked handles, [64-bit numbers](NUMBERS.md),
+- Structs, enums, checked handles, [numbers of 8 to 64 bits](NUMBERS.md),
   [fixed, multidimensional and growable arrays](COLLECTIONS.md),
   [generic functions and structs](GENERICS.md), and
   [modules and registries](MODULES.md).

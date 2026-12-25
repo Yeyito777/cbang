@@ -51,7 +51,7 @@ void diag_reset(void);
     (a)[(n)++] = (v); } while (0)
 
 /* ---------- lexer ---------- */
-enum { T_EOF, T_IDENT, T_INT, T_FLOAT, T_STR, T_PUNCT, T_KW, T_LONG, T_DOUBLE, T_LONG_MIN_MAG };
+enum { T_EOF, T_IDENT, T_INT, T_FLOAT, T_STR, T_PUNCT, T_KW, T_LONG, T_DOUBLE, T_LONG_MIN_MAG, T_UINT, T_ULONG };
 typedef struct { int kind; Loc loc; const char *text; int64_t ival; double fval; } Token;
 Token *cb_lex(const char *file, const char *src, int *ntok);
 
@@ -68,7 +68,8 @@ typedef struct Program Program;
 typedef struct Module Module;
 
 enum { TY_VOID, TY_INT, TY_FLOAT, TY_BOOL, TY_ERR, TY_ENUM, TY_STRUCT, TY_HANDLE, TY_ARRAY,
-       TY_STR, TY_NULL, TY_NAMED, TY_BAD, TY_BYTE, TY_SLICE, TY_VECTOR, TY_LONG, TY_DOUBLE, TY_PTR };
+       TY_STR, TY_NULL, TY_NAMED, TY_BAD, TY_BYTE, TY_SLICE, TY_VECTOR, TY_LONG, TY_DOUBLE, TY_PTR,
+       TY_SHORT, TY_USHORT, TY_SBYTE, TY_UINT, TY_ULONG };
 struct Type {
     int kind;
     const char *name;       /* TY_NAMED: unresolved name */
@@ -156,6 +157,7 @@ typedef struct Builtin {
  * to 5 predate this scheme. */
 #define CB_FLOOR_LEVEL 32
 #define CB_UNSAFE_LEVEL 32
+#define CB_KINDS_LEVEL 32       /* short, ushort, sbyte, uint and ulong in memory */
 #define CB_PHASE_LEVEL 17
 
 /* A struct, or all globals together, may be at most 1 GB. The layout tables
@@ -187,6 +189,7 @@ struct Expr {
     int via_handle;         /* EX_FIELD through a handle */
     int via_ptr;            /* EX_FIELD through a pointer */
     int unchecked;          /* unsafe code: no test before it; EX_CAST from a real number: as the machine does it */
+    int hex;                /* EX_INT written 0x...: its bits, for an unsigned type */
     int static_ok;          /* EX_INDEX proven safe, ival stores its checked index */
     int is_alive;           /* EX_CALL alive(h) */
     int is_print;
@@ -321,6 +324,7 @@ struct Program {
     int ndepth;
     int nscc;
     int wide_schema;           /* long or double fields, including arrays */
+    int more_kinds;            /* short, ushort, sbyte, uint or ulong in memory */
     int uses_unsafe;           /* unsafe code or C functions: the holder asks for --allow unsafe */
     const char **links; int nlinks;    /* libraries named with `link` */
     int floor_needed;           /* the newest floor level any call needs */
@@ -343,6 +347,8 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
                     int max_units, size_t unit_min);
 #define CB_UNIT_MARK "\n/*@cbang-unit@*/\n"
 Type *ty_prim(int kind);
+int cb_number_name(const char *name);  /* the kind of a number type that is not a keyword (long, uint...), or 0 */
+
 const char *type_str(Type *t);
 long cb_stack_bound(Program *p, const char *su_text);
 

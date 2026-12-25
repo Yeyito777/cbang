@@ -1,4 +1,8 @@
-# 64-bit numbers
+# Numbers
+
+`int`, `float`, `bool` and `byte` are in [LANGUAGE.md](LANGUAGE.md#types). This
+is about the others: `long` and `double`, and [the unsigned and short
+ones](#unsigned-and-short).
 
 Use `long` for a signed 64-bit integer and `double` for a 64-bit floating-point
 number. Both occupy eight bytes. They work in constants, fields, arrays, views,
@@ -59,7 +63,41 @@ range before narrowing a large index. Casting a floating-point value to
 to zero. A `double` beyond the finite range of `float` converts to signed
 infinity with `(float)`.
 
+## Unsigned and short
+
+| | bytes | |
+|---|---|---|
+| `uint` | 4 | 0 to 4294967295 |
+| `ulong` | 8 | 0 to 18446744073709551615 |
+| `short`, `ushort` | 2 | -32768 to 32767, 0 to 65535 |
+| `sbyte` | 1 | -128 to 127 |
+
+`short`, `ushort` and `sbyte` are for memory, as `byte` is: they take part in
+arithmetic as an `int`, and storing keeps the low bits. A constant that fits is
+stored as it is, everything else with a cast: `s = (ushort)(s + 1);`, or `s += 1;`.
+
+`uint` and `ulong` calculate modulo 2^32 and 2^64. Division, remainder, `>>` and
+comparisons take them as the positive numbers they are. Literals end in `u` or
+`uL`: `2166136261u`, `0x8000000000000000uL`.
+
+An `int` and a `uint` do not mix: neither type holds the other's values, so
+cast one. The same goes for `long` and `ulong`, and `int` and `ulong`. What can
+stand beside an unsigned value without a cast:
+
+- a whole constant that is not negative, and a hex literal for its bits:
+  `h >> 3`, `h & 0xFFFFFFFF`;
+- a `byte` or a `ushort`: `h ^= text[i];`;
+- the count of a shift, of any whole type;
+- for a `uint`: a `long`, `ulong`, `float` or `double`, in which the calculation
+  then happens.
+
+`(uint)x` and `(ulong)x` of a whole number keep its low bits; of a `float` or
+`double` they go to the nearest end where it does not fit, and NaN to zero. A
+`uint` can index an array; beyond its end is `OutOfBounds` as ever.
+
 ## Live changes
+
+These kinds in a global or a struct need a holder with floor level 32 or later.
 
 Local 64-bit calculations compile into the program. Storing a `long` or
 `double` in a global or struct requires a holder with floor level 19 or

@@ -74,7 +74,7 @@ Allocation, `push` and every call to the floor always need one.
 
 An array or a view is the address of its first element where a pointer is
 wanted, and text that of its first byte, with a zero after the last. `*(long*)&d`
-is the bits of `d`.
+is the bits of `d`, and so is `double_bits(d)`; `bits_double(n)` goes back.
 
 **Memory cannot hold a pointer.** They are locals, parameters and results, never
 a field or a global, because a change that adds a field moves what they point
@@ -104,7 +104,7 @@ extern int __builtin_ctz(int n);
 `extern` declares a C function by its name, `= "name"` one that goes by another
 name here. `link` names a library it is in; C's own needs none. Write the types
 as they are in C: `int`, `long`, `float`, `double`, `byte` (`char`), `bool`,
-pointers, and structs with the same fields in the same order. A field that is a
+`uint`, `ulong` (`size_t`), `short`, `ushort`, pointers, and structs with the same fields in the same order. A field that is a
 pointer there is a `long` here. Nothing compares the declaration with C's.
 `const char*` is `const byte*`. Text from C ends with a zero, as text here does
 when there is room for one.

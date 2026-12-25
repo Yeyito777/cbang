@@ -29,6 +29,11 @@ static const char *sname(StructDecl *sd) {
 static const char *ctype(Type *t) {
     switch (t->kind) {
     case TY_LONG: return "int64_t";
+    case TY_UINT: return "uint32_t";
+    case TY_ULONG: return "uint64_t";
+    case TY_SHORT: return "int16_t";
+    case TY_USHORT: return "uint16_t";
+    case TY_SBYTE: return "int8_t";
     case TY_DOUBLE: return "double";
     case TY_INT: case TY_ERR: case TY_ENUM: return "int32_t";
     case TY_FLOAT: return "float";
@@ -157,6 +162,8 @@ static void emit_call(Expr *e) {
                 buf_puts(&fmt, "%.*s");
                 buf_printf(&args, ", cb_textlen(__a%d_%d), (const char *)__a%d_%d.p", id, k, id, k);
                 break;
+            case TY_UINT: buf_puts(&fmt, "%u"); buf_printf(&args, ", __a%d_%d", id, k); break;
+            case TY_ULONG: buf_puts(&fmt, "%llu"); buf_printf(&args, ", (unsigned long long)__a%d_%d", id, k); break;
             case TY_LONG: buf_puts(&fmt, "%lld"); buf_printf(&args, ", (long long)__a%d_%d", id, k); break;
             case TY_DOUBLE: buf_puts(&fmt, "%.17g"); buf_printf(&args, ", __a%d_%d", id, k); break;
             case TY_FLOAT: buf_puts(&fmt, "%g"); buf_printf(&args, ", (double)__a%d_%d", id, k); break;
@@ -317,6 +324,16 @@ static void emit_call(Expr *e) {
  * % in case a floating-point intermediate rounds differently. */
 static void emit_integer(Type *t, char op, const char *x, const char *y, int line, int unchecked) {
     const char *name;
+    if (t->kind == TY_UINT || t->kind == TY_ULONG) {        /* C's own arithmetic, and the shifts' low bits */
+        if ((op == '/' || op == '%') && !unchecked) {
+            O("if (CB_RARE(%s == 0)) ", y);
+            raise("CB_E_DIVZERO", line);
+            O(" ");
+        }
+        if (op == '<' || op == '>') O("(%s %c%c (%s & %d))", x, op, op, y, t->kind == TY_UINT ? 31 : 63);
+        else O("(%s %c %s)", x, op, y);
+        return;
+    }
     switch (op) {
     case '+': name = "add"; break;
     case '-': name = "sub"; break;
@@ -357,7 +374,7 @@ static void emit_binary(Expr *e) {
     char x[32], y[32];
     snprintf(x, sizeof x, "__x%d", id);
     snprintf(y, sizeof y, "__y%d", id);
-    int is_int = ta->kind == TY_INT || ta->kind == TY_LONG;
+    int is_int = ta->kind == TY_INT || ta->kind == TY_LONG || ta->kind == TY_UINT || ta->kind == TY_ULONG;
     if (!strcmp(op, "==") || !strcmp(op, "!=")) {
         if (ta->kind == TY_HANDLE || ta->kind == TY_NULL) O("(%scb_heq(%s, %s))", op[0] == '!' ? "!" : "", x, y);
         else O("(%s %s %s)", x, op, y);
@@ -373,7 +390,10 @@ static void emit_binary(Expr *e) {
 
 static void ee(Expr *e) {
     switch (e->kind) {
-    case EX_LONG: emit_long(e->ival); break;
+    case EX_LONG:
+        if (e->type && (e->type->kind == TY_UINT || e->type->kind == TY_ULONG)) O("((%s)%lluULL)", ctype(e->type), (unsigned long long)e->ival);
+        else emit_long(e->ival);
+        break;
     case EX_DOUBLE: emit_double(e->fval); break;
     case EX_INT: emit_int(e->ival); break;
     case EX_FLOAT: emit_float(e->fval); break;
@@ -492,12 +512,15 @@ static void ee(Expr *e) {
             if (ta->kind == TY_HANDLE) { O("cb_at(c, %d, ", ta->sd->index); ee(e->a); O(", sizeof(%s))", sname(ta->sd)); }
             else if (e->a->kind == EX_NULL) O("0");
             else if (ta->kind == TY_SLICE) { O("("); ee(e->a); O(").p"); }
-            else if (ta->kind == TY_LONG || ta->kind == TY_INT) { O("(intptr_t)("); ee(e->a); O(")"); }
+            else if (ta->kind == TY_LONG || ta->kind == TY_INT || ta->kind == TY_UINT || ta->kind == TY_ULONG) { O("(intptr_t)("); ee(e->a); O(")"); }
             else { O("("); ee(e->a); O(")"); }
             O(")");
         }
         else if (e->a->type->kind == TY_PTR) { O("((int64_t)(intptr_t)("); ee(e->a); O("))"); }
         else if (e->unchecked) { O("((%s)(", ctype(e->cast_to)); ee(e->a); O("))"); }
+        else if ((e->cast_to->kind == TY_UINT || e->cast_to->kind == TY_ULONG) && (e->a->type->kind == TY_FLOAT || e->a->type->kind == TY_DOUBLE)) {
+            O(e->cast_to->kind == TY_ULONG ? "cb_d2ul(" : "cb_d2u("); ee(e->a); O(")");
+        }
         else if ((e->cast_to->kind == TY_INT || e->cast_to->kind == TY_LONG) &&
             (e->a->type->kind == TY_FLOAT || e->a->type->kind == TY_DOUBLE)) {
             O(e->cast_to->kind == TY_LONG ? "cb_d2l(" : "cb_f2i("); ee(e->a); O(")");
@@ -874,6 +897,7 @@ static void emit_struct(StructDecl *sd) {
             O("    p->f_%s = ", cb_cname(f->name));
             if (f->type->kind == TY_DOUBLE) emit_double(f->def_f);
             else if (f->type->kind == TY_LONG) emit_long(f->def_i);
+            else if (f->type->kind == TY_UINT || f->type->kind == TY_ULONG) O("%lluULL", (unsigned long long)f->def_i);
             else if (f->type->kind == TY_FLOAT) emit_float(f->def_f);
             else emit_int(f->def_i);
             O(";\n");
@@ -900,6 +924,11 @@ static void field_kind(Type *t, const char **kind, int *ref) {
     case TY_STRUCT: *kind = "CB_K_STRUCT"; *ref = t->sd->index; break;
     case TY_HANDLE: *kind = "CB_K_HANDLE"; *ref = t->sd->index; break;
     case TY_BYTE: *kind = "CB_K_BYTE"; break;
+    case TY_SBYTE: *kind = "CB_K_SBYTE"; break;
+    case TY_SHORT: *kind = "CB_K_SHORT"; break;
+    case TY_USHORT: *kind = "CB_K_USHORT"; break;
+    case TY_UINT: *kind = "CB_K_UINT"; break;
+    case TY_ULONG: *kind = "CB_K_ULONG"; break;
     default: *kind = "CB_K_INT"; break;
     }
 }
@@ -931,11 +960,11 @@ static void emit_tables(void) {
             O("    { \"%s\", %s, %d, offsetof(%s, f_%s), %d, sizeof(%s), %d, ", f->name, kind, ref, sname(sd), cb_cname(f->name),
               t->kind == TY_ARRAY ? t->count : 0, cdecl(base, ""), f->has_default);
             if (f->has_default && f->type->kind == TY_FLOAT) { O("{ .f = "); emit_float(f->def_f); O(" } },\n"); }
-            else if (f->has_default && (base->kind == TY_LONG || base->kind == TY_DOUBLE)) {
+            else if (f->has_default && (base->kind == TY_LONG || base->kind == TY_ULONG || base->kind == TY_DOUBLE)) {
                 O("{ .i = %d } },\n", nwide++);
                 Buf *save = out;
                 out = &defaults;
-                if (base->kind == TY_LONG) { O("    { .l = "); emit_long(f->def_i); }
+                if (base->kind != TY_DOUBLE) { O("    { .l = "); emit_long(f->def_i); }
                 else { O("    { .d = "); emit_double(f->def_f); }
                 O(" },\n");
                 out = save;
@@ -1237,7 +1266,7 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     }
     O("static const CbModule cb_module = {\n");
     if (p->migration_v2) from_hash = xfmt(CB_MIG_V2 "%s", from_hash);
-    O("    %s, \"%s\", \"%s\", \"%s\", \"%s\",\n", xfmt("%s%s", p->wide_schema ? "CB_ABI_WIDE" : "CB_ABI", p->uses_unsafe ? " | CB_ABI_UNSAFE" : ""), code_hash, source_hash, schema_hash, from_hash ? from_hash : "");
+    O("    %s, \"%s\", \"%s\", \"%s\", \"%s\",\n", xfmt("%s%s", p->wide_schema ? "CB_ABI_WIDE" : "CB_ABI", p->uses_unsafe && p->more_kinds ? " | CB_ABI_UNSAFE | CB_ABI_KINDS" : p->uses_unsafe ? " | CB_ABI_UNSAFE" : p->more_kinds ? " | CB_ABI_KINDS" : ""), code_hash, source_hash, schema_hash, from_hash ? from_hash : "");
     O("    %d, cb_types, %d,\n", p->nstructs + 1 + p->nstorage, p->nstructs);
     O("    %d, cb_enums,\n", p->nenums);
     O("    %d,\n", p->ndepth);

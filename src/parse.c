@@ -190,9 +190,17 @@ static Expr *parse_primary(void) {
     case T_LONG_MIN_MAG:
         diag(t->loc, "integer literal %s does not fit in long", t->text);
         /* fall through */
+    case T_UINT: case T_ULONG:
+        advance();
+        e = new_expr(EX_CAST, t->loc);
+        e->cast_to = ty_prim(t->kind == T_UINT ? TY_UINT : TY_ULONG);
+        e->a = new_expr(EX_LONG, t->loc);
+        e->a->ival = t->ival;
+        return e;
     case T_LONG: case T_INT:
         advance();
         e = new_expr(t->kind == T_INT ? EX_INT : EX_LONG, t->loc);
+        e->hex = t->kind == T_INT && t->text[0] == '0' && (t->text[1] == 'x' || t->text[1] == 'X');
         e->ival = t->ival;
         return e;
     case T_DOUBLE: case T_FLOAT:
@@ -268,15 +276,17 @@ static Expr *parse_postfix(void) {
     return e;
 }
 
-/* long and double are ordinary identifiers outside type positions. When
+/* long, double and the other number types with no keyword are ordinary identifiers outside type positions. When
  * (long) could be a parenthesized value followed by subtraction, preserve
  * that reading. Write (long)(-x) to convert a negative operand. An & or *
  * that touches what follows it, as in (long)&x, is an address or what a
  * pointer points to; with spaces around it, `(long) & x`, it is between two values. */
 static int wide_cast(Token *name, Token *arg) {
-    if (name->kind != T_IDENT || (strcmp(name->text, "long") && strcmp(name->text, "double"))) return 0;
+    int kind = name->kind == T_IDENT ? cb_number_name(name->text) : 0;
+    if (!kind) return 0;
+    if (kind != TY_LONG && kind != TY_DOUBLE && is_tok(arg, "-")) return 1;
     return arg->kind == T_IDENT || arg->kind == T_INT || arg->kind == T_FLOAT ||
-           arg->kind == T_LONG || arg->kind == T_DOUBLE || is_tok(arg, "try") || is_tok(arg, "true") || is_tok(arg, "false") ||
+           arg->kind == T_LONG || arg->kind == T_DOUBLE || arg->kind == T_UINT || arg->kind == T_ULONG || is_tok(arg, "try") || is_tok(arg, "true") || is_tok(arg, "false") ||
            is_tok(arg, "(") || is_tok(arg, "~") || is_tok(arg, "!") ||
            ((is_tok(arg, "&") || is_tok(arg, "*")) && arg[1].loc.line == arg->loc.line && arg[1].loc.col == arg->loc.col + 1);
 }
@@ -328,7 +338,7 @@ static Expr *parse_unary(void) {
         Expr *e = new_expr(EX_CAST, t->loc);
         e->cast_to = parse_type();
         if (e->cast_to->kind == TY_NAMED)
-            e->cast_to->kind = !strcmp(e->cast_to->name, "long") ? TY_LONG : TY_DOUBLE;
+            e->cast_to->kind = cb_number_name(e->cast_to->name);
         expect(")");
         e->a = parse_unary();
         return e;

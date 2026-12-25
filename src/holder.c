@@ -336,8 +336,9 @@ static void init_fields(const CbModule *m, const CbType *t, uint8_t *p) {
             for (uint32_t k = 0; k < n; k++) {
                 uint8_t *q = p + f->offset + (size_t)k * f->elem_size;
                 if (f->kind == CB_K_BOOL) *q = f->def.i ? 1 : 0;
-                else if (f->kind == CB_K_BYTE) *q = (uint8_t)f->def.i;
-                else if (f->kind == CB_K_LONG || f->kind == CB_K_DOUBLE) memcpy(q, &m->wide_defaults[f->def.i], 8);
+                else if (f->elem_size == 1) *q = (uint8_t)f->def.i;
+                else if (f->elem_size == 2) memcpy(q, &(uint16_t){ (uint16_t)f->def.i }, 2);
+                else if (f->elem_size == 8) memcpy(q, &m->wide_defaults[f->def.i], 8);
                 else memcpy(q, &f->def, 4);
             }
         }
@@ -1048,8 +1049,8 @@ static int lib_open(const char *path, Lib *l, Buf *why) {
     const CbModule *(*get)(void) = (const CbModule *(*)(void))dlsym(l->dl, "cbang_module");
     if (!get) { buf_printf(why, "%s is not a cbang binary", path); dlclose(l->dl); return -1; }
     l->m = get();
-    int abi = l->m->abi & ~CB_ABI_UNSAFE;
-    if (abi != l->m->abi && !unsafe_allowed) {
+    int abi = l->m->abi & ~(CB_ABI_UNSAFE | CB_ABI_KINDS);
+    if (l->m->abi & CB_ABI_UNSAFE && !unsafe_allowed) {
         buf_puts(why, refused);
         dlclose(l->dl);
         return -1;
@@ -1282,6 +1283,11 @@ static void copy_into_zeros(uint8_t *dst, const uint8_t *src, size_t n) {
     }
 }
 
+/* a number, whose bytes are its value */
+static int plain_kind(int kind) {
+    return kind == CB_K_INT || kind == CB_K_FLOAT || kind == CB_K_BYTE || kind == CB_K_LONG || kind == CB_K_DOUBLE || (kind >= CB_K_SHORT && kind <= CB_K_ULONG);
+}
+
 /* fills a value of new type ni from the old one's bytes; np is new: zeros,
  * then its defaults */
 static int conv_struct(Mig *g, int ni, const uint8_t *op, uint8_t *np) {
@@ -1296,7 +1302,7 @@ static int conv_struct(Mig *g, int ni, const uint8_t *op, uint8_t *np) {
         const uint8_t *oq0 = op + of->offset;
         uint8_t *nq0 = np + nf->offset;
         if (of->elem_size == nf->elem_size &&
-            (nf->kind == CB_K_INT || nf->kind == CB_K_FLOAT || nf->kind == CB_K_LONG || nf->kind == CB_K_DOUBLE || nf->kind == CB_K_ERR || nf->kind == CB_K_BYTE || nf->kind == CB_K_HANDLE ||
+            (plain_kind(nf->kind) || nf->kind == CB_K_ERR || nf->kind == CB_K_HANDLE ||
              (nf->kind == CB_K_STRUCT && g->same[nf->ref]) || (nf->kind == CB_K_ENUM && enum_same(g, nf->ref)))) {
             size_t bytes = (size_t)n * nf->elem_size;
             /* a plain field with no default is still all zeros in the new value */
@@ -1309,9 +1315,7 @@ static int conv_struct(Mig *g, int ni, const uint8_t *op, uint8_t *np) {
             uint8_t *nq = nq0 + (size_t)k * nf->elem_size;
             switch (nf->kind) {
             case CB_K_BOOL: *nq = *oq ? 1 : 0; break;
-            case CB_K_BYTE: *nq = *oq; break;
-            case CB_K_INT: case CB_K_FLOAT: case CB_K_ERR: memcpy(nq, oq, 4); break;
-            case CB_K_LONG: case CB_K_DOUBLE: memcpy(nq, oq, 8); break;
+            case CB_K_ERR: memcpy(nq, oq, 4); break;
             case CB_K_HANDLE: memcpy(nq, oq, sizeof(CbHandle)); break;
             case CB_K_ENUM: {
                 /* enum values are matched by member name */
@@ -1627,6 +1631,11 @@ static const char *kind_name(const CbModule *m, const CbField *f) {
     case CB_K_INT: return "int";
     case CB_K_FLOAT: return "float";
     case CB_K_LONG: return "long";
+    case CB_K_UINT: return "uint";
+    case CB_K_ULONG: return "ulong";
+    case CB_K_SHORT: return "short";
+    case CB_K_USHORT: return "ushort";
+    case CB_K_SBYTE: return "sbyte";
     case CB_K_DOUBLE: return "double";
     case CB_K_BOOL: return "bool";
     case CB_K_BYTE: return "byte";

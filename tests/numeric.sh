@@ -160,4 +160,73 @@ echo 'migrate state(old, new) { new.n = (int)(old.n - 4294967296d); }' > "$mig"
 "$CB" apply "$d" --quick
 has "$("$CB" dump "$d")" 'n = 41'
 stop
-echo '64-bit numbers passed'
+
+# uint, ulong, short, ushort and sbyte
+reject 'uint u = 1; int i = 1; print(u + i);' 'no common type'
+reject 'uint u = 1; int i = u;' 'uint'
+reject 'int i = 1; uint u = i;' 'int'
+reject 'uint u = -1;' 'int'
+reject 'uint u = 4294967296u;' 'does not fit in uint'
+reject 'ulong u = 18446744073709551616uL;' 'does not fit in ulong'
+reject 'short s = 32768;' 'int'
+reject 'ushort s = -1;' 'int'
+reject 'sbyte s = 128;' 'int'
+reject 'uint z = 0; print(5u / z);' 'integer division can fail'
+reject 'uint u = 5; print(u < -1);' 'no common type'
+cat > "$main" <<'X'
+const uint BASIS = 2166136261u;
+const ulong TOP = 0x8000000000000000uL;
+const uint ALL = 0xFFFFFFFF;
+struct Small { sbyte a = -5; short b = -300; ushort c = 65535; uint d = 4000000000u; ulong e = 18446744073709551615uL; short row[3]; }
+Small one; Small many[3];
+ushort text[8]; uint hashes[4]; ulong big; short n16 = 7;
+int short;
+uint hash(const byte[] s) {
+    uint h = BASIS;
+    for (int i = 0; i < len(s); i++) { h ^= try s[i]; h *= 16777619; }
+    return h;
+}
+long total(const ushort[] v) { long t = 0; for (int i = 0; i < len(v); i++) { t += try v[i]; } return t; }
+void init() {
+    short = 3;
+    print("defaults", one.a, one.b, one.c, one.d, one.e, many[2].b);
+    print("hash", try hash("hello"), BASIS, TOP, ALL);
+    uint u = 1; u -= 2; print("wrap", u, u + 2, u * 2, -5u, ~0u, u / 2, u % 10, u >> 28, u << 4, 1u << 33);
+    ulong w = 0; w -= 1; print("wide", w, w / 3, w >> 60, w % 10, (long)w, TOP > 1, TOP / 2 > 1uL);
+    print("compare", u > 5, 5u < u, 0x80000000u > 1, (int)0x80000000u < 1, u == ALL);
+    text[0] = 65535; text[1] = (ushort)65537; try text[short] = (ushort)-1; text[0] += 2;
+    print("ushort", text[0], text[1], text[3], try total(text));
+    one.a = (sbyte)200; one.b = (short)40000; one.a -= 100; one.b >>= 1; one.c <<= 1; one.c |= 1;
+    print("small", one.a, one.b, one.c, one.a * one.b, one.c + 1);
+    print("cast", (uint)-1, (uint)3.9, (uint)(-2.0d), (uint)1e20d, (ulong)1e30d, (long)u, (double)ALL, (double)w, (float)w, (int)(uint)7, (ulong)u);
+    byte b = 200; ushort s = 50000; u = b; u += s; u = u | b; print("widen", u, (long)u + 1, u + 0.5d);
+    switch (u) { case 0u: print("no"); case 50200: print("no"); case 50392, 0xFFFFFFFF: print("switch"); default: print("no", u); }
+    try hashes[u & 3u] = u; print("index", hashes[0], abs(-3));
+    big = TOP + 5;
+}
+void tick() {}
+X
+start
+out=$(cat "$d/out" "$d/err")
+has "$out" 'defaults -5 -300 65535 4000000000 18446744073709551615 -300'
+has "$out" 'hash 1335831723 2166136261 9223372036854775808 4294967295'
+has "$out" 'wrap 4294967295 1 4294967294 4294967291 4294967295 2147483647 5 15 4294967280 2'
+has "$out" 'wide 18446744073709551615 6148914691236517205 15 5 -1 true true'
+has "$out" 'compare true true true true true'
+has "$out" 'ushort 1 1 65535 65537'
+has "$out" 'small 100 -12768 65535 -1276800 65536'
+has "$out" 'cast 4294967295 3 0 4294967295 18446744073709551615 4294967295 4294967295 1.8446744073709552e+19 1.84467e+19 7 4294967295'
+has "$out" 'widen 50392 50393 50392.5'
+has "$out" 'switch'
+has "$out" 'index 50392 3'
+has "$("$CB" dump "$d")" 'big = 9223372036854775813'
+has "$("$CB" dump "$d")" 'b = -12768'
+sed -i.bak 's/^short text\|^ushort text\[8\];/byte front; ushort text[9];/; s/short row\[3\]; }/ushort more = 9; short row[4]; }/' "$main" && rm "$main.bak"
+"$CB" apply "$d" --quick
+out=$("$CB" dump "$d")
+has "$out" 'big = 9223372036854775813'
+has "$out" 'more = 9'
+has "$out" 'b = -12768'
+has "$out" '[1, 1, 0, 65535'
+stop
+echo 'numbers passed'

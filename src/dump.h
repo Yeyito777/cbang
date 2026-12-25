@@ -169,6 +169,11 @@ static void dump_value(Dump *d, Buf *b, const CbField *f) {
     switch (f->kind) {
     case CB_K_INT: { int32_t v; memcpy(&v, q, 4); dump_int(b, v); break; }
     case CB_K_LONG: { int64_t v; memcpy(&v, q, 8); dump_int(b, v); break; }
+    case CB_K_ULONG: { uint64_t v; memcpy(&v, q, 8); buf_printf(b, "%llu", (unsigned long long)v); break; }
+    case CB_K_UINT: { uint32_t v; memcpy(&v, q, 4); dump_int(b, v); break; }
+    case CB_K_SHORT: { int16_t v; memcpy(&v, q, 2); dump_int(b, v); break; }
+    case CB_K_USHORT: { uint16_t v; memcpy(&v, q, 2); dump_int(b, v); break; }
+    case CB_K_SBYTE: dump_int(b, (int8_t)*q); break;
     case CB_K_DOUBLE: { double v; memcpy(&v, q, 8); buf_printf(b, "%.17g", v); break; }
     case CB_K_FLOAT: {
         float v;

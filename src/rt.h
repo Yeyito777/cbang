@@ -15,6 +15,8 @@
 #define CB_WIDE_LEVEL 19
 /* Code that can do anything the process can: loaded only by a holder started with --allow unsafe. */
 #define CB_ABI_UNSAFE 0x20000
+/* Its memory has numbers of the kinds after CB_K_DOUBLE. */
+#define CB_ABI_KINDS 0x40000
 
 /* Built-in Error codes. User errors are >= CB_E_USER (stable hash of the name). */
 enum {
@@ -369,7 +371,8 @@ struct CbCtx {
 };
 
 /* Schema tables: the layout of every type, readable by the holder. */
-enum { CB_K_INT = 1, CB_K_FLOAT, CB_K_BOOL, CB_K_ERR, CB_K_ENUM, CB_K_STRUCT, CB_K_HANDLE, CB_K_BYTE, CB_K_LONG, CB_K_DOUBLE };
+enum { CB_K_INT = 1, CB_K_FLOAT, CB_K_BOOL, CB_K_ERR, CB_K_ENUM, CB_K_STRUCT, CB_K_HANDLE, CB_K_BYTE, CB_K_LONG, CB_K_DOUBLE,
+       CB_K_SHORT, CB_K_USHORT, CB_K_SBYTE, CB_K_UINT, CB_K_ULONG };
 
 typedef struct CbField {
     const char *name;
@@ -525,6 +528,14 @@ static inline int64_t cb_d2l(double d) {
     if (d >= 0x1p63) return INT64_MAX;
     if (d <= -0x1p63) return INT64_MIN;
     return (int64_t)d;
+}
+static inline uint32_t cb_d2u(double d) {
+    if (!(d > 0)) return 0;
+    return d >= 4294967296.0 ? UINT32_MAX : (uint32_t)d;
+}
+static inline uint64_t cb_d2ul(double d) {
+    if (!(d > 0)) return 0;
+    return d >= 0x1p64 ? UINT64_MAX : (uint64_t)d;
 }
 static inline float cb_d2f(double d) {
     if (d > FLT_MAX) return INFINITY;

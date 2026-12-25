@@ -4,7 +4,8 @@
 #define DEFAULT_DEPTH 1000
 #define MAX_ARRAY (1 << 24)
 
-static Type t_long = { TY_LONG }, t_double = { TY_DOUBLE };
+static Type t_long = { TY_LONG }, t_double = { TY_DOUBLE }, t_uint = { TY_UINT }, t_ulong = { TY_ULONG },
+            t_short = { TY_SHORT }, t_ushort = { TY_USHORT }, t_sbyte = { TY_SBYTE };
 static Type t_void = { TY_VOID }, t_int = { TY_INT }, t_float = { TY_FLOAT }, t_bool = { TY_BOOL },
             t_err = { TY_ERR }, t_str = { TY_STR }, t_null = { TY_NULL }, t_bad = { TY_BAD }, t_byte = { TY_BYTE };
 /* views of the element types the floor deals in */
@@ -17,6 +18,11 @@ Type *ty_prim(int kind) {
     case TY_VOID: return &t_void;
     case TY_INT: return &t_int;
     case TY_LONG: return &t_long;
+    case TY_UINT: return &t_uint;
+    case TY_ULONG: return &t_ulong;
+    case TY_SHORT: return &t_short;
+    case TY_USHORT: return &t_ushort;
+    case TY_SBYTE: return &t_sbyte;
     case TY_DOUBLE: return &t_double;
     case TY_FLOAT: return &t_float;
     case TY_BOOL: return &t_bool;
@@ -26,6 +32,14 @@ Type *ty_prim(int kind) {
     case TY_BYTE: return &t_byte;
     default: return &t_bad;
     }
+}
+
+int cb_number_name(const char *name) {
+    static const struct { const char *name; int kind; } names[] = { { "long", TY_LONG }, { "double", TY_DOUBLE }, { "uint", TY_UINT },
+        { "ulong", TY_ULONG }, { "short", TY_SHORT }, { "ushort", TY_USHORT }, { "sbyte", TY_SBYTE } };
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++)
+        if (!strcmp(name, names[i].name)) return names[i].kind;
+    return 0;
 }
 
 static const char *array_suffix(Type **base) {
@@ -44,6 +58,11 @@ const char *type_str(Type *t) {
     case TY_VOID: return "void";
     case TY_INT: return "int";
     case TY_LONG: return "long";
+    case TY_UINT: return "uint";
+    case TY_ULONG: return "ulong";
+    case TY_SHORT: return "short";
+    case TY_USHORT: return "ushort";
+    case TY_SBYTE: return "sbyte";
     case TY_DOUBLE: return "double";
     case TY_FLOAT: return "float";
     case TY_BOOL: return "bool";
@@ -497,18 +516,59 @@ static Var *find_var(const char *name) {
 /* ---------- constants ---------- */
 typedef struct { int kind; EnumDecl *ed; int64_t i; double f; } CV;
 
-static int integral(int kind) { return kind == TY_INT || kind == TY_LONG; }
+static int integral(int kind) { return kind == TY_INT || kind == TY_LONG || kind == TY_UINT || kind == TY_ULONG; }
+static int unsign(int kind) { return kind == TY_UINT || kind == TY_ULONG; }
+/* kept in one or two bytes, computed with as an int */
+static int small(int kind) { return kind == TY_BYTE || kind == TY_SHORT || kind == TY_USHORT || kind == TY_SBYTE; }
+static int in_range(int kind, int64_t v) {
+    switch (kind) {
+    case TY_BYTE: return v >= 0 && v <= 255;
+    case TY_SBYTE: return v >= -128 && v <= 127;
+    case TY_SHORT: return v >= -32768 && v <= 32767;
+    case TY_USHORT: return v >= 0 && v <= 65535;
+    case TY_UINT: return v >= 0 && v <= UINT32_MAX;
+    default: return 1;
+    }
+}
+static int64_t truncated(int kind, int64_t v) {
+    switch (kind) {
+    case TY_BYTE: return (uint8_t)v;
+    case TY_SBYTE: return (int8_t)v;
+    case TY_SHORT: return (int16_t)v;
+    case TY_USHORT: return (uint16_t)v;
+    case TY_UINT: return (uint32_t)v;
+    case TY_INT: return (int32_t)v;
+    default: return v;
+    }
+}
 static int real(int kind) { return kind == TY_FLOAT || kind == TY_DOUBLE; }
 static int numeric(int kind) { return integral(kind) || real(kind); }
+/* what an operator works in; TY_BAD where neither type holds both, as for int and uint */
 static int common_kind(int a, int b) {
     if (a == TY_DOUBLE || b == TY_DOUBLE) return TY_DOUBLE;
+    if (unsign(a) || unsign(b)) {
+        if (a == TY_FLOAT || b == TY_FLOAT) return TY_DOUBLE;
+        if (a == b) return a;
+        int other = a == TY_UINT ? b : b == TY_UINT ? a : TY_BAD;
+        return other == TY_LONG || other == TY_ULONG ? other : TY_BAD;
+    }
     if (a == TY_LONG || b == TY_LONG) return a == TY_FLOAT || b == TY_FLOAT ? TY_DOUBLE : TY_LONG;
     return a == TY_FLOAT || b == TY_FLOAT ? TY_FLOAT : TY_INT;
 }
 
 static double as_double(CV v) {
     if (v.kind == TY_FLOAT) return cb_d2f(v.f);
+    if (v.kind == TY_ULONG) return (double)(uint64_t)v.i;
     return v.kind == TY_DOUBLE ? v.f : (double)v.i;
+}
+
+/* a whole constant where an unsigned type is wanted: one that is not negative, or a hex literal for its bits */
+static int unsigned_const(int kind, Expr *e, CV *cv) {
+    if (!unsign(kind) || (cv->kind != TY_INT && cv->kind != TY_LONG)) return 0;
+    if (cv->i < 0 && e->kind == EX_INT && e->hex) cv->i = (uint32_t)cv->i;
+    if (cv->i < 0 || !in_range(kind, cv->i)) return 0;
+    cv->kind = kind;
+    return 1;
 }
 
 static int const_eval(Expr *e, CV *out, int quiet);
@@ -557,9 +617,11 @@ static int const_eval(Expr *e, CV *out, int quiet) {
         out->kind = e->cast_to->kind;
         if (out->kind == TY_DOUBLE && numeric(a.kind)) { out->f = as_double(a); return 1; }
         if (out->kind == TY_FLOAT) {
-            out->f = a.kind == TY_LONG ? (float)a.i : cb_d2f(as_double(a));
+            out->f = a.kind == TY_LONG ? (float)a.i : a.kind == TY_ULONG ? (float)(uint64_t)a.i : cb_d2f(as_double(a));
             return 1;
         }
+        if (out->kind == TY_UINT) { out->i = real(a.kind) ? cb_d2u(as_double(a)) : (uint32_t)a.i; return 1; }
+        if (out->kind == TY_ULONG) { out->i = real(a.kind) ? (int64_t)cb_d2ul(as_double(a)) : a.i; return 1; }
         if (out->kind == TY_LONG) {
             out->i = real(a.kind) ? cb_d2l(as_double(a)) : a.i;
             return 1;
@@ -568,9 +630,9 @@ static int const_eval(Expr *e, CV *out, int quiet) {
             out->i = real(a.kind) ? cb_f2i(as_double(a)) : (int32_t)a.i;
             return 1;
         }
-        if (out->kind == TY_BYTE && !real(a.kind)) {
+        if (small(out->kind) && !real(a.kind)) {
+            out->i = truncated(out->kind, a.i);
             out->kind = TY_INT;
-            out->i = (int32_t)a.i & 255;
             return 1;
         }
         break;
@@ -580,6 +642,8 @@ static int const_eval(Expr *e, CV *out, int quiet) {
         if (e->op[0] == '-' && a.kind == TY_INT) { out->i = cb_neg((int32_t)a.i); return 1; }
         if (e->op[0] == '-' && a.kind == TY_LONG) { out->i = cb_lneg(a.i); return 1; }
         if (e->op[0] == '~' && a.kind == TY_LONG) { out->i = ~a.i; return 1; }
+        if (e->op[0] == '-' && unsign(a.kind)) { out->i = truncated(a.kind, cb_lneg(a.i)); return 1; }
+        if (e->op[0] == '~' && unsign(a.kind)) { out->i = truncated(a.kind, ~a.i); return 1; }
         if (e->op[0] == '-' && real(a.kind)) { out->f = -a.f; return 1; }
         if (e->op[0] == '~' && a.kind == TY_INT) { out->i = ~(int32_t)a.i; return 1; }
         if (e->op[0] == '!' && a.kind == TY_BOOL) { out->i = !a.i; return 1; }
@@ -588,7 +652,29 @@ static int const_eval(Expr *e, CV *out, int quiet) {
         if (!const_eval(e->a, &a, quiet) || !const_eval(e->b, &b, quiet)) return 0;
         const char *op = e->op;
         if (!numeric(a.kind) || !numeric(b.kind)) break;
-        out->kind = common_kind(a.kind, b.kind);
+        int shift = !strcmp(op, "<<") || !strcmp(op, ">>");
+        if (unsign(a.kind)) { if (!shift) unsigned_const(a.kind, e->b, &b); }
+        else if (unsign(b.kind) && !shift) unsigned_const(b.kind, e->a, &a);
+        out->kind = shift && (unsign(a.kind) || unsign(b.kind)) ? a.kind : common_kind(a.kind, b.kind);
+        if (unsign(out->kind)) {
+            uint64_t x = (uint64_t)a.i, y = (uint64_t)b.i, r = 0;
+            uint64_t bits = out->kind == TY_UINT ? 31 : 63;
+            if (!strcmp(op, "+")) r = x + y;
+            else if (!strcmp(op, "-")) r = x - y;
+            else if (!strcmp(op, "*")) r = x * y;
+            else if (!strcmp(op, "/") || !strcmp(op, "%")) {
+                if (y == 0) { if (!quiet) diag(e->loc, "division by zero in a constant"); return 0; }
+                r = op[0] == '/' ? x / y : x % y;
+            }
+            else if (!strcmp(op, "<<")) r = x << (y & bits);
+            else if (!strcmp(op, ">>")) r = x >> (y & bits);
+            else if (!strcmp(op, "&")) r = x & y;
+            else if (!strcmp(op, "|")) r = x | y;
+            else if (!strcmp(op, "^")) r = x ^ y;
+            else break;
+            out->i = truncated(out->kind, (int64_t)r);
+            return 1;
+        }
         if (integral(out->kind)) {
             int wide = out->kind == TY_LONG;
             int64_t x = a.i, y = b.i;
@@ -651,8 +737,7 @@ static Type *resolve_type(Program *p, Type *t, int allow_void) {
         else if (ed) {
             if (t->is_handle) { diag(t->loc, "'%s' is an enum; only structs can be referenced with '@'", t->name); t->kind = TY_BAD; }
             else { t->kind = TY_ENUM; t->ed = ed; }
-        } else if (!t->is_handle && !strcmp(t->name, "long")) t->kind = TY_LONG;
-        else if (!t->is_handle && !strcmp(t->name, "double")) t->kind = TY_DOUBLE;
+        } else if (!t->is_handle && cb_number_name(t->name)) t->kind = cb_number_name(t->name);
         else { diag(t->loc, "unknown type '%s'", t->name); t->kind = TY_BAD; }
         return t;
     }
@@ -791,14 +876,21 @@ static int coerce(Expr **pe, Type *want) {
         *pe = wrap_cast(e, want);
         return 1;
     }
-    if (numeric(want->kind) && have->kind == TY_BYTE) {
+    if (unsign(want->kind)) {
+        CV cv;
+        Type *from = have->kind == TY_INT && e->kind == EX_CAST ? e->a->type : have;     /* a byte or ushort, also once promoted */
+        if (from && (from->kind == TY_BYTE || from->kind == TY_USHORT)) { *pe = wrap_cast(e, want); return 1; }
+        if (integral(have->kind) && const_eval(e, &cv, 1) && unsigned_const(want->kind, e, &cv)) { *pe = wrap_cast(e, want); return 1; }
+        return 0;
+    }
+    if (numeric(want->kind) && small(have->kind)) {
         *pe = wrap_cast(wrap_cast(e, &t_int), want);
         return 1;
     }
-    if (want->kind == TY_BYTE && have->kind == TY_INT) {
+    if (small(want->kind) && have->kind == TY_INT) {
         /* only constants that fit convert silently */
         CV cv;
-        if (const_eval(e, &cv, 1) && cv.kind == TY_INT && cv.i >= 0 && cv.i <= 255) { *pe = wrap_cast(e, &t_byte); return 1; }
+        if (const_eval(e, &cv, 1) && cv.kind == TY_INT && in_range(want->kind, cv.i)) { *pe = wrap_cast(e, want); return 1; }
         return 0;
     }
     if (want->kind == TY_SLICE) return coerce_view(pe, want, 1);
@@ -828,7 +920,17 @@ static int coerce(Expr **pe, Type *want) {
 static int is_numeric(Type *t) { return numeric(t->kind); }
 
 static Type *common_number(Expr **a, Expr **b) {
-    Type *t = ty_prim(common_kind((*a)->type->kind, (*b)->type->kind));
+    int ka = (*a)->type->kind, kb = (*b)->type->kind;
+    Type *t = ty_prim(common_kind(ka, kb));
+    if (t->kind == TY_BAD) {
+        Expr **uns = ka == TY_ULONG || (ka == TY_UINT && kb != TY_ULONG) ? a : b, **other = uns == a ? b : a;
+        t = (*uns)->type;
+        if (!coerce(other, t)) {
+            diag((*other)->loc, "%s and %s have no common type: cast one of them", type_str((*a)->type), type_str((*b)->type));
+            *other = wrap_cast(*other, t);
+        }
+        return t;
+    }
     coerce(a, t);
     coerce(b, t);
     return t;
@@ -839,9 +941,9 @@ static int nonzero(Expr *e) {
     return const_eval(e, &cv, 1) && integral(cv.kind) && cv.i != 0;
 }
 
-/* a byte takes part in arithmetic as an int */
+/* a byte or a short takes part in arithmetic as an int */
 static Type *promote(Expr **pe) {
-    if ((*pe)->type && (*pe)->type->kind == TY_BYTE) *pe = wrap_cast(*pe, &t_int);
+    if ((*pe)->type && small((*pe)->type->kind)) *pe = wrap_cast(*pe, &t_int);
     return (*pe)->type;
 }
 
@@ -1108,7 +1210,7 @@ static Type *check_call(Expr *e, int cov) {
                 continue;
             }
             Type *t = cx(e->args[k], cov);
-            if (b->wide_cfmt && (t->kind == TY_LONG || t->kind == TY_DOUBLE))
+            if (b->wide_cfmt && (t->kind == TY_LONG || t->kind == TY_DOUBLE || t->kind == TY_UINT))
                 wide = b->sig[0] == 'i' ? &t_long : &t_double;
         }
         for (int k = 0; k < e->nargs && k < np; k++) {
@@ -1233,6 +1335,10 @@ static Type *check_binary(Expr *e, int cov) {
         diag(e->loc, "'%s' needs integers on both sides, not %s and %s", op, type_str(ta), type_str(tb));
         return &t_bad;
     }
+    if ((!strcmp(op, "<<") || !strcmp(op, ">>")) && (unsign(ta->kind) || unsign(tb->kind))) {
+        if (!type_eq(ta, tb)) e->b = wrap_cast(e->b, ta);       /* only its low bits count */
+        return ta;
+    }
     Type *result = common_number(&e->a, &e->b);
     if (integral(result->kind) && (op[0] == '/' || op[0] == '%')) {
         if (!nonzero(e->b)) e->unchecked = need_check(cov, e->loc, op[0] == '/' ? "integer division" : "integer remainder");
@@ -1268,7 +1374,7 @@ static Type *cx(Expr *e, int cov) {
         }
         if ((cd = find_const(e->name))) {
             e->ident_kind = ID_CONST;
-            if (cd->type->kind == TY_LONG) { e->kind = EX_LONG; e->ival = cd->i; t = &t_long; }
+            if (integral(cd->type->kind) && cd->type->kind != TY_INT) { e->kind = EX_LONG; e->ival = cd->i; t = ty_prim(cd->type->kind); }
             else if (cd->type->kind == TY_DOUBLE) { e->kind = EX_DOUBLE; e->fval = cd->f; t = &t_double; }
             else if (cd->type->kind == TY_FLOAT) { e->kind = EX_FLOAT; e->fval = cd->f; t = &t_float; }
             else if (cd->type->kind == TY_BOOL) { e->kind = EX_BOOL; e->ival = cd->i; t = &t_bool; }
@@ -1329,7 +1435,8 @@ static Type *cx(Expr *e, int cov) {
             t = ta->elem;
             break;
         }
-        if (tb->kind != TY_INT && tb->kind != TY_BAD) diag(e->b->loc, "an index must be int, not %s", type_str(tb));
+        if (tb->kind != TY_INT && tb->kind != TY_UINT && tb->kind != TY_BAD && !(unsafe_level && !cov && integral(tb->kind)))
+            diag(e->b->loc, "an index must be int, not %s", type_str(tb));
         if (ta->kind == TY_BAD) break;
         if (ta->kind == TY_SLICE || ta->kind == TY_VECTOR) {
             if (ta->kind == TY_VECTOR && e->a->kind != EX_IDENT) diag(e->loc, "index a growable array by its global name");
@@ -1389,9 +1496,9 @@ static Type *cx(Expr *e, int cov) {
         }
         if (ta->kind == TY_PTR && to->kind == TY_LONG) break;
         if (unsafe_level && !cov && integral(to->kind) && real(ta->kind)) e->unchecked = 1;
-        if (integral(to->kind)) ok = is_numeric(ta) || ta->kind == TY_BOOL || ta->kind == TY_ENUM || ta->kind == TY_ERR || ta->kind == TY_BYTE;
-        else if (real(to->kind)) ok = is_numeric(ta) || ta->kind == TY_BYTE;
-        else if (to->kind == TY_BOOL || to->kind == TY_BYTE) ok = integral(ta->kind) || ta->kind == TY_BOOL || ta->kind == TY_BYTE;
+        if (integral(to->kind)) ok = is_numeric(ta) || ta->kind == TY_BOOL || ta->kind == TY_ENUM || ta->kind == TY_ERR || small(ta->kind);
+        else if (real(to->kind)) ok = is_numeric(ta) || small(ta->kind);
+        else if (to->kind == TY_BOOL || small(to->kind)) ok = integral(ta->kind) || ta->kind == TY_BOOL || small(ta->kind);
         if (!ok) diag(e->loc, "cannot cast %s to %s", type_str(ta), type_str(to));
         break;
     }
@@ -1666,14 +1773,14 @@ static void cs(Stmt *s) {
             if ((op != '+' && op != '-') || !integral(tr->kind) || tl->elem->kind == TY_VOID) diag(s->loc, "'%s' cannot be applied to %s and %s", s->op, type_str(tl), type_str(tr));
             break;
         }
-        int byte_target = tl->kind == TY_BYTE;      /* computed as int, stored back modulo 256 */
-        if (byte_target) tl = &t_int;
+        if (small(tl->kind)) tl = &t_int;           /* computed as int, stored back modulo its size */
         if (op == '+' || op == '-' || op == '*' || op == '/') {
             if (!is_numeric(tl) || !is_numeric(tr)) { diag(s->loc, "'%s' needs numbers, not %s and %s", s->op, type_str(tl), type_str(tr)); break; }
         } else if (!integral(tl->kind) || !integral(tr->kind)) {
             diag(s->loc, "'%s' needs integers on both sides", s->op);
             break;
         }
+        if ((op == '<' || op == '>') && !type_eq(tl, tr) && (unsign(tl->kind) || unsign(tr->kind))) s->e = wrap_cast(s->e, tl);
         if (!coerce(&s->e, tl)) {
             diag(s->loc, "cannot store %s into %s without a cast", type_str(tr), type_str(tl));
             break;
@@ -1801,12 +1908,13 @@ static void cs(Stmt *s) {
                 CV cv;
                 Type *lt = cx(c->labels[k], 1);
                 if (!const_eval(c->labels[k], &cv, 0)) continue;
-                if (t->kind != TY_BAD && lt->kind != TY_BAD && !type_eq(lt, t) && !(t->kind == TY_LONG && lt->kind == TY_INT)) diag(c->labels[k]->loc, "case label is %s but the switch is on %s", type_str(lt), type_str(t));
+                if (t->kind != TY_BAD && lt->kind != TY_BAD && !type_eq(lt, t) && !(t->kind == TY_LONG && lt->kind == TY_INT) && !unsigned_const(t->kind, c->labels[k], &cv)) diag(c->labels[k]->loc, "case label is %s but the switch is on %s", type_str(lt), type_str(t));
                 for (int q = 0; q < nseen; q++)
                     if (seen[q] == cv.i) diag(c->labels[k]->loc, "duplicate case label");
                 PUSH(seen, nseen, cv.i);
                 c->labels[k]->ival = cv.i;
-                c->labels[k]->kind = t->kind == TY_LONG ? EX_LONG : EX_INT;
+                c->labels[k]->kind = integral(t->kind) && t->kind != TY_INT ? EX_LONG : EX_INT;
+                if (integral(t->kind)) c->labels[k]->type = t;
             }
             check_body(c->body, c->nbody);
         }
@@ -1861,8 +1969,8 @@ static void check_default(Field *f, const char *owner) {
     CV cv;
     Type *t = f->type;
     if (t->kind == TY_BAD) return;
-    if (!is_numeric(t) && t->kind != TY_BOOL && t->kind != TY_ENUM && t->kind != TY_ERR && t->kind != TY_BYTE) {
-        diag(f->loc, "%s.%s: only int, float, long, double, bool, byte, enum and Error fields can have a default; others start zeroed", owner, f->name);
+    if (!is_numeric(t) && t->kind != TY_BOOL && t->kind != TY_ENUM && t->kind != TY_ERR && !small(t->kind)) {
+        diag(f->loc, "%s.%s: only number, bool, enum and Error fields can have a default; others start zeroed", owner, f->name);
         return;
     }
     if (!const_eval(f->def, &cv, 0)) return;
@@ -1873,8 +1981,10 @@ static void check_default(Field *f, const char *owner) {
         f->def_i = cv.i;
     } else if (t->kind == TY_FLOAT && (cv.kind == TY_FLOAT || cv.kind == TY_INT)) {
         f->def_f = cb_d2f(as_double(cv));
-    } else if (t->kind == TY_BYTE && cv.kind == TY_INT && cv.i >= 0 && cv.i <= 255) {
+    } else if (small(t->kind) && cv.kind == TY_INT && in_range(t->kind, cv.i)) {
         f->def_i = (int32_t)cv.i;
+    } else if (unsigned_const(t->kind, f->def, &cv) || (unsign(t->kind) && cv.kind == t->kind)) {
+        f->def_i = cv.i;
     } else if (t->kind == cv.kind && (t->kind != TY_ENUM || t->ed == cv.ed)) {
         f->def_i = (int32_t)cv.i;
     } else {
@@ -1893,7 +2003,9 @@ static int64_t type_layout(Type *t, int64_t *align) {
     int64_t n, a, fa;
     switch (t->kind) {
     case TY_BOOL: case TY_BYTE: *align = 1; return 1;
-    case TY_LONG: case TY_DOUBLE: *align = 8; return 8;
+    case TY_SBYTE: *align = 1; return 1;
+    case TY_SHORT: case TY_USHORT: *align = 2; return 2;
+    case TY_LONG: case TY_DOUBLE: case TY_ULONG: *align = 8; return 8;
     case TY_HANDLE: *align = 4; return 8;
     case TY_STRUCT:
         n = 0;
@@ -1993,14 +2105,14 @@ static void declare_types(Program *p) {
         if (find_const(cd->name) != cd) diag(cd->loc, "constant %s is defined twice", cd->name);
         if (cd->type->kind == TY_NAMED) resolve_type(p, cd->type, 0);
         if (!is_numeric(cd->type) && cd->type->kind != TY_BOOL) {
-            diag(cd->loc, "a constant must be int, float, long, double or bool");
+            diag(cd->loc, "a constant must be int, uint, long, ulong, float, double or bool");
             cd->type = &t_int;
         }
         if (const_eval(cd->value, &cv, 0)) {
             if (cd->type->kind == TY_DOUBLE && numeric(cv.kind)) cd->f = as_double(cv);
             else if (cd->type->kind == TY_LONG && integral(cv.kind)) cd->i = cv.i;
             else if (cd->type->kind == TY_FLOAT && (cv.kind == TY_FLOAT || cv.kind == TY_INT)) cd->f = cb_d2f(as_double(cv));
-            else if (cd->type->kind == cv.kind) cd->i = cv.i;
+            else if (unsigned_const(cd->type->kind, cd->value, &cv) || cd->type->kind == cv.kind) cd->i = cv.i;
             else diag(cd->loc, "constant %s must be %s", cd->name, type_str(cd->type));
         }
         if (cd->task_count && cd->i < 0) diag(cd->loc, "a task count cannot be negative");
@@ -2040,7 +2152,14 @@ static void declare_types(Program *p) {
         for (int k = 0; k < sd->nfields; k++) {
             Type *t = sd->fields[k]->type;
             while (t->kind == TY_ARRAY || t->kind == TY_VECTOR) t = t->elem;
-            if (t->kind == TY_LONG || t->kind == TY_DOUBLE) {
+            if (unsign(t->kind) || (small(t->kind) && t->kind != TY_BYTE)) {
+                p->more_kinds = 1;
+                if (p->floor_needed < CB_KINDS_LEVEL) {
+                    p->floor_needed = CB_KINDS_LEVEL;
+                    p->floor_needed_by = xfmt("%s in memory", type_str(t));
+                }
+            }
+            if (t->kind == TY_LONG || t->kind == TY_DOUBLE || t->kind == TY_ULONG) {
                 p->wide_schema = 1;
                 if (p->floor_needed < CB_WIDE_LEVEL) {
                     p->floor_needed = CB_WIDE_LEVEL;
