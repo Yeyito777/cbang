@@ -119,6 +119,8 @@ void cl_read(LProg *p, const char *s) {
             LFunc *f = nmap_get(&p->fmap, name);
             if (!f) { f = xalloc(sizeof *f); f->link = f->at = name; PUSH(p->funcs, p->nfuncs, f); nmap_put(&p->fmap, name, f); }
             int def = atoi(next_tab(&q));
+            if (def == 3) def = !f->defined;            /* only if nobody else has it */
+            else if (def) f->strong = 1;
             f->defined |= def;
             f->taken |= atoi(next_tab(&q));
             f->isstatic = atoi(next_tab(&q));

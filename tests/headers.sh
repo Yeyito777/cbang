@@ -95,6 +95,27 @@ same "399 4
 3" "$got
 $rc"
 same 3 "$(grep -c 'called from C' "$d/err")"
+
+# ---- what is beside the program comes before what the program has, unless it says itself that it is weak
+cat > "$src/e.c" <<'C'
+int given(void) { return 1; }
+int theirs(void) { return 10; }
+C
+echo 'int given(void), theirs(void); int asked(void) { return given() * 100 + theirs(); }' > "$src/f.c"
+cat > "$d/w.c" <<'C'
+#include <stdio.h>
+#define SPARE(name, n) __attribute__((weak)) int name(void) { return n; }
+SPARE(given, 2)
+SPARE(nowhere, 3)
+SPARE(later, 4)
+int theirs(void) __attribute__((weak));
+int theirs(void) { return 20; }
+int asked(void);
+int main(void) { int (*g)(void) = given; printf("%d %d %d %d %d\n", given(), g(), nowhere(), later(), asked()); return 0; }
+C
+echo 'int later(void) { return 5; }' > "$d/w2.c"
+same "1 1 3 5 120" "$("$CB" --main "$d/w.c" "$d/w2.c" "$d" 2>"$d/err")"
+rm "$src/e.c" "$src/f.c"
 C=$src/c.cbang
 refuse() {      # what is said, a line more in c.cbang
     cp "$C" "$d/keep"

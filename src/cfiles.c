@@ -28,7 +28,7 @@ extern const unsigned char cb_rt_h[];
 extern const unsigned int cb_rt_h_len;
 
 /* raised with every change of what cfront.c, cfemit.c or clayout.c write */
-#define CF_VERSION "cf11"
+#define CF_VERSION "cf12"
 #define STATE "# " CF_VERSION "\n"
 
 typedef struct { const char *path; uint64_t hash; } Src;        /* path: within changeable/ */
@@ -497,10 +497,11 @@ static const char *cg_flags(const char *flags) {        /* without what the prep
 /* what C!'s arithmetic and memory need besides (compile.c) */
 #define CG_GEN " -fwrapv -fno-strict-aliasing -fno-math-errno -fstack-usage"
 
-/* What a file beside the program defines is there to be used, also where a header calls it weak. */
+/* What a file beside the program defines is there to be used, also where a header calls it weak.
+   Only what it calls weak itself where it defines it gives way to the program's (`B` in its plan). */
 #ifdef __linux__
 #include <elf.h>
-static void not_weak(const char *o) {
+static void not_weak(const char *o, const char *plan) {
     int fd = open(o, O_RDWR | O_CLOEXEC);
     struct stat st;
     if (fd < 0 || fstat(fd, &st) || (size_t)st.st_size < sizeof(Elf64_Ehdr)) { if (fd >= 0) close(fd); return; }
@@ -512,13 +513,20 @@ static void not_weak(const char *o) {
     for (int i = 0; i < h->e_shnum; i++) {
         if (sh[i].sh_type != SHT_SYMTAB) continue;
         Elf64_Sym *y = (Elf64_Sym *)(at + sh[i].sh_offset);
-        for (size_t k = 0; k < sh[i].sh_size / sizeof *y; k++)
-            if (ELF64_ST_BIND(y[k].st_info) == STB_WEAK && y[k].st_shndx != SHN_UNDEF) y[k].st_info = ELF64_ST_INFO(STB_GLOBAL, ELF64_ST_TYPE(y[k].st_info));
+        const char *names = at + sh[sh[i].sh_link].sh_offset;
+        for (size_t k = 0; k < sh[i].sh_size / sizeof *y; k++) {
+            if (ELF64_ST_BIND(y[k].st_info) != STB_WEAK || y[k].st_shndx == SHN_UNDEF) continue;
+            y[k].st_info = ELF64_ST_INFO(STB_GLOBAL, ELF64_ST_TYPE(y[k].st_info));
+            if (!strstr(plan, xfmt("\nB\t%s\n", names + y[k].st_name))) continue;
+            y[k].st_info = ELF64_ST_INFO(STB_GLOBAL, STT_NOTYPE);
+            y[k].st_shndx = SHN_UNDEF;
+            y[k].st_value = y[k].st_size = 0;
+        }
     }
     munmap(at, (size_t)st.st_size);
 }
 #else
-static void not_weak(const char *o) { (void)o; }
+static void not_weak(const char *o, const char *plan) { (void)o; (void)plan; }
 #endif
 
 static int compile(CfBuild *b, const Unit *u, int i, const char *text, const char *o) {
@@ -527,7 +535,7 @@ static int compile(CfBuild *b, const Unit *u, int i, const char *text, const cha
     if (sh(xfmt("%s %s " CG "%s -c '%s' -o '%s' 2> '%s/%d.err'", cc_name(), cg_flags(u->flags), u->gen ? CG_GEN : "", c, tmp, b->tmp, i))) return 1;
     if (!getenv("CBANG_KEEP_C")) unlink(c);
     if (u->gen && o == u->code_o && rename(xfmt("%s/%d.su", b->tmp, i), u->su)) { fail(b, i, xfmt("cannot write %s", u->su)); return 1; }
-    if (u->extra) not_weak(tmp);
+    if (u->extra) not_weak(tmp, xfmt("\n%s", u->plan));
     if (rename(tmp, o)) { fail(b, i, xfmt("cannot write %s", o)); return 1; }
     return 0;
 }
@@ -584,6 +592,7 @@ static void plan_unit(CfBuild *b, Unit *u) {
         } else if (kind == 'F') {
             LFunc *f = nmap_get(&p->fmap, name);
             if (f && f->stub && strcmp(f->at, name)) buf_printf(&code, "M\t%s\t%s\n", name, f->at);
+            if (u->extra && f && f->strong && s[2 + strlen(name) + 1] == '3') buf_printf(&code, "B\t%s\n", name);
         }
         const char *eol = strchr(s, '\n');
         s = eol ? eol + 1 : s + strlen(s);

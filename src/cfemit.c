@@ -830,7 +830,7 @@ char *cf_summary(CUnit *unit, const CEmit *opt) {
         if (f->ctor && f->defined) buf_printf(&b, "I\t%s\n", f->st == ST_STATIC ? cf_fmt("cbf.%s", fn_link(f)) : f->id->s);
         if (f->alias) buf_printf(&b, "A\t%s\t%s\n", fn_link(f), f->alias->s);
         if (!(f->taken || (f->defined && f->st != ST_STATIC))) continue;
-        buf_printf(&b, "F\t%s\t%d\t%d\t%d\t", fn_link(f), f->defined, f->taken, f->st == ST_STATIC);
+        buf_printf(&b, "F\t%s\t%d\t%d\t%d\t", fn_link(f), f->defined ? f->fallback ? 3 : 1 : 0, f->taken, f->st == ST_STATIC);
         sig(&b, f->ty, 0);
         buf_puts(&b, "\n");
     }

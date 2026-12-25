@@ -189,6 +189,25 @@ static const char *extern_name(Func *f) {
     return xfmt("cx_%s", name);
 }
 
+/* The value of a function that can fail comes back beside its Error, in two registers; a struct through a pointer. */
+static int by_pair(Func *f) { return f->ret->kind != TY_VOID && f->ret->kind != TY_STRUCT && !f->is_unsafe && !f->is_migrate; }
+static const char *pair_type(Type *t) {
+    switch (t->kind) {
+    case TY_HANDLE: case TY_NULL: return "CbR_h";
+    case TY_FLOAT: return "CbR_f";
+    case TY_DOUBLE: return "CbR_d";
+    case TY_LONG: return "CbR_l";
+    case TY_ULONG: return "CbR_ul";
+    case TY_UINT: return "CbR_u";
+    case TY_BOOL: case TY_BYTE: return "CbR_b";
+    case TY_SHORT: return "CbR_s";
+    case TY_USHORT: return "CbR_us";
+    case TY_SBYTE: return "CbR_sb";
+    case TY_PTR: case TY_CFUNC: return "CbR_p";
+    default: return "CbR_i";
+    }
+}
+
 static void emit_call(Expr *e) {
     int id = ++label;
     if (e->is_print) {
@@ -251,9 +270,9 @@ static void emit_call(Expr *e) {
         return;
     }
     if (e->is_alive) {
-        O("(cb_alive(c, %d, ", e->args[0]->type->sd->index);
+        O("(cb_object(c, %d, ", e->args[0]->type->sd->index);
         ee(e->args[0]);
-        O(") != 0)");
+        O(", sizeof(%s)) != 0)", sname(e->args[0]->type->sd));
         return;
     }
     if (e->sd && !e->fn && !e->bi) {    /* count(Type) */
@@ -396,17 +415,24 @@ static void emit_call(Expr *e) {
         int edge[2] = { calls_from, fn->index };
         PUSH(call_edges, ncall_edges, edge[0]);
         PUSH(call_edges, ncall_edges, edge[1]);
+        if (nloops) fn->in_loop = 1;
     } else if (calls_from >= 0) call_unknown = 1;
     if (fn->is_unsafe) {
         if (to_c(fn->ret)) O("(%s)", ctype(fn->ret));
         O("fn_%s(c%s); })", cb_cname(fn->name), args.p);
         return;
     }
-    if (fn->ret->kind != TY_VOID) O("%s __r%d; ", to_c(fn->ret) ? "void *" : ctype(fn->ret), id);
+    if (by_pair(fn)) {
+        O("%s __r%d = fn_%s(c%s); if (__r%d.e) ", pair_type(fn->ret), id, cb_cname(fn->name), args.p, id);
+        jump(xfmt("__r%d.e", id));
+        O(" %s__r%d.v; })", fn->ret->kind == TY_PTR || fn->ret->kind == TY_CFUNC ? xfmt("(%s)", ctype(fn->ret)) : "", id);
+        return;
+    }
+    if (fn->ret->kind != TY_VOID) O("%s __r%d; ", ctype(fn->ret), id);
     O("int __c%d = fn_%s(c%s%s); ", id, cb_cname(fn->name), args.p, fn->ret->kind != TY_VOID ? xfmt(", &__r%d", id) : "");
     O("if (__c%d) ", id);
     jump(xfmt("__c%d", id));
-    if (fn->ret->kind != TY_VOID) O(" %s__r%d; })", to_c(fn->ret) ? xfmt("(%s)", ctype(fn->ret)) : "", id);
+    if (fn->ret->kind != TY_VOID) O(" __r%d; })", id);
     else O(" (void)0; })");
 }
 
@@ -565,7 +591,7 @@ static void ee(Expr *e) {
             int id = ++label;
             O("(*({ CbHandle __h%d = ", id);
             ee(e->a);
-            O("; %s *__p%d = (%s *)cb_deref(c, %d, __h%d); if (!__p%d) ", sname(e->sd), id, sname(e->sd), e->sd->index, id, id);
+            O("; %s *__p%d = (%s *)cb_object(c, %d, __h%d, sizeof(%s)); if (!__p%d) ", sname(e->sd), id, sname(e->sd), e->sd->index, id, sname(e->sd), id);
             raise("CB_E_STALE", e->loc.line);
             O(" __p%d; })).f_%s", id, cb_cname(e->name));
         }
@@ -630,7 +656,7 @@ static void ee(Expr *e) {
             int id = ++label;
             O("(*({ int32_t __i%d = ", id);
             ee(e->b);
-            O("; void *__p%d = cb_vec_at(&c->pools[%d], (uint32_t)__i%d); if (!__p%d) ", id, e->a->type->storage, id, id);
+            O("; void *__p%d = cb_vec_item(&c->pools[%d], (uint32_t)__i%d, sizeof(%s)); if (!__p%d) ", id, e->a->type->storage, id, cdecl(e->type, ""), id);
             raise("CB_E_BOUNDS", e->loc.line);
             O(" (%s)__p%d; }))", cdecl(e->type, "(*)"), id);
             break;
@@ -816,7 +842,7 @@ static void emit_core(Stmt *s) {
             if (s->e) { O(" "); ee(s->e); }
             O(";");
         } else if (s->e && F->ret->kind != TY_VOID) {
-            O("{ *__ret = ");
+            O("{ %s = ", by_pair(F) ? "__rv" : "*__ret");
             ee(s->e);
             O("; goto __out; }");
         } else O("goto __out;");
@@ -1298,9 +1324,9 @@ static void emit_sig(Func *f) {
     }
     int was = abroad;
     abroad = 1;
-    O("%s fn_%s(CbCtx *c", f->is_unsafe ? ctype(f->ret) : "int", cb_cname(f->name));
+    O("%s fn_%s(CbCtx *c", f->is_unsafe ? ctype(f->ret) : by_pair(f) ? pair_type(f->ret) : "int", cb_cname(f->name));
     for (int i = 0; i < f->nparams; i++) O(", %s", cdecl(f->params[i]->type, to_c(f->params[i]->type) ? xfmt("p%s", vname(f->params[i])) : vname(f->params[i])));
-    if (f->ret->kind != TY_VOID && !f->is_unsafe) O(", %s *__ret", ctype(f->ret));
+    if (f->ret->kind != TY_VOID && !f->is_unsafe && !by_pair(f)) O(", %s *__ret", ctype(f->ret));
     O(")");
     abroad = was;
 }
@@ -1391,7 +1417,8 @@ static void emit_export(Func *f) {
     }
     if (f->is_unsafe) O("    %s%sfn_%s(%s);\n}\n", ret ? "return " : "", pointer ? "(void *)" : "", cb_cname(f->name), args.p);
     else {
-        O("    if (!__e) __e = fn_%s(%s%s);\n", cb_cname(f->name), args.p, ret ? ", &__r" : "");
+        if (by_pair(f)) O("    if (!__e) { %s __p = fn_%s(%s); __e = __p.e; __r = __p.v; }\n", pair_type(f->ret), cb_cname(f->name), args.p);
+        else O("    if (!__e) __e = fn_%s(%s%s);\n", cb_cname(f->name), args.p, ret ? ", &__r" : "");
         O("    if (CB_RARE(__e != 0)) {\n        __x.host->export_error(&__x, __e, \"%s\");\n", name);
         if (ret && f->otherwise) { O("        return "); if (pointer) O("(void *)"); ee(f->otherwise); O(";\n"); }
         else if (ret) O("        memset(&__r, 0, sizeof __r);\n");
@@ -1443,10 +1470,11 @@ static void emit_body(Func *f) {
     } else {
         O(" {\n    int __e = 0;\n");
         if (!border || f->ctx & 1) O("    struct S_state *st = (struct S_state *)c->state; (void)st;\n");
+        if (by_pair(f)) O("    %s = %s;\n", cdecl(f->ret, "__rv"), f->ret->kind == TY_HANDLE ? "{ 0, 0 }" : "0");
         emit_received(f);
         if (f->recursive) {
-            O("    if (c->depth[%d] >= %du) { cb_raise(c, CB_E_DEPTH, \"%s\", %d); return CB_E_DEPTH; }\n", f->depth_slot,
-              (unsigned)f->depth_limit, f->name, f->loc.line);
+            O("    if (c->depth[%d] >= %du) { cb_raise(c, CB_E_DEPTH, \"%s\", %d); return %sCB_E_DEPTH%s; }\n", f->depth_slot,
+              (unsigned)f->depth_limit, f->name, f->loc.line, by_pair(f) ? xfmt("(%s){ .e = ", pair_type(f->ret)) : "", by_pair(f) ? " }" : "");
             O("    c->depth[%d]++;\n    ", f->depth_slot);
             budget_check(f->loc.line);
         }
@@ -1454,7 +1482,8 @@ static void emit_body(Func *f) {
     es(f->body);
     O("__out: ;\n");
     if (f->recursive && !f->is_migrate) O("    c->depth[%d]--;\n", f->depth_slot);
-    O("    return __e;\n}\n\n");
+    if (by_pair(f)) O("    return (%s){ .e = __e, .v = __rv };\n}\n\n", pair_type(f->ret));
+    else O("    return __e;\n}\n\n");
     F = NULL;
 }
 
@@ -1469,6 +1498,10 @@ static Loc loc_of(int i) { return i < P->nfuncs ? P->funcs[i]->loc : P->migrates
  * tick against one piece): no copies +8-10%, 2 KB +1-3%, 6 KB -0.5..+0.6%,
  * 12 KB +0.6..+1.5% and a third more compile work. */
 #define DUP_MAX 6144
+/* A function called in a loop, of up to this many bytes of C, is `inline`: gcc then weighs copying one into its
+ * callers against a limit made for C, not for C with its checks written out. More is not faster (3000 was slower on
+ * an interpreter) and costs compile time: st 1000 +6%, 3000 +15%. */
+#define INLINE_MAX 1000
 static int cmp_run_size(const void *a, const void *b) {
     const Run *x = a, *y = b;
     if (x->size != y->size) return x->size < y->size ? 1 : -1;
@@ -1677,7 +1710,7 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
         for (int i = 0; i < n; i++) {
             if (!ink[i] || (i < p->nfuncs && p->funcs[i]->is_extern)) continue;
             buf_putn(out, texts[i].p, sig_at[i]);
-            O("%s", external[i] ? "CB_FN " : "static ");
+            O("%s", external[i] ? "CB_FN " : p->funcs[i]->in_loop && texts[i].n <= INLINE_MAX ? "static inline " : "static ");
             buf_putn(out, texts[i].p + sig_at[i], texts[i].n - sig_at[i]);
         }
         out = &b;
@@ -1748,7 +1781,8 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
         if (!strcmp(f->name, "cbang_prewarm") && !f->nparams && f->ret->kind == TY_VOID)
             O("int cbang_prewarm_v1(CbCtx *c) { return fn_cbang_prewarm(c); }\n");
         if (!strcmp(f->name, "cbang_restore") && !f->nparams && f->ret->kind == TY_BOOL)
-            O("int cbang_restore_v1(CbCtx *c, uint8_t *done) { return fn_cbang_restore(c, done); }\n");
+            O(by_pair(f) ? "int cbang_restore_v1(CbCtx *c, uint8_t *done) { CbR_b r = fn_cbang_restore(c); *done = r.v; return r.e; }\n"
+                         : "int cbang_restore_v1(CbCtx *c, uint8_t *done) { return fn_cbang_restore(c, done); }\n");
     }
     O("static const CbModule cb_module = {\n");
     if (p->migration_v2) from_hash = xfmt(CB_MIG_V2 "%s", from_hash);

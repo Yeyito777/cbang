@@ -113,6 +113,7 @@ struct CSym {
     int taken;              /* function: its address is wanted (a stub's name is used) */
     int raw;                /* function: its address is wanted as it is */
     int weak;
+    int fallback;           /* a function whose definition itself is weak: another file's comes first */
     int ctor;               /* the token of `constructor`, or 0 */
     int refd;               /* named somewhere */
     int copied;             /* a local: its value or its address goes somewhere */

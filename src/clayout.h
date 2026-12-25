@@ -52,7 +52,7 @@ struct LVar {
     int64_t from;           /* again: copied from this byte on */
     int moved;              /* the running program's: under another name now */
 };
-typedef struct { const char *link, *sig, *at; int defined, taken, isstatic, stub, old_stub, gone, moved;
+typedef struct { const char *link, *sig, *at; int defined, strong, taken, isstatic, stub, old_stub, gone, moved;
                  const char *lib; int slot; /* which library has the word its stub jumps through, and which one it is */ } LFunc;   /* stub: it has one; old_stub: from before */
 typedef struct { const char *name, *text; NameMap fns; } LUnit;     /* a file and its functions, `name:hash;` each */
 
