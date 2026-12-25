@@ -1194,6 +1194,19 @@ static I next_limit(I v, int up, Range all) {
     return best;
 }
 
+/* what p must not pass for the condition e to hold, if that is the first thing it tests */
+static Expr *end_of(Expr *e, int p, int up, const char *w, int *strict) {
+    while (e->kind == EX_BINARY && !strcmp(e->op, "&&")) e = e->a;
+    if (e->kind != EX_BINARY) return NULL;
+    if (!is_cmp(e->op) || e->op[0] == '=' || e->op[0] == '!') return NULL;
+    int less = e->op[0] == '<';
+    Expr *x = less == up ? e->a : e->b, *y = less == up ? e->b : e->a;
+    Lin l;
+    if (x->kind != EX_IDENT || place_of(x) != p || !whole(y->type) || y->type->kind == TY_LONG || y->type->kind == TY_ULONG) return NULL;
+    *strict = !e->op[1];
+    return still(y, w, &l) ? y : NULL;
+}
+
 static void a_loop(Stmt *s) {
     if (s->kind == ST_FOR && s->init) st(s->init);
     if (dead) return;
@@ -1326,6 +1339,24 @@ static void a_loop(Stmt *s) {
             }
         }
         if (!again) {
+            memset(&s->counted, 0, sizeof s->counted);
+            for (int p = 0; p < np && s->e && s->kind != ST_FOREACH; p++)
+                if (w[p] && h->mode[p] == STEADY && !dead && place[p].cls == P_LOCAL && !place[p].depth && place[p].type->kind != TY_LONG && place[p].type->kind != TY_ULONG) {
+                    Expr *to = end_of(s->e, p, by[p] > 0, w, &s->counted.strict);
+                    if (!to || !by[p] || by[p] > INT32_MAX || by[p] < -INT32_MAX) continue;
+                    s->counted.var = (Var *)place[p].root;
+                    s->counted.by = (int64_t)by[p];
+                    s->counted.to = to;
+                    for (int i = 0; i < nparts; i++) if (part[i].w[p]) s->counted.at = part[i].s;
+                    Lin n;
+                    s->counted.rounds = 0;
+                    if (still(to, w, &n) && !n.n && !start[p].n && cb_smaller(s->then, CB_SHORT_LOOP)) {
+                        I span = by[p] > 0 ? n.c - start[p].c - s->counted.strict : start[p].c - n.c - s->counted.strict, k = span / (by[p] > 0 ? by[p] : -by[p]) + 1;
+                        if (span >= 0 && k <= 64) s->counted.rounds = (int)k;
+                    }
+                    ADD(smarked, nsmarked, csmarked, s);
+                    break;
+                }
             push_state(&l->brk, leave);
             l = &loop[nloop];
             if (l->brk.n) join(l->brk.s, l->brk.n, from); else { undo(from); dead = 1; }
@@ -1532,7 +1563,7 @@ static void look_s(Stmt *s, int pass) {
 static void unmark(void) {
     for (int i = 0; i < nmarked; i++) marked[i]->safe = 0;
     for (int i = 0; i < nplace; i++) if (place[i].cls == P_ALIVE) ((Var *)place[i].root)->reused = 0;
-    for (int i = 0; i < nsmarked; i++) smarked[i]->safe = 0;
+    for (int i = 0; i < nsmarked; i++) { smarked[i]->safe = 0; smarked[i]->counted.var = NULL; }
 }
 
 /* 1: walked to the end; 0: too large or too strange, and nothing is marked */

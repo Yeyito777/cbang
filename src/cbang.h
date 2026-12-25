@@ -262,6 +262,14 @@ struct Stmt {
     int is_unsafe;          /* ST_BLOCK written `unsafe { }`; a loop in unsafe code, which spends no budget;
                              * ST_ASSIGN whose division is not tested */
     int safe;               /* ST_ASSIGN: prove.c: the divisor is 1 or more */
+    struct {                /* prove.c, a loop: every round adds `by` to var once, in `at`, and it goes on only while */
+        Var *var;           /* var has not passed `to`, which the loop does not change; NULL if not known */
+        int64_t by;
+        Expr *to;
+        Stmt *at;
+        int strict;         /* it ends at `to`, not after it */
+        int rounds;         /* how many at most, if that is known and there are few, or 0 */
+    } counted;
     int phase_pct;           /* capped call in tick, 0 for ordinary statements */
     Expr **protected_globals;
     int nprotected;
@@ -410,6 +418,9 @@ int cb_writes(Func *f);         /* anything but its own locals? */
 int cb_writes_global(Func *f, const void *global);
 void cb_facts(Program *p);      /* wild and frees of every function */
 void cb_prove(Program *p);      /* leaves out checks that cannot fail; after cb_check, before cb_emit */
+int cb_smaller(Stmt *s, int most);      /* fewer expressions and statements than that? */
+enum { CB_SHORT_LOOP = 60 };             /* a loop's body so small that a test of the budget in each round shows */
+int cb_plain_loop(Stmt *loop);  /* is its round all that uses the budget in it? */
 int cb_spends_only_rounds(Stmt *loop);  /* does nothing in the loop use the budget but its rounds and those of loops in it? */
 char *cb_schema_text(Program *p);
 void cb_layout(Program *p);     /* where everything lies in a program whose memory holds pointers */

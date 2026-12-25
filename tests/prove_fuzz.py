@@ -263,7 +263,7 @@ def main():
         open(d + '/changeable/main.cbang', 'w').write(src)
         out = []
         for prove in ('1', '0'):
-            env = dict(os.environ, CBANG_NO_BACKGROUND_BUILD='1', CBANG_PROVE=prove, CBANG_BUDGET='30000')
+            env = dict(os.environ, CBANG_NO_BACKGROUND_BUILD='1', CBANG_PROVE=prove, CBANG_BUDGET=random.Random(seed).choice(['900', '1100', '3000', '30000']))
             shutil.rmtree(d + '/binary', ignore_errors=True)
             r = subprocess.run([cb, d, '--headless', '--fps', '0', '--ticks', str(2 * nt)], capture_output=True, text=True, env=env, errors='replace')
             out.append(r.stdout + '\n--\n' + r.stderr); rc = r.returncode

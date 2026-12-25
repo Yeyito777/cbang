@@ -4,7 +4,7 @@
 
 static int in_stmt(Stmt *s);
 static int spends(Func *f);
-static int loops_too;           /* a loop counts as well */
+static int loops_too;           /* a loop counts as well; 2: also one in unsafe code */
 
 static int in_expr(Expr *e) {
     if (!e) return 0;
@@ -21,7 +21,7 @@ static int in_expr(Expr *e) {
 static int in_stmt(Stmt *s) {
     if (!s) return 0;
     if (s->is_parallel || s->kind == ST_FREE || s->phase_pct) return 1;
-    if (loops_too && (s->kind == ST_WHILE || s->kind == ST_FOR || s->kind == ST_FOREACH) && !s->is_unsafe) return 1;
+    if (loops_too && (s->kind == ST_WHILE || s->kind == ST_FOR || s->kind == ST_FOREACH) && (!s->is_unsafe || loops_too == 2)) return 1;
     for (int i = 0; i < s->nbody; i++) if (in_stmt(s->body[i])) return 1;
     for (int i = 0; i < s->ninits; i++) if (in_expr(s->inits[i])) return 1;
     for (int i = 0; i < s->ncases; i++)
@@ -42,6 +42,32 @@ static int spends(Func *f) {
 }
 
 int cb_spends_only_rounds(Stmt *loop) { return !in_expr(loop->e) && !in_stmt(loop->step) && !in_stmt(loop->then); }
+
+/* how many expressions and statements, not counting past `most` */
+static int count_e(Expr *e, int most) {
+    if (!e || most <= 0) return 0;
+    int n = 1 + count_e(e->a, most) + count_e(e->b, most) + count_e(e->c, most);
+    for (int i = 0; i < e->nargs; i++) n += count_e(e->args[i], most - n);
+    return n;
+}
+static int count_s(Stmt *s, int most) {
+    if (!s || most <= 0) return 0;
+    int n = 1 + count_e(s->e, most) + count_e(s->lhs, most);
+    n += count_s(s->init, most - n) + count_s(s->step, most - n) + count_s(s->then, most - n) + count_s(s->els, most - n) + count_s(s->catch_block, most - n);
+    for (int i = 0; i < s->nbody; i++) n += count_s(s->body[i], most - n);
+    for (int i = 0; i < s->ncases; i++) for (int k = 0; k < s->cases[i]->nbody; k++) n += count_s(s->cases[i]->body[k], most - n);
+    return n;
+}
+int cb_smaller(Stmt *s, int most) { return count_s(s, most) < most; }
+
+/* is its round all that uses the budget in it? */
+int cb_plain_loop(Stmt *loop) {
+    int was = loops_too;
+    loops_too = 2;
+    int other = in_expr(loop->e) || in_stmt(loop->step) || in_stmt(loop->then);
+    loops_too = was;
+    return !other;
+}
 
 /* ---------- what a call may free, and whether anything may happen in it ---------- */
 static Func *G;

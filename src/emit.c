@@ -150,7 +150,6 @@ static const char *fname(void) { return F->name; }
  * counting a round is then not a load and a store. It is given back wherever the loop is left. */
 static int in_parallel;         /* in the body of a parallel statement, a function of its own */
 static int held;                /* 1 + how many failure targets there were where that loop began, or 0 */
-static const char *give_back(void) { return held ? "c->budget = __left; " : ""; }
 /* What a function's C says about the rest of the program. In a light build
  * places, numbers and lines are names that the linker fills in, so that the C
  * of a function that did not change does not change either. */
@@ -174,6 +173,18 @@ static const char *raised(const char *code, int line) {
     if (light) return xfmt("cb_raise_at(c, %s, &ln_%s, %d);", code, own_name(F), line - F->loc.line);
     return xfmt("cb_raise(c, %s, \"%s\", %d);", code, fname(), line);
 }
+/* A counted loop has no test of the budget in it. If there is not enough for all its rounds, its bound is moved to
+ * where the budget ends. Where it is left, its rounds so far are taken off: `var` has come `by` further in each. */
+static Stmt *paid;              /* the loop */
+static int paid_past;           /* after the statement that adds: the round is not over, but var has come further */
+static const char *settle(void) {
+    if (!paid) return "";
+    int64_t by = paid->counted.by;
+    const char *sum = by > 0 ? xfmt("(int64_t)%s - __from", vname(paid->counted.var)) : xfmt("__from - (int64_t)%s", vname(paid->counted.var));
+    if (by < 0) by = -by;
+    return xfmt("__left -= %s%s; ", by == 1 ? sum : xfmt("(%s) / %lld", sum, (long long)by), paid_past ? " - 1" : "");
+}
+static const char *give_back(void) { return held ? xfmt("%sc->budget = __left; ", settle()) : ""; }
 
 static void jump(const char *code) {
     int t = tgt[ntgt - 1], leaves = 0;
@@ -616,6 +627,7 @@ static void emit_binary(Expr *e) {
 }
 
 static void ee(Expr *e) {
+    if (paid && e == paid->counted.to && !paid->counted.rounds) { O("__to"); return; }
     switch (e->kind) {
     case EX_LONG:
         if (e->type && (e->type->kind == TY_UINT || e->type->kind == TY_ULONG)) O("((%s)%lluULL)", ctype(e->type), (unsigned long long)e->ival);
@@ -888,16 +900,23 @@ static void emit_default_init(Type *t, const char *lv) {
     }
 }
 
+static void out_of_budget(int line, const char *give) {
+    O("{ %s __e = CB_E_BUDGET; %sgoto __out; }\n", raised("CB_E_BUDGET", line), give);
+}
 static void budget_check(int line) {
-    O("if (--%s < 0) { %s __e = CB_E_BUDGET; %sgoto __out; }\n", held ? "__left" : "c->budget", raised("CB_E_BUDGET", line), give_back());
+    O("if (--%s < 0) ", held ? "__left" : "c->budget");
+    out_of_budget(line, give_back());
 }
 
+static int crowded;             /* in a loop as large as an interpreter's: what it keeps in registers matters more */
 static int hold(Stmt *loop) {
-    if (held || loop->is_unsafe || !cb_spends_only_rounds(loop)) return 0;
+    if (held || crowded || loop->is_unsafe || !cb_smaller(loop->then, 300) || !cb_spends_only_rounds(loop)) return 0;
+    if (!loop->counted.var && (!loop->e || (loop->e->kind == EX_BOOL && loop->e->ival)) && loop->kind != ST_FOREACH && cb_plain_loop(loop)) return 0;       /* a search, mostly over soon */
     O("int64_t __left = c->budget;\n");
     held = ntgt + 1;
     return 1;
 }
+static void let_go(int holds) { if (holds) { O("%s\n", give_back()); held = 0; } }
 
 static void emit_core(Stmt *s) {
     switch (s->kind) {
@@ -1104,6 +1123,60 @@ static void emit_phase(Stmt *s) {
     O("}\n}\n");
 }
 
+static void emit_loop(Stmt *s) {
+    int id = ++label;
+    O("for (;;) {\n");
+    if (s->e) {
+        O("if (!("); ee(s->e); O(")) { %s", settle());
+        if (paid && !paid->counted.rounds) { O("if (__builtin_expect(__short && __left < 0, 0)) "); out_of_budget(s->loc.line, "c->budget = __left; "); }
+        O("goto __brk%d; }\n", id);
+    }
+    loops[nloops++] = id;
+    O("{\n");
+    int was = crowded;
+    if (!crowded) crowded = !cb_smaller(s->then, 900);
+    es(s->then);
+    crowded = was;
+    O("}\n");
+    nloops--;
+    O("__cont%d: ;\n", id);
+    if (s->kind == ST_FOR && s->step) es(s->step);
+    if (!s->is_unsafe && !paid) budget_check(s->loc.line);
+    O("}\n__brk%d: ;\n", id);
+}
+
+/* a round more than the budget pays for is run, as ever, before the Error */
+static void emit_counted(Stmt *s) {
+    if (s->counted.rounds) {       /* the C compiler sees how many, and unrolls it */
+        int holds = hold(s);
+        O("if (__builtin_expect(__left >= %d, 1)) {\nint64_t __from = %s;\n", s->counted.rounds, vname(s->counted.var));
+        paid = s;
+        paid_past = 0;
+        emit_loop(s);
+        paid = NULL;
+        O("} else {\n");
+        emit_loop(s);
+        O("}\n");
+        let_go(holds);
+        return;
+    }
+    Expr *to = s->counted.to;
+    int up = s->counted.by > 0, strict = s->counted.strict;
+    long long by = up ? s->counted.by : -s->counted.by;
+    O("int64_t __from = %s;\n%s __to = ", vname(s->counted.var), ctype(to->type));
+    ee(to);
+    O(";\nint64_t __span = %s - %d;\nif (__span >= 0) {\n", up ? "(int64_t)__to - __from" : "__from - (int64_t)__to", strict);
+    int holds = hold(s);
+    O("int __short = __builtin_expect(__span / %lld >= __left, 0);\n", by);
+    O("if (__short) __to = (%s)(__from %c ((__left < 0 ? 0 : __left) * %lld + %d));\n", ctype(to->type), up ? '+' : '-', by, strict);
+    paid = s;
+    paid_past = 0;
+    emit_loop(s);
+    paid = NULL;
+    let_go(holds);
+    O("}\n");
+}
+
 static void es(Stmt *s) {
     if (border && s->kind != ST_BLOCK) O("\n# %d \"%s\"\n", s->loc.line, border->path);
     if (s->phase_pct) { emit_phase(s); return; }
@@ -1125,22 +1198,14 @@ static void es(Stmt *s) {
         return;
     case ST_WHILE:
     case ST_FOR: {
-        int id = ++label;
         O("{\n");
         if (s->kind == ST_FOR && s->init) es(s->init);
-        int holds = hold(s);
-        O("for (;;) {\n");
-        if (s->e) { O("if (!("); ee(s->e); O(")) goto __brk%d;\n", id); }
-        loops[nloops++] = id;
-        O("{\n");
-        es(s->then);
-        O("}\n");
-        nloops--;
-        O("__cont%d: ;\n", id);
-        if (s->kind == ST_FOR && s->step) es(s->step);
-        if (!s->is_unsafe) budget_check(s->loc.line);
-        O("}\n__brk%d: ;\n", id);
-        if (holds) { O("%s\n", give_back()); held = 0; }
+        if (!s->is_unsafe && s->counted.var && !crowded && cb_smaller(s->then, CB_SHORT_LOOP) && cb_plain_loop(s)) emit_counted(s);
+        else {
+            int holds = hold(s);
+            emit_loop(s);
+            let_go(holds);
+        }
         O("}\n");
         return;
     }
@@ -1163,7 +1228,7 @@ static void es(Stmt *s) {
         O("}\n");
         return;
     }
-    case ST_BREAK: O("goto __brk%d;\n", loops[nloops - 1]); return;
+    case ST_BREAK: O("{ %sgoto __brk%d; }\n", settle(), loops[nloops - 1]); return;
     case ST_CONTINUE: O("goto __cont%d;\n", loops[nloops - 1]); return;
     case ST_SWITCH:
         O("switch ((%s)(", ctype(s->e->type));
@@ -1198,6 +1263,7 @@ static void es(Stmt *s) {
     if (!s->catch_block) {
         emit_core(s);
         O("\n");
+        if (paid && s == paid->counted.at) paid_past = 1;
         return;
     }
     int id = ++label;
@@ -1684,7 +1750,7 @@ static Loc loc_of(int i) { return i < P->nfuncs ? P->funcs[i]->loc : P->migrates
  * (Dec 2026: 2200 for all of them costs st 12% more compile time.) */
 #define INLINE_MAX 700
 #define INLINE_FEW 2200
-static int is_inline(Func *f, size_t size) { return f->in_loop && (size <= INLINE_MAX || (size <= INLINE_FEW && f->in_loop <= 3)); }
+static int is_inline(Func *f, size_t size) { static int m=-1,w; if (m<0) { char *e=getenv("IM"),*g=getenv("IF"); m=e?atoi(e):700; w=g?atoi(g):2200; } return f->in_loop && (size <= (size_t)m || (size <= (size_t)w && f->in_loop <= 3)); }
 static int cmp_run_size(const void *a, const void *b) {
     const Run *x = a, *y = b;
     if (x->size != y->size) return x->size < y->size ? 1 : -1;

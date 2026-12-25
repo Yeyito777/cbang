@@ -26,6 +26,16 @@ int outside(const byte[] a, int n) { int s = 0; for (int i = 0; i < n; i++) { s 
 int inside(const byte[] a, int n) { int s = 0; for (int i = 0; i < n; i++) { s += a[i] catch 1; } return s; }
 int caught(const byte[] a, int n) { int s = 0; for (int k = 0; k < 2; k++) { s += outside(a, n) catch 100; } return s; }
 int with_calls(int n) { int s = 0; for (int i = 0; i < n; i++) { s += try plain(3); } return s; }
+int by_three(int n) { int s = 0; for (int i = 1; i <= n; i += 3) { s += i; } return s; }
+int down(int n) { int s = 0; for (int i = n; i > 2; i -= 2) { s += i; } return s; }
+int middle(int n) { int i = 0; int s = 0; while (i < n) { if (s == 40) { break; } i += 2; if (s == 5) { return s; } if (i == 30) { s = 40; continue; } s += 1; s -= 1; } return s; }
+int none(int n) { int s = 0; for (int i = 5; i < n; i++) { s++; } return s; }
+int eight() { int s = 0; for (int k = 0; k < 8; k++) { s += k; if (s == 28) { continue; } } return s; }
+int last_i;
+void runs_out(int n) { for (int i = 0; i < n; i++) { last_i = i; } }
+void runs_out_down(int n) { for (int i = n; i >= 0; i -= 3) { last_i = i; } }
+void runs_out_eight() { for (int k = 0; k < 40; k++) { last_i = k; } }
+void spend(int n) { for (int i = 0; i < n; i++) { total++; } }
 int looks(const byte[] a, int n) { int s = 0; for (int i = 0; i < n; i++) { s += find(a, 9); } return s; }
 int sees(int n) { int s = 0; for (int i = 0; i < n; i++) { s = budget_left(); } return s; }
 int here(const byte[] a, int n) { int s = 0; for (int i = 0; i < n; i++) { last = a[i] catch 77; if (last == 77) { s = 1; break; } } return s; }
@@ -45,18 +55,27 @@ void init() {
     b = budget_left(); r = try here(a, 11); try spent("here", b);
     b = budget_left(); r = try with_calls(5); try spent("with_calls", b);
     b = budget_left(); r = try sees(5); print("sees", b - r); try
+    b = budget_left(); try by_three(10); try spent("by_three", b);
+    b = budget_left(); try down(9); try spent("down", b);
+    b = budget_left(); try middle(60); try spent("middle", b);
+    b = budget_left(); try none(2); try spent("none", b);
+    b = budget_left(); try eight(); try spent("eight", b);
     b = budget_left(); try looks(a, 7); try spent("looks", b);
     b = budget_left(); total = 0; for (Box@ x in Box) { total++; if (total == 3) { break; } } try spent("each", b);
     b = budget_left(); r = try deep(4); try spent("deep", b);
 }
 void tick() {
     n_ticks++;
-    if (n_ticks == 1) { never() catch (e) { print("never", e, budget_left()); } }
+    if (n_ticks == 3) { spend(budget_left() - 7) catch {} runs_out(100) catch (e) { print("out", e, last_i, budget_left()); } }
+    else if (n_ticks == 4) { spend(budget_left() - 7) catch {} runs_out(7) catch (e) { print("not out", e); } print("last", last_i, budget_left()); runs_out(1) catch (e) { print("then", e, last_i); } }
+    else if (n_ticks == 5) { spend(budget_left() - 7) catch {} runs_out_down(100) catch (e) { print("down", e, last_i); } }
+    else if (n_ticks == 6) { spend(budget_left() - 7) catch {} runs_out_eight() catch (e) { print("eight", e, last_i); } }
+    else if (n_ticks == 1) { never() catch (e) { print("never", e, budget_left()); } }
     else { never_calling() catch (e) { print("calling", e); } }
 }
 X
-run 2
-for want in 'plain 1000' 'leave 50' 'give_up 70' 'nested 80' 'outside 10' 'r -1' 'inside 13' 'r 3' 'caught 22' 'r 200' 'here 10' 'with_calls 20' 'looks 14' 'sees 4' 'each 2' 'deep 13' 'never OutOfBudget 0' 'calling OutOfBudget'; do says "$want"; done
+run 6
+for want in 'out OutOfBudget 7 0' 'last 6 0' 'then OutOfBudget 0' 'down OutOfBudget 79' 'eight OutOfBudget 7' 'by_three 4' 'down 4' 'middle 15' 'none 0' 'eight 8' 'plain 1000' 'leave 50' 'give_up 70' 'nested 80' 'outside 10' 'r -1' 'inside 13' 'r 3' 'caught 22' 'r 200' 'here 10' 'with_calls 20' 'looks 14' 'sees 4' 'each 2' 'deep 13' 'never OutOfBudget 0' 'calling OutOfBudget'; do says "$want"; done
 
 # ---------- each proof, and beside it the same with one thing wrong ----------
 # ok_...: nothing is left to check. The others: the Error comes, at the round and with the writes before it as ever.
