@@ -571,7 +571,7 @@ static void emit_call(Expr *e) {
         return;
     }
     note_call(fn);
-    if (nloops && calls_from >= 0) fn->in_loop++;
+    if (nloops && calls_from >= 0) fn->in_loop = 1;
     if (fn->is_unsafe) {
         if (to_c(fn->ret)) O("(%s)", ctype(fn->ret));
         O("fn_%s(c%s); })", cb_cname(fn->name), args.p);
@@ -1791,12 +1791,10 @@ static Loc loc_of(int i) { return i < P->nfuncs ? P->funcs[i]->loc : P->migrates
  * 12 KB +0.6..+1.5% and a third more compile work. That C had longer names
  * for its variables: the same functions are 0.87 of the size since. */
 #define DUP_MAX 5400
-/* A function called in a loop is `inline` up to this many bytes of C, a larger one if only a few loops call it: gcc
- * then weighs copying one into its callers against a limit made for C, not for C with its checks written out.
- * (Dec 2026: 2200 for all of them costs st 12% more compile time.) */
-#define INLINE_MAX 700
-#define INLINE_FEW 2200
-static int is_inline(Func *f, size_t size) { return f->in_loop && size <= (f->in_loop <= 3 ? INLINE_FEW : INLINE_MAX); }
+/* A function called in a loop, of up to this many bytes of C, is `inline`: gcc then weighs copying one into its
+ * callers against a limit made for C, not for C with its checks written out. More is not faster (3000 was slower on
+ * an interpreter) and costs compile time: st 1000 +6%, 3000 +15%. */
+#define INLINE_MAX 1000
 static int cmp_run_size(const void *a, const void *b) {
     const Run *x = a, *y = b;
     if (x->size != y->size) return x->size < y->size ? 1 : -1;
@@ -2129,7 +2127,7 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
             const Buf *t = k != unit_of[i] && plain[i].n ? &plain[i] : &texts[i];
             size_t at = t == &texts[i] ? sig_at[i] : plain_at[i];
             buf_putn(out, t->p, at);
-            O("%s", external[i] ? "CB_FN " : is_inline(p->funcs[i], plain[i].n ? plain[i].n : texts[i].n) ? "static inline " : "static ");
+            O("%s", external[i] ? "CB_FN " : p->funcs[i]->in_loop && (plain[i].n ? plain[i].n : texts[i].n) <= INLINE_MAX ? "static inline " : "static ");
             buf_putn(out, t->p + at, t->n - at);
         }
         out = &b;

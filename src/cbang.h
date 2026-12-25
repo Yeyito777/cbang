@@ -301,7 +301,7 @@ struct Func {
     int is_extern;          /* a C function, with no body here */
     int variadic;           /* is_extern, declared with ... */
     const char *c_name;     /* is_extern, `= "free"`: what C calls it */
-    int in_loop;            /* emit.c: how many calls of it are in a loop */
+    int in_loop;            /* emit.c: some call of it is in a loop */
     int spends;             /* facts.c: a call of it uses the budget (0 unknown, 1 no, 2 yes) */
     int is_export;          /* C calls it, by its name without the module or through its address */
     int is_main;            /* is_export: only the program's own thread does, so it may use globals */
@@ -421,7 +421,7 @@ int cb_writes_global(Func *f, const void *global);
 void cb_facts(Program *p);      /* wild and frees of every function */
 void cb_prove(Program *p);      /* leaves out checks that cannot fail; after cb_check, before cb_emit */
 int cb_smaller(Stmt *s, int most);      /* fewer expressions and statements than that? */
-enum { CB_SHORT_LOOP = 60 };             /* a loop's body so small that a test of the budget in each round shows */
+enum { CB_SHORT_LOOP = 30 };             /* a loop's body so small that a test of the budget in each round shows */
 int cb_plain_loop(Stmt *loop);  /* is its round all that uses the budget in it? */
 int cb_spends_only_rounds(Stmt *loop);  /* does nothing in the loop use the budget but its rounds and those of loops in it? */
 char *cb_schema_text(Program *p);
