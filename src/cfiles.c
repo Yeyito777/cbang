@@ -24,7 +24,7 @@
 #include <unistd.h>
 
 /* raised with every change of what cfront.c, cfemit.c or clayout.c write */
-#define CF_VERSION "cf7"
+#define CF_VERSION "cf8"
 #define STATE "# " CF_VERSION "\n"
 
 typedef struct { const char *path; uint64_t hash; } Src;        /* path: within changeable/ */

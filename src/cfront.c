@@ -513,6 +513,9 @@ static CEx *assign_expr(void);
 static CTy *type_name(void);
 static int64_t const_int(CEx *e, const char *what);
 static void walk(CEx *e, int how, CTy *dest);
+static int nlabels;         /* labels' addresses named so far */
+static CSym *init_of;       /* the variable whose initialiser is read */
+static void flow(CEx *e, CSym *to, int tok);
 
 static int is_id(const char *s) {
     if (T[P].kind != CT_ID) return 0;
@@ -1166,7 +1169,10 @@ static void place(const Lev *st, int n, int t) {
 }
 
 static int64_t init(CTy *ty);
-static void init_value(CTy *ty, CEx *e) { walk(e, U_READ, ty); }
+static void init_value(CTy *ty, CEx *e) {
+    walk(e, U_READ, ty);
+    if (cur_fn) flow(e, init_of, e->t0);
+}
 
 static int64_t braced(CTy *ty) {
     int64_t count = 0;
@@ -1605,6 +1611,7 @@ static CEx *unary(void) {
         }
         if (op == OP2('&', '&')) {          /* a label's address */
             P += 2;
+            nlabels++;
             return ex(X_LABEL, ptr_to(B(K_VOID)), t0);
         }
         if (op == '&' || op == '*' || op == '+' || op == '-' || op == '~' || op == '!') {
@@ -1703,7 +1710,10 @@ static CEx *cast_expr(void) {
         CTy *t = type_name();
         expect(')');
         if (is('{')) {
+            CSym *was = init_of;
+            init_of = NULL;                 /* it may go anywhere */
             int64_t n = init(t);
+            init_of = was;
             if (t->kind == K_ARRAY && t->len == -1) { CTy *c = NEW(CTy); *c = *t; c->len = n; t = c; }
             return postfix(ex(X_COMPOUND, t, t0), t0);
         }
@@ -1968,6 +1978,62 @@ static void convert(CTy *to, CEx *e, int is_cast) {
     PUSH(u->convs, u->nconvs, c);
 }
 
+/* ---------- where labels' addresses go ----------
+ * A label is somewhere else in the next version of its function. So its
+ * address, and how far it is from another one, may be in what lives as long
+ * as one call of the function does, or in a constant table of the function
+ * itself, and nowhere else. Who gets what from whom is noted while a function
+ * is read, and followed at its end. */
+typedef struct { CSym *from, *to; int tok; } CFlow;     /* from: NULL a label itself; to: NULL out of the function's hands */
+static CFlow *flows;
+static int nflows;
+
+static int own_local(const CSym *s) { return s->kind == S_VAR && s->depth && s->st != ST_STATIC && s->st != ST_EXTERN; }
+static CSym *local_of(CEx *e) {         /* the local that an assignment to e changes, or NULL */
+    while (e->kind == X_DOT || (e->kind == X_INDEX && e->a->ty->kind == K_ARRAY)) e = e->a;
+    return e->kind == X_ID && own_local(e->sym) ? e->sym : NULL;
+}
+static void flow(CEx *e, CSym *to, int tok) {
+    if (!e) return;
+    switch (e->kind) {
+    case X_LABEL: { CFlow f = { NULL, to, tok }; PUSH(flows, nflows, f); return; }
+    case X_ID:
+        if (e->sym->kind == S_VAR && e->sym->depth && e->sym != to) { CFlow f = { e->sym, to, tok }; PUSH(flows, nflows, f); }
+        return;
+    case X_INDEX: case X_DOT: case X_ARROW: case X_DEREF: case X_ADDR: case X_CAST: case X_UNARY: case X_POSTINC: case X_PREINC:
+        flow(e->a, to, tok);
+        return;
+    case X_ASSIGN: case X_OPASSIGN: case X_COMMA: flow(e->b, to, tok); return;
+    case X_COND: flow(e->b, to, tok); flow(e->c, to, tok); return;
+    case X_STMT: flow(e->a, to, tok); return;
+    case X_BIN:
+        switch (e->op) { case '<': case '>': case OP2('<', '='): case OP2('>', '='): case OP2('=', '='): case OP2('!', '='): return; }
+        flow(e->a, to, tok);
+        flow(e->b, to, tok);
+        return;
+    case X_CALL:
+        if (e->a->kind == X_BUILTIN && e->nargs && !strncmp(T[e->a->t0].id->s, "__builtin_expect", 16)) flow(e->args[0], to, tok);
+        return;
+    }
+}
+
+/* at the end of a function that names a label's address */
+static void follow_labels(void) {
+    for (int again = 1; again;) {
+        again = 0;
+        for (int i = 0; i < nflows; i++) {
+            CFlow *f = &flows[i];
+            if (f->from && !f->from->label_addr) continue;
+            if (!f->to) {
+                if (f->from) err_at(f->tok, "the address of a label is in `%s`, and leaves the function here: a label is somewhere else once the function is changed; keep a number and look it up in a constant table", f->from->id->s);
+                err_at(f->tok, "the address of a label leaves the function here: a label is somewhere else once the function is changed; keep a number and look it up in a constant table");
+            }
+            if (f->to->label_addr) continue;
+            f->to->label_addr = again = 1;
+        }
+    }
+}
+
 static int outside_io(const char *f) {
     static const char *names[] = { "read", "write", "pread", "pwrite", "fread", "fwrite", "send", "recv", "sendto", "recvfrom", "ioctl", "setsockopt", "getsockopt", "bind", "connect" };
     for (size_t i = 0; i < sizeof names / sizeof *names; i++) if (!strcmp(f, names[i])) return 1;
@@ -2070,6 +2136,7 @@ static void walk(CEx *e, int how, CTy *dest) {
             walk_arg = i;
             walk(e->args[i], U_READ, pt);
             walk_call = NULL;
+            if (strncmp(fn, "__builtin_expect", 16)) flow(e->args[i], NULL, e->args[i]->t0);
         }
         return;
     }
@@ -2106,6 +2173,7 @@ static void walk(CEx *e, int how, CTy *dest) {
     case X_ASSIGN: case X_OPASSIGN:
         walk(e->a, how || 1 ? (e->kind == X_ASSIGN ? U_WRITE : U_READ | U_WRITE) : 0, NULL);
         walk(e->b, U_READ, e->kind == X_ASSIGN ? e->a->ty : NULL);
+        flow(e->b, local_of(e->a), e->b->t0);
         return;
     case X_COMMA:
         walk(e->a, W_VOID, NULL);
@@ -2160,6 +2228,7 @@ static void asm_stmt(void) {
                     CEx *e = expr();
                     walk(e, part == 0 ? U_READ | U_WRITE : U_READ, NULL);
                     if (part && (e->ty->kind != K_PTR)) walk(e, U_ADDR, NULL);     /* "m": by its address */
+                    if (part) flow(e, NULL, e->t0);
                     expect(')');
                 }
             } else if (T[P].kind == CT_ID) P++;
@@ -2234,7 +2303,7 @@ static void statement(void) {
         case KW_default: P++; expect(':'); if (is('}')) return; if (starts_decl(P)) { declaration(1); return; } statement(); return;
         case KW_return:
             P++;
-            if (!is(';')) { CEx *e = expr(); walk(e, U_READ, fn_ret); }
+            if (!is(';')) { CEx *e = expr(); walk(e, U_READ, fn_ret); flow(e, NULL, e->t0); }
             expect(';');
             return;
         case KW_break: case KW_continue: P++; expect(';'); return;
@@ -2286,6 +2355,9 @@ static void function_body(CSym *f, CSym **params, int np, int body) {
     f->body = body;
     f->params = params;
     f->nparams = np;
+    int labels = nlabels;
+    nflows = 0;
+    init_of = NULL;
     scope_in();
     for (int i = 0; i < np; i++) {
         if (!params[i]) continue;
@@ -2299,13 +2371,13 @@ static void function_body(CSym *f, CSym **params, int np, int body) {
     unused_value();
     expect('}');
     scope_out();
+    if (nlabels > labels) {
+        follow_labels();
+        for (int i = 0; i < u->nvars; i++)
+            if (u->vars[i]->fn == f && u->vars[i]->label_addr && u->vars[i]->uses & U_WRITE) err_at(u->vars[i]->tok, "`%s` starts with the address of a label and is changed later: a label is somewhere else once the function is changed; keep a number", u->vars[i]->id->s);
+    }
     cur_fn = was;
     fn_ret = wr;
-}
-
-static int has_label(int a, int b) {
-    for (int i = a; i < b; i++) if (is_at(i, OP2('&', '&')) && (is_at(i - 1, ',') || is_at(i - 1, '=') || is_at(i - 1, '{') || is_at(i - 1, '(') || is_at(i - 1, ')'))) return 1;
-    return 0;
 }
 
 static CTy *composite(CTy *was, CTy *now) {
@@ -2438,10 +2510,13 @@ static void declaration(int local) {
             int i0 = -1, i1 = -1;
             if (accept('=')) {
                 i0 = P;
-                CSym *lab = s;
+                CSym *was_init = init_of;
+                int labels = nlabels;
+                init_of = s;
                 if (sp.autotype) {
                     CEx *e = assign_expr();
                     walk(e, U_READ, NULL);
+                    flow(e, s, e->t0);
                     s->ty = no_qual(decay(e->ty));
                 } else {
                     int64_t n = init(ty);
@@ -2453,7 +2528,8 @@ static void declaration(int local) {
                     }
                 }
                 i1 = P;
-                if (cur_fn) lab->label_addr = has_label(i0, i1);
+                init_of = was_init;
+                if (cur_fn && nlabels > labels && s->st == ST_STATIC) s->label_addr = 1;
             }
             if (!file_level && i0 < 0 && s->st != ST_STATIC && s->st != ST_EXTERN) {
                 const CTy *b = ty;
@@ -2509,7 +2585,8 @@ CUnit *cf_parse(const char *path, const char *src, size_t n, void (*done)(CUnit 
     tag_done = done;
     /* one process reads many files: nothing of the last one may be known here, not even half a function an error ended it in */
     memset(ids, 0, sizeof ids);
-    nundo = P = stmt_level = walk_arg = 0;
+    nundo = P = stmt_level = walk_arg = nlabels = nflows = 0;
+    init_of = NULL;
     cur_fn = NULL;
     cur_decl = NULL;
     cur_outer = NULL;

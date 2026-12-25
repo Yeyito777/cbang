@@ -122,7 +122,7 @@ struct CSym {
     CDecl *decl;            /* the first declaration that names it */
     int nth;                /* static local: which one of its name in its function */
     int *use_toks; int nuse;    /* static locals and functions: the tokens that name it, for renaming */
-    int label_addr;         /* its initialiser holds a label's address */
+    int label_addr;         /* it holds a label's address, or how far apart two are */
     int asmname;            /* it has an asm name of its own */
     /* parameters: whether a function pointer passed in only gets called */
     int kept;

@@ -465,6 +465,31 @@ out=$("$CB" upgrade "$d" 2>&1) && { echo 'upgraded a program with C files'; exit
 has "$out" 'C files'
 stop
 
+# addresses of labels: they stay in the call that asked for them
+rm -rf "$src"
+mkdir -p "$src"
+echo 'extern int f(int n); void init() { unsafe { f(3); } } void tick() { }' > "$src/main.cbang"
+labels() { printf 'int g(void *p); void *kept; struct S { void *at; int n; } s;\nint f(int n) {\n    %s\n    %s\na: n++;\nb: return n;\n}\n' "$1" "$2" > "$src/f.c"; "$CB" check "$d" 2>&1; }
+stay() { out=$(labels "$1" "$2") || { echo "$out"; echo "refused: $1 $2"; exit 1; }; }
+leave() {
+    if out=$(labels "$1" "$2"); then echo "not refused: $1 $2"; exit 1; fi
+    has "$out" "f.c:${3:-4}: "
+    has "$out" 'a label is somewhere else once the function is changed'
+}
+stay 'static const void *const t[] = { &&a, &&b };' 'goto *t[n & 1];'
+stay 'static void *t[] = { &&a, &&b }; void **dt = n > 4 ? t : &t[1];' 'void *x = dt[0]; if (x == &&a) n++; goto *x;'
+stay 'static const int t[] = { &&a - &&a, &&b - &&a }; struct S one = { &&a };' 'if (n > 2) goto *one.at; goto *((char *)&&a + t[n & 1]);'
+stay 'void *t[2]; t[0] = &&a; t[1] = &&b;' 'if (__builtin_expect(t[0] != t[1], 1)) goto *t[n & 1];'
+leave 'static const void *const t[] = { &&a, &&b };' 'g((void *)t);'
+leave 'static const int t[] = { &&a - &&a, &&b - &&a };' 'const int *p = t; s.n = p[1];'
+leave 'void *x = n ? &&a : &&b;' 'kept = x;'
+leave 'void *x; (void)x;' 'return (long)(x = &&b);'
+leave 'struct S one = { &&a };' 'struct S *p = &s; *p = one;'
+leave 'static void *t[2];' 't[0] = &&a;'
+leave 'static void *next = &&a; goto *next;' 'next = 0;' 3
+leave '' 'g(({ void *y = &&a; y; }));'
+leave '' 'struct S *p = &(struct S){ &&a, 1 }; g(p);'
+
 # asleep until the C code's own descriptor has something
 rm -rf "$src"
 mkdir -p "$src"
