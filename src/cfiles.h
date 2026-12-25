@@ -7,9 +7,9 @@
 
 /* In every library of a program with C files, under the name `cb_cfiles`:
  * what is left to do once it is loaded, between two ticks. */
-typedef struct { void **slot; void *fn; } CbSlot;               /* a stub that exists, and its function's newest code */
+typedef struct { uint32_t lib, slot; int32_t fn; } CbSlot;       /* a stub that exists: the library that has its word, which of its words, and how far its function's newest code is from `fn` */
 typedef struct { void *to; const void *from; uint64_t start, end; } CbImage;   /* bytes of a constant, or of a longer array's new elements */
-typedef struct {
+typedef struct CbCFiles {
     uint64_t version;       /* CB_CFILES */
     const char *code, *from;    /* the version it is, and the one it can follow; "" on a fresh start */
     uint64_t nslots;
@@ -18,8 +18,12 @@ typedef struct {
     const CbImage *images;
     uint64_t nctors;
     void (**ctors)(void);
+    uint64_t nlibs;
+    const char (*libs)[17];     /* the versions that slots are in */
+    uint64_t nown;
+    void **own;                 /* the words of the stubs that are in this library */
 } CbCFiles;
-#define CB_CFILES 1
+#define CB_CFILES 2
 /* The program's own C can name the version it is: `extern const char cb_code_id[];`, as `cbang status` says it after code=. */
 
 typedef struct CfBuild CfBuild;

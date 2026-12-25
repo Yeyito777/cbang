@@ -414,7 +414,7 @@ int cb_upgrade(const char *dir, int report) {
      * belong to the same driver that restores the handle generations. */
     unsafe_allowed = o.allow & CB_ALLOW_UNSAFE;
     if (gpu_configure() || prepare(dir)) return 1;
-    if (cfiles_of(&cur)) { fprintf(stderr, "cbang: it has C files, whose memory cannot go to another process: it has to be started again\n"); return 1; }
+    if (cur.cfiles) { fprintf(stderr, "cbang: it has C files, whose memory cannot go to another process: it has to be started again\n"); return 1; }
     if (cur.places) { fprintf(stderr, "cbang: its memory holds pointers, which mean nothing to another process: it has to be started again\n"); return 1; }
     if (strcmp(schema, cur.m->schema_hash) || layout_id() != layout || strcmp(aid, assets->id)) {
         fprintf(stderr, "cbang: upgrade requires matching schema, layout and assets (apply edits separately)\n");

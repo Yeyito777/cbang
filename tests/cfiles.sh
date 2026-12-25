@@ -425,6 +425,9 @@ errors=$(global errors) version=$(global version)
 [ "$errors" = 0 ] && [ "$version" = $((v-1)) ] || { echo "$errors errors at version $version"; cat "$d/err"; exit 1; }
 now=$("$CB" status "$d" | sed "s/.*code=\(....\).*/\1/")
 [ "$(global id)" = "$((0x$now))" ] || { echo "cb_code_id is not $now"; exit 1; }
+# old versions do not fill the disk: the newest stay, and those the program is linked with
+left=$(ls "$d"/binary/*.cstate | wc -l)
+[ "$left" -le 45 ] && [ "$(ls "$d"/binary/*.so | wc -l)" -le $((left+1)) ] || { echo "$left versions are left"; exit 1; }
 out=$("$CB" perf "$d")
 has "$out" swap
 

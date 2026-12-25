@@ -80,6 +80,8 @@ below exists to keep the two cleanly separable.
 - A function's address is that of a jump that stays for the life of the process,
   so whatever was stored calls the newest version. Direct calls do not use it.
 - Libraries with C files are never unloaded: a thread or a table may be in them.
+  What they have in the file goes out of memory a second after the change, and
+  comes back from the file if something still wants it.
 - Room in structs costs time where many lie close together. Measured on a page
   engine: an eighth in every struct of 128 bytes cost up to 9 %, an eighth from 32 bytes
   but none in arrays up to 4 %, and with the hottest types marked about 1 %.
