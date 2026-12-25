@@ -68,6 +68,24 @@ below exists to keep the two cleanly separable.
 - So it gives up the guarantee that no change crashes the program, and only
   that one: anything can still be changed while it runs.
 
+## C files
+
+- [C files](CFILES.md) make a large program that exists in C live without
+  rewriting it. (Dec 2026) The C is compiled by the C compiler as it is, with few
+  edits: where its variables lie, how its functions' addresses are taken, and
+  the room in its structs. So it is as fast as it was.
+- **No memory moves, ever**, for C may keep pointers anywhere: in threads, in
+  libraries, tagged in numbers. The compiler has the running program's layouts and
+  fits the new code to them, or refuses. A guess would be silent damage.
+- A function's address is that of a jump that stays for the life of the process,
+  so whatever was stored calls the newest version. Direct calls do not use it.
+- Libraries with C files are never unloaded: a thread or a table may be in them.
+- Room in structs costs time where many lie close together. Measured on a page
+  engine: an eighth in every struct of 128 bytes cost up to 9 %, an eighth from 32 bytes
+  but none in arrays up to 4 %, and with the hottest types marked about 1 %.
+- Rejected: keeping new members in tables beside the objects. Every use of one
+  would be a search, and every `free` and copy would have to be known.
+
 ## Swapping
 
 - Swaps happen between ticks, when the stack is empty.
