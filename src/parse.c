@@ -146,7 +146,7 @@ static Type *parse_base_type(void) {
     ty->name = qualified(t->text);
     if (accept("@")) ty->is_handle = 1;
     bind_type(ty);
-    remember_type(&ty->name, t->loc);
+    if (ty->kind == TY_NAMED) remember_type(&ty->name, t->loc);      /* a generic's parameter may be int */
     return ty;
 }
 

@@ -263,6 +263,9 @@ module A {
     }
     pub void bump(T& t) { t.x++; }
 }
+generic(E) E second(E a, E b) { return b; }
+instantiate second(int) as second_int;
+instantiate second(A::Lamp) as second_lamp;
 module B {
     struct T { float x; }
     pub float half() { T t; t.x = 0.5; A::T a; a.x = 4; try A::bump(a); return t.x + (float)a.x; }
@@ -279,18 +282,18 @@ void tick() {
     kept.x = sizeof(A::T);
     A::last = kept;
     Lamp l = BRIGHT;
-    print(t.here, try A::sum(), try B::half(), l);
+    print(try second_int(0, t.here), try A::sum(), try B::half(), l, try second_lamp(A::OFF, A::ON));
     A::find(1) catch (e) { print(e, e == A::Lost); }
     A::find(2) catch (e) { print(e); }
 }
 EOF
 "$CB" "$D" --headless --ticks 2 >"$D/log" 2>"$D/err" || { cat "$D/err"; exit 1; }
 cat > "$D/expected" <<'EOF'
-1 1116 5.5 BRIGHT
+1 1116 5.5 BRIGHT ON
 A::Lost true
 A::Hidden
 on ON
-2 2226 5.5 BRIGHT
+2 2226 5.5 BRIGHT ON
 A::Lost true
 A::Hidden
 EOF
