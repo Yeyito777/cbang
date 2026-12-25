@@ -1,0 +1,486 @@
+/* clayout.c: what the C files of a program keep in memory. Every file's
+ * summary (cfemit.c, cf_summary) is read into one picture of the program: its
+ * types, variables and functions. A fresh start lays the types out as the C
+ * compiler does, with some spare room; a change is laid out against what is
+ * running, so that every member that is still there stays where it is, or it
+ * is refused, with the reason. */
+#include "clayout.h"
+
+static char *str(const char *p, size_t n) { return xstrndup(p, n); }
+
+/* ---------- reading ---------- */
+static const char *next_tab(const char **p) {
+    const char *s = *p, *e = s;
+    while (*e && *e != '\t' && *e != '\n') e++;
+    *p = *e == '\t' ? e + 1 : e;
+    return str(s, (size_t)(e - s));
+}
+
+static const char *sig_end(const char *s) {     /* behind the signature that starts at s */
+    for (;;) {
+        switch (*s) {
+        case '*': s++; continue;
+        case '[': while (*s != ']') s++; s++; continue;
+        case 'c': s++; continue;
+        case 'V': while (*s != ':') s++; s++; continue;
+        case 'v': case 'b': case 'L': case '?': case '.': return s + 1;
+        case 'i': case 'u': case 'f': s++; while (*s >= '0' && *s <= '9') s++; return s;
+        case '(': { int d = 0; do { if (*s == '(') d++; if (*s == ')') d--; s++; } while (d && *s); return s; }
+        case 'e': case 'S': case '{': while (*s && *s != '}') s++; return *s ? s + 1 : s;
+        case 's': case 'n': { int d = 0; s++; do { if (*s == '<') d++; if (*s == '>') d--; s++; } while (d && *s); while (*s == 'p' || *s == 'a' || *s == '-' || (*s >= '0' && *s <= '9')) s++; return s; }
+        }
+        return s;
+    }
+}
+
+static int read_body(const char *s, LField **out) {
+    LField *f = NULL;
+    int n = 0;
+    while (*s && *s != '>') {
+        LField x = { 0 };
+        const char *e = strchr(s, '\x1f');
+        if (!e) break;
+        x.name = str(s, (size_t)(e - s));
+        x.width = atoi(e + 1);
+        e = strchr(e + 1, '\x1f');
+        x.align = atoi(e + 1);
+        e = strchr(e + 1, '\x1f');
+        x.packed = atoi(e + 1);
+        e = strchr(e + 1, '\x1f') + 1;
+        s = sig_end(e);
+        x.sig = str(e, (size_t)(s - e));
+        PUSH(f, n, x);
+        if (*s == '\x1e') s++;
+    }
+    *out = f;
+    return n;
+}
+
+void cl_read(LProg *p, const char *s) {
+    while (*s) {
+        const char *eol = strchr(s, '\n');
+        if (!eol) eol = s + strlen(s);
+        char kind = *s;
+        const char *q = s + 2;
+        if (kind == 'T' || kind == 'E') {
+            const char *key = next_tab(&q);
+            LType *t = nmap_get(&p->tmap, key);
+            int k = kind == 'E' ? 'e' : *next_tab(&q), flags = atoi(next_tab(&q)), pack = 0, al = 0;
+            if (kind == 'T') { pack = atoi(next_tab(&q)); al = atoi(next_tab(&q)); }
+            size_t n = (size_t)(eol - q);
+            if (t) {
+                if (kind == 'T') t->flags |= flags & (LT_FIXED | LT_HELD);
+                if (strncmp(t->body, q, n) || t->body[n]) t->flags |= LT_MULTI;
+            } else {
+                t = xalloc(sizeof *t);
+                t->key = key;
+                t->kind = k;
+                t->flags = kind == 'T' ? flags : 0;
+                t->pack = pack;
+                t->align_attr = al;
+                t->body = str(q, n);
+                if (kind == 'E') t->size = flags;
+                else t->nf = read_body(t->body, &t->f);
+                PUSH(p->types, p->ntypes, t);
+                nmap_put(&p->tmap, key, t);
+            }
+        } else if (kind == 'V') {
+            LVar *v = xalloc(sizeof *v);
+            v->link = next_tab(&q);
+            v->cls = atoi(next_tab(&q));
+            v->constant = atoi(next_tab(&q));
+            v->thread = atoi(next_tab(&q));
+            v->size = atoll(next_tab(&q));
+            v->align = atoi(next_tab(&q));
+            v->init = strtoull(next_tab(&q), NULL, 16);
+            v->sig = str(q, (size_t)(eol - q));
+            if (!nmap_get(&p->vmap, v->link)) { PUSH(p->vars, p->nvars, v); nmap_put(&p->vmap, v->link, v); }
+        } else if (kind == 'F') {
+            const char *name = next_tab(&q);
+            LFunc *f = nmap_get(&p->fmap, name);
+            if (!f) { f = xalloc(sizeof *f); f->link = name; PUSH(p->funcs, p->nfuncs, f); nmap_put(&p->fmap, name, f); }
+            int def = atoi(next_tab(&q));
+            f->defined |= def;
+            f->taken |= atoi(next_tab(&q));
+            f->isstatic = atoi(next_tab(&q));
+            if (!f->sig || def) f->sig = str(q, (size_t)(eol - q));
+        } else if (kind == 'P') p->threads = 1;
+        s = *eol ? eol + 1 : eol;
+    }
+}
+
+/* ---------- sizes ---------- */
+static void lay(LProg *p, LType *t);
+static int64_t up(int64_t v, int64_t a) { return a > 1 ? (v + a - 1) / a * a : v; }
+
+static const char *key_in(const char *s) { const char *a = strchr(s, '{') + 1, *e = strchr(a, '}'); return str(a, (size_t)(e - a)); }
+
+static LField *anon_body(const char *s, int *n, int *pack, int *al) {   /* s at `s<` or `n<` */
+    LField *f;
+    *n = read_body(s + 2, &f);
+    const char *e = sig_end(s);
+    while (*e != 'p' || e[-1] != '>') e--;
+    *pack = atoi(e + 1);
+    *al = atoi(strchr(e, 'a') + 1);
+    return f;
+}
+static void place(LProg *p, int kind, LField *f, int n, int packed, int pack, int al, int64_t *size, int *align);
+
+static void sig_size(LProg *p, const char *s, int64_t *size, int *align) {
+    *size = 1;
+    *align = 1;
+    switch (*s) {
+    case 'v': case 'b': case '(': case '?': return;
+    case 'i': case 'u': case 'f': *size = *align = atoi(s + 1); return;
+    case '*': *size = *align = 8; return;
+    case 'L': *size = sizeof(va_list); *align = 8; return;
+    case 'c': sig_size(p, s + 1, size, align); *size *= 2; return;
+    case 'V': *size = atoi(s + 1); *align = (int)*size; return;
+    case '[': { int64_t n = atoll(s + 1); sig_size(p, strchr(s, ']') + 1, size, align); *size *= n; return; }
+    case 'e': *size = *align = atoi(s + 1); return;
+    case 'S': *size = atoll(s + 1); *align = atoi(strchr(s, ':') + 1); return;
+    case '{': {
+        LType *t = nmap_get(&p->tmap, key_in(s));
+        if (!t) { *size = 0; return; }
+        lay(p, t);
+        *size = t->size;
+        *align = t->align;
+        return;
+    }
+    case 's': case 'n': {
+        int n, pack, al;
+        LField *f = anon_body(s, &n, &pack, &al);
+        place(p, *s, f, n, pack == 1, pack == 1 ? 0 : pack, al, size, align);
+        return;
+    }
+    }
+}
+
+/* as cf_layout does it (cfront.c), from signatures */
+static void place(LProg *p, int kind, LField *f, int n, int packed_all, int pack, int al_attr, int64_t *size, int *align) {
+    int64_t pos = 0, max = 0;
+    *align = 1;
+    for (int i = 0; i < n; i++) {
+        int64_t sz;
+        int nat, packed = packed_all || f[i].packed;
+        sig_size(p, f[i].sig, &sz, &nat);
+        int al = packed ? 1 : nat;
+        if (f[i].align > al) al = f[i].align;
+        if (pack && al > pack) al = pack;
+        if (kind != 's') pos = 0;
+        if (f[i].width >= 0) {
+            if (pack && nat > pack) nat = pack;
+            if (!f[i].width) pos = up(pos, 8 * (int64_t)nat);
+            else {
+                if (f[i].align) pos = up(pos, 8 * (int64_t)f[i].align);
+                if (!packed && pos % (8 * nat) + f[i].width > 8 * sz) pos = up(pos, 8 * (int64_t)nat);
+            }
+            f[i].bit = pos;
+            pos += f[i].width;
+#if defined(__aarch64__) && !defined(__APPLE__)
+            if (!packed && nat > *align) *align = nat;
+#else
+            if (*f[i].name && !packed && nat > *align) *align = nat;
+#endif
+            if (f[i].align > *align) *align = f[i].align;
+        } else {
+            pos = up(pos, 8 * (int64_t)al);
+            f[i].bit = pos;
+            pos += 8 * sz;
+            if (al > *align) *align = al;
+        }
+        if (pos > max) max = pos;
+    }
+    if (al_attr > *align) *align = al_attr;
+    *size = up(up(max, 8) / 8, *align);
+}
+
+static int64_t spare_for(const LType *t) {
+    if (t->kind != 's' || t->flags & (LT_FIXED | LT_PACKED | LT_FLEX | LT_MULTI) || t->pack || t->size < CL_SPARE_MIN) return 0;
+    int64_t n = t->size / 8 < 16 ? 16 : t->size / 8;
+    return up(n, t->align > 8 ? t->align : 8);
+}
+
+static int with_spares;
+static int64_t end_of(LProg *p, LField *f) {
+    int64_t sz;
+    int al;
+    if (f->width >= 0) return f->bit + f->width;
+    sig_size(p, f->sig, &sz, &al);
+    return f->bit + 8 * sz;
+}
+static void lay(LProg *p, LType *t) {
+    if (t->laid || t->kind == 'e') { if (t->kind == 'e') t->align = (int)t->size; return; }
+    t->laid = 1;
+    place(p, t->kind, t->f, t->nf, (t->flags & LT_PACKED) != 0, t->pack, t->align_attr, &t->size, &t->align);
+    /* the bytes behind the last member are there anyway */
+    if (t->kind == 's' && !(t->flags & (LT_FIXED | LT_PACKED | LT_FLEX | LT_MULTI)) && !t->pack) {
+        int64_t end = 0;
+        for (int i = 0; i < t->nf; i++) { int64_t e = end_of(p, &t->f[i]); if (e > end) end = e; }
+        end = up(end, 8) / 8;
+        int64_t more = with_spares ? spare_for(t) : 0;
+        t->spare_at = end;
+        t->size += more;
+        t->spare = t->size - end;
+    }
+}
+
+/* ---------- who may be in memory ---------- */
+static void hold_sig(LProg *p, const char *s);
+static void hold(LProg *p, LType *t, int again) {
+    if (!t || (t->flags & LT_HELD && !again)) return;
+    t->flags |= LT_HELD;
+    for (int i = 0; i < t->nf; i++) hold_sig(p, t->f[i].sig);
+}
+static void hold_sig(LProg *p, const char *s) {
+    while (*s == '[') s = strchr(s, ']') + 1;
+    if (*s == '{') hold(p, nmap_get(&p->tmap, key_in(s)), 0);
+    else if (*s == 's' || *s == 'n') {
+        LField *f;
+        int n = read_body(s + 2, &f);
+        for (int i = 0; i < n; i++) hold_sig(p, f[i].sig);
+    }
+}
+
+void cl_settle(LProg *p, int spares) {
+    with_spares = spares;
+    for (int i = 0; i < p->nvars; i++) hold_sig(p, p->vars[i]->sig);
+    for (int i = 0; i < p->ntypes; i++) if (p->types[i]->flags & LT_HELD) hold(p, p->types[i], 1);
+    for (int i = 0; i < p->ntypes; i++) lay(p, p->types[i]);
+}
+
+/* ---------- a change against what is running ---------- */
+static LRefusal *ref;
+static int nref;
+static void refuse(const char *kind, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void refuse(const char *kind, const char *fmt, ...) {
+    va_list ap;
+    char msg[600];
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof msg, fmt, ap);
+    va_end(ap);
+    LRefusal r = { kind, xstrdup(msg) };
+    PUSH(ref, nref, r);
+}
+
+/* the running program's type of this key: the same, or one that was moved to another file */
+static const char *base_name(const char *key) { const char *at = strchr(key, '@'); return at ? str(key, (size_t)(at - key)) : key; }
+static void match_types(LProg *now, LProg *was) {
+    NameMap gone = { 0 };
+    int *twice = xalloc(sizeof(int) * (size_t)(was->ntypes + 1));
+    for (int i = 0; i < was->ntypes; i++) {
+        if (nmap_get(&now->tmap, was->types[i]->key)) continue;
+        const char *b = base_name(was->types[i]->key);
+        LType **at = nmap_get(&gone, b);
+        if (at) twice[at - was->types]++;
+        else nmap_put(&gone, b, &was->types[i]);
+    }
+    for (int i = 0; i < now->ntypes; i++) {
+        LType *t = now->types[i];
+        t->old = nmap_get(&was->tmap, t->key);
+        if (t->old) continue;
+        LType **at = nmap_get(&gone, base_name(t->key));
+        if (at && !twice[at - was->types] && (*at)->kind == t->kind) t->old = *at;
+    }
+}
+
+/* Does a value of the old type mean the same as one of the new? Both at the start of a signature. */
+static int same_sig(LProg *now, LProg *was, const char *n, const char *o);
+static int same_target(LProg *now, LProg *was, const char *n, const char *o) {
+    /* what a pointer points to: bytes and void are pointed to by anybody */
+    if (*n == 'v' || *o == 'v' || ((n[0] == 'i' || n[0] == 'u') && n[1] == '1' && n[2] < '0') || ((o[0] == 'i' || o[0] == 'u') && o[1] == '1' && o[2] < '0')) return 1;
+    if (*n == '(' && *o == '(') return 1;      /* functions: each is compared by itself */
+    if (*n == '{' && *o == '{') {
+        const char *a = key_in(n), *b = key_in(o);
+        if (!strcmp(a, b)) return 1;
+        LType *t = nmap_get(&now->tmap, a);
+        if (t && t->old && !strcmp(t->old->key, b)) return 1;
+        /* renamed: the old name is gone and the new one is new */
+        return !nmap_get(&now->tmap, b) && !nmap_get(&was->tmap, a);
+    }
+    return same_sig(now, was, n, o);
+}
+static int is_num(char c) { return c == 'i' || c == 'u' || c == 'e'; }
+static int same_sig(LProg *now, LProg *was, const char *n, const char *o) {
+    if (is_num(*n) && is_num(*o)) return atoi(n + 1) == atoi(o + 1);        /* signedness aside, and an enum is its number */
+    if (*n != *o) return 0;
+    switch (*n) {
+    case '*': return same_target(now, was, n + 1, o + 1);
+    case '[': return atoll(n + 1) == atoll(o + 1) && same_sig(now, was, strchr(n, ']') + 1, strchr(o, ']') + 1);
+    case 'c': return same_sig(now, was, n + 1, o + 1);
+    case 'V': return atoi(n + 1) == atoi(o + 1);
+    case 'f': return atoi(n + 1) == atoi(o + 1);
+    case '{': {
+        const char *a = key_in(n), *b = key_in(o);
+        LType *t = nmap_get(&now->tmap, a);
+        return !strcmp(a, b) || (t && t->old && !strcmp(t->old->key, b));      /* its own members are looked at on their own */
+    }
+    case '(': {
+        n++;
+        o++;
+        while (*n && *n != ')' && *o && *o != ')') {
+            if (!same_sig(now, was, n, o)) return 0;
+            n = sig_end(n);
+            o = sig_end(o);
+            if (*n == '|') n++;
+            if (*o == '|') o++;
+        }
+        return *n == *o;
+    }
+    case 'S': return !strncmp(n, o, (size_t)(sig_end(n) - n)) && sig_end(o) - o == sig_end(n) - n;
+    case 's': case 'n': {
+        LField *a, *b;
+        int na = read_body(n + 2, &a), nb = read_body(o + 2, &b);
+        if (na != nb) return 0;
+        for (int i = 0; i < na; i++)
+            if (a[i].width != b[i].width || a[i].align != b[i].align || !same_sig(now, was, a[i].sig, b[i].sig)) return 0;
+        return 1;
+    }
+    }
+    return 1;
+}
+
+static const char *say(const char *s) {        /* a signature for people */
+    switch (*s) {
+    case 'v': return "void";
+    case 'b': return "bool";
+    case 'i': return s[1] == '1' && s[2] != '6' ? "char" : s[1] == '2' ? "short" : s[1] == '4' ? "int" : s[1] == '8' ? "long" : "__int128";
+    case 'u': return s[1] == '1' && s[2] != '6' ? "unsigned char" : s[1] == '2' ? "unsigned short" : s[1] == '4' ? "unsigned" : s[1] == '8' ? "unsigned long" : "unsigned __int128";
+    case 'f': return s[1] == '4' ? "float" : s[1] == '8' ? "double" : s[1] == '2' ? "_Float16" : "long double";
+    case '*': return s[1] == '(' ? "a function pointer" : xfmt("%s *", say(s + 1));
+    case '[': return xfmt("%s[%lld]", say(strchr(s, ']') + 1), atoll(s + 1));
+    case 'e': return xfmt("enum %s", base_name(key_in(s)));
+    case '{': case 'S': return base_name(key_in(s));
+    case 's': return "struct { ... }";
+    case 'n': return "union { ... }";
+    }
+    return "a value";
+}
+
+static LField *field_named(LField *f, int n, const char *name) {
+    for (int i = 0; i < n; i++) if (!strcmp(f[i].name, name)) return &f[i];
+    return NULL;
+}
+
+/* the unnamed members of a struct are matched by their first name inside */
+static const char *first_name(const char *s) {
+    if (*s != 's' && *s != 'n') return "";
+    LField *f;
+    int n = read_body(s + 2, &f);
+    for (int i = 0; i < n; i++) { const char *r = *f[i].name ? f[i].name : first_name(f[i].sig); if (*r) return r; }
+    return "";
+}
+
+static void compare_type(LProg *now, LProg *was, LType *t) {
+    LType *w = t->old;
+    const char *name = base_name(t->key);
+    if (w->kind != t->kind) { if ((w->flags | t->flags) & LT_HELD) refuse("kind", "%s is a different kind of type now", name); return; }
+    if (!strcmp(t->body, w->body) && t->align_attr == w->align_attr && t->pack == w->pack && !((t->flags ^ w->flags) & (LT_PACKED | LT_MULTI))) {
+        for (int i = 0; i < t->nf; i++) t->f[i].bit = w->f[i].bit;
+        t->size = w->size;
+        t->align = w->align;
+        t->spare = w->spare;
+        t->spare_at = w->spare_at;
+        t->moved = w->moved;
+        t->laid = 1;
+        return;
+    }
+    if (!(w->flags & LT_HELD)) return;          /* none in memory: laid out afresh */
+    if (t->kind == 'u') { refuse("union", "union %s changed", name); return; }
+    if ((t->flags | w->flags) & (LT_PACKED | LT_MULTI) || t->pack || w->pack) { refuse("packed", "%s is packed, or differs from file to file, and changed", name); return; }
+    int64_t at = w->spare_at, end = w->spare_at + w->spare;
+    int fresh = 0;
+    for (int i = 0; i < t->nf; i++) {
+        LField *f = &t->f[i], *o = NULL;
+        if (*f->name) o = field_named(w->f, w->nf, f->name);
+        else if (f->width < 0) { const char *inner = first_name(f->sig); for (int k = 0; k < w->nf && !o; k++) if (!*w->f[k].name && !strcmp(first_name(w->f[k].sig), inner)) o = &w->f[k]; }
+        else continue;
+        if (o) {
+            if (f->width == o->width && f->align == o->align && same_sig(now, was, f->sig, o->sig)) { f->bit = o->bit; continue; }
+            if (*f->sig == '[' && *o->sig == '[' && atoll(f->sig + 1) > atoll(o->sig + 1)) refuse("array member", "%s.%s grew from %s to %s", name, f->name, say(o->sig), say(f->sig));
+            else if ((*f->sig == 's' || *f->sig == 'n') && *f->sig == *o->sig) refuse(*f->sig == 's' ? "inner struct" : "inner union", "the members inside %s.%s changed", name, *f->name ? f->name : "{ }");
+            else refuse("type", "%s.%s changed from %s to %s", name, f->name, say(o->sig), say(f->sig));
+            continue;
+        }
+        int64_t size;
+        int al;
+        sig_size(now, f->sig, &size, &al);
+        if (f->align > al) al = f->align;
+        fresh++;
+        /* new bit-fields share a unit of their own */
+        if (f->width >= 0) {
+            LField *b = i && t->f[i - 1].width >= 0 && !field_named(w->f, w->nf, t->f[i - 1].name) ? &t->f[i - 1] : NULL;
+            if (b && b->bit % (8 * size) + b->width + f->width <= 8 * size) { f->bit = b->bit + b->width; continue; }
+        }
+        int64_t to = up(at, al);
+        if (al > w->align || to + size > end) {
+            refuse(w->size >= CL_SPARE_MIN ? "no room (large)" : "no room", "%s (%lld bytes) has no room for the new member %s (%lld bytes)", name, (long long)w->size, *f->name ? f->name : "{ }", (long long)size);
+            continue;
+        }
+        f->bit = 8 * to;
+        at = to + size;
+    }
+    t->size = w->size;
+    t->align = w->align;
+    t->spare_at = at;
+    t->spare = end - at;
+    t->moved = 1;
+    t->laid = 1;
+}
+
+static void compare_enum(LType *t) {
+    LType *w = t->old;
+    if (!strcmp(t->body, w->body)) return;
+    if (t->size != w->size) { refuse("enum", "enum %s has another size", base_name(t->key)); return; }
+    /* the old members that have another value now */
+    int changed = 0, last = 0;
+    const char *which = NULL;
+    for (const char *s = w->body; *s;) {
+        const char *eq = strchr(s, '='), *e = strchr(eq, ';');
+        size_t n = (size_t)(eq - s);
+        last = 0;
+        for (const char *q = t->body; *q;) {
+            const char *qe = strchr(q, '='), *qn = strchr(qe, ';');
+            if ((size_t)(qe - q) == n && !strncmp(q, s, n)) {
+                if (qn - qe != e - eq || strncmp(qe, eq, (size_t)(e - eq))) { changed++; last = 1; if (!which) which = str(s, n); }
+                break;
+            }
+            q = qn + 1;
+        }
+        s = e + 1;
+    }
+    if (changed == 1 && last) return;           /* only the last one: it counts the others */
+    if (changed) refuse("enum", "enum %s: %s and %d other members have other values than before; add new ones at the end", base_name(t->key), which, changed - 1);
+}
+
+int cl_against(LProg *now, LProg *was, LRefusal **out) {
+    ref = NULL;
+    nref = 0;
+    match_types(now, was);
+    for (int i = 0; i < now->ntypes; i++) now->types[i]->laid = now->types[i]->kind == 'e';
+    /* members before the types that hold them: sizes come from what was decided for them */
+    for (int i = 0; i < now->ntypes; i++) {
+        LType *t = now->types[i];
+        if (t->kind == 'e') { t->align = (int)t->size; if (t->old && t->old->kind == 'e') compare_enum(t); continue; }
+        if (t->old) compare_type(now, was, t);
+    }
+    for (int i = 0; i < now->ntypes; i++) lay(now, now->types[i]);
+    for (int i = 0; i < now->nvars; i++) {
+        LVar *v = now->vars[i], *w = nmap_get(&was->vmap, v->link);
+        if (!w) continue;
+        if (v->thread != w->thread) { refuse("variable", "%s moved into or out of thread-local storage", v->link); continue; }
+        if (same_sig(now, was, v->sig, w->sig)) continue;
+        if (*v->sig == '[' && *w->sig == '[' && same_sig(now, was, strchr(v->sig, ']') + 1, strchr(w->sig, ']') + 1)) {
+            if (atoll(v->sig + 1) > atoll(w->sig + 1)) refuse(v->constant ? "constant array" : "array", "%s grew from %s to %s", v->link, say(w->sig), say(v->sig));
+            continue;
+        }
+        refuse("variable type", "%s changed from %s to %s", v->link, say(w->sig), say(v->sig));
+    }
+    for (int i = 0; i < now->nfuncs; i++) {
+        LFunc *f = now->funcs[i], *w = nmap_get(&was->fmap, f->link);
+        if (!w || !w->taken || !f->taken || !w->defined || !f->defined) continue;
+        if (strcmp(f->sig, w->sig) && !same_sig(now, was, f->sig, w->sig)) refuse("function", "%s is called through a pointer and takes or returns something else now", f->link);
+    }
+    *out = ref;
+    return nref;
+}

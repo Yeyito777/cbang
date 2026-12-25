@@ -628,7 +628,7 @@ static CTag *new_tag(int kind, CId *name, int tok) {
     g->t0 = tok;
     g->open = g->close = -1;
     g->sys = T[tok].sys;
-    g->file = T[tok].file;
+    g->file = g->named_in = T[tok].file;
     g->line = T[tok].line;
     g->index = -1;
     if (name) { undo_push(name, 1); if (!depth) nundo--; name->tag = g; }
@@ -1641,6 +1641,7 @@ static CEx *unary(void) {
             t = e->ty;
         }
         int64_t v = al ? cf_alignof(t) : cf_sizeof(t);
+        while (t->kind == K_ARRAY) t = t->base;
         if (is_rec(t)) of = t->tag;
         CEx *r = ex(X_SIZEOF, B(K_ULONG), t0);
         r->in = of;
@@ -1926,6 +1927,12 @@ static void convert(CTy *to, CEx *e, int is_cast) {
     PUSH(u->convs, u->nconvs, c);
 }
 
+static int outside_io(const char *f) {
+    static const char *names[] = { "read", "write", "pread", "pwrite", "fread", "fwrite", "send", "recv", "sendto", "recvfrom", "ioctl", "setsockopt", "getsockopt", "bind", "connect" };
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) if (!strcmp(f, names[i])) return 1;
+    return 0;
+}
+
 static void walk(CEx *e, int how, CTy *dest) {
     if (!e) return;
     CEx *call = walk_call;
@@ -1934,7 +1941,8 @@ static void walk(CEx *e, int how, CTy *dest) {
     if (dest && (how & U_READ) && e->kind != X_CAST) convert(dest, e, 0);
     int isarr = e->ty->kind == K_ARRAY;
     switch (e->kind) {
-    case X_NUM: case X_FLT: case X_STR: case X_VAARG: case X_LABEL: case X_GENERIC: case X_BUILTIN: case X_SIZEOF: return;
+    case X_NUM: case X_FLT: case X_STR: case X_VAARG: case X_LABEL: case X_GENERIC: case X_BUILTIN: return;
+    case X_SIZEOF: if (how && e->in) e->in->sized |= SZ_USED; return;
     case X_COMPOUND: return;            /* its values were looked at as it was read */
     case X_ID: {
         CSym *s = e->sym;
@@ -2001,6 +2009,10 @@ static void walk(CEx *e, int how, CTy *dest) {
         for (int i = 0; i < e->nargs; i++) {
             CTy *pt = f->kind == K_FUNC && i < f->nparams ? f->params[i] : NULL;
             if (!how || sz) { walk(e->args[i], 0, NULL); continue; }
+            CTag *z = e->args[i]->kind == X_SIZEOF ? e->args[i]->in : NULL;
+            const char *fn = e->a->kind == X_ID ? e->a->sym->id->s : e->a->kind == X_BUILTIN ? T[e->a->t0].id->s : "";
+            if (z && (!strcmp(fn, "memset") || !strcmp(fn, "__builtin_memset"))) continue;
+            if (z && e->a->kind == X_ID && e->a->sym->sys && outside_io(fn)) z->sized |= SZ_OUTSIDE;
             walk_call = e;
             walk_arg = i;
             walk(e->args[i], U_READ, pt);
@@ -2018,6 +2030,7 @@ static void walk(CEx *e, int how, CTy *dest) {
             walk(e->b, U_CMP | (is_ptr(e->b->ty) && e->b->ty->kind != K_PTR ? 0 : U_READ), NULL);
             return;
         }
+        if (e->op == '/' && e->a->kind == X_SIZEOF && e->b->kind == X_SIZEOF) return;      /* how many elements */
         if (e->op == '-' && is_ptr(e->a->ty) && is_ptr(e->b->ty)) { walk(e->a, U_CMP | U_READ, NULL); walk(e->b, U_CMP | U_READ, NULL); return; }
         if ((e->op == '+' || e->op == '-') && (is_ptr(e->a->ty) || is_ptr(e->b->ty))) {
             /* p + i: where it goes, the array goes */

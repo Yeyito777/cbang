@@ -296,3 +296,131 @@ char *cf_memory(CUnit *unit, const CEmit *opt) {
     (void)join;
     return b.p;
 }
+
+/* ---------- the summary ---------- */
+/* One line for each type, variable and function of the program that this file
+ * knows, tabs between the fields. A type is written as a signature:
+ *   v b i1..i16 u1..u16 f2..f16 c<sig> L      void, bool, numbers, complex, va_list
+ *   *<sig>  [N]<sig>  V<bytes>:<sig>          pointer, array, vector
+ *   (<ret>|<params>)                          function
+ *   e<bytes>{key}  {key}  S<bytes>:<align>{name}      enum, struct or union, one of a system header
+ *   s<...>pPaA  n<...>pPaA                    a struct or union without a name, its members in place
+ * Members, in a body or between < >: name ^_ width ^_ align ^_ packed ^_ sig ^^ */
+static const char *key_of(CTag *g) {
+    const char *n = g->name ? g->name->s : g->tydef ? g->tydef->id->s : NULL;
+    if (!n && g->kind == K_ENUM && g->nmembers) n = cf_fmt("#%s", g->members[0]->id->s);
+    if (!n) return NULL;
+    if (g->depth && g->fn) return cf_fmt("%s@%s:%s", n, o->unit, g->fn->id->s);
+    if (!strcmp(u->files[g->named_in], o->unit)) return cf_fmt("%s@%s", n, o->unit);
+    return n;
+}
+
+static void sig(Buf *b, CTy *t, int in);
+static void body(Buf *b, CTag *g, int in) {
+    for (int i = 0; i < g->nf; i++) {
+        CField *f = &g->f[i];
+        /* an alignment asked for by its type's typedef counts like one of its own */
+        int al = f->align > f->ty->align ? f->align : f->ty->align;
+        buf_printf(b, "%s\x1f%d\x1f%d\x1f%d\x1f", f->name ? f->name->s : "", f->width, al, f->packed);
+        sig(b, f->ty, in);
+        buf_puts(b, "\x1e");
+    }
+}
+
+static void sig(Buf *b, CTy *t, int in) {
+    switch (t->kind) {
+    case K_VOID: buf_puts(b, "v"); return;
+    case K_BOOL: buf_puts(b, "b"); return;
+    case K_CHAR: case K_SCHAR: buf_puts(b, "i1"); return;
+    case K_UCHAR: buf_puts(b, "u1"); return;
+    case K_SHORT: buf_puts(b, "i2"); return;
+    case K_USHORT: buf_puts(b, "u2"); return;
+    case K_INT: buf_puts(b, "i4"); return;
+    case K_UINT: buf_puts(b, "u4"); return;
+    case K_LONG: case K_LLONG: buf_puts(b, "i8"); return;
+    case K_ULONG: case K_ULLONG: buf_puts(b, "u8"); return;
+    case K_INT128: buf_puts(b, "i16"); return;
+    case K_UINT128: buf_puts(b, "u16"); return;
+    case K_F16: buf_puts(b, "f2"); return;
+    case K_FLOAT: buf_puts(b, "f4"); return;
+    case K_DOUBLE: buf_puts(b, "f8"); return;
+    case K_LDOUBLE: buf_puts(b, sizeof(long double) == 8 ? "f8" : "f16"); return;
+    case K_F128: buf_puts(b, "f16"); return;
+    case K_COMPLEX: buf_puts(b, "c"); sig(b, t->base, in); return;
+    case K_VALIST: buf_puts(b, "L"); return;
+    case K_PTR: buf_puts(b, "*"); sig(b, t->base, 1); return;
+    case K_ARRAY: buf_printf(b, "[%lld]", (long long)(t->len < 0 ? 0 : t->len)); sig(b, t->base, in); return;
+    case K_VECTOR: buf_printf(b, "V%lld:", (long long)cf_sizeof(t)); sig(b, t->base, in); return;
+    case K_FUNC:
+        buf_puts(b, "(");
+        sig(b, t->base, 1);
+        for (int i = 0; i < t->nparams; i++) { buf_puts(b, "|"); sig(b, t->params[i], 1); }
+        buf_puts(b, t->vararg ? "|.)" : t->oldstyle ? "|?)" : ")");
+        return;
+    case K_ENUM: {
+        const char *k = t->tag ? key_of(t->tag) : NULL;
+        buf_printf(b, "e%lld{%s}", (long long)cf_sizeof(t), k ? k : "");
+        return;
+    }
+    case K_STRUCT: case K_UNION: {
+        CTag *g = t->tag;
+        const char *k = key_of(g);
+        if (in && k) { buf_printf(b, "{%s}", k); return; }        /* pointed to: not every file knows what is in it */
+        if (g->sys && g->complete) { buf_printf(b, "S%lld:%d{%s}", (long long)g->size, g->align, k ? k : ""); return; }
+        if (k) { buf_printf(b, "{%s}", k); return; }
+        buf_puts(b, t->kind == K_STRUCT ? "s<" : "n<");
+        body(b, g, in);
+        buf_printf(b, ">p%da%d", g->packed ? 1 : g->pack, g->align_attr);
+        return;
+    }
+    }
+    buf_puts(b, "?");
+}
+
+static uint64_t hash_tokens(int a, int b, uint64_t h) {
+    for (int i = a; i < b; i++) h = fnv1a(" ", 1, fnv1a(T[i].p, (size_t)T[i].n, h));
+    return h;
+}
+
+char *cf_summary(CUnit *unit, const CEmit *opt) {
+    u = unit;
+    o = opt;
+    T = u->t;
+    Buf b = { 0 };
+    buf_puts(&b, "");
+    for (int i = 0; i < u->ntags; i++) {
+        CTag *g = u->tags[i];
+        const char *k = key_of(g);
+        if (g->sys || !k) continue;
+        if (g->kind == K_ENUM) {
+            buf_printf(&b, "E\t%s\t%lld\t", k, (long long)cf_sizeof(g->ety));
+            for (int j = 0; j < g->nmembers; j++) buf_printf(&b, "%s=%lld;", g->members[j]->id->s, (long long)g->members[j]->val);
+            buf_puts(&b, "\n");
+            continue;
+        }
+        buf_printf(&b, "T\t%s\t%c\t%d\t%d\t%d\t", k, g->kind == K_STRUCT ? 's' : 'u',
+                   (g->fixed || g->sized & SZ_OUTSIDE ? 1 : 0) | (g->packed ? 2 : 0) | (g->flexible ? 4 : 0) | (g->depth ? 8 : 0) | (g->sized & SZ_USED ? 32 : 0), g->pack, g->align_attr);
+        body(&b, g, 0);
+        buf_puts(&b, "\n");
+    }
+    for (int i = 0; i < u->nvars; i++) {
+        CSym *s = u->vars[i];
+        if (!s->var || s->var->cls == V_CODE) continue;
+        uint64_t h = FNV_SEED;
+        for (int k = 0; k < s->ndefs; k++) if (s->defs[k].i0 >= 0) h = hash_tokens(s->defs[k].i0, s->defs[k].i1, h);
+        buf_printf(&b, "V\t%s\t%d\t%d\t%d\t%lld\t%d\t%016llx\t", s->var->link, s->var->cls, s->var->constant, s->thread, (long long)cf_sizeof(s->ty), cf_alignof(s->ty), (unsigned long long)h);
+        sig(&b, s->ty, 0);
+        buf_puts(&b, "\n");
+    }
+    int threads = 0;
+    for (int i = 0; i < u->nfuncs; i++) {
+        CSym *f = u->funcs[i];
+        if (!strcmp(f->id->s, "pthread_create") && f->nuse) threads = 1;
+        if (f->sys || !(f->taken || (f->defined && f->st != ST_STATIC))) continue;
+        buf_printf(&b, "F\t%s\t%d\t%d\t%d\t", f->st == ST_STATIC ? cf_stub_link(u, o, f) + 4 : f->id->s, f->defined, f->taken, f->st == ST_STATIC);
+        sig(&b, f->ty, 0);
+        buf_puts(&b, "\n");
+    }
+    if (threads) buf_puts(&b, "P\n");
+    return b.p;
+}

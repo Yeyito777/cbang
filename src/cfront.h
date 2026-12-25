@@ -74,6 +74,7 @@ struct CTag {
     CSym *fn;               /* the function it is defined in, or NULL */
     int complete, laid, packed, align_attr, pack, flexible, sys;
     int file, line;
+    int named_in;           /* the file that first names it */
     CField *f; int nf;
     int64_t size; int align;
     int t0, open, close;    /* tokens: `struct`, `{`, `}` */
@@ -82,6 +83,7 @@ struct CTag {
     CTy *ety;               /* the integer type of an enum */
     CTag *outer;            /* a tag defined inside another's members */
     int fixed;              /* its size is asserted somewhere */
+    int sized;              /* SZ_* */
     int index;
     CDecl *decl;            /* the declaration it is defined in */
     int64_t spare;          /* bytes added at its end */
@@ -167,6 +169,9 @@ typedef struct { CSym *fn; int tok; CSym *callee; int arg; } CPass;
 /* a value of one type turned into a pointer to a struct */
 typedef struct { CTag *to; CTy *from; CSym *callee; int t0, t1, arg_sizeof; int is_cast; CTag *szof; } CConv;
 
+/* what is known about the size of a type: it was asked for, other than to clear one or to count an array */
+enum { SZ_USED = 1, SZ_OUTSIDE = 2 /* handed to something that reads or writes files or sockets */ };
+
 typedef struct {
     const char *path;       /* as the compiler was given it */
     const char *src; size_t n;
@@ -213,3 +218,4 @@ void cf_classify(CUnit *u, const CEmit *o);
 char *cf_code(CUnit *u, const CEmit *o);        /* the file, its memory declared but not defined */
 char *cf_memory(CUnit *u, const CEmit *o);      /* its memory, or NULL if it has none */
 const char *cf_stub_link(CUnit *u, const CEmit *o, CSym *f);
+char *cf_summary(CUnit *u, const CEmit *o);     /* what clayout.c wants to know of it */
