@@ -52,16 +52,19 @@ struct LVar {
     int64_t from;           /* again: copied from this byte on */
     int moved;              /* the running program's: under another name now */
 };
-typedef struct { const char *link, *sig, *at; int defined, taken, isstatic, stub, old_stub, gone, moved;
+typedef struct { const char *link, *sig, *at; int defined, strong, taken, isstatic, stub, old_stub, gone, moved;
                  const char *lib; int slot; /* which library has the word its stub jumps through, and which one it is */ } LFunc;   /* stub: it has one; old_stub: from before */
 typedef struct { const char *name, *text; NameMap fns; } LUnit;     /* a file and its functions, `name:hash;` each */
 
 /* A global of a C! file, for what x.c kept in a static and x.cbang keeps in a global of that name (or the other way). */
 typedef struct { const char *unit, *name, *sig; int field; } LGlob;
+/* A struct of C!'s that C knows by its name only; `used`: its fields end there, and zeros follow, unless `dirty`. */
+typedef struct { const char *name; int64_t size, used; int align, dirty; LField *f; int nf; Loc loc; } LOurs;
 typedef struct { const LVar *v; int field; int out; } LCarry;      /* its value goes along: into the global `field` of the new program, or out of that of the running one */
 
 typedef struct {
     LGlob *globs; int nglobs;
+    LOurs *ours; int nours;
     const char **cbang; int ncbang; /* the C! files, as units: `src.a.c` is src/a.cbang */
     LCarry *carry; int ncarry;
     LType **types; int ntypes; NameMap tmap;
@@ -90,4 +93,6 @@ void cl_plan(LProg *p);                                 /* writes the types' pla
 const char *cl_left(const LProg *now, const LProg *was);    /* what x.c kept and x.cbang does not, for people; "" if nothing */
 char *cl_save(LProg *p);                                /* all of it, as a program that runs it has it */
 LProg *cl_load(const char *text);
+const LType *cl_held(const char *state, const char *name);  /* struct NAME, if the program whose state this file is may have some in memory */
+int cl_dirty(const LType *t);
 #endif

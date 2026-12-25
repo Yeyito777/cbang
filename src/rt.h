@@ -479,6 +479,21 @@ static inline void cb_raise_at(CbCtx *c, int32_t code, const CbAt *at, int32_t l
     c->err_code = code; c->err_fn = at->fn; c->err_line = at->line + line;
 }
 
+/* what a function that can fail gives back: its Error (0: none) and its value, each in a register of its own */
+#define CB_PAIR(name, T) typedef struct { int32_t e __attribute__((aligned(8))); T v __attribute__((aligned(8))); } CbR_##name
+CB_PAIR(i, int32_t);
+CB_PAIR(u, uint32_t);
+CB_PAIR(l, int64_t);
+CB_PAIR(ul, uint64_t);
+CB_PAIR(s, int16_t);
+CB_PAIR(us, uint16_t);
+CB_PAIR(sb, int8_t);
+CB_PAIR(b, uint8_t);
+CB_PAIR(f, float);
+CB_PAIR(d, double);
+CB_PAIR(h, CbHandle);
+CB_PAIR(p, void *);
+
 /* Split only the budget still available. Quotient first to avoid overflow
  * even with a very large CBANG_BUDGET. Return unused work at the boundary. */
 static inline int64_t cb_phase_share(int64_t budget, int pct) {
@@ -491,13 +506,25 @@ static inline void *cb_deref(CbCtx *c, int pool, CbHandle h) {
     return p->chunks[h.idx >> p->shift] + (size_t)(h.idx & ((1u << p->shift) - 1u)) * p->slot_size;
 }
 
-/* unsafe code: the author knows that the handle is good and the index inside */
-static inline void *cb_at(CbCtx *c, int pool, CbHandle h, size_t size) {
-    CbPool *p = &c->pools[pool];
-    return p->chunks[h.idx >> p->shift] + (size_t)(h.idx & ((1u << p->shift) - 1u)) * size;
+/* Slot i of a pool whose slots have this many bytes. Compiled code knows the size, and so how many slots
+ * the holder puts in a chunk (pool_shift in holder.c, the same since the first release). */
+static inline __attribute__((always_inline)) uint32_t cb_chunk_shift(size_t size) {
+    return size <= 1u << 10 ? 10 : size <= 1u << 11 ? 9 : size <= 1u << 12 ? 8 : size <= 1u << 13 ? 7 : size <= 1u << 14 ? 6 :
+           size <= 1u << 15 ? 5 : size <= 1u << 16 ? 4 : size <= 1u << 17 ? 3 : size <= 1u << 18 ? 2 : size <= 1u << 19 ? 1 : 0;
 }
-static inline void *cb_vec_raw(CbPool *p, uint32_t i, size_t size) {
-    return p->chunks[i >> p->shift] + (size_t)(i & ((1u << p->shift) - 1u)) * size;
+static inline __attribute__((always_inline)) void *cb_slot(CbPool *p, uint32_t i, size_t size) {
+    return p->chunks[i >> cb_chunk_shift(size)] + (size_t)(i & ((1u << cb_chunk_shift(size)) - 1u)) * size;
+}
+
+/* unsafe code: the author knows that the handle is good and the index inside */
+static inline void *cb_at(CbCtx *c, int pool, CbHandle h, size_t size) { return cb_slot(&c->pools[pool], h.idx, size); }
+static inline void *cb_vec_raw(CbPool *p, uint32_t i, size_t size) { return cb_slot(p, i, size); }
+
+/* the object of a handle, or 0 if it is stale */
+static inline __attribute__((always_inline)) void *cb_object(CbCtx *c, int pool, CbHandle h, size_t size) {
+    CbPool *p = &c->pools[pool];
+    if (h.idx >= p->hi || !(h.gen & 1u) || p->gens[h.idx] != h.gen) return 0;
+    return cb_slot(p, h.idx, size);
 }
 
 static inline int32_t cb_alive(CbCtx *c, int pool, CbHandle h) {
@@ -511,6 +538,10 @@ static inline int32_t cb_alive(CbCtx *c, int pool, CbHandle h) {
 static inline void *cb_vec_at(CbPool *p, uint32_t i) {
     if (i >= p->hi) return NULL;
     return p->chunks[i >> p->shift] + (size_t)(i & ((1u << p->shift) - 1u)) * p->slot_size;
+}
+
+static inline __attribute__((always_inline)) void *cb_vec_item(CbPool *p, uint32_t i, size_t size) {
+    return i < p->hi ? cb_slot(p, i, size) : NULL;
 }
 
 static inline int cb_vec_resize(CbCtx *c, int pool, int64_t n) {

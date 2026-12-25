@@ -122,6 +122,7 @@ struct StructDecl {
     int64_t size, used;     /* used: the end of all it ever held; from there to size are zeros */
     int align;
     Loc uncleared_at;
+    const char *c_name;     /* C knows it by this name, and nothing else of it */
     Func *migrate;
     StructDecl *renamed_from;
     NameMap fmap;           /* check.c: fields by name, for the first fmap_n fields */
@@ -279,6 +280,7 @@ struct Func {
     int is_extern;          /* a C function, with no body here */
     int variadic;           /* is_extern, declared with ... */
     const char *c_name;     /* is_extern, `= "free"`: what C calls it */
+    int in_loop;            /* emit.c: some call of it is in a loop */
     int is_export;          /* C calls it, by its name without the module or through its address */
     int is_main;            /* is_export: only the program's own thread does, so it may use globals */
     Expr *otherwise;        /* is_export: what C gets where it fails */
@@ -320,12 +322,13 @@ struct Module {
     const char *name, *registry;
     Loc loc;
     int is_registry, order;
-    NameMap values, functions;  /* short name to qualified name or Func */
+    NameMap values, functions, types;  /* short name to qualified name or Func */
     Func **methods; int nmethods;
     Module **members; int nmembers;
 };
 
 typedef struct { Module *scope; Expr *expr; } ModuleRef;
+typedef struct { Module *scope; const char **name; Loc loc; } TypeRef;     /* where a type is named */
 
 typedef struct {
     const char *generic, *name;
@@ -345,7 +348,10 @@ struct Program {
     Instance **instances; int ninstances;
     Module **modules; int nmodules;
     ModuleRef *refs; int nrefs;
-    NameMap private_names;
+    TypeRef *trefs; int ntrefs;
+    NameMap private_names, private_types;
+    const char *from_state; /* the running program's binary/CODE.cstate */
+    NameMap ctags;          /* structs of C! that C knows by name only: `struct T` to StructDecl (cinc.c) */
     StructDecl **structs; int nstructs;
     EnumDecl **enums; int nenums;
     ErrorDecl **errors; int nerrors;

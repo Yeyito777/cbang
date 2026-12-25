@@ -19,7 +19,7 @@ my-game/
 ```
 
 Files share the top-level namespace. [Modules and registries](MODULES.md)
-let code keep names private, export selected members and dispatch to a
+let code keep names and types private, export selected members and dispatch to a
 checked set of implementations across files. `main.cbang` must define:
 
 ```c
@@ -450,7 +450,8 @@ C, and as easy to crash. A program that has any runs only when it is started
 with `cbang --allow unsafe DIR`. See [UNSAFE.md](UNSAFE.md).
 
 Whole files of C can be part of a program too, `.c` and `.h` files beside the
-`.cbang` ones: see [CFILES.md](CFILES.md).
+`.cbang` ones. `include "x.h";` gives a `.cbang` file what a C header has, and
+`export` a function to C: see [CFILES.md](CFILES.md).
 
 ## The floor
 

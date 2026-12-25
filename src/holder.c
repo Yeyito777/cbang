@@ -286,6 +286,7 @@ static const char *xfmt_tmp(const char *fmt, ...) {
 }
 
 /* ---------- memory ---------- */
+/* compiled code has the same sum in cb_chunk_shift (rt.h): changing one changes the ABI */
 static uint32_t pool_shift(uint32_t slot_size) {
     uint32_t shift = 10;
     while (shift > 0 && ((uint64_t)slot_size << shift) > (1u << 20)) shift--;

@@ -399,6 +399,7 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
     /* The game must also compile after the one-shot helpers disappear.
      * Defer comparison with the running schema to the second pass. */
     if (migrate_src) p->old = NULL;
+    p->from_state = from_code ? xfmt("%s/binary/%s.cstate", dir, from_code) : NULL;
     cb_check(p, main_path);
     if (cb_nerrors) return -1;
     char *schema = cb_schema_text(p);
@@ -421,6 +422,7 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
         if (globals != p->nglobals || structs != p->nstructs || enums != p->nenums)
             diag(none, "migrate.cbang cannot add globals or types: it is removed after the swap");
         if (cb_nerrors) return -1;
+        p->from_state = from_code ? xfmt("%s/binary/%s.cstate", dir, from_code) : NULL;
         cb_check(p, main_path);
         with_migrate = 1;
         if (!cb_nerrors) {
@@ -539,6 +541,7 @@ again:
             const Field *f = p->state->fields[i];
             if (f->loc.file && strstr(f->loc.file, "/changeable/")) cfb_global(cfiles, f->loc.file + strlen(dir) + strlen("/changeable/"), cinc_short(f->name), f->type, i);
         }
+        for (int i = 0; i < p->ctags.cap; i++) if (p->ctags.keys[i]) cfb_ours(cfiles, p->ctags.vals[i]);
         for (int i = 0; i < nmains; i++) cfb_main(cfiles, mains[i], main_flags);
         if (cb_nerrors || cfb_build(cfiles, bin, res->code_hash, from_code, jobs, &c_link, &notes)) { unlink(head_path); return -1; }
         if (notes && *notes) res->notes = notes;
