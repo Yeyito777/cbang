@@ -128,6 +128,10 @@ static int say_static_libs(const char *trace) {
         while (b > s && !strchr("/(\n ", b[-1])) b--;
         char *name = xstrndup(b, (size_t)(p + 2 - b));
         if (strncmp(name, "lib", 3) || !strncmp(name, "libgcc", 6) || !strncmp(name, "libclang_rt", 11) || strstr(name, "_nonshared.a")) continue;
+        char *from = b; /* libpthread.a and the like of a newer C library: an archive with nothing in it */
+        while (from > s && !strchr("(\n ", from[-1])) from--;
+        struct stat st;
+        if (!stat(xstrndup(from, (size_t)(p + 2 - from)), &st) && st.st_size <= 8) continue;
         diag(none, "%s is a static library: every change of the running program would bring a copy of it with memory of its own; link a shared one (lib%.*s.so)", name, (int)(strlen(name) - 5), name + 3);
         return -1;
     }
