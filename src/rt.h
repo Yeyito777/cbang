@@ -630,7 +630,7 @@ static inline int32_t cb_copy(CbCtx *c, CbSlice dst, CbSlice src, size_t elem) {
     return (int32_t)n;
 }
 /* C's text as a view: up to its zero, empty for NULL */
-static inline CbSlice cb_text(const void *p) {
+static inline CbSlice cb_cstr(const void *p) {
     size_t n = p ? strlen((const char *)p) : 0;
     return (CbSlice){ (void *)(uintptr_t)p, n > 0x40000000 ? 0x40000000 : (uint32_t)n };
 }

@@ -1369,7 +1369,7 @@ static Type *check_call(Expr *e, int cov) {
         return v;
     }
     if (!strcmp(e->name, "text") && e->nargs == 1 && !find_func(e->name) && !cinc_name(P, e->loc, e->name)) {
-        static const Builtin b = { "text", "sp", "cb_text(%s)", .pure = 1 };
+        static const Builtin b = { "text", "sp", "cb_cstr(%s)", .pure = 1 };
         only_unsafe(e->loc, "text(p)");
         cx(e->args[0], cov);
         Type *t = decay(&e->args[0]);

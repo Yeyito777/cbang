@@ -450,7 +450,7 @@ static int fits(Type *t, Type *c) {         /* one bit pattern, one meaning */
     }
 }
 
-/* Do f's parameters from i on fit C's from k on? A view is a pointer and a length, or C's text, `const char *`, by itself. */
+/* Do f's parameters from i on fit C's from k on? A view is a pointer and a length (one of bytes also a `void *` with one), or C's text, `const char *`, by itself. */
 static int params_fit(Func *f, int i, const Type *c, const CTy *ct, int k) {
     if (i == f->nparams) return k == c->nparams;
     Var *v = f->params[i];
@@ -458,7 +458,8 @@ static int params_fit(Func *f, int i, const Type *c, const CTy *ct, int k) {
     if (!to) return 0;
     v->is_text = 0;
     if (t->kind != TY_SLICE) return fits(t, to) && params_fit(f, i + 1, c, ct, k + 1);
-    if (to->kind != TY_PTR || !fits(t->elem, to->elem) || (!t->readonly && to->readonly)) return 0;
+    int bytes = to->kind == TY_PTR && to->elem->kind == TY_VOID && t->elem->kind == TY_BYTE && !t->one;     /* `const void *data, size_t n` */
+    if (to->kind != TY_PTR || (!bytes && !fits(t->elem, to->elem)) || (!t->readonly && to->readonly)) return 0;
     if (t->one) return params_fit(f, i + 1, c, ct, k + 1);
     Type *n = k + 1 < c->nparams ? c->params[k + 1] : NULL;
     if (n && (n->kind == TY_INT || n->kind == TY_UINT || n->kind == TY_LONG || n->kind == TY_ULONG) && params_fit(f, i + 1, c, ct, k + 2)) return 1;

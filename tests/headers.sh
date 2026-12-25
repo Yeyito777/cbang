@@ -624,4 +624,92 @@ same "$(printf '1122 1 7\n1122 1 7\n1122 1 7\n23 1 7\n23 1 7\n23 1 7')" "$(sort 
 unset CBANG_MAIN_FLAGS
 [ -z "$(ls "$d/binary" | grep '\.so$' || :)" ] || { ls "$d/binary"; echo "--main left a library behind"; exit 1; }
 
+# ---- text that C gives without a length, text(p), and C's vectors
+clear
+rm -rf "$d/binary"
+cat > "$src/s.h" <<'C'
+#include <stddef.h>
+typedef struct { char *host; int port; } Url;
+int letters(const char *s);
+int joined(const char *a, const char *b, size_t nb, int more);
+int two(const char *a, const char *b);
+int port(const Url *u, const char *of);
+int raw(const char *s, size_t n);
+int hash(const void *p, size_t n, unsigned char out[4]);
+void wipe(void *p, int n);
+void add16(unsigned char *a, const unsigned char *b, int n);
+int misc(int x);
+C
+cat > "$src/s.cbang" <<'C'
+include "s.h";
+export int letters(const byte[] s) else -1 { return len(s); }
+export int joined(const byte[] a, const byte[] b, int more) else -1 { return len(a) * 100 + len(b) * 10 + more; }
+unsafe export int two(const byte[] a, const byte[] b) { return len(a) * 10 + len(b); }
+export int port(const Url& u, const byte* of) else -1 { bool same; unsafe { same = equal(text(u.host), text(of)); } return same ? u.port : 0; }
+export int hash(const byte[] p, byte* out) else -1 { unsafe { out[3] = (byte)len(p); } return count(p, 'a'); }
+export void wipe(byte[] p) { fill(p, 'w'); }
+export int raw(const byte* s, ulong n) else -1 { int k; unsafe { k = count(text(s), 'a'); } return k + (int)n; }
+C
+refuse_s() { cp "$src/s.cbang" "$d/keep"; printf '%s\n' "$2" >>"$src/s.cbang"; if out=$("$CB" check "$d" 2>&1); then echo "accepted: $2"; exit 1; fi; has "$out" "$1"; cp "$d/keep" "$src/s.cbang"; }
+refuse_s "text(p) belongs in unsafe code" 'int t(byte* p) { return len(text(p)); }'
+refuse_s "text(p) takes a pointer to bytes that end with a zero, not int*" 'unsafe int t(int* p) { return len(text(p)); }'
+refuse_s "is not what C has been told" 'export int misc(const byte[] s) else 1 { return 1; }'
+cat > "$d/s.c" <<'C'
+#include "s.h"
+#include <stdio.h>
+#include <string.h>
+#if defined __SSE2__
+#include <emmintrin.h>
+static int same(int x) {
+    __m128i r[4], z = _mm_setzero_si128();
+    r[0] = _mm_set1_epi32(x); r[1] = _mm_slli_epi16(r[0], 3); r[2] = _mm_srli_si128(r[1], 8); r[3] = _mm_shuffle_epi32(r[2], 0x4e);
+    r[3] = _mm_add_epi32(_mm_add_epi32(r[3], r[3]), r[0]);
+    return _mm_cvtsi128_si32(r[3]) + _mm_movemask_epi8(_mm_cmpgt_epi32(r[3], z)) + (int)_mm_cvtss_f32(_mm_cvtepi32_ps(r[3])) + _mm_cvtsi128_si32(_mm_srli_epi32(r[0], 2)) + 16;
+}
+#endif
+int main(void) {
+    Url u = { "a.org", 80 };
+    printf("%d %d %d %d\n", letters("hello"), letters(""), letters(NULL), joined("ab", "xyz!", 3, 7));
+    printf("%d %d %d %d %d\n", two("four", NULL), port(&u, "a.org"), port(&u, "b.org"), port(NULL, "a"), raw("banana", 5));
+#if defined __SSE2__
+    unsigned char a[40], b[40];
+    for (int i = 0; i < 40; i++) { a[i] = (unsigned char)i; b[i] = 2; }
+    add16(a, b, 40);
+    if (a[31] != 33 || a[32] != 32 || misc(16) != same(16) || misc(-9) != same(-9)) printf("vectors\n");
+#endif
+    unsigned char out[4] = "", w[4] = "abc";
+    wipe(w, 2);
+    printf("%d %d %s\n", hash("abab", 4, out), hash(NULL, 1, out), w);
+    if (out[3] != 4) printf("out\n");
+    return 0;
+}
+C
+if printf '#if !defined __SSE2__\n#error\n#endif\n' | cc -E - >/dev/null 2>&1; then cat > "$src/v.cbang" <<'C'
+include "s.h";
+include "emmintrin.h";
+const int TWO = 2;
+struct Row { __m128i* at; }
+unsafe export void add16(byte* a, const byte* b, int n) {
+    for (int i = 0; i + 16 <= n; i += 16) {
+        __m128i x = _mm_loadu_si128((const __m128i*)(a + i));
+        _mm_storeu_si128((__m128i*)(a + i), _mm_add_epi8(x, _mm_loadu_si128((const __m128i*)(b + i))));
+    }
+}
+unsafe __m128i twice(__m128i v, const __m128i* w) { return _mm_add_epi32(_mm_add_epi32(v, v), *w); }
+unsafe export int misc(int x) {
+    __m128i r[4]; __m128i zero = _mm_setzero_si128();
+    r[0] = _mm_set1_epi32(x);
+    r[1] = _mm_slli_epi16(r[0], 3);
+    r[2] = _mm_srli_si128(r[1], 8);
+    r[3] = _mm_shuffle_epi32(r[2], 0x4e);
+    r[3] = twice(r[3], &r[0]);
+    __m128 f = _mm_cvtepi32_ps(*(const __m128i_u*)&r[3]);
+    return _mm_cvtsi128_si32(r[3]) + _mm_movemask_epi8(_mm_cmpgt_epi32(r[3], zero)) + (int)_mm_cvtss_f32(f) + _mm_cvtsi128_si32(_mm_srli_epi32(r[0], TWO)) + sizeof(__m128i);
+}
+C
+fi
+same "5 0 -1 237
+40 80 0 -1 8
+2 -1 wwc" "$("$CB" --main "$d/s.c" "$d" 2>"$d/err" || cat "$d/err")"
+
 echo 'C headers passed'

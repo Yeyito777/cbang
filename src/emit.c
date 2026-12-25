@@ -1524,7 +1524,7 @@ static void emit_export(Func *f) {
                 O("    size_t __n%d = strlen(a%d);\n    if (CB_RARE(__n%d > INT32_MAX)) { ", k, k, k);
                 emit_no(f, "CB_E_TOOBIG", here, line);
                 buf_printf(&args, ", (CbSlice){ (void *)a%d, (uint32_t)__n%d }", k, k);
-            } else buf_printf(&args, ", cb_text(a%d)", k);
+            } else buf_printf(&args, ", cb_cstr(a%d)", k);
             k++;
         } else if (t->kind == TY_SLICE) {
             if (!f->is_unsafe) {
