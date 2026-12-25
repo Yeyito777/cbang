@@ -14,6 +14,8 @@ trap 'for d in "$T"/*/; do "$CB" quit "$d" >/dev/null 2>&1; done; [ -n "$KEEP" ]
 ok() { PASS=$((PASS + 1)); }
 bad() { FAIL=$((FAIL + 1)); echo "FAIL: $1"; [ -n "$2" ] && echo "$2" | sed 's/^/    /'; }
 
+if out=$(sh tests/stage_cache.sh 2>&1); then ok; else bad stage-cache "$out"; fi
+
 # mkprog NAME: creates $T/NAME/changeable and prints the program dir
 mkprog() { mkdir -p "$T/$1/changeable"; echo "$T/$1"; }
 
