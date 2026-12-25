@@ -94,7 +94,7 @@ same "399 4
 1197 4357 2.5 -1
 3" "$got
 $rc"
-same 3 "$(grep -c 'called from C' "$d/err")"
+same 3 "$(grep 'called from C' "$d/err" | grep -vc 'at line 0')"
 
 # ---- what is beside the program comes before what the program has, unless it says itself that it is weak
 cat > "$src/e.c" <<'C'
