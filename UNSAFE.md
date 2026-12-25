@@ -78,7 +78,7 @@ is the bits of `d`, and so is `double_bits(d)`; `bits_double(n)` goes back.
 
 ## Pointers in memory
 
-A field or a global can be a pointer. Reading and comparing one is ordinary
+A field, a global or a local can be a pointer. Holding and comparing one is ordinary
 code; following it is not.
 
 ```c

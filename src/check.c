@@ -1903,6 +1903,10 @@ static Type *cx(Expr *e, int cov) {
         if (ta->kind == TY_VECTOR || ta->kind == TY_ARRAY) { diag(e->loc, "a whole array cannot be used as a value"); break; }
         if (ta->kind == TY_VOID) { diag(e->loc, "this has no value, so 'catch' needs a { block } instead of a fallback value"); break; }
         if (ta->kind == TY_NULL && tb->kind == TY_HANDLE) { e->a->type = tb; t = tb; break; }
+        if (small(ta->kind) && !type_eq(ta, tb) && is_numeric(tb)) {
+            CV cv;
+            if (!const_eval(e->b, &cv, 1) || cv.kind != TY_INT || !in_range(ta->kind, cv.i)) t = ta = promote(&e->a);
+        }
         if (is_numeric(ta) && is_numeric(tb)) { t = common_number(&e->a, &e->b); break; }
         if (!coerce(&e->b, ta)) diag(e->b->loc, "the fallback must be %s, not %s", type_str(ta), type_str(tb));
         break;
@@ -1915,6 +1919,7 @@ static Type *cx(Expr *e, int cov) {
         if (ta->kind == TY_BAD || tb->kind == TY_BAD) break;
         if (ta->kind == TY_VECTOR) { diag(e->loc, "a whole array cannot be used as a value"); break; }
         if (ta->kind == TY_NULL && (tb->kind == TY_HANDLE || tb->kind == TY_PTR || tb->kind == TY_CFUNC)) { e->b->type = tb; t = tb; break; }
+        if (!type_eq(ta, tb) && (small(ta->kind) || small(tb->kind))) { ta = promote(&e->b); tb = promote(&e->c); t = ta; }     /* a byte beside an int is one */
         if (is_numeric(ta) && is_numeric(tb)) { t = common_number(&e->b, &e->c); break; }
         if (!coerce(&e->c, ta)) diag(e->loc, "both branches must have one type, not %s and %s", type_str(ta), type_str(tb));
         break;
@@ -2075,8 +2080,6 @@ static void cs(Stmt *s) {
             else s->decl_type->count = s->ninits;
         }
         Type *ty = resolve_type(P, s->decl_type, 0);
-        for (Type *b = ty; b; b = b->kind == TY_ARRAY ? b->elem : NULL)
-            if (b->kind == TY_PTR || b->kind == TY_CFUNC) only_unsafe(s->loc, "a pointer");
         whole(ty, s->loc);
         if (s->is_unsafe) {
             only_unsafe(s->loc, "memory that is not cleared");
