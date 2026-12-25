@@ -102,6 +102,7 @@ void tick() {
     print("grid", total);
     for (int k = 0; k < COUNT; k++) { try print("name", NAMES[k]); }
     for (int i = 0; i < len(TABLE); i++) { Entry e = try TABLE[i]; print("entry", e.name, e.size, e.kind, (int)e.color.r, (int)e.color.b, e.scale, e.at[1]); }
+    print("least", min(3, 2), max(1.5, 2), min(-1, 4000000000L), max(word.text[0], 'a'), min(7uL, 9), max(LADDER[0], LADDER[1]) catch -1.0);
     print("kinds", BIG[0], BIG[2], HUGE[0], LOW[0], FLAGS[0], FLAGS[1], ERRS[1], len(TEXT), D[0]);
     int k = 7;
     print("wide", try sum(WIDE), try WIDE[k * 100 + 299], try WIDE[k * 1000] catch -1, try GRID[k][0] catch -2);
@@ -137,6 +138,7 @@ entry three 5 Jpeg 0 7 0 0
 entry four 5 Gif 0 7 0 9
 entry  5 Gif 0 7 0 0
 entry  5 Gif 0 7 0 0
+least 2 2 -1 97 7 0.333333
 kinds 4294967295 2147483648 18446744073709551615 -9223372036854775808 true false NotFound 7 0.10000000000000001
 wide 78 77 -1 -2
 module 9 5

@@ -1272,6 +1272,17 @@ static void check_island(Func *f) {
     for (int i = 0; i < f->ncallees; i++) check_island(f->callees[i]);
 }
 
+/* `f(&a[i], n) catch ...` in unsafe code: the catch is for f, and a[i] is not read. It may lie at the end of a. */
+static void address_only(Expr *e) {
+    while (e->kind == EX_CAST) e = e->a;
+    if (e->kind != EX_ADDR) return;
+    for (e = e->a; e->kind == EX_INDEX || (e->kind == EX_FIELD && !e->via_ptr && !e->via_handle); e = e->a) {
+        if (e->kind == EX_FIELD) continue;
+        if (!e->static_ok) e->unchecked = 1;
+        if (e->a->type->kind != TY_ARRAY) return;       /* what comes before is read */
+    }
+}
+
 static void check_args(Expr *e, Func *fn, int cov) {
     if (fn->variadic && e->nargs > fn->nparams) {
         for (int k = fn->nparams; k < e->nargs; k++) {
@@ -1292,6 +1303,7 @@ static void check_args(Expr *e, Func *fn, int cov) {
     int rest = fn->variadic ? fn->nparams : e->nargs;       /* those after them are done above, and once is all */
     for (int k = 0; k < e->nargs && k < rest; k++) {
         cx(e->args[k], cov);
+        if (unsafe_level) address_only(e->args[k]);
         if (k < fn->nparams && !coerce(&e->args[k], fn->params[k]->type))
             diag(e->args[k]->loc, "argument %d of %s must be %s, not %s", k + 1, fn->name,
                  type_str(fn->params[k]->type), type_str(e->args[k]->type));
@@ -1475,6 +1487,17 @@ static Type *check_call(Expr *e, int cov) {
         if (td->elem->kind == TY_ARRAY || !coerce(&e->args[1], td->elem)) diag(e->args[1]->loc, "the value must be %s, not %s", type_str(td->elem), type_str(ts));
         e->special = SP_FILL;
         return &t_void;
+    }
+    if ((!strcmp(e->name, "min") || !strcmp(e->name, "max")) && !find_func(e->name) && !cinc_name(P, e->loc, e->name)) {
+        if (e->nargs != 2) { diag(e->loc, "%s takes two numbers", e->name); return &t_int; }
+        for (int i = 0; i < 2; i++) {
+            Type *t = cx(e->args[i], cov);
+            if (t->kind == TY_BAD) return t;
+            t = promote(&e->args[i]);
+            if (!is_numeric(t)) { diag(e->args[i]->loc, "%s takes two numbers, not %s", e->name, type_str(t)); return &t_int; }
+        }
+        e->special = !strcmp(e->name, "min") ? SP_MIN : SP_MAX;
+        return common_number(&e->args[0], &e->args[1]);
     }
     if (!strcmp(e->name, "alive")) {
         e->is_alive = 1;

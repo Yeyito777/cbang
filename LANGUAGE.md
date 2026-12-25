@@ -1359,6 +1359,9 @@ plays out, and `time_ms()` keeps counting from the process's start. It never
 fails, and works with no window too; a `quit()` in the same tick wins.
 
 **Other**: `print(...)` for strings and values, and the usual functions on
+`min(a, b)` and `max(a, b)` take any two numbers that `a < b` takes, and give the type that `a + b` has.
+A function of your own with that name is the one that is called.
+
 `float` and `double`: `sqrt sin cos tan asin acos atan atan2 pow exp log log2 fmod floor
 ceil round fabs fmin fmax`, with `abs` for `int` and `long`.
 

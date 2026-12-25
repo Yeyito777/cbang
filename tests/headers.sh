@@ -640,6 +640,7 @@ void wipe(void *p, int n);
 void add16(unsigned char *a, const unsigned char *b, int n);
 int misc(int x);
 int said(char *out);
+int near(const Url *u, const char *s);
 const unsigned char *rest(const char *s);
 C
 cat > "$src/s.cbang" <<'C'
@@ -648,6 +649,13 @@ include "stdio.h";
 struct Pair { int a; float b; }
 unsafe int says(const Pair& p, int& n, byte* out) { return snprintf(out, 20uL, "%d %g %d %s", p.a, p.b, n, "x"); }
 const byte BLANK[] = " \t\n\f\r";
+int nothing(const byte* p, int n) { if (n > 99) { fail NotFound; } return n; }
+unsafe int nothing_at(const byte[] d) { return nothing(&d[0], len(d)) catch -1; }
+unsafe int read_at(const byte[] d) { return nothing(null, d[0]) catch -1; }
+unsafe main export int near(const Url& u, const byte[] s) {
+    int a = nothing_at(s[0:0]) * 10 + read_at(s[0:0]);
+    return a * 1000000 + (Near::third(s) catch 0) * 1000 + (Near::host(u) catch 0) * 10 + (Near::times() catch 0);
+}
 export const byte* rest(const byte[] s) else null { int at = skip(s, BLANK); const byte* p = null; if (at < len(s)) { unsafe { p = &s[at]; } } return p; }
 unsafe export int said(byte* out) { Pair p; p.a = 7; p.b = 1.5; int n = -3; return says(p, n, out); }
 export int letters(const byte[] s) else -1 { return len(s); }
@@ -657,6 +665,21 @@ export int port(const Url& u, const byte* of) else -1 { bool same; unsafe { same
 export int hash(const byte[] p, byte* out) else -1 { unsafe { out[3] = (byte)len(p); } return count(p, 'a'); }
 export void wipe(byte[] p) { fill(p, 'w'); }
 export int raw(const byte* s, ulong n) else -1 { int k; unsafe { k = count(text(s), 'a'); k += try Own::zero(2); } return k + (int)n; }
+C
+cat > "$src/near.cbang" <<'C'
+include "string.h";
+include "s.h";
+const int NEAR = 3;
+module Near {
+    int calls;
+    // copied to who calls them, though this file knows C's names
+    pub unsafe int load(const byte* p) { int v; memcpy(&v, p, (ulong)sizeof(int)); return v; }
+    pub int third(const byte[] v) { calls++; int k; unsafe { k = load(&v[0]); } return max(k >> 16 & 255, NEAR - 200) + (int)try strlen_of(v); }
+    ulong strlen_of(const byte[] v) { unsafe { return strlen(&v[0]); } }
+    // and these are not
+    pub int host(const Url& u) { return u.port; }
+    pub int times() { return calls; }
+}
 C
 cat > "$src/own.cbang" <<'C'
 extern void* calloc(ulong n, ulong size);      // a file without a header; its small functions are copied to where they are called
@@ -696,6 +719,7 @@ int main(void) {
     char line[20];
     int n = said(line);
     printf("%d %s\n", n, line);
+    printf("%d\n", near(&u, "abcd"));
     if (*rest("\f\r\n two") != 't' || rest(" \f")) printf("rest\n");
     return 0;
 }
@@ -727,6 +751,7 @@ fi
 same "5 0 -1 237
 40 80 0 -1 8
 2 -1 wwc
-10 7 1.5 -3 x" "$("$CB" --main "$d/s.c" "$d" 2>"$d/err" || cat "$d/err")"
+10 7 1.5 -3 x
+-896199" "$("$CB" --main "$d/s.c" "$d" 2>"$d/err" || cat "$d/err")"
 
 echo 'C headers passed'
