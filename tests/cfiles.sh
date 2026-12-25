@@ -509,7 +509,7 @@ static const H h = { f, g };
 static const H *kept;
 int cb(void) { P p = { 3 }; struct Q q = { 4 }; kept = &h; return kept->f(&p) + kept->g(&q); }
 C
-CBANG_CC="${CBANG_CC:-cc} -Werror=incompatible-pointer-types" "$cb" check "$d" || exit 1
+CBANG_CC="${CBANG_CC:-cc} -Werror=incompatible-pointer-types" "$CB" check "$d" || exit 1
 
 # asleep until the C code's own descriptor has something
 rm -rf "$src"
