@@ -925,6 +925,28 @@ rc=$?
 has "quit() lets its tick finish" "$out" "after quit"
 has "and runs no tick after it" "$out" "stopped at tick 3"
 
+# As in an ordinary tick, quit wins over a restart requested in the same step.
+d=$(mkprog quitstep)
+cat > "$d/changeable/main.cbang" <<'X'
+void init() { try file_write("save", "init", 4); }
+void tick() {
+    try file_write("save", "done", 4);
+    restart();
+    exit_status(23);
+    quit();
+}
+X
+timeout 20 "$CB" "$d" --headless --paused >"$d/out.txt" 2>"$d/err.txt" &
+pid=$!
+i=0
+while [ "$i" -lt 100 ] && ! "$CB" status "$d" >/dev/null 2>&1; do
+    sleep .05; i=$((i + 1))
+done
+"$CB" step "$d" 2 >/dev/null || bad "could not step quit with restart" "$(cat "$d/err.txt")"
+wait "$pid"
+[ $? -eq 23 ] && ok || bad "a stepped quit keeps its exit status" "$(cat "$d/err.txt")"
+has "a stepped quit does not run init again" "$(cat "$d/data/save")" "^done$"
+
 # An upgrade can be followed by quit before the new holder has run even one tick.
 d=$(mkprog closingupgrade)
 cat > "$d/changeable/main.cbang" <<'X'

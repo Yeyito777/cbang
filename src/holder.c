@@ -2114,7 +2114,7 @@ static void server_poll(void) {
                 floor_after_tick(1);
                 tick_no++;
                 pending_steps--;
-                if (__atomic_load_n(&want_restart, __ATOMIC_RELAXED)) do_restart();
+                if (__atomic_load_n(&want_restart, __ATOMIC_RELAXED) && !quitting()) do_restart();
             }
         }
         send_reply(fd, &reply);
