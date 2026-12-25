@@ -147,6 +147,8 @@ static int extra_transfer(Stream *s) {
         if (pty_generations(x.ptys, 0)) return -1;
         x.ptys[0] = decode_serial(0);           /* there is no pty 0 */
         for (int i = 0; i < desk_arg_count(); i++) { put_text(&b, "arg"); put_text(&b, desk_arg(i)); }
+        /* A paused program may be quit before its next call to closing(). */
+        if (asks_closing) { put_text(&b, "closing"); put_text(&b, "1"); }
         if (floor_title()) { put_text(&b, "title"); put_text(&b, floor_title()); }
         if (floor_asked(0)) { put_text(&b, "class"); put_text(&b, floor_asked(0)); }
         if (floor_asked(1)) { put_text(&b, "window"); put_text(&b, floor_asked(1)); }
@@ -180,7 +182,8 @@ static int extra_transfer(Stream *s) {
             if (!more) return -1;
             argv = more;
             argv[argc++] = (char *)a;
-        } else if (!strcmp(kind, "title")) title = a;
+        } else if (!strcmp(kind, "closing")) asks_closing = 1;
+        else if (!strcmp(kind, "title")) title = a;
         else if (!strcmp(kind, "class")) floor_ask_again(0, a);
         else if (!strcmp(kind, "window")) floor_ask_again(1, a);
         else if (!strcmp(kind, "sound")) floor_ask_again(2, a);

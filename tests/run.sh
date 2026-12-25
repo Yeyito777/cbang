@@ -922,6 +922,26 @@ rc=$?
 has "quit() lets its tick finish" "$out" "after quit"
 has "and runs no tick after it" "$out" "stopped at tick 3"
 
+# An upgrade can be followed by quit before the new holder has run even one tick.
+d=$(mkprog closingupgrade)
+cat > "$d/changeable/main.cbang" <<'X'
+void init() { }
+void tick() {
+    if (closing()) { try file_write("save", "ok", 2); }
+}
+X
+start "$d" && {
+    "$CB" step "$d" 1 >/dev/null
+    if out=$("$CB" upgrade "$d" 2>&1); then
+        "$CB" quit "$d" >/dev/null
+        i=0
+        while [ "$i" -lt 100 ] && ! grep -qs 'stopped at tick' "$d"/binary/upgrade-*; do
+            sleep .05; i=$((i + 1))
+        done
+        has "closing() still gets its last tick after upgrade" "$(cat "$d/data/save" 2>/dev/null)" "^ok$"
+    else bad "upgrade before quit" "$out"; fi
+}
+
 # UTC time, and random bytes that fill what they are given
 d=$(mkprog secrets)
 cat > "$d/changeable/main.cbang" <<'X'
