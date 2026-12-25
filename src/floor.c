@@ -402,7 +402,7 @@ static void au_fill(float *out, uint32_t frames) {
         out[i * 2 + 1] = au_ring[at * 2 + 1];
     }
     memset(out + n * 2, 0, (frames - n) * 2 * sizeof(float));
-#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
+#ifdef CB_NATIVE_GPU
     movie_audio(out, frames);
 #endif
     if (n < frames && r + n) __atomic_add_fetch(&au_underruns, 1, __ATOMIC_RELAXED);
@@ -492,7 +492,7 @@ static void au_absent(void) {
 }
 
 static int au_needed(void) {
-#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
+#ifdef CB_NATIVE_GPU
     if (movie_recording()) return 1;
 #endif
     return au_left() || !cb_waiting();
@@ -2339,6 +2339,13 @@ static void show_again(void) {
     pthread_mutex_unlock(&shown_mu);
 }
 
+#if defined(__linux__) && defined(CB_NATIVE_GPU)
+/* Refresh the timer even when a paused game keeps the same canvas. */
+void floor_movie_redraw(void) {
+    if (direct) show_again();
+}
+#endif
+
 /* what an input method is putting together, with its cursor after that many characters; callers hold in_mu */
 static void in_compose(const char *text, int at) {
     size_t n = strlen(text);
@@ -3004,6 +3011,18 @@ void floor_window_loop(int *quit) {
                 SDL_RenderClear(ren);
                 if (is_boot) boot_render();
                 else SDL_RenderCopy(ren, cur_tex, NULL, NULL);
+#if defined(__linux__) && defined(CB_NATIVE_GPU)
+                if (movie_recording()) {
+                    static SDL_Texture *badge;
+                    uint32_t px[62 * 15];
+                    int x, y, scale = movie_overlay(fbw, fbh, fbw, fbh, px, 0, &x, &y);
+                    if (!badge) badge = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, 62, 15);
+                    if (scale && badge) {
+                        SDL_UpdateTexture(badge, NULL, px, 62 * 4);
+                        SDL_RenderCopy(ren, badge, NULL, &(SDL_Rect){ x, y, 62 * scale, 15 * scale });
+                    }
+                }
+#endif
                 SDL_RenderPresent(ren);
                 boot_shown(is_boot);
                 double took = wall_ms() - p0;
@@ -3070,7 +3089,7 @@ void floor_after_tick(int patient) {
 
 void floor_shutdown(void) {
     desk_shutdown();
-#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
+#ifdef CB_NATIVE_GPU
     movie_shutdown();
 #endif
     gpu_shutdown();

@@ -77,7 +77,7 @@ static int64_t total_bytes;
 static int max_layers;
 static pthread_mutex_t queue_mu = PTHREAD_MUTEX_INITIALIZER, canvas_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t presents, present_skips, present_errors;
-static int front_ready, carry, canvas_aa, made_aa;
+static int picture_ready, carry, canvas_aa, made_aa;
 static int canvas_w = 960, canvas_h = 720, default_w = 960, default_h = 720;
 void gpu_set_default_size(int w, int h) {
     if (state || w < 1 || h < 1 || w > MAX_CANVAS || h > MAX_CANVAS) return;
@@ -563,7 +563,7 @@ static int make_canvas(int w, int h) {
         canvas_depth = (Image){0};
         canvas_w = w;
         canvas_h = h;
-        front_ready = carry = tick_drew = 0;
+        picture_ready = carry = tick_drew = 0;
         made_aa = canvas_aa;
         pthread_mutex_unlock(&canvas_mu);
     }
@@ -1914,15 +1914,15 @@ static int g_free(CbCtx *c, int32_t h) {
 static void frame_over(void) {
     if (!submit_batch(tick_drew) || !tick_drew) return;
     tick_drew = 0;
+    pthread_mutex_lock(&canvas_mu);
     if (surface_ok && front.image) {
-        pthread_mutex_lock(&canvas_mu);
         Image tmp = front;
         front = canvas;
         canvas = tmp;
-        front_ready = 1;
-        pthread_mutex_unlock(&canvas_mu);
         carry = !canvas_aa;
     }
+    picture_ready = 1;
+    pthread_mutex_unlock(&canvas_mu);
     frames_sent++;
 }
 
@@ -1982,7 +1982,7 @@ const uint8_t *gpu_capture(int *w, int *h, int wait_ms) {
             readback_w = canvas_w;
             readback_h = canvas_h;
         }
-        VkImage latest = front_ready ? front.image : canvas.image;
+        VkImage latest = picture_ready && front.image ? front.image : canvas.image;
         VkBufferImageCopy region = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { canvas_w, canvas_h, 1 } };
         barrier(active->cmd);
         vkCmdCopyImageToBuffer(active->cmd, latest, VK_IMAGE_LAYOUT_GENERAL, readback.buffer, 1, &region);
@@ -2004,7 +2004,17 @@ const uint8_t *gpu_capture(int *w, int *h, int wait_ms) {
     return readback.map;
 }
 
+#define NSEC_PER_SEC 1000000000ULL
+#define MIN(a,b) ((a) < (b) ? (a) : (b))
+#define MAX(a,b) ((a) > (b) ? (a) : (b))
+static uint64_t movie_now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * NSEC_PER_SEC + t.tv_nsec;
+}
+#include "movie_common.h"
 #include "gpu_present_vk.h"
+#include "movie_vk.h"
 
 void gpu_picture_size(int show_canvas, int fbw, int fbh, int *w, int *h) {
     pthread_mutex_lock(&canvas_mu);

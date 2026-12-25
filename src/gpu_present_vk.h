@@ -17,7 +17,7 @@ static struct {
     VkCommandBuffer cmd;
     VkFence fence;
     int submitted, presented;
-    Buffer upload;
+    Buffer upload, badge;
     Image pixels;
     int pw, ph;
 } wsi;
@@ -144,6 +144,7 @@ static void vk_present_shutdown(void) {
     if (wsi.pool) vkDestroyCommandPool(dev, wsi.pool, NULL);
     if (wsi.fence) vkDestroyFence(dev, wsi.fence, NULL);
     free_buffer(&wsi.upload);
+    free_buffer(&wsi.badge);
     free_image(&wsi.pixels);
     memset(&wsi, 0, sizeof wsi);
     surface_ok = 0;
@@ -202,12 +203,73 @@ static int wsi_upload(const uint32_t *fb, int w, int h) {
     return 1;
 }
 
-static void wsi_barrier(VkImage image, VkImageLayout old, VkImageLayout next, VkAccessFlags before, VkAccessFlags after) {
+static void wsi_barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout old, VkImageLayout next, VkAccessFlags before, VkAccessFlags after) {
     VkImageMemoryBarrier b = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = before, .dstAccessMask = after,
         .oldLayout = old, .newLayout = next, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
-    vkCmdPipelineBarrier(wsi.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                          0, 0, NULL, 0, NULL, 1, &b);
+}
+
+/* The single-queue SDL path and direct Vulkan presenter use the same pixels. */
+int movie_overlay(int w, int h, int vw, int vh, uint32_t *px, int rgba, int *left, int *top) {
+    MovieBadge b = movie_badge(w, h, vw, vh);
+    int scale = MIN(8, (int)b.scale);
+    if (!scale || b.left < 0 || b.top < 0 || b.left + 62 * scale > w || b.top + 15 * scale > h) return 0;
+    *left = b.left;
+    *top = b.top;
+    for (int v = 0; v < 15; v++)
+        for (int u = 0; u < 62; u++) {
+            int dx = abs(u - 6), dy = abs(v - 7);
+            uint32_t rgb = u && v && u < 61 && v < 14 ? 0x301b1f : 0x170d0f;
+            if (dx <= 3 && dy <= 3 && dx + dy <= 4) rgb = ((uint32_t)(255 * b.light) << 16) | 0x2921;
+            if (v >= 4 && v < 11 && (b.rows[v-4][u/32] >> (u%32) & 1u)) rgb = 0xfff9eb;
+            if (rgba)
+                rgb = (rgb & 0xff00) | ((rgb & 255) << 16) | (rgb >> 16);
+            *px++ = 0xff000000 | rgb;
+        }
+    return scale;
+}
+
+/* Aspect-fit the canvas into either a swapchain image or a recording. */
+static void wsi_fit(VkCommandBuffer cmd, VkImage src, VkImage dst, int pw, int ph, int w, int h, int canvas_frame, int display) {
+    VkImageSubresourceLayers layer = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    wsi_barrier(cmd, src, canvas_frame ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    wsi_barrier(cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+    double scale = fmin((double)w / pw, (double)h / ph);
+    int vw = (int)round(pw * scale), vh = (int)round(ph * scale);
+    if (!vw) vw = 1;
+    if (!vh) vh = 1;
+    int x = (w - vw) / 2, y = (h - vh) / 2;
+    if (vw != w || vh != h) {
+        VkClearColorValue black = { .float32 = { 0, 0, 0, 1 } };
+        VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        vkCmdClearColorImage(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+        wsi_barrier(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    }
+    VkImageBlit blit = { .srcSubresource = layer, .srcOffsets = { { 0, 0, 0 }, { pw, ph, 1 } },
+        .dstSubresource = layer, .dstOffsets = { { x, y, 0 }, { x + vw, y + vh, 1 } } };
+    VkFilter filter = canvas_frame && fabs(scale - round(scale)) > 0.001 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    vkCmdBlitImage(cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, filter);
+    if (canvas_frame)
+        wsi_barrier(cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    if (display && movie_badge_ns) {
+        uint32_t pixels[62 * 15];
+        int left, top;
+        int scale = movie_overlay(w, h, vw, vh, pixels, wsi.format.format == VK_FORMAT_R8G8B8A8_UNORM, &left, &top);
+        if (!scale || !wsi.badge.map) return;
+        int bw = 62 * scale, bh = 15 * scale;
+        uint32_t *px = wsi.badge.map;
+        for (int j = 0; j < bh; j++)
+            for (int i = 0; i < bw; i++) *px++ = pixels[j / scale * 62 + i / scale];
+        wsi_barrier(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        VkBufferImageCopy copy = { .imageSubresource = layer, .imageOffset = { left, top, 0 }, .imageExtent = { bw, bh, 1 } };
+        vkCmdCopyBufferToImage(cmd, wsi.badge.buffer, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    }
 }
 
 /* The front image is always in GENERAL between submissions. canvas_mu keeps
@@ -218,34 +280,12 @@ static int wsi_blit(uint32_t index, int pw, int ph, int canvas_frame) {
     VkImage src = canvas_frame ? front.image : wsi.pixels.image, dst = wsi.images[index];
     VkImageSubresourceLayers layer = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
     if (!canvas_frame) {
-        wsi_barrier(src, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+        wsi_barrier(wsi.cmd, src, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
         VkBufferImageCopy copy = { .imageSubresource = layer, .imageExtent = { (uint32_t)pw, (uint32_t)ph, 1 } };
         vkCmdCopyBufferToImage(wsi.cmd, wsi.upload.buffer, src, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
     }
-    wsi_barrier(src, canvas_frame ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-    wsi_barrier(dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
-    int w = (int)wsi.size.width, h = (int)wsi.size.height;
-    double scale = fmin((double)w / pw, (double)h / ph);
-    int vw = (int)round(pw * scale), vh = (int)round(ph * scale);
-    if (!vw) vw = 1;
-    if (!vh) vh = 1;
-    int x = (w - vw) / 2, y = (h - vh) / 2;
-    if (vw != w || vh != h) {
-        VkClearColorValue black = { .float32 = { 0, 0, 0, 1 } };
-        VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-        vkCmdClearColorImage(wsi.cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
-        wsi_barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-    }
-    VkImageBlit blit = { .srcSubresource = layer, .srcOffsets = { { 0, 0, 0 }, { pw, ph, 1 } },
-        .dstSubresource = layer, .dstOffsets = { { x, y, 0 }, { x + vw, y + vh, 1 } } };
-    VkFilter filter = canvas_frame && fabs(scale - round(scale)) > 0.001 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-    vkCmdBlitImage(wsi.cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, filter);
-    if (canvas_frame)
-        wsi_barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                    VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-    wsi_barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0);
+    wsi_fit(wsi.cmd, src, dst, pw, ph, wsi.size.width, wsi.size.height, canvas_frame, 1);
+    wsi_barrier(wsi.cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0);
     if (vkEndCommandBuffer(wsi.cmd) != VK_SUCCESS) return 0;
     VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &wsi.cmd,
         .signalSemaphoreCount = 1, .pSignalSemaphores = &wsi.ready[index] };
@@ -262,7 +302,7 @@ int gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
     if (w < 1 || h < 1) goto skip;
     if (show_canvas) {
         pthread_mutex_lock(&canvas_mu);
-        int ready = front_ready;
+        int ready = picture_ready;
         pthread_mutex_unlock(&canvas_mu);
         if (!ready) goto skip;
     }
@@ -272,6 +312,8 @@ int gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
         if (vkResetFences(dev, 1, &wsi.fence) != VK_SUCCESS) goto error;
     }
     if (vkResetCommandPool(dev, wsi.pool, 0) != VK_SUCCESS) goto error;
+    if (movie_badge_ns && !wsi.badge.buffer &&
+        !make_buffer(&wsi.badge, 62 * 15 * 8 * 8 * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1)) free_buffer(&wsi.badge);
     if (!show_canvas && !wsi_upload(fb, fbw, fbh)) goto error;
 
     /* Wait on the presenter itself. Even a queue-side semaphore wait here
@@ -295,7 +337,7 @@ int gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
     int ok;
     if (show_canvas) {
         pthread_mutex_lock(&canvas_mu);
-        int ready = front_ready && front.image && canvas_w > 0 && canvas_h > 0;
+        int ready = picture_ready && front.image && canvas_w > 0 && canvas_h > 0;
         ok = ready && wsi_blit(index, canvas_w, canvas_h, 1);
         pthread_mutex_unlock(&canvas_mu);
         if (!ready) { wsi_drop_chain(); goto skip; }

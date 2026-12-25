@@ -1948,7 +1948,7 @@ static void shot_reply(int fd, const char *path, int failed) {
     send_reply(fd, &reply);
 }
 
-#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
+#ifdef CB_NATIVE_GPU
 static void movie_reply(int fd, const char *path, int failed) {
     Buf reply = { 0 };
     buf_printf(&reply, failed ? "failed: cannot record %s\n" : "ok: %s\n", path);
@@ -2059,7 +2059,7 @@ static void server_poll(void) {
             n++;
         }
         line[n] = 0;
-#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
+#ifdef CB_NATIVE_GPU
         if (!strncmp(line, "record ", 7)) { movie_start(line + 7, fd, movie_reply); continue; }
         if (!strcmp(line, "record-stop")) { movie_stop(fd, movie_reply); continue; }
 #endif

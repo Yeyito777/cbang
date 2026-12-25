@@ -57,7 +57,7 @@ endif
 endif
 ifneq ($(filter 1 yes,$(ENABLED)),)
 FEATURES += -DCB_NATIVE_GPU
-HDR += src/gpu_shader.h src/gpu_draw.h
+HDR += src/gpu_shader.h src/gpu_draw.h src/movie_common.h
 SHADER_LIB = build/translator/release/libcbshader.a
 LIBS := $(SHADER_LIB) $(LIBS)
 ifeq ($(UNAME_S),Darwin)
@@ -68,7 +68,7 @@ FEATURES += -fblocks
 LIBS += -framework Metal -framework QuartzCore -framework CoreGraphics
 else
 SRC += src/gpu_vulkan.c
-HDR += src/gpu_present_vk.h
+HDR += src/gpu_present_vk.h src/movie_vk.h
 FEATURES += $(shell pkg-config --cflags vulkan)
 LIBS += -lvulkan
 endif
