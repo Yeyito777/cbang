@@ -37,6 +37,7 @@ typedef struct {
     char *local;            /* a listener on this path, not on a port */
     int made;               /* its directory was made for it */
     int32_t from;           /* UDP: who sent the packet last received. TCP: the other end */
+    int left;               /* the program was woken for what is here, and has taken nothing of it since */
 } Sock;
 
 typedef struct {
@@ -404,6 +405,7 @@ static int u_recv(CbCtx *c, int32_t sock, CbSlice dst, int32_t *out) {
         struct sockaddr_in6 from;
         to_v6((struct sockaddr *)&ss, &from);
         s->from = intern(&from);
+        s->left = 0;
         got_packets++;
         got_bytes += (uint64_t)got;
         c->budget -= got / 64;
@@ -461,6 +463,7 @@ static int t_accept(CbCtx *c, int32_t listener, int32_t *out) {
         *out = 0;
         return errno == EMFILE || errno == ENFILE ? CB_E_TOOMANY : 0;
     }
+    l->left = 0;
     if (l->local) {
         fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
         fcntl(fd, F_SETFD, FD_CLOEXEC);
@@ -508,6 +511,7 @@ static void settle(Sock *s) {
     if (s->state != C_CONNECTING) return;
     struct pollfd p = { .fd = s->fd, .events = POLLOUT };
     if (poll(&p, 1, 0) <= 0) return;
+    s->left = 0;
     int err = 0;
     socklen_t len = sizeof err;
     if (getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &err, &len) || err || (p.revents & (POLLERR | POLLHUP))) s->state = C_CLOSED;
@@ -561,6 +565,7 @@ static int t_recv(CbCtx *c, int32_t conn, CbSlice dst, int32_t *out) {
         return 0;
     }
     if (got == 0) { s->state = C_CLOSED; *out = -1; return 0; }
+    s->left = 0;
     got_bytes += (uint64_t)got;
     c->budget -= got / 64;
     *out = (int32_t)got;
@@ -678,15 +683,23 @@ static int32_t t_peer(CbCtx *c, int32_t conn) {
     return s ? s->from : 0;
 }
 
-/* what to wait on for something to arrive, or a connection to be made; how many were written to p */
-int net_poll(struct pollfd *p, int max) {
+/* what to wait on for something to arrive, or a connection to be made; how many were written to p.
+ * With `held`, sockets the program was woken for and has taken nothing from are passed over, and *held says whether any were. */
+int net_poll(struct pollfd *p, int max, int *held) {
     int n = 0;
     for (int i = 1; started && i < MAX_SOCK && n < max; i++) {
         const Sock *s = &socks[i];
         if (s->kind == S_FREE || (s->kind == S_CONN && s->state == C_CLOSED)) continue;
+        if (held && s->left) { *held = 1; continue; }
         p[n++] = (struct pollfd){ .fd = s->fd, .events = s->kind == S_CONN && s->state == C_CONNECTING ? POLLOUT : POLLIN };
     }
     return n;
+}
+
+/* The program is woken for those of the n that net_poll wrote to p that have something. */
+void net_wakes(const struct pollfd *p, int n) {
+    for (int i = 1, k = 0; i < MAX_SOCK && k < n; i++)
+        if (socks[i].kind != S_FREE && socks[i].fd == p[k].fd) socks[i].left = p[k++].revents != 0;
 }
 
 int net_resume(DeviceState *d, int load) {

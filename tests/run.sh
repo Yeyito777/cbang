@@ -2987,3 +2987,5 @@ echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ] || exit 1
 CBANG="$CB" sh tests/features.sh
 CBANG="$CB" sh tests/cfiles.sh
+CBANG="$CB" sh tests/tables.sh
+CBANG="$CB" sh tests/wakes.sh

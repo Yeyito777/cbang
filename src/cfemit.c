@@ -284,7 +284,7 @@ static void classify(CSym *s) {
 static int ours(const CSym *s) { return s->kind == S_VAR && s->defined && !s->sys && !s->weak && !s->asmname; }
 /* the linker's own names, and what the plan says is a library's */
 static int outside(const CSym *s) {
-    static const char *names[] = { "__executable_start", "etext", "_etext", "__etext", "edata", "_edata", "end", "_end", "__bss_start", "environ" };
+    static const char *names[] = { "__executable_start", "__ehdr_start", "etext", "_etext", "__etext", "edata", "_edata", "end", "_end", "__bss_start", "environ" };
     if (s->weak || !strncmp(s->id->s, "__start_", 8) || !strncmp(s->id->s, "__stop_", 7)) return 1;
     for (size_t i = 0; i < sizeof names / sizeof *names; i++) if (!s->defined && !strcmp(s->id->s, names[i])) return 1;
     return planned('X', s->id->s) != NULL;
@@ -509,7 +509,10 @@ static CDecl **need;
 static int nneed;
 
 static void want(CDecl *d);
-static void want_tag(CTag *g) { if (g->decl) want(g->decl); }
+static void want_tag(CTag *g) {
+    if (g->named) want(g->named);
+    if (g->decl) want(g->decl);
+}
 static void want_sym(CSym *s) {
     if (!s->decl) return;
     want(s->decl);

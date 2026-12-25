@@ -2373,18 +2373,18 @@ static int doze(void) {
 #endif
         p[0] = (struct pollfd){ .fd = srv, .events = POLLIN };
         p[1] = (struct pollfd){ .fd = wake_pipe[0], .events = POLLIN };
-        /* A socket that has something counts when the next tick would have been: a program that
-         * does not take what is there must not be woken for it without end. */
         p[2] = (struct pollfd){ .fd = watched, .events = POLLIN };
-        int n = 3, listen_now = now >= soonest;
-        if (listen_now) n += net_poll(p + 3, MAX_WAITS - 3);
-        else if (net_poll(p + 3, 1)) left = fmin(left, soonest - now);
+        /* A socket the program was woken for and has taken nothing from counts again when the next tick would
+         * have been: a program that does not take what is there must not be woken for it without end. */
+        int held = 0, n = 3 + net_poll(p + 3, MAX_WAITS - 3, now < soonest ? &held : NULL);
+        if (held) left = fmin(left, soonest - now);
         /* only where somebody may be watching: the window can be seen, and something happened just now */
         int got = poll_ms(p, n, left, !by_frame && now - stirred < STIRRED && floor_window_seen());
         if (got > 0) {
             int ready = 0;
             if (p[2].revents & POLLNVAL) { watched = -1; p[2].revents = 0; }     /* it was closed */
             for (int i = 2; i < n; i++) ready |= p[i].revents;
+            net_wakes(p + 3, n - 3);
             if (p[0].revents) server_poll();
             if (ready) { came_early = 1; stirred = now_ms(); break; }
         }
@@ -2697,7 +2697,7 @@ static void *boot_main(void *arg) {
         floor_wake();
         return NULL;
     }
-    fprintf(stderr, "cbang: running %s (code %s)%s\n", prog_dir, cur.m->code_hash, paused ? ", paused: advance with `cbang step`" : "");
+    if (!run_opts->quiet) fprintf(stderr, "cbang: running %s (code %s)%s\n", prog_dir, cur.m->code_hash, paused ? ", paused: advance with `cbang step`" : "");
     return game_main(NULL);
 }
 
@@ -2765,7 +2765,7 @@ int cb_run(const char *dir, RunOpts *o) {
     if (o->terminal) signal(SIGHUP, on_signal);
     if (o->headless) {
         if (counted_time()) floor_set_virtual_ms(0);
-        fprintf(stderr, "cbang: running %s (code %s)%s\n", dir, cur.m->code_hash, paused ? ", paused: advance with `cbang step`" : "");
+        if (!run_opts->quiet) fprintf(stderr, "cbang: running %s (code %s)%s\n", dir, cur.m->code_hash, paused ? ", paused: advance with `cbang step`" : "");
         pthread_t game;
         if (start_game_thread(&game, game_main, NULL)) {
             fprintf(stderr, "cbang: cannot start the game thread\n");
@@ -2802,7 +2802,7 @@ int cb_run(const char *dir, RunOpts *o) {
     term_shutdown();
     decode_shutdown();
     floor_shutdown();
-    fprintf(stderr, "cbang: stopped at tick %ld\n", tick_no);
+    if (!run_opts->quiet) fprintf(stderr, "cbang: stopped at tick %ld\n", tick_no);
     spare_ended(exit_code);
     return exit_code;
 }

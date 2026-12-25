@@ -493,6 +493,24 @@ leave 'static void *next = &&a; goto *next;' 'next = 0;' 3
 leave '' 'g(({ void *y = &&a; y; }));'
 leave '' 'struct S *p = &(struct S){ &&a, 1 }; g(p);'
 
+# what only names a struct comes along with the variables that need it
+rm -rf "$src"
+mkdir -p "$src"
+echo 'extern int cb(); int v; void init() { unsafe { v = cb(); } } void tick() { }' > "$src/main.cbang"
+cat > "$src/named.c" <<'C'
+struct P;
+struct Q;
+typedef struct H { int (*f)(const struct P *p); int (*g)(struct Q *q); } H;
+typedef struct P { int a; } P;
+struct Q { int b; };
+static int f(const P *p) { return p->a; }
+static int g(struct Q *q) { return q->b; }
+static const H h = { f, g };
+static const H *kept;
+int cb(void) { P p = { 3 }; struct Q q = { 4 }; kept = &h; return kept->f(&p) + kept->g(&q); }
+C
+CBANG_CC="${CBANG_CC:-cc} -Werror=incompatible-pointer-types" "$CB" check "$d" || exit 1
+
 # asleep until the C code's own descriptor has something
 rm -rf "$src"
 mkdir -p "$src"

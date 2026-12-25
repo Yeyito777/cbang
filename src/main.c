@@ -22,6 +22,7 @@ static void usage(void) {
         "      --fps N            ticks per second (default 60; 0 = as fast as possible)\n"
         "      --size WxH         pixel buffer size (default 320x240)\n"
         "      --scale N          window pixels per buffer pixel (default 3)\n"
+        "      --quiet            say nothing about starting and stopping\n"
         "      --many             start even if DIR is running already, as another copy of it\n"
         "      --allow WHAT       let the program use what it cannot by itself: pty (start other\n"
         "                         programs), clipboard (read it), files (read any of yours),\n"
@@ -583,6 +584,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--spare")) o.spare = 1;
         else if (!strcmp(a, "--spare-waits")) o.spare = 2;      /* what --spare starts */
         else if (!strcmp(a, "--bare")) o.bare = 1;
+        else if (!strcmp(a, "--quiet")) o.quiet = 1;
         else if (!strcmp(a, "--hidden")) o.hidden = 1;
         else if (!strcmp(a, "--allow") && i + 1 < argc) {
             int what = allowed(argv[++i]);
