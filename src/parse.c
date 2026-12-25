@@ -1,4 +1,5 @@
 #include "cbang.h"
+#include "cinc.h"
 
 static Token *toks;
 static int pos, ntoks;
@@ -295,7 +296,7 @@ static Expr *parse_postfix(void) {
         if (accept(".")) {
             Expr *f = new_expr(EX_FIELD, t->loc);
             f->a = e;
-            f->name = qualified(expect_ident("a field name"));
+            f->name = peek()->kind == T_KW ? advance()->text : qualified(expect_ident("a field name"));     /* C has other keywords */
             e = f;
         } else if (accept("[")) {
             Expr *ix = new_expr(EX_INDEX, t->loc);
@@ -307,6 +308,17 @@ static Expr *parse_postfix(void) {
             }
             expect("]");
             e = ix;
+        } else if ((e->kind == EX_FIELD || e->kind == EX_INDEX) && accept("(")) {      /* through a pointer to a C function */
+            Expr *call = new_expr(EX_CALLP, t->loc);
+            call->a = e;
+            if (!at(")")) {
+                do {
+                    Expr *a = parse_expr();
+                    PUSH(call->args, call->nargs, a);
+                } while (!panic_stop && accept(","));
+            }
+            expect(")");
+            e = call;
         } else break;
     }
     return e;
@@ -878,6 +890,18 @@ static void parse_toplevel(void) {
         prog->uses_unsafe = 1;
         return;
     }
+    if (!scope && ident_is(t, "include") && peekn(1)->kind == T_STR && is_tok(peekn(2), ";")) {     /* contextual, too */
+        advance();
+        Token *h = advance();
+        advance();
+        if (!h->text[0] || strlen(h->text) != (size_t)h->ival || strpbrk(h->text, "\"\n\\'")) { diag(h->loc, "include takes the name of a C header, as in `include \"math.h\";`"); return; }
+        CInc *c = cinc_add(prog, t->loc.file);
+        PUSH(c->headers, c->nheaders, h->text);
+        c->nheaders--;
+        PUSH(c->lines, c->nheaders, h->loc.line);
+        prog->uses_unsafe = 1;
+        return;
+    }
     if (scope && (at("struct") || at("enum") || at("error") || at("migrate") ||
                   (scope->is_registry && (at("const") || at("depth"))))) {
         diag(t->loc, scope->is_registry ? "a registry contains function signatures" :
@@ -957,22 +981,33 @@ static void parse_toplevel(void) {
         PUSH(prog->migrates, prog->nmigrates, f);
         return;
     }
+    /* what a function can be, in any order */
     Func *fn_attr = NULL;
-    if (at("depth")) {
+    int is_unsafe = 0, is_extern = 0, is_export = 0, is_main = 0;
+    for (;;) {
+        Token *w = peek(), *n = peekn(1);
+        int budget = ident_is(w, "budget") && is_tok(n, "(");
+        if (budget || at("depth")) {
+            advance();
+            if (!fn_attr) fn_attr = xalloc(sizeof *fn_attr);
+            expect("(");
+            Expr *e = parse_ternary();
+            expect(")");
+            if (panic_stop) return;
+            if (budget) fn_attr->budget_expr = e;
+            else { fn_attr->has_depth = 1; fn_attr->depth_expr = e; }
+            continue;
+        }
+        if (!is_type_kw(n) && !is_tok(n, "const") && !(n->kind == T_IDENT && !is_tok(peekn(2), "(")) && !(ident_is(n, "budget") && is_tok(peekn(2), "(")) && !is_tok(n, "depth")) break;
+        if (ident_is(w, "unsafe")) is_unsafe = prog->uses_unsafe = 1;
+        else if (ident_is(w, "extern")) is_extern = is_unsafe = prog->uses_unsafe = 1;
+        else if (ident_is(w, "export")) is_export = prog->uses_unsafe = 1;
+        else if (ident_is(w, "main") && (ident_is(n, "export") || ident_is(n, "unsafe") || ident_is(n, "budget") || is_tok(n, "depth"))) is_main = 1;
+        else break;
         advance();
-        fn_attr = xalloc(sizeof *fn_attr);
-        fn_attr->has_depth = 1;
-        expect("(");
-        fn_attr->depth_expr = parse_ternary();
-        expect(")");
-        if (panic_stop) return;
     }
-    int is_unsafe = 0, is_extern = 0;
-    if ((ident_is(peek(), "unsafe") || ident_is(peek(), "extern")) && (is_type_kw(peekn(1)) || is_tok(peekn(1), "const") || (peekn(1)->kind == T_IDENT && !is_tok(peekn(2), "(")))) {
-        is_unsafe = 1;
-        is_extern = ident_is(advance(), "extern");
-        prog->uses_unsafe = 1;
-    }
+    if (is_main && !is_export) diag(t->loc, "`main` belongs to `export`: a function that C calls on the program's own thread only");
+    if (is_export && is_extern) { diag(t->loc, "a function is C's (`extern`) or for C (`export`), not both"); is_export = 0; }
     if (!is_type_kw(peek()) && peek()->kind != T_IDENT && !((is_unsafe || const_pointer) && at("const"))) {
         diag(t->loc, "expected a declaration but found '%s'", t->text);
         panic_stop = 1;
@@ -986,12 +1021,16 @@ static void parse_toplevel(void) {
     if (at("(")) {
         advance();
         Func *f = fn_attr ? fn_attr : xalloc(sizeof *f);
-        f->name = member_name(name, nt->loc, exported, f);
+        f->name = member_name(name, nt->loc, exported || is_export, f);     /* who can be called from C can be called from here */
         f->module = scope;
         f->ret = ty;
         f->loc = nt->loc;
         f->is_unsafe = is_unsafe;
         f->is_extern = is_extern;
+        f->is_export = is_export;
+        f->is_main = is_main;
+        if (is_export) cinc_add(prog, t->loc.file);
+        if (f->budget_expr && !is_export) diag(nt->loc, "`budget(N)` is for functions that C calls (`export`); the others spend their caller's");
         if (is_unsafe && scope && scope->is_registry) diag(nt->loc, "a registry's functions are ordinary ones; they can hold unsafe blocks");
         if (!at(")")) {
             do {
@@ -1011,6 +1050,15 @@ static void parse_toplevel(void) {
                     view->loc = advance()->loc;
                     advance();
                     pt = view;
+                } else if (at("&")) {
+                    /* `T& x`: what the caller has, not a copy */
+                    Type *ref = xalloc(sizeof *ref);
+                    ref->kind = TY_SLICE;
+                    ref->one = 1;
+                    ref->elem = pt;
+                    ref->readonly = is_const;
+                    ref->loc = advance()->loc;
+                    pt = ref;
                 } else if (is_const && !make_readonly(pt)) {
                     diag(peek()->loc, "'const' applies to array views only: write `const %s[] name`", pt->kind == TY_NAMED ? pt->name : "T");
                     panic_stop = 1;
@@ -1023,6 +1071,7 @@ static void parse_toplevel(void) {
             } while (!panic_stop && accept(","));
         }
         expect(")");
+        if (is_export && accept("else")) f->otherwise = parse_ternary();
         if (panic_stop) return;
         if (scope && scope->is_registry) {
             expect(";");
@@ -1041,7 +1090,7 @@ static void parse_toplevel(void) {
         PUSH(prog->funcs, prog->nfuncs, f);
         return;
     }
-    if (is_unsafe) { diag(nt->loc, "'%s' is for functions; memory is declared as ever", is_extern ? "extern" : "unsafe"); panic_stop = 1; return; }
+    if (is_unsafe || is_export) { diag(nt->loc, "'%s' is for functions; memory is declared as ever", is_extern ? "extern" : is_export ? "export" : "unsafe"); panic_stop = 1; return; }
     if (fn_attr) diag(nt->loc, "'depth' applies to functions only");
     /* a global: part of the program's state */
     Field *g = xalloc(sizeof *g);
@@ -1268,4 +1317,14 @@ void cb_parse(Program *p, const char *file, const char *src) {
         if (!parse_generic()) parse_toplevel();
     }
     if (p->is_old && !panic_stop) unpack_storage(p);
+    CInc *c = p->nincs ? p->incs[p->nincs - 1] : NULL;
+    if (c && c->file == file && c->nheaders) {
+        NameMap seen = { 0 };
+        for (int i = 0; i < ntoks; i++) {
+            if (toks[i].kind != T_IDENT || nmap_get(&seen, toks[i].text)) continue;
+            nmap_put(&seen, toks[i].text, &toks[i]);
+            PUSH(c->words, c->nwords, toks[i].text);
+        }
+        nmap_clear(&seen);
+    }
 }

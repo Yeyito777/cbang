@@ -153,6 +153,27 @@ A view exists only as a parameter. It cannot be stored in a struct, a global
 or a local, or returned, so memory never holds a reference into other memory.
 Indexing a view always needs `try` or `catch`.
 
+A parameter `T& x` is the caller's own `T`, not a copy of it: a struct, a number, a
+handle, in a variable, a field or an element. What the function does to `x` happens
+there. `const T& x` is only read, and saves copying a large struct:
+
+```c
+struct Reader { int at; int bits; }
+
+int next(const byte[] data, Reader& r) {
+    int b = try data[r.at];
+    r.at += 1;                          // the caller's
+    return b;
+}
+
+Reader r;
+int a = try next(packet, r);
+int b = try next(packet, r);
+```
+
+Like a view it exists for the call only: nothing in memory can be a `T&`, and no
+function returns one.
+
 Three built-ins work on one-dimensional fixed arrays and views of any element type:
 
 ```c
@@ -307,7 +328,8 @@ int clamp(int v, int lo, int hi) {
 ```
 
 Parameters and results are values: numbers, bools, bytes, enums, Errors,
-handles and structs (copied). Arrays are passed as views, described above.
+handles and structs (copied). Arrays are passed as views, and `T& x` is the
+caller's own `T`; both are described above.
 
 Inside a function a name means one thing at a time: a parameter or local
 cannot take the name of a global, of a constant, of a parameter, or of another

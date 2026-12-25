@@ -69,7 +69,9 @@ typedef struct Module Module;
 
 enum { TY_VOID, TY_INT, TY_FLOAT, TY_BOOL, TY_ERR, TY_ENUM, TY_STRUCT, TY_HANDLE, TY_ARRAY,
        TY_STR, TY_NULL, TY_NAMED, TY_BAD, TY_BYTE, TY_SLICE, TY_VECTOR, TY_LONG, TY_DOUBLE, TY_PTR,
-       TY_SHORT, TY_USHORT, TY_SBYTE, TY_UINT, TY_ULONG };
+       TY_SHORT, TY_USHORT, TY_SBYTE, TY_UINT, TY_ULONG,
+       TY_CFUNC,            /* a pointer to a function of C's kind */
+       TY_COTHER };         /* a type of C's that C! has nothing like: it can be passed on */
 struct Type {
     int kind;
     const char *name;       /* TY_NAMED: unresolved name */
@@ -78,11 +80,15 @@ struct Type {
     EnumDecl *ed;           /* TY_ENUM */
     Type *elem;             /* TY_ARRAY, TY_SLICE, TY_VECTOR, TY_PTR */
     int readonly;           /* TY_SLICE, TY_PTR declared const */
+    int one;                /* TY_SLICE: `T&`, a view of one thing, whose name is that thing */
     int count;
     Expr *count_expr;
     int storage;            /* schema index of a row or a growable array's pool */
     const char *storage_name;
     Loc loc;
+    Type **params; int nparams, variadic;   /* TY_CFUNC, whose elem is the result */
+    int bare;               /* TY_CFUNC: the function itself, as a typedef can name it */
+    const void *c;          /* TY_CFUNC, TY_COTHER: the type as cfront.c has it */
 };
 
 struct Field {
@@ -97,6 +103,8 @@ struct Field {
     int pinned;             /* a global: something may keep its address (1), or did in the running program */
     int viewed;             /* a global passed as a view */
     int64_t at;             /* where it lies, in a struct or globals with a layout of their own (layout.c) */
+    int how;                /* a struct of C's: CH_* (cinc.h) */
+    int fixed;              /* it is declared const */
 };
 
 struct StructDecl {
@@ -118,6 +126,8 @@ struct StructDecl {
     StructDecl *renamed_from;
     NameMap fmap;           /* check.c: fields by name, for the first fmap_n fields */
     int fmap_n;
+    const char *c_key;      /* a struct or union of C's (cinc.c): what it is known by */
+    const void *c;          /* once its members are known: its CTag */
 };
 
 struct EnumDecl {
@@ -151,9 +161,10 @@ struct Var {
 
 enum { EX_INT, EX_FLOAT, EX_BOOL, EX_NULL, EX_STR, EX_IDENT, EX_FIELD, EX_INDEX, EX_CALL,
        EX_UNARY, EX_BINARY, EX_CAST, EX_NEW, EX_TRY, EX_CATCH, EX_COND, EX_VIEW, EX_LONG, EX_DOUBLE,
-       EX_ADDR, EX_DEREF, EX_SIZEOF, EX_NEWMEM, EX_RESIZE, EX_PART };
-enum { SP_NONE, SP_LEN, SP_COPY, SP_FILL, SP_PUSH, SP_RESIZE };
-enum { ID_VAR, ID_GLOBAL, ID_CONST, ID_ENUM, ID_ERR, ID_BUILTIN, ID_TABLE };
+       EX_ADDR, EX_DEREF, EX_SIZEOF, EX_NEWMEM, EX_RESIZE, EX_PART,
+       EX_CALLP };          /* a call through a pointer to a C function, `a` */
+enum { SP_NONE, SP_LEN, SP_COPY, SP_FILL, SP_PUSH, SP_RESIZE, SP_VIEW, SP_MACRO };
+enum { ID_VAR, ID_GLOBAL, ID_CONST, ID_ENUM, ID_ERR, ID_BUILTIN, ID_C, ID_FUNC, ID_TABLE };
 
 typedef struct Builtin {
     const char *name;
@@ -170,10 +181,11 @@ typedef struct Builtin {
 /* The floor only grows. A running game's holder has the floor it was started
  * with, so a program may use a function only if that holder has it. Levels up
  * to 5 predate this scheme. */
-#define CB_FLOOR_LEVEL 34
+#define CB_FLOOR_LEVEL 35
 #define CB_UNSAFE_LEVEL 32
 #define CB_KINDS_LEVEL 32       /* short, ushort, sbyte, uint and ulong in memory */
 #define CB_POINTERS_LEVEL 33    /* pointers in memory */
+#define CB_EXPORT_LEVEL 35      /* functions that C calls */
 #define CB_PHASE_LEVEL 17
 
 /* A struct, or all globals together, may be at most 1 GB. The layout tables
@@ -211,6 +223,7 @@ struct Expr {
     int is_alive;           /* EX_CALL alive(h) */
     int is_print;
     int special;            /* EX_CALL: SP_LEN, SP_COPY, SP_FILL */
+    struct CName *cn;       /* ID_C, SP_MACRO: a name of C's */
 };
 
 enum { ST_BLOCK, ST_DECL, ST_ASSIGN, ST_EXPR, ST_IF, ST_WHILE, ST_FOR, ST_FOREACH, ST_BREAK,
@@ -266,6 +279,14 @@ struct Func {
     int is_extern;          /* a C function, with no body here */
     int variadic;           /* is_extern, declared with ... */
     const char *c_name;     /* is_extern, `= "free"`: what C calls it */
+    int is_export;          /* C calls it, by its name without the module or through its address */
+    int is_main;            /* is_export: only the program's own thread does, so it may use globals */
+    Expr *otherwise;        /* is_export: what C gets where it fails */
+    Expr *budget_expr;      /* is_export: its own, not a tick's */
+    int64_t budget;
+    int ctx;                /* bits: 1 it uses globals, 2 it wants a context (rt.h) of its call, to spend and to fail in */
+    int through;            /* EX_CALLP: `c` is the type of the pointer */
+    const void *c;          /* a function of C's, or an export a header declares: its CSym */
     int can_fail;           /* emit.c: an Error can leave it (0 unknown, 1 no, 2 yes) */
     int has_phase;
     int has_depth;
@@ -349,6 +370,8 @@ struct Program {
     int view_pointers;         /* a view is made a pointer somewhere */
     int own_layout;            /* its memory is not laid out as on a fresh start */
     int64_t state_used;        /* pointers: the end of all globals it ever had */
+    struct CInc **incs; int nincs;      /* files that know C's names */
+    NameMap ctypes;             /* C's structs that they use, by key */
     int floor_needed;           /* the newest floor level any call needs */
     const char *floor_needed_by;
 };
@@ -404,6 +427,9 @@ typedef struct {
     int has_c;              /* it has C files */
     char *notes;            /* what to say about the change, or NULL */
 } CompileResult;
+/* The program with C files of any place beside it, as a library of its own that nothing keeps (`cbang --main`). */
+int cb_compile_main(const char *dir, int n, char *const *files, const char *flags, CompileResult *res);
+int cb_run_main(const char *lib, const char *dir, int argc, char **argv);      /* holder.c: calls their main() */
 
 /* from_code, from_source: the version that is running, its library's hash and its source's;
  * from_schema, from_text: schema hash and layout of the running program; or

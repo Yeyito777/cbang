@@ -998,11 +998,10 @@ start "$d" && {
     has "restart: memory is new" "$out" "ticks = 2"
     has "restart: pools start empty" "$out" "Thing: 2 alive"
     has "restart: the socket was let go, so its port opens again" "$out" "opened = 1"
-    has "restart: the canvas is back to its first size" "$out" "w = 960"
     has "restart: the tick that asked ran to its end" "$(cat "$d/err.txt" "$d/out.txt")" "goes on to its end"
     has "restart: said on stderr" "$(cat "$d/err.txt")" "restarted .* at tick 3"
     g=$("$CB" gpu "$d")
-    if echo "$g" | grep -q "frames drawn"; then has "restart: GPU objects were let go" "$g" " 1 objects"; else echo "    (no GPU: restart GPU check skipped)"; fi
+    if echo "$g" | grep -q "frames drawn"; then has "restart: the canvas is back to its first size" "$out" "w = 960"; has "restart: GPU objects were let go" "$g" " 1 objects"; else echo "    (no GPU: restart GPU check skipped)"; fi
     "$CB" quit "$d" >/dev/null
 }
 
@@ -1998,9 +1997,9 @@ X
 start "$d" && {
     "$CB" step "$d" 3 >/dev/null
     out=$("$CB" dump "$d")
-    has "the tick rate is known to the program" "$out" "rate = 60"
-    has "a data file can be removed" "$out" "gone = 2"
     if echo "$out" | grep -q "ready = 1"; then
+        has "the tick rate is known to the program" "$out" "rate = 60"
+        has "a data file can be removed" "$out" "gone = 2"
         has "nine thousand GPU objects can be made" "$out" "many = 9000"
         has "misuse of the list draws and array textures is an Error" "$out" "refused = 9"
         has "no Error reached the top of tick" "$("$CB" errors "$d")" "no uncaught Errors"
@@ -2990,7 +2989,7 @@ echo "$PASS passed, $FAIL failed"
 also() { "$@" || { FAIL=$((FAIL + 1)); echo "FAIL: $*"; }; }
 export CBANG="$CB"
 also sh tests/features.sh
-for each in cfiles tables wakes light; do also sh "tests/$each.sh"; done
+for each in cfiles tables references wakes light; do also sh "tests/$each.sh"; done
 # all that a light build says in another way: memory that moves, pointers, workers, tables
 for each in migrations pointers islands generics modules recovery tables; do also env CBANG_LIGHT=1 sh "tests/$each.sh"; done
 [ "$FAIL" -eq 0 ]

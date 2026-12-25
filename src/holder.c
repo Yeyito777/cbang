@@ -226,7 +226,9 @@ static const char *err_name(const CbModule *m, int code) {
     return "Error";
 }
 
-static void log_entry_error(CbCtx *c, int code, const char *where) {
+/* They can come from any thread (h_export_error). */
+static pthread_mutex_t errlog_lock = PTHREAD_MUTEX_INITIALIZER;
+static void log_error(CbCtx *c, int code, const char *where) {
     err_total++;
     const char *fn = c->err_fn ? c->err_fn : "?";
     int line = c->err_code == code ? c->err_line : 0;
@@ -252,6 +254,17 @@ static void log_entry_error(CbCtx *c, int code, const char *where) {
     snprintf(e->fn, sizeof e->fn, "%s", fn);
     snprintf(e->where, sizeof e->where, "%s", where);
     fprintf(stderr, "cbang: %s returned Error %s, raised in %s at line %d (tick %ld)\n", where, e->name, e->fn, e->line, tick_no);
+}
+
+static void log_entry_error(CbCtx *c, int code, const char *where) {
+    pthread_mutex_lock(&errlog_lock);
+    log_error(c, code, where);
+    pthread_mutex_unlock(&errlog_lock);
+}
+static void h_export_error(CbCtx *c, int32_t code, const char *name) {
+    char where[80];
+    snprintf(where, sizeof where, "%s (called from C)", name);
+    log_entry_error(c, code, where);
 }
 
 /* Only the holder's tick entry may contain a phase. As for an uncaught
@@ -1667,6 +1680,7 @@ static void swap_finish(Lib nl, double load_ms, Buf *reply) {
         buf_puts(reply, "refused: this build was made against a different running version; run cbang apply again\n");
         return;
     }
+    cfiles_carry(&nl, cur.m, ctx.state, 1);
     const char *from = nl.m->from_schema_hash;
     if (migration_v2(nl.m)) from += sizeof CB_MIG_V2 - 1;
     int same = !strcmp(nl.m->schema_hash, cur.m->schema_hash);
@@ -1698,11 +1712,14 @@ static void swap_finish(Lib nl, double load_ms, Buf *reply) {
     }
     free(ctx.depth);
     ctx.depth = depth;
+    cfiles_carry(&nl, nl.m, ctx.state, 0);
     cfiles_swap(&nl);
     retire_module(cur.dl);
+    pthread_mutex_lock(&errlog_lock);
     cur = nl;
     nerrlog = 0;
     err_total = 0;
+    pthread_mutex_unlock(&errlog_lock);
     SwapRec *r = &swaps[nswaps++ % 8];
     r->tick = tick_no;
     r->load_ms = load_ms;
@@ -1797,13 +1814,15 @@ static void do_schema(Buf *b) {
 }
 
 static void do_errors(Buf *b) {
-    if (!nerrlog) { buf_puts(b, "no uncaught Errors since the last swap\n"); return; }
-    buf_printf(b, "%ld uncaught Errors since the last swap:\n", err_total);
+    pthread_mutex_lock(&errlog_lock);
+    if (!nerrlog) buf_puts(b, "no uncaught Errors since the last swap\n");
+    else buf_printf(b, "%ld uncaught Errors since the last swap:\n", err_total);
     for (int i = 0; i < nerrlog; i++) {
         ErrEntry *e = &errlog[i];
         buf_printf(b, "  %s raised in %s at line %d, returned from %s: %ld times (ticks %ld to %ld)\n", e->name, e->fn, e->line, e->where,
                    e->count, e->first_tick, e->last_tick);
     }
+    pthread_mutex_unlock(&errlog_lock);
 }
 
 /* ---------- control socket ---------- */
@@ -2568,33 +2587,7 @@ static void do_restart(void) {
     floor_publish();
 }
 
-/* compiles the program and loads it: before the window opens with no window, after it with one */
-static int prepare(const char *dir) {
-    CompileResult res;
-    int cached = !cb_compile_cached(dir, &res);
-    if (!cached) {                      /* by a process of its own: what the compiler takes, 60 MB and more, is not given back */
-        char *argv[] = { (char *)self_path(), "--cbang", "compile", (char *)dir, NULL };
-        pid_t pid;
-        if (!posix_spawn(&pid, self_path(), NULL, NULL, argv, environ)) {
-            while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) { }
-            cached = !cb_compile_cached(dir, &res);
-        }
-    }
-    if (!cached && cb_compile(dir, NULL, NULL, NULL, NULL, 0, &res)) {        /* here, where it says what is wrong */
-        fputs(cb_diag.p ? cb_diag.p : "", stderr);
-        fprintf(stderr, "cbang: %s does not compile\n", dir);
-        return 1;
-    }
-    char assets_id[17];
-    if (cb_snapshot_assets(dir, assets_id) || !(assets = cb_manifest_load(dir, assets_id))) {
-        fputs(cb_diag.p ? cb_diag.p : "", stderr);
-        fprintf(stderr, "cbang: cannot snapshot %s/changeable/assets\n", dir);
-        return 1;
-    }
-    Buf why = { 0 };
-    buf_puts(&why, "");
-    if (lib_open(res.lib_path, &cur, &why)) { fprintf(stderr, "cbang: %s\n", why.p); return 1; }
-
+static void fill_host(void) {
     memset(&host, 0, sizeof host);
     host.alloc = h_alloc;
     host.free_ = h_free;
@@ -2625,6 +2618,7 @@ static int prepare(const char *dir) {
     host.tick_wait_frame = h_tick_wait_frame;
     host.tick_early = h_tick_early;
     host.tick_wait_fd = h_tick_wait_fd;
+    host.export_error = h_export_error;
     host.refresh_us = h_refresh_us;
     host.closing = h_closing;
     host.exit_status = h_exit_status;
@@ -2651,6 +2645,56 @@ static int prepare(const char *dir) {
 
     memset(&ctx, 0, sizeof ctx);
     ctx.host = &host;
+}
+
+/* `cbang --main FILE.c DIR`: the program's code with the main() of a file beside it, and that is what runs,
+ * on this thread. The program's globals are as before init. No window, no socket, no ticks. */
+int cb_run_main(const char *lib, const char *dir, int argc, char **argv) {
+    Buf why = { 0 };
+    buf_puts(&why, "");
+    static RunOpts none;
+    run_opts = &none;
+    prog_dir = dir;
+    unsafe_allowed = 1;
+    if (lib_open(lib, &cur, &why)) { fprintf(stderr, "cbang: %s\n", why.p); return 126; }
+    int (**entry)(int, char **, char **) = (int (**)(int, char **, char **))dlsym(cur.dl, "cbang_main");
+    if (!entry) { fprintf(stderr, "cbang: %s has no main()\n", lib); return 126; }
+    fill_host();
+    ctx.budget = tick_budget;
+    ctx.depth = calloc((size_t)(cur.m->ndepth ? cur.m->ndepth : 1), sizeof *ctx.depth);
+    if (!ctx.depth || fresh_memory()) { fprintf(stderr, "cbang: no memory for %s\n", dir); return 126; }
+    cfiles_first();
+    return (*entry)(argc, argv, environ);
+}
+
+/* compiles the program and loads it: before the window opens with no window, after it with one */
+static int prepare(const char *dir) {
+    CompileResult res;
+    int cached = !cb_compile_cached(dir, &res);
+    if (!cached) {                      /* by a process of its own: what the compiler takes, 60 MB and more, is not given back */
+        char *argv[] = { (char *)self_path(), "--cbang", "compile", (char *)dir, NULL };
+        pid_t pid;
+        if (!posix_spawn(&pid, self_path(), NULL, NULL, argv, environ)) {
+            while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) { }
+            cached = !cb_compile_cached(dir, &res);
+        }
+    }
+    if (!cached && cb_compile(dir, NULL, NULL, NULL, NULL, 0, &res)) {        /* here, where it says what is wrong */
+        fputs(cb_diag.p ? cb_diag.p : "", stderr);
+        fprintf(stderr, "cbang: %s does not compile\n", dir);
+        return 1;
+    }
+    char assets_id[17];
+    if (cb_snapshot_assets(dir, assets_id) || !(assets = cb_manifest_load(dir, assets_id))) {
+        fputs(cb_diag.p ? cb_diag.p : "", stderr);
+        fprintf(stderr, "cbang: cannot snapshot %s/changeable/assets\n", dir);
+        return 1;
+    }
+    Buf why = { 0 };
+    buf_puts(&why, "");
+    if (lib_open(res.lib_path, &cur, &why)) { fprintf(stderr, "cbang: %s\n", why.p); return 1; }
+
+    fill_host();
     if (fresh_memory()) { fprintf(stderr, "cbang: out of memory\n"); return 1; }
     return 0;
 }
