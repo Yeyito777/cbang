@@ -193,6 +193,9 @@ void init() {
     print("hash", try hash("hello"), BASIS, TOP, ALL);
     uint u = 1; u -= 2; print("wrap", u, u + 2, u * 2, -5u, ~0u, u / 2, u % 10, u >> 28, u << 4, 1u << 33);
     ulong w = 0; w -= 1; print("wide", w, w / 3, w >> 60, w % 10, (long)w, TOP > 1, TOP / 2 > 1uL);
+    int slots[] = {10, 20, 30, 40};
+    print("folded", (ALL << 1) >> 31, slots[(int)((ALL << 1) >> 31)]);
+    switch (1uL) { case TOP >> 63: print("unsigned case"); }
     print("compare", u > 5, 5u < u, 0x80000000u > 1, (int)0x80000000u < 1, u == ALL);
     text[0] = 65535; text[1] = (ushort)65537; try text[short] = (ushort)-1; text[0] += 2;
     print("ushort", text[0], text[1], text[3], try total(text));
@@ -212,6 +215,8 @@ has "$out" 'defaults -5 -300 65535 4000000000 18446744073709551615 -300'
 has "$out" 'hash 1335831723 2166136261 9223372036854775808 4294967295'
 has "$out" 'wrap 4294967295 1 4294967294 4294967291 4294967295 2147483647 5 15 4294967280 2'
 has "$out" 'wide 18446744073709551615 6148914691236517205 15 5 -1 true true'
+has "$out" 'folded 1 20'
+has "$out" 'unsigned case'
 has "$out" 'compare true true true true true'
 has "$out" 'ushort 1 1 65535 65537'
 has "$out" 'small 100 -12768 65535 -1276800 65536'

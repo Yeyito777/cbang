@@ -640,7 +640,11 @@ static int const_eval(Expr *e, CV *out, int quiet) {
     CV a, b;
     memset(out, 0, sizeof *out);
     switch (e->kind) {
-    case EX_LONG: out->kind = TY_LONG; out->i = e->ival; return 1;
+    case EX_LONG:
+        /* After type checking, named uint and ulong constants are EX_LONG too. */
+        out->kind = e->type ? e->type->kind : TY_LONG;
+        out->i = e->ival;
+        return 1;
     case EX_DOUBLE: out->kind = TY_DOUBLE; out->f = e->fval; return 1;
     case EX_INT: out->kind = TY_INT; out->i = (int32_t)e->ival; return 1;
     case EX_FLOAT: out->kind = TY_FLOAT; out->f = e->fval; return 1;
