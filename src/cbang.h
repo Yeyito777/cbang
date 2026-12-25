@@ -26,6 +26,8 @@ void buf_puts(Buf *b, const char *s);
 void buf_putn(Buf *b, const char *s, size_t n);
 char *read_file(const char *path, size_t *len);
 int write_file(const char *path, const char *data, size_t len);
+extern int cb_leaks_wanted;
+char *process_name(void);     /* in the name of a file that only this process writes */
 uint64_t fnv1a(const void *data, size_t n, uint64_t h);
 #define FNV_SEED 1469598103934665603ULL
 void hash_hex(uint64_t h, char out[17]);
@@ -168,7 +170,7 @@ enum { EX_INT, EX_FLOAT, EX_BOOL, EX_NULL, EX_STR, EX_IDENT, EX_FIELD, EX_INDEX,
        EX_UNARY, EX_BINARY, EX_CAST, EX_NEW, EX_TRY, EX_CATCH, EX_COND, EX_VIEW, EX_LONG, EX_DOUBLE,
        EX_ADDR, EX_DEREF, EX_SIZEOF, EX_NEWMEM, EX_RESIZE, EX_PART,
        EX_CALLP };          /* a call through a pointer to a C function, `a` */
-enum { SP_NONE, SP_LEN, SP_COPY, SP_FILL, SP_PUSH, SP_RESIZE, SP_VIEW, SP_MACRO };
+enum { SP_NONE, SP_LEN, SP_COPY, SP_FILL, SP_PUSH, SP_RESIZE, SP_VIEW, SP_MACRO, SP_MIN, SP_MAX };
 enum { ID_VAR, ID_GLOBAL, ID_CONST, ID_ENUM, ID_ERR, ID_BUILTIN, ID_C, ID_FUNC, ID_TABLE };
 
 typedef struct Builtin {

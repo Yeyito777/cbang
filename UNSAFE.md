@@ -52,7 +52,9 @@ stand alone, and is then not checked:
 - `(int)x` and `(long)x` of a `float` or `double` are the processor's, whatever
   that gives for a number that does not fit.
 
-With `try` or `catch` they are checked as ever: `int v = a[i] catch 0;`.
+With `try` or `catch` they are checked as ever: `int v = a[i] catch 0;`. Only the address
+`&a[i]` that a call is given is not, since nothing is read there: in `f(&d[0], len(d)) catch -1`
+the `catch` is for `f`, and `d` may be empty.
 Allocation, `push` and every call to the floor always need one.
 
 `unsafe byte buf[4096];` declares a local that is not cleared first.

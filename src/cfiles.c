@@ -454,11 +454,6 @@ static const char *sum_of(const CfBuild *b, const Unit *u, uint64_t pp) {
     return xfmt("%s/%s.sum", b->cache, hex(fnv1a(&pp, sizeof pp, h)));
 }
 
-static int put_file(const char *path, const char *text, size_t n) {     /* whole, or not at all */
-    char *tmp = xfmt("%s.%d", path, (int)getpid());
-    return write_file(tmp, text, n) || rename(tmp, path);
-}
-
 static int job_read(CfBuild *b, int i) {
     Unit *u = &b->u[i];
     if ((u->pp = read_dep(b, u)) && file_exists(sum_of(b, u, u->pp))) return 0;
@@ -473,7 +468,7 @@ static int job_read(CfBuild *b, int i) {
         CUnit *c = cf_open(u->path, text, n, &o);
         if (c->nerr) { fail(b, i, xfmt("%s\n(cbang could not read this C)", c->err)); return 1; }
         char *s = cf_summary(c, &o);
-        if (put_file(sum, s, strlen(s))) { fail(b, i, xfmt("cannot write %s", sum)); return 1; }
+        if (write_file(sum, s, strlen(s))) { fail(b, i, xfmt("cannot write %s", sum)); return 1; }
     }
     return write_dep(b, u, text, n, i) != 0;
 }
@@ -683,9 +678,13 @@ static void old_files(const char *dir) {        /* what no build has used for a 
     struct dirent *de;
     time_t now = time(NULL);
     while ((de = readdir(d))) {
-        if (de->d_name[0] == '.') continue;
         char *path = xfmt("%s/%s", dir, de->d_name);
         struct stat st;
+        if (de->d_name[0] == '.') {         /* of a build that was stopped */
+            if (!strncmp(de->d_name, ".tmp", 4) && !stat(path, &st) && now - st.st_mtime > 86400) sh(xfmt("rm -rf '%s'", path));
+            free(path);
+            continue;
+        }
         if (!stat(path, &st) && S_ISREG(st.st_mode) && now - st.st_mtime > 7 * 86400) unlink(path);
         free(path);
     }
@@ -737,7 +736,7 @@ static int job_names(CfBuild *b, int i) {
     char *text = read_file(pp_path(b, u), &n);
     if (!text) { fail(b, i, xfmt("%s: cannot be read", u->path)); return 1; }
     u->pp = 1;
-    return write_dep(b, u, text, n, i) || put_file(kept_text(b, u), text, n);
+    return write_dep(b, u, text, n, i) || write_file(kept_text(b, u), text, n);
 }
 static int make_cache(CfBuild *b, const char *bin) {
     char root[4096];
@@ -745,11 +744,11 @@ static int make_cache(CfBuild *b, const char *bin) {
     if (!realpath(bin, root)) { diag(nowhere, "cannot find %s", bin); return -1; }
     b->cache = xfmt("%s/c", root);
     mkdir(b->cache, 0755);
-    b->tmp = xfmt("%s/.tmp%d", b->cache, (int)getpid());
+    b->tmp = xfmt("%s/.tmp%s", b->cache, process_name());
     if (mkdir(b->tmp, 0700) && errno != EEXIST) { diag(nowhere, "cannot write into %s", b->cache); return -1; }
     size_t n;           /* for what cfb_add gives; as it was, if it is the same: everything that includes it is compiled again otherwise */
     char *rt = xfmt("%s/cbang_rt.h", b->cache), *was = read_file(rt, &n);
-    if ((!was || n != cb_rt_h_len || memcmp(was, cb_rt_h, n)) && put_file(rt, (const char *)cb_rt_h, cb_rt_h_len)) { diag(nowhere, "cannot write %s", rt); return -1; }
+    if ((!was || n != cb_rt_h_len || memcmp(was, cb_rt_h, n)) && write_file(rt, (const char *)cb_rt_h, cb_rt_h_len)) { diag(nowhere, "cannot write %s", rt); return -1; }
     free(was);
     return 0;
 }
@@ -930,7 +929,7 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
     static const char fewer[] = "{ global: cbang_module; cbang_*; cb_cfiles; local: *; };\n";
     if (b->nextra) map = xfmt("%s/exports.main", b->cache);
     const char *names = b->nextra ? fewer : exports;
-    if (write_file(rsp, l.p, l.n) || put_file(map, names, strlen(names))) { diag(nowhere, "cannot write into %s", b->cache); goto out; }
+    if (write_file(rsp, l.p, l.n) || write_file(map, names, strlen(names))) { diag(nowhere, "cannot write into %s", b->cache); goto out; }
     const char *ld = !sh("command -v ld.lld > /dev/null 2>&1") ? " -fuse-ld=lld" : !sh("command -v mold > /dev/null 2>&1") ? " -fuse-ld=mold" : "";
     *link = xfmt(" '@%s'%s -Wl,-Bsymbolic,-z,defs,--version-script='%s',-soname,%s.so,-rpath,'$ORIGIN'%s", rsp, ld, map, code, b->nextra ? ",-z,muldefs" : "");
     *notes = note.p;
@@ -959,7 +958,7 @@ int cfb_built(CfBuild *b, const char *bin, const char *code) {
         p->nlibs = n;
     }
     char *s = xfmt(STATE "%s", cl_save(p));
-    if (put_file(xfmt("%s/%s.cstate", bin, code), s, strlen(s))) return -1;
+    if (write_file(xfmt("%s/%s.cstate", bin, code), s, strlen(s))) return -1;
     if (b->from) old_versions(bin, p, code, b->from);
     return 0;
 }

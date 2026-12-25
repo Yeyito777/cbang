@@ -767,6 +767,19 @@ static Lin builtin(Expr *e, Lin *v, Lin *len) {
     return any(e->type);
 }
 
+static Lin min_max(Expr *e, Lin a, Lin b) {
+    if (!whole(e->type)) return NONE;
+    if (a.n < 0) a = any(e->type);
+    if (b.n < 0) b = any(e->type);
+    int least = e->special == SP_MIN;
+    if (prove_le(a, b)) return least ? a : b;
+    if (prove_le(b, a)) return least ? b : a;
+    Range x = range(a), y = range(b);
+    Lin r = least ? fresh(x.lo < y.lo ? x.lo : y.lo, x.hi < y.hi ? x.hi : y.hi) : fresh(x.lo > y.lo ? x.lo : y.lo, x.hi > y.hi ? x.hi : y.hi);
+    if (least) { assume_le(r, a); assume_le(r, b); } else { assume_le(a, r); assume_le(b, r); }
+    return r;
+}
+
 static Lin call(Expr *e) {
     step();
     if (e->special == SP_LEN) {
@@ -815,6 +828,7 @@ static Lin call(Expr *e) {
         if (e->nargs == 5 && v[4].n >= 0 && prove(times(v[4], -1))) assume_le(r, v[4]);
         return r;
     }
+    if (e->special == SP_MIN || e->special == SP_MAX) return min_max(e, v[0], v[1]);
     if (e->special == SP_FILL) {
         Expr *a = e->args[0];
         Row *r = a->kind == EX_VIEW ? row_of(a->a) : NULL;
@@ -1064,6 +1078,12 @@ static int still(Expr *e, const char *w, Lin *out) {
         return 1;
     }
     case EX_CALL:
+        if (e->special == SP_MIN || e->special == SP_MAX) {
+            Lin a, b;
+            if (!whole(e->type) || !still(e->args[0], w, &a) || !still(e->args[1], w, &b)) return 0;
+            *out = min_max(e, a, b);
+            return out->n >= 0 && !dead;
+        }
         if (e->special != SP_LEN) return 0;
         if (e->args[0]->type->kind != TY_ARRAY && e->args[0]->kind != EX_IDENT) return 0;
         if (e->args[0]->type->kind == TY_VECTOR) { int p = place_at(P_VECLEN, e->args[0]->field); if (p < 0 || w[p]) return 0; }

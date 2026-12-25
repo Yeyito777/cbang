@@ -202,10 +202,17 @@ static Init *parse_init(void) {
     return in;
 }
 
+/* how many tokens the name at k takes: 3 for M::T, else 1 */
+static int member_name_at(int k) {
+    return peekn(k)->kind == T_IDENT && is_tok(peekn(k + 1), "::") && peekn(k + 2)->kind == T_IDENT ? 3 : 1;
+}
+
 /* `new T[n]`, for unsafe code: n of any type, beside `new Struct` for a handle */
 static int new_memory(void) {
-    Token *t = peek(), *n = peekn(1);
-    return is_type_kw(t) || (t->kind == T_IDENT && (is_tok(n, "[") || is_tok(n, "*") || (is_tok(n, "@") && (is_tok(peekn(2), "[") || is_tok(peekn(2), "*")))));
+    Token *t = peek();
+    int k = member_name_at(0);
+    Token *n = peekn(k);
+    return is_type_kw(t) || (t->kind == T_IDENT && (is_tok(n, "[") || is_tok(n, "*") || (is_tok(n, "@") && (is_tok(peekn(k + 1), "[") || is_tok(peekn(k + 1), "*")))));
 }
 
 static int starts_decl(void) {
@@ -353,7 +360,7 @@ static int pointer_cast(void) {
     if (!at("(")) return 0;
     int k = is_tok(peekn(1), "const") ? 2 : 1;
     if (peekn(k)->kind != T_IDENT && !is_type_kw(peekn(k))) return 0;
-    k++;
+    k += member_name_at(k);
     if (is_tok(peekn(k), "@")) k++;
     if (!is_tok(peekn(k), "*")) return 0;
     while (is_tok(peekn(k), "*")) k++;
@@ -953,7 +960,7 @@ static void parse_toplevel(void) {
         expect(";");
         return;
     }
-    int const_pointer = at("const") && is_tok(peekn(is_tok(peekn(2), "@") ? 3 : 2), "*");     /* a global `const T* p` */
+    int named = 1 + member_name_at(1), const_pointer = at("const") && is_tok(peekn(named + is_tok(peekn(named), "@")), "*");    /* a global `const T* p` */
     if (!const_pointer && accept("const")) {
         ConstDecl *cd = xalloc(sizeof *cd);
         cd->type = parse_type();
@@ -1032,7 +1039,7 @@ static void parse_toplevel(void) {
     }
     if (is_main && !is_export) diag(t->loc, "`main` belongs to `export`: a function that C calls on the program's own thread only");
     if (is_export && is_extern) { diag(t->loc, "a function is C's (`extern`) or for C (`export`), not both"); is_export = 0; }
-    if (!is_type_kw(peek()) && peek()->kind != T_IDENT && !((is_unsafe || const_pointer) && at("const"))) {
+    if (!is_type_kw(peek()) && peek()->kind != T_IDENT && !((is_unsafe || is_export || const_pointer) && at("const"))) {
         diag(t->loc, "expected a declaration but found '%s'", t->text);
         panic_stop = 1;
         return;

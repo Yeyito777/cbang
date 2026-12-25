@@ -61,8 +61,7 @@ static void walk(const char *root, const char *rel, const char *store) {
         cb_content_hash(data, len, e.hash);
         char *dest = xfmt("%s/%s", store, e.hash);
         if (!file_exists(dest)) {
-            char *tmp = xfmt("%s.tmp%d", dest, (int)getpid());
-            if (write_file(tmp, data, len) || rename(tmp, dest)) diag(none, "cannot store asset %s", name);
+            if (write_file(dest, data, len)) diag(none, "cannot store asset %s", name);
         }
         free(data);
         PUSH(entries, nentries, e);
@@ -92,8 +91,7 @@ int cb_add_warm_asset(const char *dir, int index, const char *text) {
         if (!strcmp(entries[i].hash, e.hash)) return 0;
     char *dest = xfmt("%s/binary/assets/%s", dir, e.hash);
     if (!file_exists(dest)) {
-        char *tmp = xfmt("%s.tmp%d", dest, (int)getpid());
-        if (write_file(tmp, text, e.size) || rename(tmp, dest)) return -1;
+        if (write_file(dest, text, e.size)) return -1;
     }
     PUSH(entries, nentries, e);
     return 0;

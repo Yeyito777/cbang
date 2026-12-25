@@ -1,9 +1,17 @@
 #include "cbang.h"
+#include <sys/random.h>          /* getentropy */
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
+
+/* cbang keeps what it makes until it ends. Built with ASan it says so to the leak check, which is then for the
+ * programs that run with --main, whose own leaks are looked for. */
+int cb_leaks_wanted;
+int __lsan_is_turned_off(void);
+__attribute__((visibility("default"), used)) int __lsan_is_turned_off(void) { return !cb_leaks_wanted; }
 
 void *xalloc(size_t n) {
     void *p = calloc(1, n ? n : 1);
@@ -74,12 +82,25 @@ char *read_file(const char *path, size_t *len) {
     return p;
 }
 
+/* The pid is not enough: in two containers on one directory it is the same. */
+char *process_name(void) {
+    static uint32_t some;
+    uint32_t mine = __atomic_load_n(&some, __ATOMIC_RELAXED), none = 0;
+    if (!mine) {
+        if (getentropy(&mine, sizeof mine)) mine = (uint32_t)time(NULL);
+        mine |= 1;
+        if (!__atomic_compare_exchange_n(&some, &none, mine, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) mine = none;
+    }
+    return xfmt("%d-%08x", (int)getpid(), mine);
+}
+
 /* whole or not at all: the file is written beside its place and moved in, so a
  * process stopped half-way (a window closed during the compile) leaves no part of one */
 int write_file(const char *path, const char *data, size_t len) {
     static unsigned serial;
-    char tmp[4200];
-    snprintf(tmp, sizeof tmp, "%s.tmp%d.%u", path, (int)getpid(), __atomic_add_fetch(&serial, 1, __ATOMIC_RELAXED));
+    char tmp[4200], *me = process_name();
+    snprintf(tmp, sizeof tmp, "%s.tmp%s.%u", path, me, __atomic_add_fetch(&serial, 1, __ATOMIC_RELAXED));
+    free(me);
     FILE *f = fopen(tmp, "wb");
     if (!f) return -1;
     size_t w = fwrite(data, 1, len, f);

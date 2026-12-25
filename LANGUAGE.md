@@ -228,8 +228,8 @@ try parse(packet[20:]);
 ```
 
 Text is an array of `byte`. A string literal is a `const byte[]`, and a
-character literal such as `'a'` is an `int`. In both, `\n`, `\r`, `\t`, `\e` (escape, 27), `\0`,
-`\\`, `\"` and `\'` stand for those characters:
+character literal such as `'a'` is an `int`. In both, `\n`, `\r`, `\t`, `\f`, `\e` (escape, 27), `\0`,
+`\\`, `\"` and `\'` stand for those characters, and `\x` with two hex digits for any byte (`\x7f`):
 
 ```c
 byte name[16];
@@ -1360,6 +1360,9 @@ plays out, and `time_ms()` keeps counting from the process's start. It never
 fails, and works with no window too; a `quit()` in the same tick wins.
 
 **Other**: `print(...)` for strings and values, and the usual functions on
+`min(a, b)` and `max(a, b)` take any two numbers that `a < b` takes, and give the type that `a + b` has.
+A function of your own with that name is the one that is called.
+
 `float` and `double`: `sqrt sin cos tan asin acos atan atan2 pow exp log log2 fmod floor
 ceil round fabs fmin fmax`, with `abs` for `int` and `long`.
 

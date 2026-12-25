@@ -116,12 +116,22 @@ Token *cb_lex(const char *file, const char *src, int *ntok) {
             while (*p && *p != q && *p != '\n') {
                 char ch = *p++;
                 if (ch == '\\') {
-                    char e = *p++;
+                    char e = *p;
+                    if (!e || e == '\n') break;         /* unterminated, said below */
+                    p++;
                     switch (e) {
                     case 'n': ch = '\n'; break;
                     case 't': ch = '\t'; break;
                     case 'r': ch = '\r'; break;
+                    case 'f': ch = '\f'; break;
                     case 'e': ch = 27; break;
+                    case 'x': {
+                        int v = 0, k = 0;
+                        for (; k < 2 && isxdigit((unsigned char)*p); k++, p++) v = v * 16 + (*p <= '9' ? *p - '0' : (*p | 32) - 'a' + 10);
+                        if (k < 2) diag(t.loc, "\\x takes two hex digits, as in \\x0c");
+                        ch = (char)v;
+                        break;
+                    }
                     case '0': ch = 0; break;
                     case '\\': ch = '\\'; break;
                     case '"': ch = '"'; break;
