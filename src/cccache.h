@@ -1,0 +1,20 @@
+/* cccache.h: what the C compiler made, by the hash of all that decided it (cccache.c). */
+#ifndef CCCACHE_H
+#define CCCACHE_H
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct { uint32_t h[8]; unsigned char part[64]; size_t n; uint64_t len; } CbSha;
+void cb_sha_begin(CbSha *s);
+void cb_sha_add(CbSha *s, const void *data, size_t n);     /* one part of a key: ("ab", "c") is not ("a", "bc") */
+void cb_sha_end(CbSha *s, char hex[65]);
+
+/* What the compiler `cc` with these flags is: has to be a part of every key. NULL if it cannot be told: then keep nothing. */
+const char *cb_cc_identity(const char *cc, const char *flags, const char *rt_path);
+
+/* key: from cb_sha_end. su_path may be NULL. */
+int cb_cache_get(const char *key, const char *o_path, const char *su_path);     /* 0: there, and both are written */
+void cb_cache_put(const char *key, const char *o_path, const char *su_path);
+int cb_cache_lock(const char *key);         /* -1: another process is making it now */
+void cb_cache_unlock(const char *key);
+#endif

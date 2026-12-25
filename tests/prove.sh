@@ -26,6 +26,7 @@ int outside(const byte[] a, int n) { int s = 0; for (int i = 0; i < n; i++) { s 
 int inside(const byte[] a, int n) { int s = 0; for (int i = 0; i < n; i++) { s += a[i] catch 1; } return s; }
 int caught(const byte[] a, int n) { int s = 0; for (int k = 0; k < 2; k++) { s += outside(a, n) catch 100; } return s; }
 int with_calls(int n) { int s = 0; for (int i = 0; i < n; i++) { s += try plain(3); } return s; }
+int looks(const byte[] a, int n) { int s = 0; for (int i = 0; i < n; i++) { s += find(a, 9); } return s; }
 int sees(int n) { int s = 0; for (int i = 0; i < n; i++) { s = budget_left(); } return s; }
 int here(const byte[] a, int n) { int s = 0; for (int i = 0; i < n; i++) { last = a[i] catch 77; if (last == 77) { s = 1; break; } } return s; }
 depth(9) int deep(int n) { if (n == 0) { return 0; } int s = 0; for (int i = 0; i < 2; i++) { s++; } return s + (try deep(n - 1)); }
@@ -44,6 +45,7 @@ void init() {
     b = budget_left(); r = try here(a, 11); try spent("here", b);
     b = budget_left(); r = try with_calls(5); try spent("with_calls", b);
     b = budget_left(); r = try sees(5); print("sees", b - r); try
+    b = budget_left(); try looks(a, 7); try spent("looks", b);
     b = budget_left(); total = 0; for (Box@ x in Box) { total++; if (total == 3) { break; } } try spent("each", b);
     b = budget_left(); r = try deep(4); try spent("deep", b);
 }
@@ -54,7 +56,7 @@ void tick() {
 }
 X
 run 2
-for want in 'plain 1000' 'leave 50' 'give_up 70' 'nested 80' 'outside 10' 'r -1' 'inside 13' 'r 3' 'caught 22' 'r 200' 'here 10' 'with_calls 20' 'sees 4' 'each 2' 'deep 13' 'never OutOfBudget 0' 'calling OutOfBudget'; do says "$want"; done
+for want in 'plain 1000' 'leave 50' 'give_up 70' 'nested 80' 'outside 10' 'r -1' 'inside 13' 'r 3' 'caught 22' 'r 200' 'here 10' 'with_calls 20' 'looks 14' 'sees 4' 'each 2' 'deep 13' 'never OutOfBudget 0' 'calling OutOfBudget'; do says "$want"; done
 
 # ---------- each proof, and beside it the same with one thing wrong ----------
 # ok_...: nothing is left to check. The others: the Error comes, at the round and with the writes before it as ever.
@@ -135,6 +137,11 @@ int two_callers() { got = try takes(15); return try takes(16); }
 int part(const byte[] a, int i, int n) { return try ok_sum(a[i:n]); }
 int while_shrinks(int n) { got = 0; int i = 0; while (i < n) { got += 1; got += 0 * try T[i]; n -= 1; i += 3; if (i > 9) { n = 100; } } return got; }
 int shift(int x) { return try T[x >> 28]; }
+int ok_found(const byte[] a, int b) { int i = find(a, b); return i < 0 ? -7 : try a[i]; }
+int ok_any(const byte[] a, int from) { int i = find_any(a, STEP, from); return i < 0 ? -7 : try a[i]; }
+int found_text(const byte[] a, const byte[] t) { int i = find(a, t); return i < 0 ? -7 : try a[i]; }
+int ok_skip(const byte[] a) { int i = skip(a, STEP); return i < len(a) ? try a[i] : -7; }
+int skipped(const byte[] a, int from) { return try a[skip(a, a, from)]; }
 int ok_shift(int x) { return try T[(x >> 28) & 15] + try T[(int)((uint)x >> 28)]; }
 int narrow(int x) { short s = (short)x; if (x >= 0 && x < 100000) { return try wide[s]; } return -7; }
 int product(int a) { if (a < 0) { return -7; } int p = a * 4; if (p < 16) { return try T[p]; } return -8; }
@@ -252,6 +259,15 @@ while_shrinks(9) => 3 3
 while_shrinks(16) => OutOfBounds 7
 shift(2147483647) => 12 0
 shift(-1) => OutOfBounds 0
+ok_found(a, 6) => 6 0
+ok_found(a, 9) => -7 0
+ok_any(a, 2) => 4 0
+ok_any(a, -1) => -7 0
+found_text(a, a[5:]) => 6 0
+found_text(a, a[6:]) => 1 0
+found_text(a[2:2], a[2:2]) => OutOfBounds 0
+ok_skip(a) => 1 0
+skipped(a, 3) => OutOfBounds 0
 ok_shift(-1) => 40 0
 narrow(299) => 299 0
 narrow(65535) => OutOfBounds 0

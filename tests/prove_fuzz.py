@@ -118,6 +118,9 @@ class Gen:
         if k < .60 and s.arr_bytes():
             a = s.pick(s.arr_bytes()); f = s.pick(['get_int', 'get_short'])
             return f'try {s.place()} = {f}({a}, {s.index(a)});'
+        if k < .605 and s.arr_bytes():
+            a = s.pick(s.arr_bytes()); f = s.pick([f'find({a}, {s.e(1)})', f'find({a}, {s.e(1)}, {s.e(1)})', f'find({a}, KB[1:3])', f'find({a}, KB[2:2], {s.e(1)})', f'find({a}, "I")', f'find_any({a}, KB, {s.e(1)})', f'skip({a}, KB)', f'skip({a}, "%Jo", {s.e(1)})', f'count({a}, {s.e(1)})', f'compare({a}, KB)'])
+            return f'try {s.place()} = {f};' if ':' in f else f'{s.place()} = {f};'
         if k < .61: return f'try {s.pick(["put_int", "put_short"])}(B, {s.index("B")}, {s.e(1)});'
         if k < .66 and s.funcs: return s.call()
         if k < .66: return f'g += {s.atom()};'

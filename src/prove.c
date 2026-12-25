@@ -748,6 +748,22 @@ static Lin builtin(Expr *e, Lin *v, Lin *len) {
         if (r.lo >= 0) return v[0];
         if (r.lo > kind_range(e->type).lo) return fresh(0, -r.lo > r.hi ? -r.lo : r.hi);
     }
+    int skip = !strcmp(n, "skip"), any_of = !strcmp(n, "find_any");
+    if (skip || any_of || !strcmp(n, "find")) {          /* a place in the first argument, `from` or after it; -1: not found */
+        Expr *what = e->args[1];
+        int text = !any_of && what->type->kind == TY_SLICE, ahead = e->nargs == 3 && v[2].n >= 0 && prove(times(v[2], -1));
+        Lin r = fresh(skip ? 0 : -1, CB_VIEW_MAX);
+        if (skip && ahead && prove_le(v[2], len[0])) assume_le(v[2], r);
+        if (skip || text) assume_le(more(r, !skip && what->kind == EX_STR && what->ival > 0), len[0]);
+        else assume_le(more(r, 1), len[0]);
+        return r;
+    }
+    if (!strcmp(n, "count")) {
+        Lin r = fresh(0, CB_VIEW_MAX);
+        assume_le(r, len[0]);
+        return r;
+    }
+    if (!strcmp(n, "compare")) return fresh(-1, 1);
     return any(e->type);
 }
 

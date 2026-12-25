@@ -11,7 +11,7 @@ static int in_expr(Expr *e) {
     if (e->kind == EX_NEW) return 1;
     if (e->kind == EX_CALL) {
         if (e->is_print || e->special == SP_PUSH || e->special == SP_RESIZE || e->special == SP_COPY || e->special == SP_FILL) return 1;
-        if (e->bi && (e->bi->cfmt ? strstr(e->bi->cfmt, "c->") != NULL : strncmp(e->bi->host, "cb_", 3) != 0)) return 1;
+        if (e->bi && (e->bi->cfmt ? strstr(e->bi->cfmt, "c->") || strstr(e->bi->cfmt, "(c,") : strncmp(e->bi->host, "cb_", 3) != 0)) return 1;
         if (e->fn && spends(e->fn)) return 1;
     }
     for (int i = 0; i < e->nargs; i++) if (in_expr(e->args[i])) return 1;

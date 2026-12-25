@@ -20,6 +20,10 @@ describes the language as implemented; keep it in step with the compiler.
   neither disturbs it; never `make clean` or delete `binary/` directories
   while one runs. To try a build without installing it:
   `make BIN=build/cbang-dev && CBANG=$PWD/build/cbang-dev sh tests/run.sh`.
+- In `src/emit.c`, write a global, a pool's or depth counter's number, or a
+  line only through its helper (`global_at`, `pool_of`, `vec_of`, `depth_of`,
+  `raised`): a light build has a name there. What a function's C names at file
+  scope needs a `decl`. `tests/light.sh` says when a change compiles too much.
 - A new floor function: add it to the end of `CbHost` in `src/rt.h` (never in
   the middle, never reorder), give its entry in the `builtins` table of
   `src/check.c` the next floor level, and raise `CB_FLOOR_LEVEL` in
