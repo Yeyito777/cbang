@@ -505,6 +505,7 @@ void init() { unsafe { tick_wait_fd(wake_fd()); } }
 void tick() { ticks++; unsafe { woken += wake_take(); } tick_wait(60000); }
 C
 cat > "$src/wake.c" <<'C'
+#define _GNU_SOURCE
 #include <pthread.h>
 #include <unistd.h>
 #include <fcntl.h>
