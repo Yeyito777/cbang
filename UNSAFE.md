@@ -74,6 +74,9 @@ Allocation, `push` and every call to the floor always need one.
 | `(T*)h` | the object of a handle |
 | `sizeof(T)` | an `int` |
 
+`const T**` leads to pointers that can be changed, to `T`s that cannot; `const T* const*`
+to pointers that cannot either, and `const T* const[] list` is a view of such, as a parameter.
+
 An array or a view is the address of its first element where a pointer is
 wanted, and text that of its first byte, with a zero after the last. `*(long*)&d`
 is the bits of `d`, and so is `double_bits(d)`; `bits_double(n)` goes back.

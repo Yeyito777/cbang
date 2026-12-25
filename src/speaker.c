@@ -19,7 +19,9 @@ static int64_t clock_ns(void) {
 
 /* ---- what is known of the delay ---- */
 
+#if defined(CB_PULSE) || defined(__APPLE__)
 static int up;                  /* atomic: it is open */
+#endif
 static int64_t last_heard;      /* when the last sample handed over is heard; 0: none was since the device was opened */
 static int64_t usual = GUESS * 1000000000LL / RATE;     /* the delay of late, for when nothing is open */
 

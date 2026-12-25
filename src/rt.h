@@ -626,7 +626,7 @@ static inline CbSlice cb_part(CbSlice s, int32_t at, int32_t n, size_t elem) {
 static inline int32_t cb_copy(CbCtx *c, CbSlice dst, CbSlice src, size_t elem) {
     uint32_t n = dst.n < src.n ? dst.n : src.n;
     c->budget -= (int64_t)(n * elem / 64) + 1;
-    memmove(dst.p, src.p, (size_t)n * elem);
+    if (n) memmove(dst.p, src.p, (size_t)n * elem);     /* an empty view may be of null, which memmove may not be given */
     return (int32_t)n;
 }
 /* C's text as a view: up to its zero, empty for NULL */
@@ -643,6 +643,16 @@ static inline int cb_textlen(CbSlice s) {
 }
 static inline int32_t cb_heq(CbHandle a, CbHandle b) { return a.idx == b.idx && a.gen == b.gen; }
 static inline int32_t cb_iabs(int32_t a) { return a < 0 ? cb_neg(a) : a; }
+
+/* bits: of 0 there are as many zeros as it is wide */
+static inline int32_t cb_clz32(uint32_t x) { return x ? __builtin_clz(x) : 32; }
+static inline int32_t cb_clz64(uint64_t x) { return x ? __builtin_clzll(x) : 64; }
+static inline int32_t cb_ctz32(uint32_t x) { return x ? __builtin_ctz(x) : 32; }
+static inline int32_t cb_ctz64(uint64_t x) { return x ? __builtin_ctzll(x) : 64; }
+static inline int32_t cb_popcount32(uint32_t x) { return __builtin_popcount(x); }
+static inline int32_t cb_popcount64(uint64_t x) { return __builtin_popcountll(x); }
+static inline uint32_t cb_byteswap32(uint32_t x) { return __builtin_bswap32(x); }
+static inline uint64_t cb_byteswap64(uint64_t x) { return __builtin_bswap64(x); }
 
 /* numbers as bytes, low byte first: for packets and files */
 static inline int32_t cb_float_bits(float f) { int32_t i; memcpy(&i, &f, 4); return i; }

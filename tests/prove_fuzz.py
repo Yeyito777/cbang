@@ -44,7 +44,9 @@ class Gen:
         if k < .87: return f'(int)(byte)({a})'
         if k < .89: return f'(int)(short)({a})'
         if k < .93: b = s.e(d - 1); return f'({a} {s.pick("<>")} {b} ? {a} : {b})'
-        if k < .95: return f'({s.cond(0)} ? {a} : {s.e(d - 1)})'
+        if k < .945: return f'{s.pick(["min", "max"])}({a}, {s.e(d - 1)})'
+        if k < .95: return s.pick(['popcount({})', 'clz({})', 'ctz((ulong)(long){})']).format(f'(uint)({a})')
+        if k < .965: return f'({s.cond(0)} ? {a} : {s.e(d - 1)})'
         return f'({a} {s.pick(["+", "-", "*", "|", "^", "&"])} {s.e(d - 1)})'
     def small(s): return str(s.pick([1, 1, 1, 2, 3, 4])) if s.chance(.8) else s.atom()
     def cond(s, d=1):

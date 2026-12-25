@@ -88,6 +88,9 @@ int calls;
 int next() { calls++; return calls; }
 
 error Lost;
+const int LATER = SOONER * 2 + later::LATEST;
+module later { pub const int LATEST = LAST + 1; const int LAST = SOONER; }
+const int SOONER = 20;
 module other2 { pub error Gone; }
 struct Word { Error e = Lost; byte text[8]; }
 const Word WORDS[] = { { Lost, "lost" }, { other2::Gone, "gone" }, { NotFound, "none" }, { .text = "unsaid" } };
@@ -102,9 +105,12 @@ void tick() {
     print("grid", total);
     for (int k = 0; k < COUNT; k++) { try print("name", NAMES[k]); }
     for (int i = 0; i < len(TABLE); i++) { Entry e = try TABLE[i]; print("entry", e.name, e.size, e.kind, (int)e.color.r, (int)e.color.b, e.scale, e.at[1]); }
+    print("bits", clz(0), clz(1), clz(-1), clz(0L), clz(1uL), ctz(0), ctz(8u), ctz(0uL), ctz(1L << 40), popcount(-1), popcount(0xF0F0uL), popcount((byte)7), byteswap(1), byteswap(0x0102030405060708L), byteswap(0x80u));
+    print("maths", hypot(3.0, 4.0), trunc(-2.5), cbrt(27.0d), LATER, later::LATEST);
     print("least", min(3, 2), max(1.5, 2), min(-1, 4000000000L), max(word.text[0], 'a'), min(7uL, 9), max(LADDER[0], LADDER[1]) catch -1.0);
     print("kinds", BIG[0], BIG[2], HUGE[0], LOW[0], FLAGS[0], FLAGS[1], ERRS[1], len(TEXT), D[0]);
     int k = 7;
+    print("plain", LADDER[k & 3], LADDER[(k & 1) + min(k & 7, 3)], TEXT[try GRID[1][1] % 7 & 6], WIDE[TEXT[0] * 3], TEXT[(uint)k % 7], TEXT[(uint)(k << 20) >> 30], GRID[k & 1][k > 3 ? 2 : k & 3], WIDE[(int)(0xFFFFFFFFFFFFFFFFuL >> 58)]);
     print("wide", try sum(WIDE), try WIDE[k * 100 + 299], try WIDE[k * 1000] catch -1, try GRID[k][0] catch -2);
     print("module", other::SQUARES[3], try other::own());
     for (int i = 0; i < 10; i++) { cells[i] = i catch { } }
@@ -138,8 +144,11 @@ entry three 5 Jpeg 0 7 0 0
 entry four 5 Gif 0 7 0 9
 entry  5 Gif 0 7 0 0
 entry  5 Gif 0 7 0 0
+bits 32 31 0 64 63 32 3 64 40 32 8 3 16777216 578437695752307201 2147483648
+maths 5 -2 3 61 21
 least 2 2 -1 97 7 0.333333
 kinds 4294967295 2147483648 18446744073709551615 -9223372036854775808 true false NotFound 7 0.10000000000000001
+plain 2 4 104 0 104 104 -5 0
 wide 78 77 -1 -2
 module 9 5
 parts 45 5 3 17 0 0 45

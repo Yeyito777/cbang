@@ -102,9 +102,11 @@ static void stop_display_link(void);
 #endif
 #endif
 
+#ifdef CB_SDL
 static int vsync_on;
 #ifndef __APPLE__
 static int link_on;                     /* a thread of its own hears the display's refreshes (Linux); presenting then never paces */
+#endif
 #endif
 
 /* macOS slows the timers of a process whose window is not visible ("App Nap"),
@@ -132,23 +134,28 @@ static void keep_awake(void) {
  * loop, where it can answer the OS at once, and shows the frames the game
  * hands over. Nothing the window system does, from a slow redraw to a window
  * manager rearranging windows, can then stall the game or its sound. */
+#ifdef CB_SDL
 static pthread_mutex_t shown_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t shown_cv = PTHREAD_COND_INITIALIZER;
 static uint32_t *shown_fb;              /* the frame handed over: pixel buffer ... */
 static uint8_t *shown_gpu;              /* ... or GPU canvas */
-static int shown_gw, shown_gh, shown_is_gpu, shown_dirty;
+static int shown_gw, shown_gh, shown_is_gpu;
+static size_t shown_gpu_cap;
 static int shown_kind;                  /* 1 while the picture on the window is the GPU's; read by the window thread */
+static int win_pw, win_ph;              /* the window in real pixels, kept by the window thread */
+static uint64_t pictures;               /* of the presents: a boot picture, or one the program drew; not the empty window */
+static uint64_t shown_at;               /* the refresh count as the last frame was shown */
+#endif
+static int shown_dirty;
 static int shown_boot;                  /* the window shows the boot picture: the program has not drawn a frame yet */
 static int no_boot;                     /* started hidden: the program shows the window itself, with a picture of its own */
 static int booting;                     /* the program has not drawn a frame since it started: the window keeps what it shows */
 static uint64_t booting_frames;         /* GPU frames finished before it started */
-static size_t shown_gpu_cap;
 static uint32_t display_us;             /* refresh period of the display that paces us in microseconds, or 0 */
 static pthread_mutex_t stats_mu = PTHREAD_MUTEX_INITIALIZER;
 static double started_ms, window_at, boot_at, first_at;     /* start-up: the process began; the window opened; the boot picture, the first frame were shown */
 static uint64_t presents, slow_presents, skipped_presents;
-static uint64_t pictures;               /* of the presents: a boot picture, or one the program drew; not the empty window */
-static uint64_t missed_refreshes, shown_at;    /* refreshes that went by without a new frame; the refresh count as the last frame was shown */
+static uint64_t missed_refreshes;       /* refreshes that went by without a new frame */
 static double present_sum, present_max, window_busy_max;
 /* what the display itself says of the pictures it was given (floor_displayed) */
 static uint64_t displayed, repeated, replaced, never_shown;     /* replaced: by the next one, before the window could take it */
@@ -165,6 +172,7 @@ static pthread_cond_t vb_cv = PTHREAD_COND_INITIALIZER;
 static uint64_t vb_count, vb_seen;
 static struct timespec vb_time;         /* when the last one came */
 
+#ifdef CB_SDL
 /* The system tells of a refresh by its own clock, evenly, though the news of it may arrive late on a busy
  * machine. The time it gives is that of the picture, somewhat after the news: how much is learnt from the last
  * few, of which most were neither early nor late, and taken off, so that a refresh is when it is usually heard of. */
@@ -203,6 +211,7 @@ static void vblank_tell(int n, int64_t at) {
 #ifndef CB_DISPLAYLINK
 /* n refreshes have passed, the last at `at` by the system's word (0 if it gives none), as of `now` */
 static void vblank_signal(int n, int64_t at, int64_t now) { vblank_tell(n, vblank_when(at, now)); }
+#endif
 #endif
 
 /* whether there was a refresh the game has not been told of */
@@ -1226,7 +1235,6 @@ static int32_t f_rand(CbCtx *c) {
  * snapshot, which does not exist yet when the window opens. */
 static uint32_t *boot_px;               /* the picture as read, 0xFFRRGGBB */
 static int boot_w, boot_h;
-static int win_pw, win_ph;              /* the window in real pixels, kept by the window thread */
 static int boot_tell = -1;              /* test hook: say when each was, on stderr */
 
 static double mono_ms(void) {
@@ -1235,6 +1243,7 @@ static double mono_ms(void) {
     return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
 }
 
+#ifdef CB_SDL
 /* the presenter put the boot picture (first) or one of the program's frames on the window */
 static void boot_shown(int is_boot) {
     double now = mono_ms(), *at = is_boot ? &boot_at : &first_at;
@@ -1244,6 +1253,7 @@ static void boot_shown(int is_boot) {
     pthread_mutex_unlock(&stats_mu);
     if (first && boot_tell > 0) fprintf(stderr, "cbang: %s on the window %.0f ms after start\n", is_boot ? "boot picture" : "first frame", now - started_ms);
 }
+#endif
 
 static int ppm_number(const unsigned char *d, size_t n, size_t *at) {
     for (;;) {                          /* whitespace and # comments */
@@ -1285,6 +1295,7 @@ static void boot_load(const char *dir) {
     free(d);
 }
 
+#ifdef CB_SDL
 /* The boot picture made exactly w x h, covering, each pixel the nearest of
  * the picture's (pixel art at a whole multiple stays exact). Into *out (grown
  * as needed); the presenter's only. */
@@ -1315,6 +1326,7 @@ static void boot_cover(int w, int h, uint32_t **out, size_t *cap) {
     }
     free(col);
 }
+#endif
 
 /* the wall clock in the machine's time zone: year, month 1-12, day 1-31, hour, minute, second, as many as dst holds */
 static void f_local_time(CbCtx *c, CbSlice dst) {
@@ -2848,7 +2860,6 @@ static void boot_render(void) {
     src.y = (boot_h - src.h) / 2;
     SDL_RenderCopy(ren, t, &src, NULL);
 }
-#endif
 
 /* The window thread's wait. SDL's wakes itself through the X server for every event it finds while waiting, so that
  * each key makes it go round twice. */
@@ -2864,6 +2875,7 @@ static int wait_event(SDL_Event *ev, int ms) {
 #endif
     return SDL_WaitEventTimeout(ev, ms);
 }
+#endif
 
 /* The main thread's whole job while a game runs: wait in the OS event loop,
  * take input, and show each frame the game hands over (or, when the GPU

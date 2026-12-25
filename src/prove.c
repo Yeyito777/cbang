@@ -829,6 +829,10 @@ static Lin call(Expr *e) {
         return r;
     }
     if (e->special == SP_MIN || e->special == SP_MAX) return min_max(e, v[0], v[1]);
+    if (e->special == SP_BITS) {
+        if (strcmp(e->name, "clz") && strcmp(e->name, "ctz") && strcmp(e->name, "popcount")) return any(e->type);
+        return fresh(0, e->args[0]->type->kind == TY_LONG || e->args[0]->type->kind == TY_ULONG ? 64 : 32);
+    }
     if (e->special == SP_FILL) {
         Expr *a = e->args[0];
         Row *r = a->kind == EX_VIEW ? row_of(a->a) : NULL;

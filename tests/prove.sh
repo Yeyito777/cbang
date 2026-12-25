@@ -157,6 +157,14 @@ int part(const byte[] a, int i, int n) { return try ok_sum(a[i:n]); }
 int while_shrinks(int n) { got = 0; int i = 0; while (i < n) { got += 1; got += 0 * try T[i]; n -= 1; i += 3; if (i > 9) { n = 100; } } return got; }
 int shift(int x) { return try T[x >> 28]; }
 int ok_found(const byte[] a, int b) { int i = find(a, b); return i < 0 ? -7 : try a[i]; }
+int ok_min(const byte[] a, int n) { int s = 0; for (int i = 0; i < min(n, len(a)); i++) { s += try a[i]; } return s; }
+int min_late(const byte[] a, int n) { got = 0; for (int i = 0; i < min(n, len(a) + 1); i++) { got = i; got += try a[i]; } return 0; }
+int ok_max(const byte[] a, int i) { int k = max(i, 0); return k < len(a) ? try a[k] : -7; }
+int max_past(const byte[] a, int i) { return try a[max(i, 0)]; }
+int min_past(const byte[] a, int i) { return try a[min(i, len(a) - 1)]; }
+int ok_bits(uint x) { int t[33]; try t[clz(x)] = 5; try t[popcount(x)] += 2; return t[32] + t[0]; }
+int bits_past(uint x) { int t[32]; try t[ctz(x)] = 5; return t[0]; }
+int bits_wide(ulong x) { int t[33]; try t[clz(x)] = 5; return t[0]; }
 int ok_any(const byte[] a, int from) { int i = find_any(a, STEP, from); return i < 0 ? -7 : try a[i]; }
 int found_text(const byte[] a, const byte[] t) { int i = find(a, t); return i < 0 ? -7 : try a[i]; }
 int ok_skip(const byte[] a) { int i = skip(a, STEP); return i < len(a) ? try a[i] : -7; }
@@ -280,6 +288,23 @@ shift(2147483647) => 12 0
 shift(-1) => OutOfBounds 0
 ok_found(a, 6) => 6 0
 ok_found(a, 9) => -7 0
+ok_min(a, 4) => 10 0
+ok_min(a, 99) => 21 0
+ok_min(a, -1) => 0 0
+min_late(a, 6) => 0 11
+min_late(a, 7) => OutOfBounds 6
+ok_max(a, -4) => 1 0
+ok_max(a, 5) => 6 0
+ok_max(a, 6) => -7 0
+max_past(a, 6) => OutOfBounds 0
+min_past(a, 9) => 6 0
+min_past(a, -1) => OutOfBounds 0
+ok_bits(0u) => 7 0
+ok_bits(0xFFFFFFFFu) => 7 0
+bits_past(1u) => 5 0
+bits_past(0u) => OutOfBounds 0
+bits_wide(0xFFFFFFFFFFuL) => 0 0
+bits_wide(0uL) => OutOfBounds 0
 ok_any(a, 2) => 4 0
 ok_any(a, -1) => -7 0
 found_text(a, a[5:]) => 6 0
@@ -318,7 +343,7 @@ rm -rf "$d/binary"
 both 1
 CBANG_PROVE=say "$CB" emit "$d" 2>&1 > /dev/null | grep '^ok_' > "$d/said"
 grep -v ', 0 left' "$d/said" && bad "a check stays that cannot fail"
-grep ': 0 proven' "$d/said" && bad "nothing is proven"
+grep ': 0 proven' "$d/said" | grep -v '^ok_\(shift\|byte\|mod\|mask\):' && bad "nothing is proven"      # those check.c sees
 grep -q '^ok_shift' "$d/said" || bad "nothing is said"
 
 # ---------- a function that is copied into every call ----------
