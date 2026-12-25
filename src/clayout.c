@@ -56,6 +56,19 @@ static int read_body(const char *s, LField **out) {
     return n;
 }
 
+static void read_unit(LProg *p, const char *q, const char *eol) {
+    LUnit *f = xalloc(sizeof *f);
+    f->name = next_tab(&q);
+    f->text = str(q, (size_t)(eol - q));
+    for (const char *s = f->text; *s;) {
+        const char *c = strchr(s, ':'), *e = strchr(c, ';');
+        nmap_put(&f->fns, str(s, (size_t)(c - s)), (void *)(c + 1));
+        s = e + 1;
+    }
+    PUSH(p->units, p->nunits, f);
+    nmap_put(&p->umap, f->name, f);
+}
+
 void cl_read(LProg *p, const char *s) {
     while (*s) {
         const char *eol = strchr(s, '\n');
@@ -86,7 +99,7 @@ void cl_read(LProg *p, const char *s) {
             }
         } else if (kind == 'V') {
             LVar *v = xalloc(sizeof *v);
-            v->link = next_tab(&q);
+            v->link = v->at = next_tab(&q);
             v->cls = atoi(next_tab(&q));
             v->constant = atoi(next_tab(&q));
             v->thread = atoi(next_tab(&q));
@@ -96,18 +109,21 @@ void cl_read(LProg *p, const char *s) {
             int how = atoi(next_tab(&q));
             v->inited = how & 1;
             v->unsure = how >> 1;
+            v->table = next_tab(&q);
             v->sig = str(q, (size_t)(eol - q));
             if (!nmap_get(&p->vmap, v->link)) { PUSH(p->vars, p->nvars, v); nmap_put(&p->vmap, v->link, v); }
         } else if (kind == 'F') {
             const char *name = next_tab(&q);
             LFunc *f = nmap_get(&p->fmap, name);
-            if (!f) { f = xalloc(sizeof *f); f->link = name; PUSH(p->funcs, p->nfuncs, f); nmap_put(&p->fmap, name, f); }
+            if (!f) { f = xalloc(sizeof *f); f->link = f->at = name; PUSH(p->funcs, p->nfuncs, f); nmap_put(&p->fmap, name, f); }
             int def = atoi(next_tab(&q));
             f->defined |= def;
             f->taken |= atoi(next_tab(&q));
             f->isstatic = atoi(next_tab(&q));
             if (!f->sig || def) f->sig = str(q, (size_t)(eol - q));
         } else if (kind == 'P') p->threads = 1;
+        else if (kind == 'Y') { const char *l = str(q, (size_t)(eol - q)); PUSH(p->rows, p->nrows, l); }
+        else if (kind == 'G') read_unit(p, q, eol);
         else if (kind == 'N') { const char *l = str(q, (size_t)(eol - q)); PUSH(p->raw, p->nraw, l); }
         else if (kind == 'W') { const char *name = next_tab(&q); nmap_put(&p->clears, name, (void *)str(q, (size_t)(eol - q))); }
         else if (kind == 'I') { const char *name = next_tab(&q); PUSH(p->ctors, p->nctors, name); }
@@ -204,7 +220,8 @@ static void place(LProg *p, int kind, LField *f, int n, int packed_all, int pack
 
 /* May it have room for members to come? The rule for how much is C!'s own
  * (layout.c). A size that is asserted is kept: so a program says a type is tight. */
-static int roomy(const LType *t) { return t->flags & LT_HELD && !(t->flags & (LT_FIXED | LT_PACKED | LT_FLEX | LT_MULTI)) && !t->pack; }
+int cl_rows = 1;
+static int roomy(const LType *t) { if (!cl_rows && t->flags & LT_ROW) return 0; return t->flags & LT_HELD && !(t->flags & (LT_FIXED | LT_PACKED | LT_FLEX | LT_MULTI)) && !t->pack; }
 
 /* an array of the program can grow into what lies behind it */
 static int64_t room_for(const LVar *v) {
@@ -289,6 +306,7 @@ static void dirty(LProg *p, LType *t, const char *where, int only_arrays) {
 
 void cl_settle(LProg *p, int spares) {
     with_spares = spares;
+    for (int i = 0; i < p->nrows; i++) { LType *t = nmap_get(&p->tmap, p->rows[i]); if (t) t->flags |= LT_ROW; }
     for (int i = 0; i < p->nvars; i++) hold_sig(p, p->vars[i]->sig);
     for (int i = 0; i < p->ntypes; i++) if (p->types[i]->flags & LT_HELD) hold(p, p->types[i], 1);
     for (int i = 0; i < p->ntypes; i++) lay(p, p->types[i]);
@@ -522,6 +540,149 @@ static void compare_enum(LType *t) {
 /* `cbv.src.a.c.table` for people: src/a.c's name is part of it, its last part is the variable */
 static const char *var_name(const char *link) { const char *dot = strrchr(link, '.'); return dot && dot[1] && !(dot[1] >= '0' && dot[1] <= '9') ? dot + 1 : link + 4; }
 
+/* ---------- what moved to another file ---------- */
+/* `src.a.c.f.count`: in the file src.a.c, f.count; what is not static is in no file: `` and `count` */
+static const LUnit nofile = { .name = "" };
+static const LUnit *split(LProg *p, const char *link, const char **tail) {
+    if (!strncmp(link, "cbv.", 4)) link += 4;
+    *tail = link;
+    if (*link == '.') { ++*tail; return &nofile; }
+    for (const char *d = strchr(link, '.'); d; d = strchr(d + 1, '.')) {
+        char *name = str(link, (size_t)(d - link));
+        const LUnit *f = nmap_get(&p->umap, name);
+        free(name);
+        if (f) { *tail = d + 1; return f; }
+    }
+    return strchr(link, '.') ? NULL : &nofile;
+}
+
+/* how many functions that were in one file are in the other now */
+static int went(LProg *now, LProg *was, const LUnit *a, const LUnit *b) {
+    static const LUnit *la, *lb;
+    static LProg *lp;
+    static int last;
+    if (a == la && b == lb && now == lp) return last;
+    int n = 0;
+    const LUnit *an = nmap_get(&now->umap, a->name), *bw = nmap_get(&was->umap, b->name);
+    for (int i = 0; i < a->fns.cap; i++) {
+        const char *f = a->fns.keys[i];
+        n += f && !(an && nmap_get(&an->fns, f)) && !(bw && nmap_get(&bw->fns, f)) && nmap_get(&b->fns, f);
+    }
+    la = a;
+    lb = b;
+    lp = now;
+    return last = n;
+}
+
+/* the text behind the file's name, for what is gone and for what is new; a name that is there twice is neither */
+static char twice;
+static void once(NameMap *m, const char *tail, void *what) {
+    if (!nmap_get(m, tail)) { nmap_put(m, tail, what); return; }
+    nmap_put(m, xfmt("%s 2", tail), &twice);
+}
+static void *only(NameMap *m, const char *tail) { return nmap_get(m, xfmt("%s 2", tail)) ? NULL : nmap_get(m, tail); }
+
+/* A name for something new that nothing in memory has: a library that is still loaded may have used the plain one. */
+static const char *free_name(NameMap *used, const char *link) {
+    const char *s = link;
+    for (int i = 1; nmap_get(used, s); i++) s = xfmt("%s..%d", link, i);
+    return s;
+}
+
+static void match_moved(LProg *now, LProg *was) {
+    NameMap gone = { 0 }, fresh = { 0 }, used = { 0 };
+    const char *tail, *t2;
+    for (int i = 0; i < was->nvars; i++) {
+        LVar *w = was->vars[i];
+        if (w->cls) nmap_put(&used, w->at, w);
+        if (w->cls && !w->gone && !nmap_get(&now->vmap, w->link) && split(was, w->link, &tail)) once(&gone, tail, w);
+    }
+    for (int i = 0; i < now->nvars; i++) {
+        LVar *v = now->vars[i];
+        v->old = nmap_get(&was->vmap, v->link);
+        if (!v->old && v->cls && split(now, v->link, &tail)) once(&fresh, tail, v);
+    }
+    for (int i = 0; i < now->nvars; i++) {
+        LVar *v = now->vars[i];
+        const LUnit *b, *a;
+        if (v->old || !v->cls || !(b = split(now, v->link, &tail)) || only(&fresh, tail) != v) continue;
+        LVar *w = only(&gone, tail);
+        if (!w || w->thread != v->thread || w->init != v->init || w->inited != v->inited || !same_sig(now, was, v->sig, w->sig)) continue;
+        a = split(was, w->link, &t2);
+        if (*a->name && *b->name && !went(now, was, a, b)) continue;
+        v->old = w;
+        w->moved = 1;
+    }
+    for (int i = 0; i < now->nvars; i++) {
+        LVar *v = now->vars[i];
+        v->at = v->old && v->old->cls ? v->old->at : free_name(&used, v->link);
+    }
+
+    NameMap fgone = { 0 }, ffresh = { 0 }, fused = { 0 };
+    for (int i = 0; i < was->nfuncs; i++) {
+        LFunc *w = was->funcs[i];
+        nmap_put(&fused, w->at, w);
+        if (!w->gone && !nmap_get(&now->fmap, w->link) && split(was, w->link, &tail)) once(&fgone, tail, w);
+    }
+    for (int i = 0; i < now->nfuncs; i++) {
+        LFunc *f = now->funcs[i];
+        if (f->defined && !nmap_get(&was->fmap, f->link) && split(now, f->link, &tail)) once(&ffresh, tail, f);
+    }
+    for (int i = 0; i < now->nfuncs; i++) {
+        LFunc *f = now->funcs[i], *w = nmap_get(&was->fmap, f->link);
+        const LUnit *a, *b;
+        if (!w && f->defined && (b = split(now, f->link, &tail)) && only(&ffresh, tail) == f && (w = only(&fgone, tail))) {
+            /* memory may hold its address, with data of its own: it has to be the same function */
+            a = split(was, w->link, &t2);
+            const char *was_in = nmap_get(&a->fns, tail), *is_in = nmap_get(&b->fns, tail);
+            int same = was_in && is_in && !strncmp(was_in, is_in, 8);
+            if (!same_sig(now, was, f->sig, w->sig) || !(same || !*a->name || !*b->name || went(now, was, a, b) > 1)) w = NULL;
+            else w->moved = 1;
+        }
+        f->at = w ? w->at : free_name(&fused, f->link);
+        if (w && w->stub) f->stub = f->old_stub = 1;
+    }
+
+    /* a constructor has run, whichever file it is in now */
+    for (int i = 0; i < was->nctors; i++) {
+        const char *c = was->ctors[i];
+        int there = 0;
+        for (int k = 0; k < now->nctors; k++) there |= !strcmp(now->ctors[k], c);
+        if (there) continue;
+        if (!strncmp(c, "cbf.", 4) && split(was, c + 4, &tail))
+            for (int k = 0; k < now->nctors; k++)
+                if (!strncmp(now->ctors[k], "cbf.", 4) && split(now, now->ctors[k] + 4, &t2) && !strcmp(tail, t2)) PUSH(now->ran, now->nran, now->ctors[k]);
+        PUSH(now->ran, now->nran, c);
+    }
+    for (int i = 0; i < was->nran; i++) PUSH(now->ran, now->nran, was->ran[i]);
+}
+
+/* Is a struct of the table that was there in another's place now? Pointers to it would mean the other one.
+ * The last one may move on: it says where the table ends. */
+typedef struct { int64_t at; int many; } Elem;
+static void elems(NameMap *m, const char *s, int but_last) {
+    while (*s) {
+        char *e;
+        int64_t at = strtoll(s, &e, 10);
+        char *h = str(e + 1, 8);
+        s = e + 10;
+        Elem *x = nmap_get(m, h);
+        if (!x) { x = xalloc(sizeof *x); x->at = at; nmap_put(m, h, x); }
+        x->many += *s || !but_last ? 1 : 2;
+    }
+}
+static int64_t shifted(const char *o, const char *n) {
+    NameMap was = { 0 }, is = { 0 };
+    int64_t first = -1;
+    elems(&was, o, 1);
+    elems(&is, n, 0);
+    for (int i = 0; i < was.cap; i++) {
+        Elem *w = was.keys[i] ? was.vals[i] : NULL, *x = w ? nmap_get(&is, was.keys[i]) : NULL;
+        if (x && w->many == 1 && x->many == 1 && x->at != w->at && (first < 0 || w->at < first)) first = w->at;
+    }
+    return first;
+}
+
 int cl_against(LProg *now, LProg *was, LRefusal **out) {
     ref = NULL;
     nref = 0;
@@ -534,8 +695,9 @@ int cl_against(LProg *now, LProg *was, LRefusal **out) {
         if (t->old) compare_type(now, was, t);
     }
     for (int i = 0; i < now->ntypes; i++) lay(now, now->types[i]);
+    match_moved(now, was);
     for (int i = 0; i < now->nvars; i++) {
-        LVar *v = now->vars[i], *w = nmap_get(&was->vmap, v->link);
+        LVar *v = now->vars[i], *w = v->old;
         if (!w || (!w->cls && !v->cls)) continue;
         if (!w->cls) continue;                      /* only now somebody keeps its address: from now on it has one place */
         if (!v->cls) v->cls = w->cls;
@@ -558,11 +720,13 @@ int cl_against(LProg *now, LProg *was, LRefusal **out) {
         } else v->size = w->size;
         v->define = 0;
         v->room = cap - v->size;
+        int64_t which = v->cls == 2 && v->init != w->init ? shifted(w->table, v->table) : -1;
+        if (which >= 0) { refuse("table", "%s: its element %lld is in another place now, and something may point to it; add new ones at the end", var_name(v->link), (long long)which); continue; }
         if (v->cls == 2 && (v->init != w->init || v->unsure)) { v->again = 1; v->from = 0; }
     }
     for (int i = 0; i < was->nvars; i++) {
         LVar *w = was->vars[i];
-        if (!w->cls || nmap_get(&now->vmap, w->link)) continue;
+        if (!w->cls || w->moved || nmap_get(&now->vmap, w->link)) continue;
         w->gone = 1;
         w->define = w->again = 0;
         PUSH(now->vars, now->nvars, w);
@@ -571,14 +735,14 @@ int cl_against(LProg *now, LProg *was, LRefusal **out) {
     for (int i = 0; i < now->nfuncs; i++) {
         LFunc *f = now->funcs[i], *w = nmap_get(&was->fmap, f->link);
         if (!w || !w->stub) continue;
-        f->stub = f->old_stub = 1;
         if (!f->defined || !was->threads || !strcmp(f->sig, w->sig) || same_sig(now, was, f->sig, w->sig)) continue;
         refuse("function", "%s is called through pointers and takes or returns something else now, and other threads may be about to call it; give it a new name", f->link);
     }
     for (int i = 0; i < was->nfuncs; i++) {
         LFunc *w = was->funcs[i];
-        if (!w->stub || nmap_get(&now->fmap, w->link)) continue;
+        if (!w->stub || w->moved || nmap_get(&now->fmap, w->link)) continue;
         w->defined = w->taken = 0;
+        w->gone = 1;
         w->old_stub = 1;
         PUSH(now->funcs, now->nfuncs, w);
         nmap_put(&now->fmap, w->link, w);
@@ -631,10 +795,12 @@ char *cl_save(LProg *p) {
     }
     for (int i = 0; i < p->nvars; i++) {
         LVar *v = p->vars[i];
-        buf_printf(&b, "V\t%s\t%d\t%d\t%d\t%lld\t%d\t%016llx\t%d\t%lld\t%s\n", v->link, v->cls, v->constant, v->thread, (long long)v->size, v->align, (unsigned long long)v->init, v->inited, (long long)v->room, v->sig);
+        buf_printf(&b, "V\t%s\t%s\t%d\t%d\t%d\t%d\t%lld\t%d\t%016llx\t%d\t%lld\t%s\t%s\n", v->link, v->at == v->link ? "" : v->at, v->gone, v->cls, v->constant, v->thread, (long long)v->size, v->align, (unsigned long long)v->init, v->inited, (long long)v->room, v->table, v->sig);
     }
-    for (int i = 0; i < p->nfuncs; i++) if (p->funcs[i]->stub) buf_printf(&b, "F\t%s\t%d\t%s\n", p->funcs[i]->link, p->funcs[i]->isstatic, p->funcs[i]->sig);
+    for (int i = 0; i < p->nfuncs; i++) if (p->funcs[i]->stub) buf_printf(&b, "F\t%s\t%s\t%d\t%d\t%s\n", p->funcs[i]->link, p->funcs[i]->at, p->funcs[i]->gone, p->funcs[i]->isstatic, p->funcs[i]->sig);
     for (int i = 0; i < p->nctors; i++) buf_printf(&b, "I\t%s\n", p->ctors[i]);
+    for (int i = 0; i < p->nran; i++) buf_printf(&b, "J\t%s\n", p->ran[i]);
+    for (int i = 0; i < p->nunits; i++) buf_printf(&b, "G\t%s\t%s\n", p->units[i]->name, p->units[i]->text);
     return b.p;
 }
 
@@ -647,6 +813,8 @@ LProg *cl_load(const char *s) {
         case 'H': p->threads = atoi(q); break;
         case 'L': { const char *l = next_tab(&q); PUSH(p->libs, p->nlibs, l); break; }
         case 'I': { const char *l = next_tab(&q); PUSH(p->ctors, p->nctors, l); break; }
+        case 'J': { const char *l = next_tab(&q); PUSH(p->ran, p->nran, l); break; }
+        case 'G': read_unit(p, q, eol); break;
         case 'E': case 'T': {
             LType *t = xalloc(sizeof *t);
             t->key = next_tab(&q);
@@ -675,6 +843,9 @@ LProg *cl_load(const char *s) {
         case 'V': {
             LVar *v = xalloc(sizeof *v);
             v->link = next_tab(&q);
+            v->at = next_tab(&q);
+            if (!*v->at) v->at = v->link;
+            v->gone = atoi(next_tab(&q));
             v->cls = atoi(next_tab(&q));
             v->constant = atoi(next_tab(&q));
             v->thread = atoi(next_tab(&q));
@@ -683,6 +854,7 @@ LProg *cl_load(const char *s) {
             v->init = strtoull(next_tab(&q), NULL, 16);
             v->inited = atoi(next_tab(&q));
             v->room = atoll(next_tab(&q));
+            v->table = next_tab(&q);
             v->sig = str(q, (size_t)(eol - q));
             PUSH(p->vars, p->nvars, v);
             nmap_put(&p->vmap, v->link, v);
@@ -691,6 +863,8 @@ LProg *cl_load(const char *s) {
         case 'F': {
             LFunc *f = xalloc(sizeof *f);
             f->link = next_tab(&q);
+            f->at = next_tab(&q);
+            f->gone = atoi(next_tab(&q));
             f->isstatic = atoi(next_tab(&q));
             f->sig = str(q, (size_t)(eol - q));
             f->stub = f->defined = f->taken = 1;

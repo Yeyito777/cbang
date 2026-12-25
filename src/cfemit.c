@@ -256,7 +256,13 @@ static void check_types(Buf *b, const CDecl *d) {
 /* ---------- which variable is what ---------- */
 static int has_qual(const CTy *t, int q) { while (t->kind == K_ARRAY) t = t->base; return (t->qual & q) != 0; }
 
-static int known_by(const CSym *s) { return (s->ty->kind == K_ARRAY ? s->uses & U_CMP : s->uses & (U_ADDR | U_CMP)) != 0; }
+/* Does it matter where it is? One thing is known by its address wherever that goes; so are the structs of a table
+ * (`o->def = &defs[i]`, and later `a->def == b->def`). An array of anything else only when it is compared itself. */
+static int known_by(const CSym *s) {
+    const CTy *t = s->ty;
+    while (t->kind == K_ARRAY) t = t->base;
+    return (s->ty->kind == K_ARRAY && ((t->kind != K_STRUCT && t->kind != K_UNION) || getenv("CF_NO_STRUCTS")) ? s->uses & U_CMP : s->uses & (U_ADDR | U_CMP)) != 0;
+}
 
 static void classify(CSym *s) {
     CVar *v = cf_alloc(sizeof *v);
@@ -319,8 +325,11 @@ static int first_word(int t, int end, const char *w) {
 
 static int wants_stub(const CSym *f) { return f->taken && !f->sys && !f->asmname && !planned('X', f->id->s); }
 
+/* what lies under another name, because it moved here from another file */
+static const char *place_of(const char *link) { const Item *m = planned('M', link); return m ? m->rest : link; }
+
 static const char *stub_decl(CSym *f) {
-    return cf_fmt(" extern __typeof__(%s) cbs_%s __asm__(\"cbs.%s\") __attribute__((visibility(\"default\")%s));", f->id->s, f->id->s, fn_link(f), f->weak ? ", weak" : "");
+    return cf_fmt(" extern __typeof__(%s) cbs_%s __asm__(\"cbs.%s\") __attribute__((visibility(\"default\")%s));", f->id->s, f->id->s, place_of(fn_link(f)), f->weak ? ", weak" : "");
 }
 
 static char *text(int a, int b) {
@@ -402,7 +411,7 @@ static void edit_decl(CDecl *d, int memory) {
         for (int k = 0; k < s->ndefs; k++) {
             const CDef *f = &s->defs[k];
             if (f->decl != d) continue;
-            if (labelled(s)) after(f->d1 - 1, cf_fmt(" __asm__(\"%s\")%s", link_of(s), in_code(s) ? "" : " __attribute__((visibility(\"default\")))"));
+            if (labelled(s)) after(f->d1 - 1, cf_fmt(" __asm__(\"%s\")%s", place_of(link_of(s)), in_code(s) ? "" : " __attribute__((visibility(\"default\")))"));
             if (!apart) continue;
             if (f->i0 >= 0) drop(f->i0 - 1, f->i1);
             /* the length its initialiser gave it */
@@ -554,7 +563,7 @@ char *cf_memory(CUnit *unit, const CEmit *opt) {
         if (f) mark(&defs, f->i0 >= 0 ? f->i0 : f->d0);
         else buf_puts(&defs, "\n");
         if (what == 2) buf_printf(&defs, "__typeof__(%s) cbi_%d __asm__(\"cbi.%s\") __attribute__((visibility(\"hidden\"), used, aligned(__alignof__(%s))))", n, i, s->var->link + 4, n);
-        else if (room) buf_printf(&defs, "struct { __typeof__(%s) v; char room[%ld]; } cbd_%d __asm__(\"%s\") __attribute__((visibility(\"default\"), used, aligned(__alignof__(%s))))", n, room, i, s->var->link, n);
+        else if (room) buf_printf(&defs, "struct { __typeof__(%s) v; char room[%ld]; } cbd_%d __asm__(\"%s\") __attribute__((visibility(\"default\"), used, aligned(__alignof__(%s))))", n, room, i, place_of(s->var->link), n);
         else buf_printf(&defs, "%s__typeof__(%s) %s", s->thread ? "__thread " : "", n, n);
         if (f && f->i0 >= 0) {
             buf_puts(&defs, what == 1 && room ? " = { .v = " : " = ");
@@ -714,6 +723,29 @@ static int gives_cleared(const CSym *f, Buf *deps) {
     return any;
 }
 
+/* the structs of a constant table, one after another: so it is seen when one of them is in another's place */
+static void table(Buf *b, const CSym *s) {
+    const CTy *t = s->ty->base;
+    const CDef *f = NULL;
+    for (int k = 0; k < s->ndefs; k++) if (s->defs[k].i0 >= 0) f = &s->defs[k];
+    if (!f || s->var->cls != V_CONST || (s->ty->kind == K_ARRAY && t->kind != K_STRUCT && t->kind != K_UNION) || s->ty->kind != K_ARRAY || !is_p(f->i0, '{') || past(f->i0) != f->i1) return;
+    int64_t at = 0;
+    for (int i = f->i0 + 1; i < f->i1 - 1;) {
+        int z = i;
+        while (z < f->i1 - 1 && !is_p(z, ',')) z = is_p(z, '(') || is_p(z, '{') || is_p(z, '[') ? past(z) : z + 1;
+        if (is_p(i, '[')) {             /* `[N] = { ... }` */
+            const CSym *n = T[i + 1].kind == CT_ID ? T[i + 1].id->sym : NULL;
+            if (!is_p(i + 2, ']') || !is_p(i + 3, '=')) return;
+            if (n && n->kind == S_ENUMC) at = n->val;
+            else if (T[i + 1].kind == CT_NUM) at = strtoll(T[i + 1].p, NULL, 0);
+            else return;
+            i += 4;
+        }
+        buf_printf(b, "%lld:%08x,", (long long)at++, (unsigned)hash_tokens(i, z, FNV_SEED));
+        i = z + 1;
+    }
+}
+
 char *cf_summary(CUnit *unit, const CEmit *opt) {
     u = unit;
     o = opt;
@@ -755,6 +787,8 @@ char *cf_summary(CUnit *unit, const CEmit *opt) {
             for (int t = f->i0; t < f->i1; t++) if (T[t].kind == CT_ID && !strncmp(T[t].id->s, "sizeof", 6)) how |= 2;
         }
         buf_printf(&b, "V\t%s\t%d\t%d\t%d\t%lld\t%d\t%016llx\t%d\t", s->var->link, s->var->cls, s->var->constant, s->thread, (long long)cf_sizeof(s->ty), cf_alignof(s->ty), (unsigned long long)h, how);
+        table(&b, s);
+        buf_puts(&b, "\t");
         sig(&b, s->ty, 0);
         buf_puts(&b, "\n");
     }
@@ -762,6 +796,7 @@ char *cf_summary(CUnit *unit, const CEmit *opt) {
     for (int i = 0; i < u->nconvs; i++) {
         const CConv *k = &u->convs[i];
         const char *key = k->to->sys ? NULL : key_of(k->to);
+        if (key && k->many && k->szof == k->to) buf_printf(&b, "Y\t%s\n", key);
         if (!key || !k->callee || k->szof != k->to || !strcmp(k->callee->id->s, "bsearch")) continue;
         int one = k->one && makes(k->callee) && type_name(k->to);
         buf_printf(&b, "N\t%s\t%d\t%s\t%s:%d\n", key, one, fn_link(k->callee), u->files[T[k->t0].file], T[k->t0].line);
@@ -773,6 +808,13 @@ char *cf_summary(CUnit *unit, const CEmit *opt) {
         const char *key = key_of(t->tag);
         if (s->copied && key) buf_printf(&b, "N\t%s\t%d\t\t%s:%d\n", key, s->ty->kind != K_ARRAY && T[u->autos[i].d->t0 - 1].op != '(', u->files[T[s->tok].file], T[s->tok].line);
     }
+    /* its functions, and what is in them: so a later version knows what moved to another file */
+    buf_printf(&b, "G\t%s\t", cf_link_part(o->unit));
+    for (int i = 0; i < u->nfuncs; i++) {
+        const CSym *f = u->funcs[i];
+        if (f->defined && f->body && !f->sys) buf_printf(&b, "%s:%08x;", f->id->s, (unsigned)hash_tokens(f->body, past(f->body), FNV_SEED));
+    }
+    buf_puts(&b, "\n");
     int threads = 0;
     for (int i = 0; i < u->nfuncs; i++) {
         CSym *f = u->funcs[i];

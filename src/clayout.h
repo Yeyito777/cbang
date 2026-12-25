@@ -18,6 +18,7 @@ enum { LT_FIXED = 1,        /* something outside counts on its size */
        LT_MULTI = 16,       /* files disagree about what it is */
        LT_HELD = 32,        /* there may be one in memory between two ticks */
        LT_DIRTY = 64,       /* its spare bytes may not be zero */
+       LT_ROW = 256,        /* there are arrays of it on the heap */
        LT_GONE = 128 };     /* an earlier version's: memory of it may be left */
 struct LType {
     const char *key;
@@ -33,28 +34,37 @@ struct LType {
     int moved;              /* laid out by hand: members are not where the compiler would put them */
     const char *plan;       /* what files that know it are told (cfront.h), or NULL */
 };
-typedef struct {
+typedef struct LVar LVar;
+struct LVar {
     const char *link, *sig;
+    const char *at;         /* the name it lies under: its own, or the one it had in another file */
+    LVar *old;              /* the running program's */
     int thread, constant, cls;
     int64_t size, room;     /* bytes; and how many it can grow to */
     int align;
     const char *unit;
     uint64_t init;          /* of the text of its initialiser */
+    const char *table;      /* a constant table's structs: `index:hash,` each */
     int inited, unsure;     /* it has one; one whose value the text does not tell */
     int gone, define, again;    /* now: define it; its initialiser is wanted beside it */
     int64_t from;           /* again: copied from this byte on */
-} LVar;
-typedef struct { const char *link, *sig; int defined, taken, isstatic, stub, old_stub; } LFunc;      /* stub: it has one; old_stub: from before */
+    int moved;              /* the running program's: under another name now */
+};
+typedef struct { const char *link, *sig, *at; int defined, taken, isstatic, stub, old_stub, gone, moved; } LFunc;   /* stub: it has one; old_stub: from before */
+typedef struct { const char *name, *text; NameMap fns; } LUnit;     /* a file and its functions, `name:hash;` each */
 
 typedef struct {
     LType **types; int ntypes; NameMap tmap;
     LVar **vars; int nvars; NameMap vmap;
     LFunc **funcs; int nfuncs; NameMap fmap;
+    LUnit **units; int nunits; NameMap umap;
     NameMap known;          /* constants whose address is known by in some file */
     const char **ctors; int nctors;
+    const char **ran; int nran;     /* constructors that ran and are gone, or are in another file now */
     const char **libs; int nlibs;   /* what the running program has loaded, oldest first */
     int threads;            /* it starts threads */
     NameMap clears;         /* functions that return cleared memory, by what they get it from: text, tabs between */
+    const char **rows; int nrows;   /* types there are arrays of on the heap */
     const char **raw; int nraw;     /* the summaries' lines about memory that may not be clear */
 } LProg;
 
@@ -62,6 +72,7 @@ typedef struct {
 typedef struct { const char *kind, *text; } LRefusal;
 
 void cl_read(LProg *p, const char *summary);            /* one file's; all of them first, then: */
+extern int cl_rows;
 void cl_settle(LProg *p, int spares);                   /* who is held, what is fixed, where everything lies */
 int cl_against(LProg *now, LProg *was, LRefusal **out);     /* now, laid out so that it can go on with was's memory */
 void cl_plan(LProg *p);                                 /* writes the types' plans */

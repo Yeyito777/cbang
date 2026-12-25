@@ -169,7 +169,7 @@ typedef struct { int tok; const char *path; } CPlace;
 typedef struct { CSym *fn; int tok; CSym *callee; int arg; } CPass;
 
 /* a value of one type turned into a pointer to a struct */
-typedef struct { CTag *to; CTy *from; CSym *callee; int t0, t1; int is_cast; CTag *szof; int one; /* its size is asked for, once */ } CConv;
+typedef struct { CTag *to; CTy *from; CSym *callee; int t0, t1; int is_cast; CTag *szof; int one, many; /* its size is asked for, once; for more than one */ } CConv;
 
 /* what is known about the size of a type: it was asked for, other than to clear one or to count an array */
 enum { SZ_USED = 1, SZ_OUTSIDE = 2 /* handed to something that reads or writes files or sockets */ };
@@ -216,12 +216,12 @@ typedef struct CVar {
 } CVar;
 
 /* What the rest of the program means for one file, a line each:
- *   W function                    what it returns is cleared memory
  *   X name                 a library's, though the program declares it
  *   C name                 a constant of the program whose address is known by somewhere
  *   S key bytes            the type gets a last member of so many unused bytes
  *   L key size align bit,bit,...       the type's members lie there, one for each in the order they are written
  *   D link room            this variable is defined now, with so many bytes behind it
+ *   M name link            this variable or function moved here from another file and lies there under that name
  *   R link                 its initialiser is wanted beside the one that exists */
 typedef struct {
     const char *unit;       /* the file's name within the program */

@@ -93,8 +93,8 @@ static int run_cc(const char *cmd, const char *errfile) {
     return run_cc_all(&c, &e, 1);
 }
 
-static int run_cc_quiet(const char *cmd, const char *errfile) {
-    int st = system(xfmt("%s 2> '%s'", cmd, errfile));
+static int run_cc_quiet(const char *cmd, const char *errfile, const char *outfile) {
+    int st = system(xfmt("%s 2> '%s' > '%s'", cmd, errfile, outfile));
     return st == -1 || !WIFEXITED(st) || WEXITSTATUS(st) ? -1 : 0;
 }
 
@@ -115,6 +115,23 @@ static void say_link_errors(const char *errfile) {
             n++;
         }
     if (!n) diag(none, "the linker failed:\n%.2000s", err ? err : "");
+}
+
+/* A static library that a program with C files links would be in every
+ * version of it anew, with memory of its own each time. The linker says what it took. */
+static int say_static_libs(const char *trace) {
+    char *s = read_file(trace, NULL);
+    Loc none = { 0 };
+    for (char *p = s; p && (p = strstr(p, ".a")); p += 2) {
+        if (p[2] && !strchr("():\n ", p[2])) continue;
+        char *b = p;
+        while (b > s && !strchr("/(\n ", b[-1])) b--;
+        char *name = xstrndup(b, (size_t)(p + 2 - b));
+        if (strncmp(name, "lib", 3) || !strncmp(name, "libgcc", 6) || !strncmp(name, "libclang_rt", 11) || strstr(name, "_nonshared.a")) continue;
+        diag(none, "%s is a static library: every change of the running program would bring a copy of it with memory of its own; link a shared one (lib%.*s.so)", name, (int)(strlen(name) - 5), name + 3);
+        return -1;
+    }
+    return 0;
 }
 
 /* How many pieces to compile at once: CBANG_JOBS, else one for each core,
@@ -437,8 +454,11 @@ again:
         for (int k = 0; k < p->nlinks; k++) buf_printf(&objs, " -l%s", p->links[k]);
         if (cfiles) {
             const char *own = getenv("CBANG_LDFLAGS");      /* where this machine has its libraries */
-            bad = run_cc_quiet(xfmt("%s -shared -o '%s'%s %s%s -lm -lpthread", cc, tmp_lib, c_link, own ? own : "", objs.p), err_path);
+            const char *trace = xfmt("%s.trace", err_path);
+            bad = run_cc_quiet(xfmt("%s -shared -Wl,-t -o '%s'%s %s%s -lm -lpthread", cc, tmp_lib, c_link, own ? own : "", objs.p), err_path, trace);
             if (bad) say_link_errors(err_path);
+            else bad = say_static_libs(trace);
+            unlink(trace);
         } else bad = run_cc(xfmt("%s -shared -o '%s'%s -lm", cc, tmp_lib, objs.p), err_path);
         free(objs.p);
     }

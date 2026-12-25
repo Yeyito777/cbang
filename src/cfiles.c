@@ -24,7 +24,8 @@
 #include <unistd.h>
 
 /* raised with every change of what cfront.c, cfemit.c or clayout.c write */
-#define CF_VERSION "cf4"
+#define CF_VERSION "cf6"
+#define STATE "# " CF_VERSION "\n"
 
 typedef struct { const char *path; uint64_t hash; } Src;        /* path: within changeable/ */
 typedef struct {
@@ -426,12 +427,18 @@ static void plan_unit(CfBuild *b, Unit *u) {
         if (kind == 'T') { LType *t = nmap_get(&p->tmap, name); if (t && t->plan) buf_puts(&code, t->plan); }
         else if (kind == 'V' || kind == 'K') {
             LVar *v = nmap_get(&p->vmap, name);
+            if (v && strcmp(v->at, name)) buf_printf(&code, "M\t%s\t%s\n", name, v->at);
             if (v && v->cls == 2) buf_printf(&code, "C\t%s\n", name);
             if (v && kind == 'V' && v->define) buf_printf(&mem, "D\t%s\t%lld\n", name, (long long)v->room);
             if (v && kind == 'V' && v->again) buf_printf(&mem, "R\t%s\n", name);
         } else if (kind == 'U') {
             LFunc *f = nmap_get(&p->fmap, name);
-            if (!(f && f->defined) && !nmap_get(&p->vmap, xfmt("cbv..%s", name))) buf_printf(&code, "X\t%s\n", name);
+            LVar *v = nmap_get(&p->vmap, xfmt("cbv..%s", name));
+            if (!(f && f->defined) && !v) buf_printf(&code, "X\t%s\n", name);
+            if (v && strcmp(v->at, v->link)) buf_printf(&code, "M\t%s\t%s\n", v->link, v->at);
+        } else if (kind == 'F') {
+            LFunc *f = nmap_get(&p->fmap, name);
+            if (f && f->stub && strcmp(f->at, name)) buf_printf(&code, "M\t%s\t%s\n", name, f->at);
         }
         const char *eol = strchr(s, '\n');
         s = eol ? eol + 1 : s + strlen(s);
@@ -463,34 +470,35 @@ static char *stubs(CfBuild *b, const char *code, const char *from, LProg *was) {
     for (int i = 0; i < p->nfuncs; i++) {
         LFunc *f = p->funcs[i];
         if (!f->stub || f->old_stub) continue;
-        buf_printf(&s, "\t.p2align 4\n\t.globl cbs.%s\n\t.type cbs.%s, %%function\ncbs.%s:\n", f->link, f->link, f->link);
+        buf_printf(&s, "\t.p2align 4\n\t.globl cbs.%s\n\t.type cbs.%s, %%function\ncbs.%s:\n", f->at, f->at, f->at);
         STUB_JUMP(&s, i);
     }
     buf_puts(&s, "\t.data\n\t.p2align 3\n");
     for (int i = 0; i < p->nfuncs; i++) {
         LFunc *f = p->funcs[i];
         if (!f->stub || f->old_stub) continue;
-        buf_printf(&s, "\t.globl cbt.%s\n\t.type cbt.%s, %%object\n\t.size cbt.%s, 8\ncbt.%s:\n.Lt%d:\t.quad %s\n", f->link, f->link, f->link, f->link, i, fn_symbol(f));
+        buf_printf(&s, "\t.globl cbt.%s\n\t.type cbt.%s, %%object\n\t.size cbt.%s, 8\ncbt.%s:\n.Lt%d:\t.quad %s\n", f->at, f->at, f->at, f->at, i, fn_symbol(f));
     }
     int slots = 0, images = 0, ctors = 0;
     buf_puts(&s, "\t.section .data.rel.ro, \"aw\", %progbits\n\t.p2align 3\n.Lslots:\n");
     for (int i = 0; i < p->nfuncs; i++) {
         LFunc *f = p->funcs[i];
         if (!f->old_stub || !f->defined || (f->isstatic && !f->taken)) continue;
-        buf_printf(&s, "\t.quad cbt.%s, %s\n", f->link, fn_symbol(f));
+        buf_printf(&s, "\t.quad cbt.%s, %s\n", f->at, fn_symbol(f));
         slots++;
     }
     buf_puts(&s, ".Limages:\n");
     for (int i = 0; i < p->nvars; i++) {
         LVar *v = p->vars[i];
         if (!v->again) continue;
-        buf_printf(&s, "\t.quad %s, cbi.%s, %lld, %lld\n", v->link, v->link + 4, (long long)v->from, (long long)v->size);
+        buf_printf(&s, "\t.quad %s, cbi.%s, %lld, %lld\n", v->at, v->link + 4, (long long)v->from, (long long)v->size);
         images++;
     }
     buf_puts(&s, ".Lctors:\n");
     for (int i = 0; i < p->nctors; i++) {
         int old = 0;
         for (int k = 0; was && k < was->nctors; k++) old |= !strcmp(was->ctors[k], p->ctors[i]);
+        for (int k = 0; k < p->nran; k++) old |= !strcmp(p->ran[k], p->ctors[i]);
         if (old) continue;
         buf_printf(&s, "\t.quad %s\n", p->ctors[i]);
         ctors++;
@@ -570,7 +578,7 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
             char *meta = read_file(xfmt("%s/%s.meta", root, from), NULL);
             if (!meta || strstr(meta, "\ncfiles=1\n")) { diag(nowhere, "binary/%s.cstate is gone, which says what the running program has in memory; restart it to change it", from); goto out; }
             text = "";              /* it has no C files yet */
-        }
+        } else if (strncmp(text, STATE, strlen(STATE))) { diag(nowhere, "the running program was built by another version of cbang; restart it to change it"); goto out; }
         was = cl_load(text);
         for (int i = 0; i < was->nlibs; i++)
             if (!file_exists(xfmt("%s/%s.so", root, was->libs[i]))) { diag(nowhere, "binary/%s.so is gone, which the running program was built from; restart it to change it", was->libs[i]); goto out; }
@@ -580,7 +588,7 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
         if (n > 12) diag(nowhere, "and %d more like these", n - 12);
         if (n) { diag(nowhere, "C files cannot be changed like this while the program runs; restart it for these changes"); goto out; }
         for (int i = 0; i < b->prog->nvars; i++) {
-            LVar *v = b->prog->vars[i], *w = nmap_get(&was->vmap, v->link);
+            LVar *v = b->prog->vars[i], *w = v->old;
             if (w && w != v && v->cls == 1 && v->init != w->init) buf_printf(&note, "note: %s starts out differently now; the running program keeps the value it has\n", short_name(v->link));
         }
     }
@@ -642,7 +650,7 @@ int cfb_built(CfBuild *b, const char *bin, const char *code) {
         p->libs = libs;
         p->nlibs = n;
     }
-    char *s = cl_save(p);
+    char *s = xfmt(STATE "%s", cl_save(p));
     return put_file(xfmt("%s/%s.cstate", bin, code), s, strlen(s));
 }
 

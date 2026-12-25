@@ -144,16 +144,18 @@ static int op_inc(int x) { return x + 1; }
 static int op_dec(int x) { return x - 1; }
 static int op_ver(int x) { return x + V; }
 static const Op ops[] = {
+    { "ver", op_ver },
 #if V % 3 == 1
-    { "ver", op_ver }, { "inc", op_inc }, { "dec", op_dec },
+    { "inc", op_inc },
 #else
-    { "inc", op_inc }, { "ver", op_ver }, { "dec", op_dec },
+    { "inc", op_ver },
 #endif
+    { "dec", op_dec },
 #if V > 35
     { "ver2", op_ver },
 #endif
 };
-static const Op *kept;                  /* into whichever table was there first */
+static const Op *kept;
 static int (*kept_fn)(int);
 static int grid[64 + V / 8];
 static const char *names[] = { "a", "b", "c",
@@ -241,6 +243,9 @@ static void look(Obj *o) {
     else if (o->step != step_thread) MUST(o->step(o, 1), -5);
 }
 
+void where_tick(int n);
+void moved_tick(int n);
+void shared_tick(int n);
 int work_tick(int n) {
     static int calls;                   /* counts on through every version */
     static int version, since;
@@ -261,8 +266,11 @@ int work_tick(int n) {
     memcpy(sorted, ops, sizeof ops);
     qsort(sorted, sizeof ops / sizeof *ops, sizeof *ops, by_name);
     MUST(strcmp(sorted[0].name, "dec"), 0);
-    MUST(sorted[1].fn(3), 4);
-    MUST(constructed, V >= 70 ? 101 : 1);
+    MUST(sorted[1].fn(3), V % 3 == 1 ? 4 : 3 + V);
+    MUST(constructed, V >= 70 ? 1101 : 1001);
+    where_tick(n);
+    moved_tick(n);
+    shared_tick(n);
     if (n % 7 == 0) obj_new(V >= 50 ? K_COUNT - 1 : K_THREE, step_main);
     return 0;
 }
@@ -270,6 +278,84 @@ extern const char cb_code_id[];
 int work_id(void) { return (int)strtol((char[5]){ cb_code_id[0], cb_code_id[1], cb_code_id[2], cb_code_id[3], 0 }, NULL, 16); }
 int work_errors(void) { return bad; }
 int work_version(void) { return V; }
+C
+# where a constant is, known by in each way there is: every table has one of its own
+cat > "$src/work/where.c" <<'C'
+#include "obj.h"
+#include <stdint.h>
+typedef struct { const char *name; int v; } Def;
+#define TABLE(t) static const int t[] = { V, V + 1, V + 2, V + 3 }; static const int *t##_held;
+TABLE(minus) TABLE(bytes) TABLE(range) TABLE(first) TABLE(number) TABLE(either) TABLE(equal) TABLE(past)
+static const int grid[3][2] = { { V, V }, { V + 1, V + 1 }, { V + 2, V + 2 } }, *grid_held;
+static const Def defs[] = { { "a", V }, { "b", V + 1 }, { "c", V + 2 } };
+static const Def one = { "one", V }, two = { "two", V };
+static const struct { Def d[2]; } inside = { { { "x", V }, { "y", V } } };
+static const Def *def_held, *one_held, *inside_held;
+static const Def *def_of(int i) { return &defs[i]; }
+static const Def *plain_of(int i) { return i ? &one : &two; }
+void where_tick(int n) {
+    if (n == 1) {
+        minus_held = &minus[1], bytes_held = &bytes[1], range_held = &range[1], first_held = &first[1], number_held = &number[1], either_held = &either[1], equal_held = &equal[1], past_held = &past[1];
+        grid_held = grid[1];
+        def_held = def_of(1);
+        one_held = plain_of(1);
+        inside_held = &inside.d[1];
+    }
+    MUST(minus_held - minus, 1);
+    MUST((const char *)bytes_held - (const char *)bytes, sizeof(int));
+    MUST(range_held >= range && range_held < range + 4, 1);
+    MUST(first_held - &first[0], 1);
+    MUST((uintptr_t)number_held - (uintptr_t)number, sizeof(int));
+    MUST(either_held - (n & 1 ? either : &either[1]), n & 1 ? 1 : 0);
+    MUST(equal_held == &equal[1], 1);
+    MUST(past + 4 - past_held, 3);
+    MUST(grid_held == grid[1], 1);
+    MUST(def_held == def_of(1), 1);
+    MUST(one_held == plain_of(1), 1);
+    MUST(inside_held == &inside.d[1], 1);
+    MUST(*minus_held + *bytes_held + *range_held + *first_held + *number_held + *either_held + *equal_held + *past_held + *grid_held + def_held->v, 10 * (V + 1));
+}
+C
+# what moves to another file and back, and from static to not
+cat > "$src/work/moves.inc" <<'C'
+static int moved_count;
+static _Thread_local int moved_mine;
+static int moved_step(int x) { static int inner; inner++; MUST(++moved_count, inner); return x + V; }
+static void moved_table(int n) { static int *const kept[] = { &moved_count, NULL }; MUST(*kept[0], n - 1); }
+__attribute__((constructor)) static void moved_once(void) { constructed += 1000; }
+void moved_tick(int n) {
+    static int (*step)(int);
+    if (n == 1) step = moved_step;
+    MUST(step == moved_step, 1);
+    moved_table(n);
+    MUST(++moved_mine, n);
+    MUST(step(1), 1 + V);
+}
+C
+cat > "$src/work/moves_a.c" <<'C'
+#include "obj.h"
+#if V < 30 || V >= 65
+#include "moves.inc"
+#endif
+#if V < 50
+static
+#endif
+int shared;
+void shared_tick(int n) { MUST(++shared, n); }
+#if V >= 90                             /* its name again, but not it: moves.inc is back here and has the old one */
+static int comes_later;
+int later_tick(void) { return ++comes_later; }
+#endif
+C
+cat > "$src/work/moves_b.c" <<'C'
+#include "obj.h"
+#if !(V < 30 || V >= 65)
+#include "moves.inc"
+#endif
+#if V >= 40 && V < 90
+static int comes_later;
+int later_tick(void) { return ++comes_later; }
+#endif
 C
 # two files that mean different things by the same names, read by one process
 cat > "$src/work/same_a.c" <<'C'
@@ -289,6 +375,22 @@ work/obj.c: -DNOTHING=1
 skip work/not_ours.c
 C
 echo 'this is no C' > "$src/work/not_ours.c"
+
+# a library of one's own: a static one would be in every version anew
+mkdir "$d/lib"
+echo 'static int n; int counted(void) { return ++n; }' > "$d/lib/counted.c"
+${CC:-cc} -fPIC -c "$d/lib/counted.c" -o "$d/lib/counted.o"
+ar rc "$d/lib/libcounted.a" "$d/lib/counted.o"
+export CBANG_LDFLAGS="-L$d/lib"
+sed -i '1i link "counted";' "$src/main.cbang"
+echo 'int counted(void); int count_it(void) { return counted(); }' > "$src/work/counts.c"
+if out=$("$CB" check "$d" 2>&1); then echo 'linked a static library'; exit 1; fi
+has "$out" 'libcounted.a is a static library'
+${CC:-cc} -shared "$d/lib/counted.o" -o "$d/lib/libcounted.so"
+"$CB" check "$d" >/dev/null
+rm "$src/work/counts.c"
+sed -i 1d "$src/main.cbang"
+unset CBANG_LDFLAGS
 
 CBANG_JOBS=1 "$CB" check "$d" >/dev/null
 if out=$("$CB" "$d" --headless --ticks 1 2>&1); then echo "ran without the permission"; exit 1; fi
@@ -329,7 +431,14 @@ refused work/main.c 's/static long ticks_seen/static int ticks_seen/' "global 't
 refused work/main.c 's/static int grid\[/static int grid[9000 + /' "global 'grid' cannot change"
 refused work/main.c 's/int work_errors(void) { return bad; }/int work_errors(void) { return bad + nowhere(); }/' 'nowhere is used but is nowhere'
 refused work/main.c 's/int work_errors(void) { return bad; }/int work_errors(void) { return bad + ; }/' 'main.c'
+refused work/where.c 's/{ "a", V }, { "b", V + 1 }/{ "b", V + 1 }, { "a", V }/' 'defs: its element 0 is in another place now'
 [ "$(global errors)" = 0 ] || { cat "$d/err"; exit 1; }
+
+# a struct that comes from memory nobody cleared
+sed -i 's/Obj \*o = calloc(1, sizeof \*o);/Obj *o = NULL; if (posix_memalign((void **)\&o, 16, sizeof *o)) return NULL; memset(o, 0, sizeof *o);/' "$src/work/obj.c"
+"$CB" apply "$d" --quick >/dev/null 2>&1 || { echo 'a cleared struct in another way was refused'; exit 1; }
+cp "$d/good/work/obj.c" "$src/work/obj.c"
+"$CB" apply "$d" --quick >/dev/null 2>&1 || { echo 'the way back was refused'; exit 1; }
 
 # a change of what a variable starts with, and one of only a comment
 sed -i 's/^static int count;/static int count = 5;/' "$src/work/obj.c"

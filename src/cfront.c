@@ -1947,6 +1947,13 @@ static void convert(CTy *to, CEx *e, int is_cast) {
             while (a->kind == X_CAST) a = a->a;
             c.one = a->kind == X_SIZEOF && a->in == tb->tag;
         }
+        /* `grow(p, n * sizeof *p)`, `calloc(n, sizeof *p)` */
+        c.many = c.szof && !c.one;
+        for (int i = 0; c.one && x->nargs == 2 && i < 2; i++) {
+            CEx *a = x->args[i];
+            while (a->kind == X_CAST) a = a->a;
+            if (a->kind != X_SIZEOF && is_int(a->ty) && !(a->isconst && a->iv == 1) && x->a->kind == X_ID && strstr(x->a->sym->id->s, "calloc")) c.many = 1;
+        }
     }
     PUSH(u->convs, u->nconvs, c);
 }
@@ -1964,6 +1971,11 @@ static void walk(CEx *e, int how, CTy *dest) {
     walk_call = NULL;
     if (dest && (how & U_READ) && e->kind != X_CAST) convert(dest, e, 0);
     int isarr = e->ty->kind == K_ARRAY;
+    if (how & U_CMP) {
+        /* where something is, compared or as a number: an array's is itself; a value that is read is only a value */
+        if (isarr) how = U_CMP;
+        else if (how & U_READ && ((e->kind == X_ID && e->ty->kind != K_FUNC) || e->kind == X_INDEX || e->kind == X_DOT || e->kind == X_ARROW || e->kind == X_DEREF)) how = U_READ;
+    }
     if (how & (U_READ | U_ADDR) && (isarr || how & U_ADDR || is_rec(e->ty))) {
         CEx *r = e;
         while (r->kind == X_DOT || (r->kind == X_INDEX && r->a->ty->kind == K_ARRAY)) r = r->a;
@@ -2027,6 +2039,8 @@ static void walk(CEx *e, int how, CTy *dest) {
         /* the cast may lose a const, or put one on something only read from here on */
         if (how == U_READ && dest && dest->kind == K_PTR && e->ty->kind == K_PTR && ty_const(e->ty->base)) d = e->ty;
         if (e->ty->kind == K_VOID) how = how ? W_VOID : 0;
+        /* an address as a number: `(uintptr_t)p - (uintptr_t)table` */
+        if (how & U_READ && is_int(e->ty) && (e->a->ty->kind == K_ARRAY || (e->a->ty->kind == K_PTR && e->a->kind != X_ID))) walk(e->a, U_CMP | U_READ, NULL);
         walk(e->a, how & (W_BOOL | W_CALL | U_CMP) ? how : how & W_VOID ? 2048 : how ? U_READ : 0, d);
         return;
     }
