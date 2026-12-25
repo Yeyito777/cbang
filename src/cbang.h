@@ -80,6 +80,7 @@ struct Type {
     EnumDecl *ed;           /* TY_ENUM */
     Type *elem;             /* TY_ARRAY, TY_SLICE, TY_VECTOR, TY_PTR */
     int readonly;           /* TY_SLICE, TY_PTR declared const */
+    int one;                /* TY_SLICE: `T&`, a view of one thing, whose name is that thing */
     int count;
     Expr *count_expr;
     int storage;            /* schema index of a row or a growable array's pool */

@@ -1050,6 +1050,15 @@ static void parse_toplevel(void) {
                     view->loc = advance()->loc;
                     advance();
                     pt = view;
+                } else if (at("&")) {
+                    /* `T& x`: what the caller has, not a copy */
+                    Type *ref = xalloc(sizeof *ref);
+                    ref->kind = TY_SLICE;
+                    ref->one = 1;
+                    ref->elem = pt;
+                    ref->readonly = is_const;
+                    ref->loc = advance()->loc;
+                    pt = ref;
                 } else if (is_const && !make_readonly(pt)) {
                     diag(peek()->loc, "'const' applies to array views only: write `const %s[] name`", pt->kind == TY_NAMED ? pt->name : "T");
                     panic_stop = 1;
