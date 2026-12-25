@@ -125,6 +125,13 @@ that returns it clears it.
 - Pointers into tables that nobody compares may be to an old copy, and stay
   good: what was loaded once is never unloaded. A string literal is another one
   in new code, so compare what it says and not where it is.
+- The address of a label (`&&name`) holds only in the function's code as it is
+  now. It can stay in locals and in constant tables of the function that has the
+  label; where it would go anywhere else the file is refused, with the line. Keep a number there
+  and look the address up in a table.
+- A change costs memory for what is never unloaded: tables of pointers and
+  what the program wrote (a browser of 600,000 lines: 0.6 MB). On the disk the 20 newest
+  versions stay.
 - Reading a variable of the program from a thread while a change writes a
   constant in place gives the old value or the new one for each word of it.
 - `offsetof` and `sizeof` give what is so in the running program, which can

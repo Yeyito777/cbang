@@ -671,7 +671,7 @@ static void match_moved(LProg *now, LProg *was) {
             else w->moved = 1;
         }
         f->at = w ? w->at : free_name(&fused, f->link);
-        if (w && w->stub) f->stub = f->old_stub = 1;
+        if (w && w->stub) { f->stub = f->old_stub = 1; f->lib = w->lib; f->slot = w->slot; }
     }
 
     /* a constructor has run, whichever file it is in now */
@@ -831,7 +831,7 @@ char *cl_save(LProg *p) {
         LVar *v = p->vars[i];
         buf_printf(&b, "V\t%s\t%s\t%d\t%d\t%d\t%d\t%lld\t%d\t%016llx\t%d\t%lld\t%s\t%s\n", v->link, v->at == v->link ? "" : v->at, v->gone, v->cls, v->constant, v->thread, (long long)v->size, v->align, (unsigned long long)v->init, v->inited, (long long)v->room, v->table, v->sig);
     }
-    for (int i = 0; i < p->nfuncs; i++) if (p->funcs[i]->stub) buf_printf(&b, "F\t%s\t%s\t%d\t%d\t%s\n", p->funcs[i]->link, p->funcs[i]->at, p->funcs[i]->gone, p->funcs[i]->isstatic, p->funcs[i]->sig);
+    for (int i = 0; i < p->nfuncs; i++) if (p->funcs[i]->stub) buf_printf(&b, "F\t%s\t%s\t%s\t%d\t%d\t%d\t%s\n", p->funcs[i]->link, p->funcs[i]->at, p->funcs[i]->lib, p->funcs[i]->slot, p->funcs[i]->gone, p->funcs[i]->isstatic, p->funcs[i]->sig);
     for (int i = 0; i < p->nctors; i++) buf_printf(&b, "I\t%s\n", p->ctors[i]);
     for (int i = 0; i < p->nran; i++) buf_printf(&b, "J\t%s\n", p->ran[i]);
     for (int i = 0; i < p->nunits; i++) buf_printf(&b, "G\t%s\t%s\n", p->units[i]->name, p->units[i]->text);
@@ -898,6 +898,8 @@ LProg *cl_load(const char *s) {
             LFunc *f = xalloc(sizeof *f);
             f->link = next_tab(&q);
             f->at = next_tab(&q);
+            f->lib = next_tab(&q);
+            f->slot = atoi(next_tab(&q));
             f->gone = atoi(next_tab(&q));
             f->isstatic = atoi(next_tab(&q));
             f->sig = str(q, (size_t)(eol - q));

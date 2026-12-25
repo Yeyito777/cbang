@@ -425,6 +425,9 @@ errors=$(global errors) version=$(global version)
 [ "$errors" = 0 ] && [ "$version" = $((v-1)) ] || { echo "$errors errors at version $version"; cat "$d/err"; exit 1; }
 now=$("$CB" status "$d" | sed "s/.*code=\(....\).*/\1/")
 [ "$(global id)" = "$((0x$now))" ] || { echo "cb_code_id is not $now"; exit 1; }
+# old versions do not fill the disk: the newest stay, and those the program is linked with
+left=$(ls "$d"/binary/*.cstate | wc -l)
+[ "$left" -le 45 ] && [ "$(ls "$d"/binary/*.so | wc -l)" -le $((left+1)) ] || { echo "$left versions are left"; exit 1; }
 out=$("$CB" perf "$d")
 has "$out" swap
 
@@ -445,7 +448,7 @@ refused work/obj.h 's/K_ONE, K_TWO/K_TWO, K_ONE/' 'have other values than before
 refused work/main.c 's/static int op_dec(int x)/static int op_dec(long x)/' 'op_dec is called through pointers'
 refused work/main.c 's/static long ticks_seen/static int ticks_seen/' "global 'ticks_seen' cannot change from long to int"
 refused work/main.c 's/static int grid\[/static int grid[9000 + /' "global 'grid' cannot change"
-refused work/main.c 's/int work_errors(void) { return bad; }/int work_errors(void) { return bad + nowhere(); }/' 'nowhere is used but is nowhere'
+refused work/main.c 's/int work_errors(void) { return bad; }/int nowhere(void); int work_errors(void) { return bad + nowhere(); }/' 'nowhere is used but is nowhere'
 refused work/main.c 's/int work_errors(void) { return bad; }/int work_errors(void) { return bad + ; }/' 'main.c'
 refused work/where.c 's/{ "a", V }, { "b", V + 1 }/{ "b", V + 1 }, { "a", V }/' 'defs: its element 0 is in another place now'
 [ "$(global errors)" = 0 ] || { cat "$d/err"; exit 1; }
@@ -465,6 +468,31 @@ out=$("$CB" upgrade "$d" 2>&1) && { echo 'upgraded a program with C files'; exit
 has "$out" 'C files'
 stop
 
+# addresses of labels: they stay in the call that asked for them
+rm -rf "$src"
+mkdir -p "$src"
+echo 'extern int f(int n); void init() { unsafe { f(3); } } void tick() { }' > "$src/main.cbang"
+labels() { printf 'int g(void *p); void *kept; struct S { void *at; int n; } s;\nint f(int n) {\n    %s\n    %s\na: n++;\nb: return n;\n}\n' "$1" "$2" > "$src/f.c"; "$CB" check "$d" 2>&1; }
+stay() { out=$(labels "$1" "$2") || { echo "$out"; echo "refused: $1 $2"; exit 1; }; }
+leave() {
+    if out=$(labels "$1" "$2"); then echo "not refused: $1 $2"; exit 1; fi
+    has "$out" "f.c:${3:-4}: "
+    has "$out" 'a label is somewhere else once the function is changed'
+}
+stay 'static const void *const t[] = { &&a, &&b };' 'goto *t[n & 1];'
+stay 'static void *t[] = { &&a, &&b }; void **dt = n > 4 ? t : &t[1];' 'void *x = dt[0]; if (x == &&a) n++; goto *x;'
+stay 'static const int t[] = { &&a - &&a, &&b - &&a }; struct S one = { &&a };' 'if (n > 2) goto *one.at; goto *((char *)&&a + t[n & 1]);'
+stay 'void *t[2]; t[0] = &&a; t[1] = &&b;' 'if (__builtin_expect(t[0] != t[1], 1)) goto *t[n & 1];'
+leave 'static const void *const t[] = { &&a, &&b };' 'g((void *)t);'
+leave 'static const int t[] = { &&a - &&a, &&b - &&a };' 'const int *p = t; s.n = p[1];'
+leave 'void *x = n ? &&a : &&b;' 'kept = x;'
+leave 'void *x; (void)x;' 'return (long)(x = &&b);'
+leave 'struct S one = { &&a };' 'struct S *p = &s; *p = one;'
+leave 'static void *t[2];' 't[0] = &&a;'
+leave 'static void *next = &&a; goto *next;' 'next = 0;' 3
+leave '' 'g(({ void *y = &&a; y; }));'
+leave '' 'struct S *p = &(struct S){ &&a, 1 }; g(p);'
+
 # asleep until the C code's own descriptor has something
 rm -rf "$src"
 mkdir -p "$src"
@@ -477,6 +505,7 @@ void init() { unsafe { tick_wait_fd(wake_fd()); } }
 void tick() { ticks++; unsafe { woken += wake_take(); } tick_wait(60000); }
 C
 cat > "$src/wake.c" <<'C'
+#define _GNU_SOURCE
 #include <pthread.h>
 #include <unistd.h>
 #include <fcntl.h>
