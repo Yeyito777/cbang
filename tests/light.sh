@@ -19,6 +19,7 @@ X
 chmod +x "$t/cc"
 export CBANG_CC="$t/cc" CBANG_CACHE="$t/.cache"
 compiled() { n=$(wc -l < "$t/compiled" 2>/dev/null || echo 0); : > "$t/compiled"; echo $((n)); }
+with() { (export "$1"; shift; "$@"); }        # a variable before a function would stay set in some shells
 build() { "$CB" build "$1" > "$t/said" 2>&1 || { cat "$t/said"; fail "$1 does not build"; }; }
 
 # Everything whose C says where something is: globals, pools, growable arrays, recursion, parallel
@@ -70,7 +71,7 @@ X
 }
 make_program "$t/one"
 run() { "$CB" "$1" --headless --ticks 4 > "$t/ran" 2>&1 || :; grep -E '^turn|Error|error|line|OutOf|Depth' "$t/ran" | sed 's/(code [0-9a-f]*)//;s/^.*cbang: running.*$//' ; }
-CBANG_LIGHT= build "$t/one"
+with CBANG_LIGHT= build "$t/one"
 plain=$(CBANG_LIGHT= run "$t/one")
 has "$plain" "turn 4 10000000105 5 20 Blue 3.5 5"
 has "$plain" "OutOfBounds"
@@ -104,14 +105,14 @@ n=$(compiled)
 [ "$(run "$t/two" | grep OutOfBounds)" != "$(echo "$plain" | grep OutOfBounds)" ] || fail "an error says an old line ($before)"
 
 # Another compiler, other flags: nothing is taken.
-CBANG_CC="$t/cc -DSOMETHING=1" build "$t/one"        # built already, whatever the compiler
+with CBANG_CC="$t/cc -DSOMETHING=1" build "$t/one"        # built already, whatever the compiler
 rm -rf "$t/one/binary"
-CBANG_CC="$t/cc -DSOMETHING=1" build "$t/one"
+with CBANG_CC="$t/cc -DSOMETHING=1" build "$t/one"
 [ "$(compiled)" -ge 3 ] || fail "what other flags made was taken"
 # A program that only runs the compiler is the compiler.
 printf '#!/bin/sh\nexec "$@"\n' > "$t/runs"; chmod +x "$t/runs"
 rm -rf "$t/one/binary"
-CBANG_CC="$t/runs $t/cc" build "$t/one"
+with CBANG_CC="$t/runs $t/cc" build "$t/one"
 [ "$(compiled)" -eq 0 ] || fail "the same compiler by another way is taken for another"
 # Entries that are damaged, cut or of another name count as none.
 for how in 'printf x | dd of="$e" bs=1 seek=300 conv=notrunc' 'head -c 400 "$e" > "$e.n"; mv "$e.n" "$e"' ': > "$e"' 'cp "$last" "$e"'; do
@@ -124,7 +125,7 @@ for how in 'printf x | dd of="$e" bs=1 seek=300 conv=notrunc' 'head -c 400 "$e" 
 done
 # None kept, if that is asked.
 rm -rf "$t/one/binary"
-CBANG_CACHE=off build "$t/one"
+with CBANG_CACHE=off build "$t/one"
 [ "$(compiled)" -ge 3 ] || fail "CBANG_CACHE=off took what is kept"
 # Several at once: each piece is compiled by one of them.
 rm -rf "$t/.cache" "$t/one/binary"
@@ -141,7 +142,7 @@ dd if=/dev/zero of="$t/.cache/00-x" bs=1024 count=1 2>/dev/null; mkdir -p "$t/.c
 for k in 1 2 3; do dd if=/dev/zero of="$t/.cache/00/old$k" bs=1048576 count=1 2>/dev/null; touch -t 200101010000 "$t/.cache/00/old$k"; done
 rm -f "$t/.cache/pruned"
 echo '// changed' >> "$t/one/changeable/main.cbang"; sed 's/turns++;/turns++; turns += 0;/' "$t/one/changeable/main.cbang" > "$t/new"; cp "$t/new" "$t/one/changeable/main.cbang"
-CBANG_CACHE_MB=2 build "$t/one"
+with CBANG_CACHE_MB=2 build "$t/one"
 [ "$(ls "$t/.cache/00" | grep -c old)" -lt 3 ] || fail "nothing is deleted over the limit"
 compiled >/dev/null
 
