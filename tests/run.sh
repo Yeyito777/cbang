@@ -3168,4 +3168,6 @@ also sh tests/features.sh
 for each in cfiles headers modules bytes tables references wakes light incremental bare; do also sh "tests/$each.sh"; done
 # all that a light build says in another way: memory that moves, pointers, workers, tables
 for each in migrations pointers islands generics modules recovery tables; do also env CBANG_LIGHT=1 sh "tests/$each.sh"; done
+# clang, too: it counts on other things than gcc does
+if [ "$(uname -s)" = Linux ] && command -v clang > /dev/null; then for each in headers cfiles; do also env CBANG_CC=clang sh "tests/$each.sh"; done; fi
 [ "$FAIL" -eq 0 ]

@@ -196,7 +196,8 @@ the system's too (`include "math.h";`). The file then has
   the function's own to write. C!'s memory holds pointers to them, not the
   structs themselves;
 - **constants**: enum members, and macros that come to a number or a text;
-- **macros with arguments**, called like functions in unsafe code.
+- **macros with arguments**, called like functions in unsafe code. Say the type of
+  what they give, `(int)MAX(a, b)`, unless the macro does so itself: `((T)...)`.
 - **vectors**: after `include "emmintrin.h";` unsafe code has `__m128i`, arrays of
   them and pointers to them, and C's functions for them. `_mm_srli_si128(x, 8)`
   gets its constant.

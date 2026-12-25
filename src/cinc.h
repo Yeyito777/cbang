@@ -22,14 +22,17 @@ typedef struct CName {
     int64_t i;
     double f;
     int how, readonly, lvalue;
+    Type *gives;            /* CN_MACRO: its type, if it says it itself, as in `((T)...)` */
     const char *why;        /* CN_OTHER: what it is, for the person */
 } CName;
 
+#define C_ANY "__builtin_cbang_any()"        /* a value that nothing is known of */
 typedef struct CInc {       /* a C! file that includes C headers or exports functions */
     const char *file;       /* as in Loc */
     const char *path;       /* within changeable/ */
     const char **headers; int *lines; int nheaders;
     const char **words; int nwords;     /* every name the file uses */
+    NameMap calls;          /* word: with how many arguments it is called, as "x(x)" */
     const void *unit;       /* what was read (cfront.h) */
     NameMap names;          /* word: CName */
     NameMap types;          /* key: CTag, those with a body */

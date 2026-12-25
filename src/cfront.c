@@ -71,7 +71,7 @@ enum { KW_NONE, KW_auto, KW_break, KW_case, KW_char, KW_const, KW_continue, KW_d
        KW_float, KW_for, KW_goto, KW_if, KW_inline, KW_int, KW_long, KW_register, KW_restrict, KW_return, KW_short, KW_signed, KW_sizeof,
        KW_static, KW_struct, KW_switch, KW_typedef, KW_union, KW_unsigned, KW_void, KW_volatile, KW_while, KW_Bool, KW_Complex, KW_Alignas,
        KW_Alignof, KW_Atomic, KW_Generic, KW_Noreturn, KW_Static_assert, KW_Thread, KW_asm, KW_attribute, KW_typeof, KW_extension,
-       KW_autotype, KW_label, KW_int128, KW_uint128, KW_f16, KW_f32, KW_f64, KW_f128, KW_f32x, KW_f64x, KW_valist, KW_offsetof, KW_vaarg, KW_choose, KW_compat, KW_real };
+       KW_autotype, KW_label, KW_int128, KW_uint128, KW_f16, KW_f32, KW_f64, KW_f128, KW_f32x, KW_f64x, KW_valist, KW_offsetof, KW_vaarg, KW_choose, KW_compat, KW_real, KW_bf16, KW_convert, KW_bitcast };
 static const struct { const char *s; int kw; } kws[] = {
     {"auto", KW_auto}, {"break", KW_break}, {"case", KW_case}, {"char", KW_char}, {"const", KW_const}, {"__const", KW_const}, {"__const__", KW_const},
     {"continue", KW_continue}, {"default", KW_default}, {"do", KW_do}, {"double", KW_double}, {"else", KW_else}, {"enum", KW_enum},
@@ -85,7 +85,7 @@ static const struct { const char *s; int kw; } kws[] = {
     {"_Noreturn", KW_Noreturn}, {"_Static_assert", KW_Static_assert}, {"_Thread_local", KW_Thread}, {"__thread", KW_Thread}, {"asm", KW_asm},
     {"__asm", KW_asm}, {"__asm__", KW_asm}, {"__attribute__", KW_attribute}, {"__attribute", KW_attribute}, {"typeof", KW_typeof},
     {"__typeof", KW_typeof}, {"__typeof__", KW_typeof}, {"__extension__", KW_extension}, {"__auto_type", KW_autotype}, {"__label__", KW_label},
-    {"__int128", KW_int128}, {"__int128_t", KW_int128}, {"__uint128_t", KW_uint128}, {"_Float16", KW_f16}, {"_Float32", KW_f32}, {"_Float64", KW_f64}, {"_Float128", KW_f128}, {"__float128", KW_f128},
+    {"__int128", KW_int128}, {"__int128_t", KW_int128}, {"__uint128_t", KW_uint128}, {"_Float16", KW_f16}, {"__bf16", KW_bf16}, {"__builtin_convertvector", KW_convert}, {"__builtin_bit_cast", KW_bitcast}, {"_Float32", KW_f32}, {"_Float64", KW_f64}, {"_Float128", KW_f128}, {"__float128", KW_f128},
     {"_Float32x", KW_f32x}, {"_Float64x", KW_f64x}, {"__builtin_va_list", KW_valist}, {"__builtin_offsetof", KW_offsetof},
     {"__builtin_va_arg", KW_vaarg}, {"__builtin_choose_expr", KW_choose}, {"__builtin_types_compatible_p", KW_compat},
     {"__real__", KW_real}, {"__imag__", KW_real},
@@ -301,7 +301,7 @@ static int is_ptr(const CTy *t) { return t->kind == K_PTR || t->kind == K_ARRAY 
 static int ty_const(const CTy *t) { while (t->kind == K_ARRAY) t = t->base; return (t->qual & Q_CONST) != 0; }
 
 static const char *kind_words[] = { "?", "void", "bool", "char", "signed char", "unsigned char", "short", "unsigned short", "int", "unsigned", "long",
-    "unsigned long", "long long", "unsigned long long", "__int128", "unsigned __int128", "enum", "float", "double", "long double", "_Float16", "_Float128",
+    "unsigned long", "long long", "unsigned long long", "__int128", "unsigned __int128", "enum", "float", "double", "long double", "_Float16", "__bf16", "_Float128",
     "_Complex", "*", "[]", "()", "struct", "union", "vector", "va_list" };
 const char *cf_type(const CTy *t) {
     const char *q = t->qual & Q_CONST ? "const " : "";
@@ -325,7 +325,7 @@ int cf_alignof(CTy *t);
 static int nat_align(CTy *t) {
     switch (t->kind) {
     case K_VOID: case K_FUNC: case K_BOOL: case K_CHAR: case K_SCHAR: case K_UCHAR: return 1;
-    case K_SHORT: case K_USHORT: case K_F16: return 2;
+    case K_SHORT: case K_USHORT: case K_F16: case K_BF16: return 2;
     case K_INT: case K_UINT: case K_FLOAT: return 4;
     case K_LONG: case K_ULONG: case K_LLONG: case K_ULLONG: case K_DOUBLE: case K_PTR: return 8;
     case K_INT128: case K_UINT128: case K_F128: return 16;
@@ -346,7 +346,7 @@ int64_t cf_sizeof(CTy *t) {
     switch (t->kind) {
     case K_VOID: case K_FUNC: return 1;
     case K_BOOL: case K_CHAR: case K_SCHAR: case K_UCHAR: return 1;
-    case K_SHORT: case K_USHORT: case K_F16: return 2;
+    case K_SHORT: case K_USHORT: case K_F16: case K_BF16: return 2;
     case K_INT: case K_UINT: case K_FLOAT: return 4;
     case K_LONG: case K_ULONG: case K_LLONG: case K_ULLONG: case K_DOUBLE: case K_PTR: return 8;
     case K_INT128: case K_UINT128: case K_F128: return 16;
@@ -434,7 +434,7 @@ static CTy *arith(CTy *a, CTy *b) {
     if (a->kind == K_COMPLEX) return a;
     if (b->kind == K_COMPLEX) return b;
     if (is_flt(a) || is_flt(b)) {
-        static const uint8_t rank[] = { [K_F16] = 1, [K_FLOAT] = 2, [K_DOUBLE] = 3, [K_LDOUBLE] = 4, [K_F128] = 5 };
+        static const uint8_t rank[] = { [K_BF16] = 1, [K_F16] = 1, [K_FLOAT] = 2, [K_DOUBLE] = 3, [K_LDOUBLE] = 4, [K_F128] = 5 };
         int ra = is_flt(a) ? rank[a->kind] : 0, rb = is_flt(b) ? rank[b->kind] : 0;
         return ra >= rb ? a : b;
     }
@@ -613,7 +613,7 @@ static int starts_type(int t) {
     case KW_NONE: return k->id->sym && k->id->sym->kind == S_TYPEDEF;
     case KW_char: case KW_const: case KW_double: case KW_enum: case KW_float: case KW_int: case KW_long: case KW_restrict: case KW_short:
     case KW_signed: case KW_struct: case KW_union: case KW_unsigned: case KW_void: case KW_volatile: case KW_Bool: case KW_Complex: case KW_Alignas:
-    case KW_Atomic: case KW_typeof: case KW_autotype: case KW_int128: case KW_uint128: case KW_f16: case KW_f32: case KW_f64: case KW_f128: case KW_f32x: case KW_f64x: case KW_valist:
+    case KW_Atomic: case KW_typeof: case KW_autotype: case KW_int128: case KW_uint128: case KW_f16: case KW_bf16: case KW_f32: case KW_f64: case KW_f128: case KW_f32x: case KW_f64x: case KW_valist:
         return 1;
     case KW_extension: return starts_type(t + 1);
     case KW_attribute: return starts_type(skip_group(t + 1));
@@ -850,6 +850,7 @@ Spec cf_specs(int member) {
         case KW_double: case KW_f64: case KW_f32x: base = K_DOUBLE; P++; continue;
         case KW_f64x: base = K_LDOUBLE; P++; continue;
         case KW_f16: base = K_F16; P++; continue;
+        case KW_bf16: base = K_BF16; P++; continue;
         case KW_f128: base = K_F128; P++; continue;
         case KW_Complex: complex = 1; P++; continue;
         case KW_int128: i128 = 1; P++; continue;
@@ -1337,7 +1338,11 @@ static CTy *builtin_ret(CId *id, CEx **args, int n) {
         {"ia32_rdtsc", K_ULLONG}, {"add_overflow", K_BOOL}, {"sub_overflow", K_BOOL}, {"mul_overflow", K_BOOL}, {"add_overflow_p", K_BOOL}, {"mul_overflow_p", K_BOOL}, {"longjmp", K_VOID},
     };
     for (size_t i = 0; i < sizeof r / sizeof *r; i++) if (!strcmp(s, r[i].s)) return B(r[i].k);
-    if (!strcmp(s, "shuffle") || !strcmp(s, "shufflevector")) return a0;
+    if (!strcmp(s, "shufflevector") && a0->kind == K_VECTOR && n > 2) { CTy *v = mk(K_VECTOR, a0->base); v->len = n - 2; return v; }
+    if (!strcmp(s, "shuffle") || !strcmp(s, "shufflevector") || !strncmp(s, "elementwise_", 12) || !strcmp(s, "nondeterministic_value")) return a0;
+    if (!strncmp(s, "reduce_", 7)) return a0->kind == K_VECTOR ? a0->base : B(K_UNK);
+    if (!strcmp(s, "nontemporal_load")) return is_ptr(a0) ? no_qual(a0->base) : B(K_UNK);
+    if (!strcmp(s, "nontemporal_store")) return B(K_VOID);
     static const char *ptrs[] = { "alloca", "alloca_with_align", "malloc", "calloc", "realloc", "memcpy", "memmove", "memset", "mempcpy", "memchr", "frame_address", "return_address",
         "extract_return_addr", "assume_aligned", "apply_args", "thread_pointer", "__memcpy_chk", "__memmove_chk", "__memset_chk", "__mempcpy_chk" };
     for (size_t i = 0; i < sizeof ptrs / sizeof *ptrs; i++) if (!strcmp(s, ptrs[i])) return ptr_to(B(K_VOID));
@@ -1479,6 +1484,18 @@ static CEx *primary(void) {
         walk(a, U_WRITE, NULL);
         expect(',');
         CTy *t = type_name();
+        expect(')');
+        return ex(X_VAARG, t, t0);
+    }
+    case KW_convert: case KW_bitcast: {        /* (value, type) and (type, value) */
+        int cast = k->id->kw == KW_bitcast;
+        P++;
+        expect('(');
+        CTy *t = cast ? type_name() : NULL;
+        if (cast) expect(',');
+        CEx *a = assign_expr();
+        walk(a, U_READ, NULL);
+        if (!cast) { expect(','); t = type_name(); }
         expect(')');
         return ex(X_VAARG, t, t0);
     }

@@ -1723,7 +1723,7 @@ static Type *check_call(Expr *e, int cov) {
             Type *t = cx(e->args[k], 0);
             if (e->args[k]->kind != EX_STR && (t->kind == TY_SLICE || t->kind == TY_VECTOR || t->kind == TY_HANDLE || t->kind == TY_ERR)) diag(e->args[k]->loc, "C has no %s", type_str(t));
         }
-        return &t_macro;
+        return n->gives ? n->gives : &t_macro;
     } else if (n && (n->kind == CN_VAR || n->kind == CN_EXPR) && n->type->kind == TY_CFUNC) {
         e->kind = EX_CALLP;
         e->a = xalloc(sizeof *e->a);
