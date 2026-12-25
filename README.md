@@ -71,7 +71,8 @@ start other programs in terminals of its own, `--allow clipboard` lets it read
 the clipboard, `--allow files` lets it read any file you can, `--allow microphone` lets it
 listen and `--allow unsafe` runs its [unsafe code](UNSAFE.md), which can do anything you can. `--hidden` starts it with its window
 off the screen, for it to show itself, and `--bare` with an ordinary window that is all
-picture, for programs that are not games.
+picture, for programs that are not games. `--quiet` leaves out what cbang itself
+says about starting and stopping, for a program that lives in a terminal.
 
 A copy of cbang can be a program's own command. Put `NAME.start` beside the copy called `NAME` (or in
 `Contents/Resources` of a macOS application), an argument on each line, `~/` for your home; they come

@@ -232,6 +232,11 @@ static Path fx_path(Expr *e) {
             p.index = e->b;
         p.indexed = 1;
         return p;
+    case EX_PART:
+        p = fx_path(e->a);
+        if (e->b) fx_expr(e->b);
+        if (e->c) fx_expr(e->c);
+        return p;
     case EX_VIEW:
         return fx_path(e->a);
     default:
@@ -377,6 +382,7 @@ static void fx_expr(Expr *e) {
     switch (e->kind) {
     case EX_IDENT: case EX_FIELD: case EX_INDEX: touch(e, 0); break;
     case EX_VIEW: case EX_ADDR: fx_path(e->a); break;
+    case EX_PART: fx_path(e); break;
     case EX_DEREF: case EX_NEWMEM: fx_expr(e->a); break;
     case EX_RESIZE: for (int i = 0; i < 3; i++) fx_expr(e->args[i]); break;
     case EX_CALL: fx_call(e); break;

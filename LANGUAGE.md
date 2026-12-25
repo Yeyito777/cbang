@@ -175,8 +175,35 @@ int primes[] = { 2, 3, 5, 7 };
 float corners[8] = { -1.0, -1.0, 1.0, -1.0 };
 ```
 
-Only a local array takes a list. Fill a global array in `init`, or `copy` a
-local one into it.
+A global array takes no list: fill it in `init`, or `copy` one into it. What
+never changes is better off as a constant table, at the top level or in a module:
+
+```c
+enum Kind { GIF, PNG }
+struct Format { byte name[8]; Kind kind; int channels = 3; }
+
+const int STEPS[] = { 1, 2, 4, 8 };
+const byte NAMES[2][6] = { "gif", "png" };
+const Format FORMATS[4] = {
+    { "gif", GIF, 1 },
+    [2] = { .kind = PNG, .name = "png" },       // channels is 3
+};
+```
+
+It holds numbers, bools, enums, Errors, and structs and arrays of them, all known
+at compile time. `[2] =` and `.name =` say where a value goes, elements in order; what
+is left out is zero, or what the struct's default says. A table is not memory:
+it is read like any array (`try STEPS[i]`, `len(STEPS)`, `FORMATS[0].kind`), can be passed
+where a `const T[]` is wanted, and changes with the code.
+
+A part of an array or a view is a view itself, for a call: `a[from:to]` has the
+elements from `from` up to and without `to`. Either may be left out. A part that
+does not lie in the array is `OutOfBounds`:
+
+```c
+int header = try sum(packet[0:20]);
+try parse(packet[20:]);
+```
 
 Text is an array of `byte`. A string literal is a `const byte[]`, and a
 character literal such as `'a'` is an `int`. In both, `\n`, `\r`, `\t`, `\e` (escape, 27), `\0`,

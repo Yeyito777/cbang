@@ -174,6 +174,26 @@ static Type *parse_array_suffix(Type *base, int local, int global) {
     return result;
 }
 
+/* the value of a constant table: { 1, 2, { 3 } }, "text" for a row of bytes, [at] = and .field = to say which */
+static Init *parse_init(void) {
+    Init *in = xalloc(sizeof *in);
+    in->loc = peek()->loc;
+    if (!accept("{")) { in->e = parse_ternary(); return in; }
+    while (!panic_stop && !at("}")) {
+        const char *field = NULL;
+        Expr *place = NULL;
+        if (accept(".")) { field = expect_ident("a field name"); expect("="); }
+        else if (accept("[")) { place = parse_ternary(); expect("]"); expect("="); }
+        Init *item = parse_init();
+        item->field = field;
+        item->at = place;
+        PUSH(in->items, in->n, item);
+        if (!accept(",")) break;
+    }
+    expect("}");
+    return in;
+}
+
 /* `new T[n]`, for unsafe code: n of any type, beside `new Struct` for a handle */
 static int new_memory(void) {
     Token *t = peek(), *n = peekn(1);
@@ -280,7 +300,11 @@ static Expr *parse_postfix(void) {
         } else if (accept("[")) {
             Expr *ix = new_expr(EX_INDEX, t->loc);
             ix->a = e;
-            ix->b = parse_expr();
+            if (!at(":")) ix->b = parse_expr();
+            if (accept(":")) {      /* a[from:to], either of them left out */
+                ix->kind = EX_PART;
+                if (!at("]")) ix->c = parse_expr();
+            }
             expect("]");
             e = ix;
         } else break;
@@ -886,6 +910,14 @@ static void parse_toplevel(void) {
         cd->type = parse_type();
         cd->loc = peek()->loc;
         cd->name = member_name(expect_ident("a constant name"), cd->loc, exported, NULL);
+        if (at("[")) {
+            cd->type = parse_array_suffix(cd->type, 1, 0);
+            expect("=");
+            cd->table = parse_init();
+            expect(";");
+            PUSH(prog->consts, prog->nconsts, cd);
+            return;
+        }
         expect("=");
         cd->value = parse_expr();
         expect(";");
