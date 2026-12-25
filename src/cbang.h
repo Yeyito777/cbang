@@ -162,7 +162,7 @@ enum { EX_INT, EX_FLOAT, EX_BOOL, EX_NULL, EX_STR, EX_IDENT, EX_FIELD, EX_INDEX,
        EX_ADDR, EX_DEREF, EX_SIZEOF, EX_NEWMEM, EX_RESIZE, EX_PART,
        EX_CALLP };          /* a call through a pointer to a C function, `a` */
 enum { SP_NONE, SP_LEN, SP_COPY, SP_FILL, SP_PUSH, SP_RESIZE, SP_VIEW, SP_MACRO };
-enum { ID_VAR, ID_GLOBAL, ID_CONST, ID_ENUM, ID_ERR, ID_BUILTIN, ID_TABLE, ID_C, ID_FUNC };
+enum { ID_VAR, ID_GLOBAL, ID_CONST, ID_ENUM, ID_ERR, ID_BUILTIN, ID_C, ID_FUNC, ID_TABLE };
 
 typedef struct Builtin {
     const char *name;
@@ -422,6 +422,9 @@ typedef struct {
     int has_c;              /* it has C files */
     char *notes;            /* what to say about the change, or NULL */
 } CompileResult;
+/* The program with C files of any place beside it, as a library of its own that nothing keeps (`cbang --main`). */
+int cb_compile_main(const char *dir, int n, char *const *files, const char *flags, CompileResult *res);
+int cb_run_main(const char *lib, const char *dir, int argc, char **argv);      /* holder.c: calls their main() */
 
 /* from_code, from_source: the version that is running, its library's hash and its source's;
  * from_schema, from_text: schema hash and layout of the running program; or

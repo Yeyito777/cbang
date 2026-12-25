@@ -39,6 +39,8 @@ static void usage(void) {
         "                         whether the new code is returning Errors (--quick: do not wait)\n"
         "  cbang upgrade DIR      hand running memory to this cbang (see UPGRADE.md)\n"
         "  cbang check DIR        compile only, report errors\n"
+        "  cbang --main FILE.c DIR [-- ARGS]\n"
+        "                         run main() of a C file with DIR's code beside it (tests, tools)\n"
         "  cbang build DIR        build what a fresh start of DIR runs, so that it starts without compiling\n"
         "  cbang status DIR       source and build ids, layout id and tick of the running program\n"
         "  cbang dump DIR [NAME ...]  print live memory or just the named globals\n"
@@ -425,6 +427,78 @@ static void be_an_app(int argc, char **argv) {
 }
 #endif
 
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+#include <sys/wait.h>
+#include <signal.h>
+#include <errno.h>
+/* cbang --main FILE.c... DIR [-- ARGS]: DIR's code with the main() of a C file that is no part of it, for tests
+ * and tools. Other files stand in for what the program defines. A process of its own runs it, which the library
+ * is made for and goes with. */
+static int cmd_main(int argc, char **argv) {
+    char **files = NULL;
+    int n = 0, i = 2;
+    for (; i < argc; i++) {
+        size_t len = strlen(argv[i]);
+        if (len < 3 || strcmp(argv[i] + len - 2, ".c")) break;
+        char *whole = realpath(argv[i], NULL);
+        if (!whole) { fprintf(stderr, "cbang: there is no %s\n", argv[i]); return 126; }
+        PUSH(files, n, whole);
+    }
+    if (!n || i >= argc || (i + 1 < argc && strcmp(argv[i + 1], "--"))) { fprintf(stderr, "usage: cbang --main FILE.c [MORE.c ...] DIR [-- ARGS]\n"); return 126; }
+    const char *dir = argv[i], *said = getenv("CBANG_MAIN_FLAGS");
+    Buf flags = { 0 };
+    buf_puts(&flags, "");
+    char here[4096], *save, *list = xstrdup(said ? said : "");
+    if (!getcwd(here, sizeof here)) return 126;
+    for (char *w = strtok_r(list, " \t\n", &save); w; w = strtok_r(NULL, " \t\n", &save)) {        /* -I from here, not from changeable/ */
+        if (!strncmp(w, "-I", 2) && w[2] && w[2] != '/') buf_printf(&flags, " '-I%s/%s'", here, w + 2);
+        else buf_printf(&flags, " %s", w);
+    }
+    CompileResult res;
+    memset(&res, 0, sizeof res);
+    if (cb_compile_main(dir, n, files, flags.p, &res)) {
+        fputs(cb_diag.p ? cb_diag.p : "", stderr);
+        fprintf(stderr, "cbang: %s does not compile with %s\n", argv[2], dir);
+        return 126;
+    }
+    fflush(NULL);
+    pid_t me = getpid(), pid = fork();
+    if (!pid) {
+#ifdef __linux__
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+#endif
+        if (getppid() != me) _exit(126);
+        if (res.tls) {
+            const char *was = getenv("GLIBC_TUNABLES");
+            setenv("GLIBC_TUNABLES", xfmt("%s%sglibc.rtld.optional_static_tls=%ld", was ? was : "", was && *was ? ":" : "", res.tls + 16384), 1);
+        }
+        char **to = NULL;
+        int k = 0;
+        PUSH(to, k, "cbang");
+        PUSH(to, k, "--cbang");
+        PUSH(to, k, "--run-main");
+        PUSH(to, k, res.lib_path);
+        PUSH(to, k, (char *)dir);
+        PUSH(to, k, argv[2]);
+        for (int a = i + 2; a < argc; a++) PUSH(to, k, argv[a]);
+        PUSH(to, k, NULL);
+        execv(self_path(), to);
+        _exit(126);
+    }
+    signal(SIGINT, SIG_IGN);            /* its to act on; this waits for it */
+    signal(SIGQUIT, SIG_IGN);
+    int st = 126 << 8;
+    if (pid > 0) while (waitpid(pid, &st, 0) < 0 && errno == EINTR) { }
+    unlink(res.lib_path);
+    if (WIFSIGNALED(st)) {
+        fprintf(stderr, "cbang: %s: %s\n", argv[2], strsignal(WTERMSIG(st)));
+        return 128 + WTERMSIG(st);
+    }
+    return WEXITSTATUS(st);
+}
+
 int main(int argc, char **argv) {
     struct timespec began;
     clock_gettime(CLOCK_MONOTONIC, &began);
@@ -481,6 +555,8 @@ int main(int argc, char **argv) {
         if (cb_client(argv[2], cmd, 0, NULL)) { fprintf(stderr, "cbang: %s is not running\n", argv[2]); return 1; }
         return 0;
     }
+    if (!strcmp(cmd, "--main")) return cmd_main(argc, argv);
+    if (!strcmp(cmd, "--run-main") && argc >= 5) return cb_run_main(argv[2], argv[3], argc - 4, argv + 4);
     if (!strcmp(cmd, "apply") || !strcmp(cmd, "check")) {
         int quick = argc == 4 && !strcmp(argv[3], "--quick");
         if (argc != 3 && !quick) { usage(); return 1; }

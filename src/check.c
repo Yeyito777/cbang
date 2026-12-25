@@ -1076,11 +1076,11 @@ static int is_lvalue(Expr *e, int report) {
             if (e->var->readonly) { if (report) diag(e->loc, "'%s' is read-only", e->name); return 0; }
             return 1;
         }
-        if (e->ident_kind == ID_TABLE) { if (report) diag(e->loc, "'%s' is constant", e->name); return 0; }
         if (e->ident_kind == ID_C && e->cn->lvalue) {
             if (e->cn->readonly && report) diag(e->loc, "'%s' is const", e->name);
             return !e->cn->readonly;
         }
+        if (e->ident_kind == ID_TABLE) { if (report) diag(e->loc, "'%s' is constant", e->name); return 0; }
         break;
     case EX_FIELD:
         if (e->field && (e->field->fixed || e->field->how == CH_FIRST)) { if (report) diag(e->loc, "%s.%s is %s", e->sd->name, e->name, e->field->fixed ? "const" : "an array"); return 0; }

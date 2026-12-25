@@ -41,6 +41,9 @@ int cfb_names(CfBuild *b, const char *bin, int n, const char *const *paths, char
 void cfb_cbang(CfBuild *b, const char *path);           /* there is this C! file, */
 void cfb_global(CfBuild *b, const char *path, const char *name, const Type *t, int field);     /* and this global in it */
 char *cfb_stack(const CfBuild *b);                      /* what the C compiler says of the stack that cfb_add's texts use */
+/* A C file of any place, by its whole path, that is no part of the program but comes with it for one run
+ * (`--main`): what it defines goes before what the program does. extra: flags for it. */
+void cfb_main(CfBuild *b, const char *path, const char *extra);
 uint64_t cfb_hash(const CfBuild *b);                    /* of all their names and bytes */
 /* Compiles what is not compiled yet. from: the version that is running, or
  * NULL for a fresh start. *link gets what the linker needs, *notes what the

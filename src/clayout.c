@@ -362,6 +362,21 @@ void cl_settle(LProg *p, int spares) {
     for (int i = 0; i < p->nfuncs; i++) p->funcs[i]->stub = p->funcs[i]->taken && p->funcs[i]->defined;
 }
 
+void cl_extra(LProg *p, char *const *summaries, int n) {
+    int nt = p->ntypes, nv = p->nvars, spares = with_spares;
+    for (int i = 0; i < n; i++) cl_read(p, summaries[i]);
+    with_spares = 0;            /* for what only these know, which nobody will change */
+    for (int i = nt; i < p->ntypes; i++) lay(p, p->types[i]);
+    with_spares = spares;
+    for (int i = nv; i < p->nvars; i++) {
+        LVar *v = p->vars[i];
+        size_of(p, v);
+        if (!v->cls && v->constant && nmap_get(&p->known, v->link)) v->cls = 2;
+        v->define = v->cls != 0;
+    }
+    for (int i = 0; i < p->nfuncs; i++) p->funcs[i]->stub = p->funcs[i]->taken && p->funcs[i]->defined;
+}
+
 /* ---------- a change against what is running ---------- */
 static LRefusal *ref;
 static int nref;

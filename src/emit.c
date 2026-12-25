@@ -532,7 +532,6 @@ static void ee(Expr *e) {
             O("st->f_%s", cb_cname(e->field->name));
             as_ours(e, row_to_c(e->type) ? CH_CAST : CH_SAME, 1, 0);
             break;
-        case ID_TABLE: O("cbk_%s", cb_cname(e->table->name)); break;
         case ID_C:
             if (e->cn->kind == CN_BRACES) { O("(%s)%s", ctype(e->type), e->name); break; }
             as_ours(e, e->cn->how, e->cn->lvalue, 1);
@@ -540,6 +539,7 @@ static void ee(Expr *e) {
             as_ours(e, e->cn->how, e->cn->lvalue, 0);
             break;
         case ID_FUNC: O("((void *)%s)", e->fn->is_export ? cinc_short(e->fn->name) : e->name); break;
+        case ID_TABLE: O("cbk_%s", cb_cname(e->table->name)); break;
         default: emit_int(e->ival); break;
         }
         break;
@@ -1215,12 +1215,14 @@ static void emit_consts(int last) {
         int64_t align;
         if (!cd->table) continue;
         int large = cb_type_layout(cd->type, &align) > TABLE_EACH;
-        const char *decl = cdecl(cd->type, xfmt("cbk_%s", cb_cname(cd->name)));
+        const char *name = xfmt("cbk_%s", cb_cname(cd->name)), *decl = cdecl(cd->type, name);
+        size_t at = out->n;
         if (last && !large) continue;
-        if (large && !last) { O("CB_FN extern const %s;\n", decl); continue; }
+        if (large && !last) { O("CB_FN extern const %s;\n", decl); if (P->nincs) tell(name, at); continue; }
         O("%sconst %s = ", large ? "CB_FN " : "__attribute__((unused)) static ", decl);
         emit_init(cd->type, cd->table);
         O(";\n");
+        if (P->nincs && !last) tell(name, at);
     }
 }
 

@@ -2587,33 +2587,7 @@ static void do_restart(void) {
     floor_publish();
 }
 
-/* compiles the program and loads it: before the window opens with no window, after it with one */
-static int prepare(const char *dir) {
-    CompileResult res;
-    int cached = !cb_compile_cached(dir, &res);
-    if (!cached) {                      /* by a process of its own: what the compiler takes, 60 MB and more, is not given back */
-        char *argv[] = { (char *)self_path(), "--cbang", "compile", (char *)dir, NULL };
-        pid_t pid;
-        if (!posix_spawn(&pid, self_path(), NULL, NULL, argv, environ)) {
-            while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) { }
-            cached = !cb_compile_cached(dir, &res);
-        }
-    }
-    if (!cached && cb_compile(dir, NULL, NULL, NULL, NULL, 0, &res)) {        /* here, where it says what is wrong */
-        fputs(cb_diag.p ? cb_diag.p : "", stderr);
-        fprintf(stderr, "cbang: %s does not compile\n", dir);
-        return 1;
-    }
-    char assets_id[17];
-    if (cb_snapshot_assets(dir, assets_id) || !(assets = cb_manifest_load(dir, assets_id))) {
-        fputs(cb_diag.p ? cb_diag.p : "", stderr);
-        fprintf(stderr, "cbang: cannot snapshot %s/changeable/assets\n", dir);
-        return 1;
-    }
-    Buf why = { 0 };
-    buf_puts(&why, "");
-    if (lib_open(res.lib_path, &cur, &why)) { fprintf(stderr, "cbang: %s\n", why.p); return 1; }
-
+static void fill_host(void) {
     memset(&host, 0, sizeof host);
     host.alloc = h_alloc;
     host.free_ = h_free;
@@ -2671,6 +2645,56 @@ static int prepare(const char *dir) {
 
     memset(&ctx, 0, sizeof ctx);
     ctx.host = &host;
+}
+
+/* `cbang --main FILE.c DIR`: the program's code with the main() of a file beside it, and that is what runs,
+ * on this thread. The program's globals are as before init. No window, no socket, no ticks. */
+int cb_run_main(const char *lib, const char *dir, int argc, char **argv) {
+    Buf why = { 0 };
+    buf_puts(&why, "");
+    static RunOpts none;
+    run_opts = &none;
+    prog_dir = dir;
+    unsafe_allowed = 1;
+    if (lib_open(lib, &cur, &why)) { fprintf(stderr, "cbang: %s\n", why.p); return 126; }
+    int (**entry)(int, char **, char **) = (int (**)(int, char **, char **))dlsym(cur.dl, "cbang_main");
+    if (!entry) { fprintf(stderr, "cbang: %s has no main()\n", lib); return 126; }
+    fill_host();
+    ctx.budget = tick_budget;
+    ctx.depth = calloc((size_t)(cur.m->ndepth ? cur.m->ndepth : 1), sizeof *ctx.depth);
+    if (!ctx.depth || fresh_memory()) { fprintf(stderr, "cbang: no memory for %s\n", dir); return 126; }
+    cfiles_first();
+    return (*entry)(argc, argv, environ);
+}
+
+/* compiles the program and loads it: before the window opens with no window, after it with one */
+static int prepare(const char *dir) {
+    CompileResult res;
+    int cached = !cb_compile_cached(dir, &res);
+    if (!cached) {                      /* by a process of its own: what the compiler takes, 60 MB and more, is not given back */
+        char *argv[] = { (char *)self_path(), "--cbang", "compile", (char *)dir, NULL };
+        pid_t pid;
+        if (!posix_spawn(&pid, self_path(), NULL, NULL, argv, environ)) {
+            while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) { }
+            cached = !cb_compile_cached(dir, &res);
+        }
+    }
+    if (!cached && cb_compile(dir, NULL, NULL, NULL, NULL, 0, &res)) {        /* here, where it says what is wrong */
+        fputs(cb_diag.p ? cb_diag.p : "", stderr);
+        fprintf(stderr, "cbang: %s does not compile\n", dir);
+        return 1;
+    }
+    char assets_id[17];
+    if (cb_snapshot_assets(dir, assets_id) || !(assets = cb_manifest_load(dir, assets_id))) {
+        fputs(cb_diag.p ? cb_diag.p : "", stderr);
+        fprintf(stderr, "cbang: cannot snapshot %s/changeable/assets\n", dir);
+        return 1;
+    }
+    Buf why = { 0 };
+    buf_puts(&why, "");
+    if (lib_open(res.lib_path, &cur, &why)) { fprintf(stderr, "cbang: %s\n", why.p); return 1; }
+
+    fill_host();
     if (fresh_memory()) { fprintf(stderr, "cbang: out of memory\n"); return 1; }
     return 0;
 }
