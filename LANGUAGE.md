@@ -289,7 +289,7 @@ These operations can fail, and each must be handled where it is written:
 | Operation | Error |
 |---|---|
 | calling any function you wrote | whatever it fails with |
-| `a[i]` with a non-constant index | `OutOfBounds` |
+| `a[i]`, unless `i` is plainly inside | `OutOfBounds` |
 | integer `/` and `%` with a non-constant divisor | `DivByZero` |
 | reading or writing through a handle | `StaleHandle` |
 | `x[i]` on a view | `OutOfBounds` |
@@ -303,6 +303,10 @@ Two more arrive through calls: `DepthExceeded` (recursion limit) and
 
 A call to a function you wrote needs `try`, `catch` or a [tick phase](PHASES.md),
 even when that function cannot fail today. It may after the next change.
+An index into an array of a fixed length is plainly inside if it is a constant, or if what it is
+made of leaves no other way: `a[i & 7]` with 8 elements, `table[b]` with 256 and a byte, `u % 10` and
+`u >> 28` of a `uint u`, and sums, products, `min` and `? :` of such. No `try` is needed, and nothing is tested.
+
 Infallible floor functions, constant indexes and constant non-zero divisors
 need nothing.
 
@@ -1363,7 +1367,11 @@ fails, and works with no window too; a `quit()` in the same tick wins.
 A function of your own with that name is the one that is called.
 
 `float` and `double`: `sqrt sin cos tan asin acos atan atan2 pow exp log log2 fmod floor
-ceil round fabs fmin fmax`, with `abs` for `int` and `long`.
+ceil round trunc fabs fmin fmax cbrt hypot`, with `abs` for `int` and `long`.
+
+Bits of whole numbers: `clz(x)` and `ctz(x)` count the zeros above the highest and below the lowest
+bit that is set, 32 or 64 (as wide as `x` is) for 0; `popcount(x)` counts the set bits; `byteswap(x)`
+turns the bytes round. What is smaller than an `int` counts as one.
 
 Input can also be given from outside, for testing and automation:
 `cbang key DIR KEY_F5 1`, `cbang mouse DIR X Y`, `cbang button DIR MOUSE_RIGHT 1`,

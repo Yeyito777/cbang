@@ -278,6 +278,8 @@ static const char *extern_name(Func *f) {
     return xfmt("cx_%s", name);
 }
 
+int cb_extern_known(Func *f) { return !strncmp(extern_name(f), "__builtin_", 10); }
+
 /* The value of a function that can fail comes back beside its Error, in two registers; a struct through a pointer. */
 static int by_pair(Func *f) { return f->ret->kind != TY_VOID && f->ret->kind != TY_STRUCT && !f->is_unsafe && !f->is_migrate; }
 static const char *pair_type(Type *t) {
@@ -413,6 +415,13 @@ static void emit_call(Expr *e) {
         O("; %s __a%d_1 = ", t, id);
         ee(e->args[1]);
         O("; __a%d_0 %c __a%d_1 ? __a%d_0 : __a%d_1; })", id, e->special == SP_MIN ? '<' : '>', id, id, id);
+        return;
+    }
+    if (e->special == SP_BITS) {
+        int wide = e->args[0]->type->kind == TY_LONG || e->args[0]->type->kind == TY_ULONG;
+        O("((%s)cb_%s%d(", ctype(e->type), e->name, wide ? 64 : 32);
+        ee(e->args[0]);
+        O("))");
         return;
     }
     if (e->special == SP_VIEW) {

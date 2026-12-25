@@ -143,6 +143,9 @@ static const Builtin builtins[] = {
     { "log2", "ff", "log2f(%s)", .wide_cfmt = "log2(%s)", .pure = 1 },
     { "fmod", "fff", "fmodf(%s)", .wide_cfmt = "fmod(%s)", .pure = 1 },
     { "ceil", "ff", "ceilf(%s)", .wide_cfmt = "ceil(%s)", .pure = 1 },
+    { "trunc", "ff", "truncf(%s)", .wide_cfmt = "trunc(%s)", .pure = 1 },
+    { "cbrt", "ff", "cbrtf(%s)", .wide_cfmt = "cbrt(%s)", .pure = 1 },
+    { "hypot", "fff", "hypotf(%s)", .wide_cfmt = "hypot(%s)", .pure = 1 },
     { "round", "ff", "roundf(%s)", .wide_cfmt = "round(%s)", .pure = 1 },
     { "fmin", "fff", "fminf(%s)", .wide_cfmt = "fmin(%s)", .pure = 1 },
     { "fmax", "fff", "fmaxf(%s)", .wide_cfmt = "fmax(%s)", .pure = 1 },
@@ -610,16 +613,15 @@ static int unsigned_const(int kind, Expr *e, CV *cv) {
 
 static int const_eval(Expr *e, CV *out, int quiet);
 
+static void resolve_const(Program *p, ConstDecl *cd);
 static int const_ident(Expr *e, CV *out, int quiet) {
     ConstDecl *cd = find_const(e->name);
     int v;
     EnumDecl *ed;
     if (cd && cd->table) return 0;
     if (cd) {
-        if (!cd->resolved) {
-            if (!quiet) diag(e->loc, "constant '%s' is used before it is defined", e->name);
-            return 0;
-        }
+        if (!cd->resolved && quiet) return 0;
+        resolve_const(P, cd);
         out->kind = cd->type->kind;
         out->i = cd->i;
         out->f = cd->f;
@@ -888,6 +890,44 @@ static void need(int cov, Loc loc, const char *what) {
     context(2);
     if (!cov)
         diag(loc, "%s can fail: add 'try' to pass the Error to the caller, or 'catch' to handle it", what);
+}
+
+/* What a whole number can be, as far as it is plain to see: x & 15, a byte, u % 10, u >> 28, and sums of such. */
+static int seen_range(Expr *e, int64_t *lo, int64_t *hi) {
+    CV cv;
+    int64_t a, b, c, d;
+    Type *t = e->type;
+    if (!t || !(integral(t->kind) || small(t->kind))) return 0;
+    if (const_eval(e, &cv, 1) && integral(cv.kind)) { if (cv.kind == TY_ULONG && cv.i < 0) return 0; *lo = *hi = cv.i; return 1; }
+    int64_t most = t->kind == TY_BYTE ? 255 : t->kind == TY_USHORT ? 65535 : t->kind == TY_SHORT ? 32767 : t->kind == TY_SBYTE ? 127 : t->kind == TY_UINT ? (int64_t)UINT32_MAX : t->kind == TY_INT ? INT32_MAX : -1;
+    if (e->kind == EX_TRY) return seen_range(e->a, lo, hi);
+    if (e->kind == EX_CAST && e->a->type && seen_range(e->a, &a, &b) && a >= 0 && b <= INT32_MAX && (most < 0 || b <= most)) { *lo = a; *hi = b; return 1; }
+    if (e->kind == EX_CALL && e->special == SP_MIN && seen_range(e->args[0], &a, &b) && seen_range(e->args[1], &c, &d)) { *lo = a < c ? a : c; *hi = b < d ? b : d; return 1; }
+    if (e->kind == EX_COND && seen_range(e->b, &a, &b) && seen_range(e->c, &c, &d)) { *lo = a < c ? a : c; *hi = b > d ? b : d; return 1; }
+    if (e->kind == EX_BINARY) {
+        const char *op = e->op;
+        int left = seen_range(e->a, &a, &b), right = seen_range(e->b, &c, &d);
+        if (!strcmp(op, "&") && ((left && a >= 0) || (right && c >= 0))) {
+            *lo = 0;
+            *hi = !left || a < 0 ? d : !right || c < 0 ? b : b < d ? b : d;
+            return 1;
+        }
+        if (!strcmp(op, "%") && right && c > 0 && (unsign(t->kind) || (left && a >= 0))) { *lo = 0; *hi = d - 1; return 1; }
+        if (!strcmp(op, ">>") && left && a >= 0 && right && c == d && c >= 0 && c < 32) { *lo = a >> c; *hi = b >> c; return 1; }
+        if (!strcmp(op, ">>") && t->kind == TY_ULONG && right && c == d && c > 0 && c < 64) { *lo = 0; *hi = (int64_t)(UINT64_MAX >> c); return 1; }
+        if (left && right && a >= 0 && c >= 0 && b <= INT32_MAX && d <= INT32_MAX) {
+            int64_t from, to;
+            if (!strcmp(op, "+")) { from = a + c; to = b + d; }
+            else if (!strcmp(op, "*")) { from = a * c; to = b * d; }
+            else if (!strcmp(op, "-")) { from = a - d; to = b - c; }
+            else if (!strcmp(op, "/") && c > 0) { from = a / d; to = b / c; }
+            else goto kind;
+            if (from >= (unsign(t->kind) ? 0 : INT32_MIN) && to <= INT32_MAX) { *lo = from; *hi = to; return 1; }
+        }
+    }
+kind:
+    if (t->kind == TY_BYTE || t->kind == TY_USHORT || t->kind == TY_UINT) { *lo = 0; *hi = most; return 1; }
+    return 0;
 }
 
 /* A test the language makes: in unsafe code only where try or catch asks for it. */
@@ -1501,6 +1541,15 @@ static Type *check_call(Expr *e, int cov) {
         e->special = !strcmp(e->name, "min") ? SP_MIN : SP_MAX;
         return common_number(&e->args[0], &e->args[1]);
     }
+    int bits = !strcmp(e->name, "clz") || !strcmp(e->name, "ctz") || !strcmp(e->name, "popcount");
+    if ((bits || !strcmp(e->name, "byteswap")) && !find_func(e->name) && !cinc_name(P, e->loc, e->name)) {
+        if (e->nargs != 1) { diag(e->loc, "%s takes one whole number", e->name); return &t_int; }
+        if (cx(e->args[0], cov)->kind == TY_BAD) return &t_bad;
+        Type *t = promote(&e->args[0]);
+        if (!integral(t->kind)) { diag(e->args[0]->loc, "%s takes a whole number, not %s", e->name, type_str(t)); return &t_int; }
+        e->special = SP_BITS;
+        return bits ? &t_int : t;
+    }
     if (!strcmp(e->name, "alive")) {
         e->is_alive = 1;
         if (e->nargs != 1) { diag(e->loc, "alive takes one handle"); return &t_bool; }
@@ -1889,7 +1938,10 @@ static Type *cx(Expr *e, int cov) {
              * expression in generated C could round differently. */
             e->ival = cv.i;
             e->static_ok = 1;
-        } else e->unchecked = need_check(cov, e->loc, "indexing");
+        } else {
+            int64_t lo, hi;
+            e->unchecked = seen_range(e->b, &lo, &hi) && lo >= 0 && hi < ta->count ? 1 : need_check(cov, e->loc, "indexing");
+        }
         t = ta->elem;
         break;
     }
@@ -2437,6 +2489,28 @@ static int cmp_field(const void *a, const void *b) { return strcmp((*(Field **)a
 static int one_value(Type *t) { return is_numeric(t) || t->kind == TY_BOOL || t->kind == TY_ENUM || t->kind == TY_ERR || small(t->kind); }
 
 /* the constant v, written as e, as a t: into i or f */
+/* A constant's value; one it names is found first, wherever that is written. */
+static void resolve_const(Program *p, ConstDecl *cd) {
+    CV cv;
+    if (cd->resolved) return;
+    if (cd->resolving) { diag(cd->loc, "constant %s needs its own value", cd->name); cd->resolved = 1; return; }
+    cd->resolving = 1;
+    if (cd->type->kind == TY_NAMED) resolve_type(p, cd->type, 0);
+    if (!is_numeric(cd->type) && cd->type->kind != TY_BOOL) {
+        diag(cd->loc, "a constant must be int, uint, long, ulong, float, double or bool");
+        cd->type = &t_int;
+    }
+    if (const_eval(cd->value, &cv, 0)) {
+        if (cd->type->kind == TY_DOUBLE && numeric(cv.kind)) cd->f = as_double(cv);
+        else if (cd->type->kind == TY_LONG && integral(cv.kind)) cd->i = cv.i;
+        else if (cd->type->kind == TY_FLOAT && (cv.kind == TY_FLOAT || cv.kind == TY_INT)) cd->f = cb_d2f(as_double(cv));
+        else if (unsigned_const(cd->type->kind, cd->value, &cv) || cd->type->kind == cv.kind) cd->i = cv.i;
+        else diag(cd->loc, "constant %s must be %s", cd->name, type_str(cd->type));
+    }
+    if (cd->task_count && cd->i < 0) diag(cd->loc, "a task count cannot be negative");
+    cd->resolved = 1;
+}
+
 static int const_as(Type *t, Expr *e, CV v, int64_t *i, double *f) {
     if (t->kind == TY_DOUBLE && numeric(v.kind)) *f = as_double(v);
     else if (t->kind == TY_LONG && integral(v.kind)) *i = v.i;
@@ -2612,28 +2686,10 @@ static void declare_types(Program *p) {
     for (int i = 0; i < p->nerrors; i++)
         p->errors[i]->code = CB_E_USER + (int)(fnv1a(p->errors[i]->name, strlen(p->errors[i]->name), FNV_SEED) % 2000000000u);
 
-    /* Source constants in order, then task bounds: like a loop body, a
-     * task may refer to constants declared in a later file. */
-    for (int bounds = 0; bounds <= 1; bounds++) for (int i = 0; i < p->nconsts; i++) {
+    for (int i = 0; i < p->nconsts; i++) {
         ConstDecl *cd = p->consts[i];
-        if (cd->task_count != bounds) continue;
-        CV cv;
         if (find_const(cd->name) != cd) diag(cd->loc, "constant %s is defined twice", cd->name);
-        if (cd->table) continue;    /* once the structs are known */
-        if (cd->type->kind == TY_NAMED) resolve_type(p, cd->type, 0);
-        if (!is_numeric(cd->type) && cd->type->kind != TY_BOOL) {
-            diag(cd->loc, "a constant must be int, uint, long, ulong, float, double or bool");
-            cd->type = &t_int;
-        }
-        if (const_eval(cd->value, &cv, 0)) {
-            if (cd->type->kind == TY_DOUBLE && numeric(cv.kind)) cd->f = as_double(cv);
-            else if (cd->type->kind == TY_LONG && integral(cv.kind)) cd->i = cv.i;
-            else if (cd->type->kind == TY_FLOAT && (cv.kind == TY_FLOAT || cv.kind == TY_INT)) cd->f = cb_d2f(as_double(cv));
-            else if (unsigned_const(cd->type->kind, cd->value, &cv) || cd->type->kind == cv.kind) cd->i = cv.i;
-            else diag(cd->loc, "constant %s must be %s", cd->name, type_str(cd->type));
-        }
-        if (cd->task_count && cd->i < 0) diag(cd->loc, "a task count cannot be negative");
-        cd->resolved = 1;
+        if (!cd->table) resolve_const(p, cd);       /* tables: once the structs are known */
     }
 
     for (int i = 0; i < p->nstructs; i++) {
@@ -2711,6 +2767,23 @@ static void declare_types(Program *p) {
     for (int k = 0; k < st->nfields; k++) check_default(st->fields[k], "state");
     for (int i = 0; i < p->nconsts; i++)
         if (p->consts[i]->table) check_table(p, p->consts[i]);
+}
+
+/* What several files say of one function of C's is one function, and has to be the same. */
+static void check_externs(Program *p) {
+    NameMap said = { 0 };
+    for (int i = 0; i < p->nfuncs; i++) {
+        Func *f = p->funcs[i];
+        if (!f->is_extern) continue;
+        const char *c = f->c_name ? f->c_name : cinc_short(f->name);
+        Func *o = find_func(f->name);
+        if (o == f) o = cb_extern_known(f) ? NULL : nmap_get(&said, c);      /* under other names, in modules: what compilers know has no declaration to clash */
+        nmap_put(&said, c, f);
+        if (!o || o == f) continue;
+        int same = !strcmp(c, o->c_name ? o->c_name : cinc_short(o->name)) && f->nparams == o->nparams && f->variadic == o->variadic && type_eq(f->ret, o->ret);
+        for (int k = 0; same && k < f->nparams; k++) same = type_eq(f->params[k]->type, o->params[k]->type);
+        if (!same) diag(f->loc, "extern %s is something else in %s, line %d: C has only one", c, short_path(o->loc.file), o->loc.line);
+    }
 }
 
 /* ---------- recursion ---------- */
@@ -2933,7 +3006,7 @@ void cb_check(Program *p, const char *entry_file) {
         f->index = i;
         const Func *other = find_func(f->name);
         if (other != f && f->is_extern != other->is_extern && (f->is_export || other->is_export)) diag(f->is_extern ? f->loc : other->loc, "%s is written in C! now, in %s: take this extern away, it is called like any function", f->name, short_path(f->is_extern ? other->loc.file : f->loc.file));
-        else if (other != f) diag(f->loc, "function %s is defined twice", f->name);
+        else if (other != f && !(f->is_extern && other->is_extern)) diag(f->loc, "function %s is defined twice", f->name);
         if (!strcmp(f->name, "print") || !strcmp(f->name, "alive") || !strcmp(f->name, "count") || !strcmp(f->name, "len"))
             diag(f->loc, "'%s' is built in", f->name);
         resolve_type(p, f->ret, 1);
@@ -2957,6 +3030,7 @@ void cb_check(Program *p, const char *entry_file) {
         }
     }
     if (cb_nerrors) return;
+    check_externs(p);
     for (int i = 0; i < p->nfuncs; i++) {
         Func *f = p->funcs[i];
         if (!f->is_export) continue;

@@ -147,7 +147,7 @@ typedef struct { const char *name; int code; Loc loc; } ErrorDecl;
 /* what stands between the braces of a constant table: a value, or a list for an array or a struct */
 typedef struct Init Init;
 struct Init { Loc loc; const char *field; Expr *at; Expr *e; Init **items; int n; int place; int64_t i; double f; };   /* `.field = `, `[at] = ` */
-typedef struct { const char *name; Type *type; Expr *value; Loc loc; int is_float; int64_t i; double f; int resolved, task_count; Init *table; } ConstDecl;
+typedef struct { const char *name; Type *type; Expr *value; Loc loc; int is_float; int64_t i; double f; int resolved, resolving, task_count; Init *table; } ConstDecl;
 
 struct Var {
     const char *name;
@@ -168,7 +168,7 @@ enum { EX_INT, EX_FLOAT, EX_BOOL, EX_NULL, EX_STR, EX_IDENT, EX_FIELD, EX_INDEX,
        EX_UNARY, EX_BINARY, EX_CAST, EX_NEW, EX_TRY, EX_CATCH, EX_COND, EX_VIEW, EX_LONG, EX_DOUBLE,
        EX_ADDR, EX_DEREF, EX_SIZEOF, EX_NEWMEM, EX_RESIZE, EX_PART,
        EX_CALLP };          /* a call through a pointer to a C function, `a` */
-enum { SP_NONE, SP_LEN, SP_COPY, SP_FILL, SP_PUSH, SP_RESIZE, SP_VIEW, SP_MACRO, SP_MIN, SP_MAX };
+enum { SP_NONE, SP_LEN, SP_COPY, SP_FILL, SP_PUSH, SP_RESIZE, SP_VIEW, SP_MACRO, SP_MIN, SP_MAX, SP_BITS };
 enum { ID_VAR, ID_GLOBAL, ID_CONST, ID_ENUM, ID_ERR, ID_BUILTIN, ID_C, ID_FUNC, ID_TABLE };
 
 typedef struct Builtin {
@@ -405,6 +405,7 @@ int64_t cb_roomy_size(int64_t end, int64_t align, int64_t min);
 StructDecl *cb_find_struct(Program *p, const char *name);
 Field *cb_find_field(StructDecl *sd, const char *name);
 int cb_has_default(Type *t);
+int cb_extern_known(Func *f);   /* emit.c: compiled in place, not declared */
 char *cb_emit(Program *p, const char *code_hash, const char *source_hash, const char *schema_hash, const char *from_hash);
 /* The same C laid out in up to max_units pieces of at least unit_min bytes (0:
  * any size), each after a CB_UNIT_MARK: everything before the first mark,

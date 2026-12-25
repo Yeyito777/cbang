@@ -28,8 +28,8 @@ control writes, keep the global private and export functions instead.
 
 Each module occupies one block in one source file. Module and registry names
 must be unique across the program. Members must be unique within their
-block. Migrations and the program entry points stand at the top level. The usual rules for constants apply, including
-definition before use in another constant.
+block. Migrations and the program entry points stand at the top level. A constant can use another that is
+written later or in another file, as long as they do not need each other.
 
 ## Types
 
