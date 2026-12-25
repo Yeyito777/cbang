@@ -223,7 +223,7 @@ struct Expr {
     int via_handle;         /* EX_FIELD through a handle */
     int via_ptr;            /* EX_FIELD through a pointer */
     int unchecked;          /* unsafe code: no test before it; EX_CAST from a real number: as the machine does it */
-    int hex;                /* EX_INT written 0x...: its bits, for an unsigned type */
+    int hex;                /* EX_INT written 0x...: its bits, for an unsigned type; EX_FLOAT written with an f */
     int static_ok;          /* EX_INDEX proven safe, ival stores its checked index */
     int is_alive;           /* EX_CALL alive(h) */
     int is_print;
@@ -437,10 +437,11 @@ typedef struct {
     long tls;               /* thread-local storage of its C files */
     int has_c;              /* it has C files */
     char *notes;            /* what to say about the change, or NULL */
+    int lib_fd, once;       /* cb_compile_main: the library, open; it is to be deleted after the run */
 } CompileResult;
-/* The program with C files of any place beside it, as a library of its own that nothing keeps (`cbang --main`). */
+/* The program with C files of any place beside it, as a library of its own (`cbang --main`), kept for the next run. */
 int cb_compile_main(const char *dir, int n, char *const *files, const char *flags, CompileResult *res);
-int cb_run_main(const char *lib, const char *dir, int argc, char **argv);      /* holder.c: calls their main() */
+int cb_run_main(const char *lib, int fd, const char *dir, int argc, char **argv);      /* holder.c: calls their main() */
 
 /* from_code, from_source: the version that is running, its library's hash and its source's;
  * from_schema, from_text: schema hash and layout of the running program; or

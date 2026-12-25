@@ -15,6 +15,8 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+extern const unsigned char cb_rt_h[];
+extern const unsigned int cb_rt_h_len;
 
 /* ---------- SHA-256 ---------- */
 static const uint32_t K256[64] = {
@@ -94,14 +96,80 @@ static void add_file(CbSha *s, const char *path) {
  * made: its version, target and every flag as it understands them, the text
  * of the headers that rt.h includes with all their macros, and the files that
  * are its compiler proper and its assembler. NULL: it does not say. */
+static int is_open(void);
+static char *dir;           /* NULL: no cache */
+
+/* What it said is kept as well, with the time and size of each file it told of, for as long as those are the same:
+ * the answer takes three processes, and is wanted by every build. */
+static void add_stat(CbSha *s, const char *path) {
+    struct stat st;
+    char *id = stat(path, &st) ? xfmt("%s -", path) :
+#ifdef __APPLE__
+        xfmt("%s %lld %lld.%ld", path, (long long)st.st_size, (long long)st.st_mtimespec.tv_sec, (long)st.st_mtimespec.tv_nsec);
+#else
+        xfmt("%s %lld %lld.%ld", path, (long long)st.st_size, (long long)st.st_mtim.tv_sec, (long)st.st_mtim.tv_nsec);
+#endif
+    cb_sha_add(s, id, strlen(id));
+    free(id);
+}
+/* the files that a command's words name, and what else decides how it understands them */
+static char *said_path(const char *cc, const char *flags) {
+    static const char *of[] = { "PATH", "CPATH", "C_INCLUDE_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "DEVELOPER_DIR", NULL };
+    CbSha s;
+    char key[65], here[4096], *words = xstrdup(cc), *save;
+    cb_sha_begin(&s);
+    cb_sha_add(&s, cc, strlen(cc));
+    cb_sha_add(&s, flags, strlen(flags));
+    cb_sha_add(&s, cb_rt_h, cb_rt_h_len);
+    if (cc[0] != '/' && getcwd(here, sizeof here)) cb_sha_add(&s, here, strchr(cc, '/') ? strlen(here) : 0);
+    for (int i = 0; of[i]; i++) { const char *v = getenv(of[i]); cb_sha_add(&s, v ? v : "", v ? strlen(v) + 1 : 0); }
+    for (char *w = strtok_r(words, " ", &save); w; w = strtok_r(NULL, " ", &save)) {
+        if (*w == '-') continue;
+        if (strchr(w, '/')) { add_stat(&s, w); continue; }
+        char *path = xstrdup(getenv("PATH") ? getenv("PATH") : "/usr/bin:/bin"), *next;
+        for (char *d = strtok_r(path, ":", &next); d; d = strtok_r(NULL, ":", &next)) { char *p = xfmt("%s/%s", d, w); if (!access(p, X_OK)) { add_stat(&s, p); break; } }
+        free(path);
+    }
+    cb_sha_end(&s, key);
+    free(words);
+    return xfmt("%s/cc-%.32s", dir, key);
+}
+/* ID, what add_stat made of the files, and the files */
+static char *stats_of(const char *files) {
+    CbSha s;
+    char *out = xalloc(65);
+    cb_sha_begin(&s);
+    for (const char *p = files; *p;) {
+        size_t n = strcspn(p, "\n");
+        char *path = xstrndup(p, n);
+        add_stat(&s, path);
+        free(path);
+        p += n + (p[n] != 0);
+    }
+    cb_sha_end(&s, out);
+    return out;
+}
+static char *said(const char *path) {
+    char *text = read_file(path, NULL), *id = NULL;
+    if (text && strlen(text) > 130 && text[64] == '\n' && text[129] == '\n' && !strncmp(text + 65, stats_of(text + 130), 64)) id = xstrndup(text, 64);
+    free(text);
+    return id;
+}
+
 const char *cb_cc_identity(const char *cc, const char *flags, const char *rt_path) {
     static NameMap known;
+    if (!is_open()) return NULL;
     char *rt = realpath(rt_path, NULL);
     if (!rt) return NULL;
     char *ask = xfmt("%s%s -v -dD -E -x c - < '%s' 2>&1 && { %s -print-prog-name=cc1; command -v \"$(%s -print-prog-name=as)\" || echo none; }", cc, flags, rt, cc, cc);
-    free(rt);
+    char *rt_real = rt;
     char *key = xfmt("%s\n%s", cc, flags), *id = nmap_get(&known, key);
     if (id) return id;
+    char *kept = said_path(cc, flags);
+    if ((id = said(kept))) { nmap_put(&known, key, id); return id; }
+    Buf told = { 0 };
+    NameMap seen = { 0 };
+    buf_puts(&told, "");
     /* from / where it can be, as clang says where it is run */
     int here = cc[0] != '/' && strcspn(cc, "/") < strcspn(cc, " ");
     FILE *f = popen(here ? ask : xfmt("cd / && %s", ask), "r");
@@ -119,8 +187,13 @@ const char *cb_cc_identity(const char *cc, const char *flags, const char *rt_pat
         last[1] = xstrdup(line);
         if (!strncmp(line, "COLLECT_GCC=", 12)) continue;       /* the name it was called by */
         cb_sha_add(&s, line, (size_t)n);
+        char *f1 = line[0] == '#' && line[1] == ' ' ? strstr(line, " \"/") : NULL, *f2 = f1 ? strchr(f1 + 2, '"') : NULL;
+        if (f2 && f2[-1] != '/') {
+            char *name = xstrndup(f1 + 2, (size_t)(f2 - f1 - 2));
+            if (strcmp(name, rt_real) && !nmap_get(&seen, name)) { nmap_put(&seen, name, name); buf_printf(&told, "%s\n", name); }
+        }
         char *q = strstr(line, "\" -cc1 ");                     /* clang: ` "/usr/bin/clang-22" -cc1 ...` */
-        if (q && !strncmp(line, " \"/", 3)) { *q = 0; add_file(&s, line + 2); }
+        if (q && !strncmp(line, " \"/", 3)) { *q = 0; add_file(&s, line + 2); buf_printf(&told, "%s\n", line + 2); }
     }
     free(line);
     if (pclose(f) || lines < 100) return NULL;
@@ -129,13 +202,15 @@ const char *cb_cc_identity(const char *cc, const char *flags, const char *rt_pat
     id = xalloc(65);
     cb_sha_end(&s, id);
     nmap_put(&known, key, id);
+    for (int i = 0; i < 2; i++) if (last[i][0] == '/') buf_printf(&told, "%s\n", last[i]);
+    char *text = xfmt("%s\n%s\n%s", id, stats_of(told.p), told.p);
+    write_file(kept, text, strlen(text));
     return id;
 }
 
 /* ---------- the entries ---------- */
 #define MAGIC "cbang-cc-1\n"
 typedef struct { char magic[12], key[64], pad[4]; uint64_t on, sun, sum; } Head;
-static char *dir;           /* NULL: no cache */
 static int lock_fd = -1;
 
 static int make_dirs(char *path) {

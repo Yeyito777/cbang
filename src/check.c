@@ -596,6 +596,17 @@ static int common_kind(int a, int b) {
     return a == TY_FLOAT || b == TY_FLOAT ? TY_FLOAT : TY_INT;
 }
 
+/* C reads 0.1 as a double. In a file that knows C, where code comes from C, one that is rounded to a
+ * float on its way to a double has to say so. */
+static void not_short(const Expr *e) {
+    while (e->kind == EX_UNARY || e->kind == EX_CAST) {
+        if (e->kind == EX_CAST && e->cast_to->kind != TY_DOUBLE) return;
+        e = e->a;
+    }
+    if (e->kind != EX_FLOAT || e->hex || e->fval - cb_d2f(e->fval) == 0 || e->fval != e->fval || !cinc_at(P, e->loc)) return;
+    diag(e->loc, "%.17g is a float here, which cuts it to %.17g before it becomes a double: write it with a d (or an f, if that is meant)", e->fval, (double)cb_d2f(e->fval));
+}
+
 static double as_double(CV v) {
     if (v.kind == TY_FLOAT) return cb_d2f(v.f);
     if (v.kind == TY_ULONG) return (double)(uint64_t)v.i;
@@ -698,6 +709,7 @@ static int const_eval(Expr *e, CV *out, int quiet) {
         if (unsign(a.kind)) { if (!shift) unsigned_const(a.kind, e->b, &b); }
         else if (unsign(b.kind) && !shift) unsigned_const(b.kind, e->a, &a);
         out->kind = shift && (unsign(a.kind) || unsign(b.kind)) ? a.kind : common_kind(a.kind, b.kind);
+        if (out->kind == TY_DOUBLE && !quiet) { not_short(e->a); not_short(e->b); }
         if (unsign(out->kind)) {
             uint64_t x = (uint64_t)a.i, y = (uint64_t)b.i, r = 0;
             uint64_t bits = out->kind == TY_UINT ? 31 : 63;
@@ -1042,6 +1054,7 @@ static int coerce(Expr **pe, Type *want) {
     if (!have || have->kind == TY_BAD || want->kind == TY_BAD) return 1;
     if (type_eq(have, want)) return 1;
     if (numeric(want->kind) && numeric(have->kind) && common_kind(want->kind, have->kind) == want->kind) {
+        if (want->kind == TY_DOUBLE) not_short(e);
         *pe = wrap_cast(e, want);
         return 1;
     }
@@ -1657,7 +1670,7 @@ static Type *check_call(Expr *e, int cov) {
             Type *t = cx(e->args[k], 0);
             if (e->args[k]->kind != EX_STR && (t->kind == TY_SLICE || t->kind == TY_VECTOR || t->kind == TY_HANDLE || t->kind == TY_ERR)) diag(e->args[k]->loc, "C has no %s", type_str(t));
         }
-        return &t_macro;
+        return n->gives ? n->gives : &t_macro;
     } else if (n && (n->kind == CN_VAR || n->kind == CN_EXPR) && n->type->kind == TY_CFUNC) {
         e->kind = EX_CALLP;
         e->a = xalloc(sizeof *e->a);
@@ -1969,6 +1982,7 @@ static Type *cx(Expr *e, int cov) {
         Type *to = e->cast_to;
         t = to;
         if (ta->kind == TY_BAD) break;
+        if (to->kind == TY_DOUBLE) not_short(e->a);
         int ok = 0;
         if (e->a->special == SP_MACRO) { resolve_type(P, to, 0); break; }
         if (to->kind == TY_PTR) {
@@ -2501,7 +2515,7 @@ static void resolve_const(Program *p, ConstDecl *cd) {
         cd->type = &t_int;
     }
     if (const_eval(cd->value, &cv, 0)) {
-        if (cd->type->kind == TY_DOUBLE && numeric(cv.kind)) cd->f = as_double(cv);
+        if (cd->type->kind == TY_DOUBLE && numeric(cv.kind)) { not_short(cd->value); cd->f = as_double(cv); }
         else if (cd->type->kind == TY_LONG && integral(cv.kind)) cd->i = cv.i;
         else if (cd->type->kind == TY_FLOAT && (cv.kind == TY_FLOAT || cv.kind == TY_INT)) cd->f = cb_d2f(as_double(cv));
         else if (unsigned_const(cd->type->kind, cd->value, &cv) || cd->type->kind == cv.kind) cd->i = cv.i;
@@ -2512,7 +2526,7 @@ static void resolve_const(Program *p, ConstDecl *cd) {
 }
 
 static int const_as(Type *t, Expr *e, CV v, int64_t *i, double *f) {
-    if (t->kind == TY_DOUBLE && numeric(v.kind)) *f = as_double(v);
+    if (t->kind == TY_DOUBLE && numeric(v.kind)) { not_short(e); *f = as_double(v); }
     else if (t->kind == TY_LONG && integral(v.kind)) *i = v.i;
     else if (t->kind == TY_FLOAT && (v.kind == TY_FLOAT || v.kind == TY_INT)) *f = cb_d2f(as_double(v));
     else if (small(t->kind) && v.kind == TY_INT && in_range(t->kind, v.i)) *i = (int32_t)v.i;

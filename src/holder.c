@@ -2651,7 +2651,7 @@ static void fill_host(void) {
 
 /* `cbang --main FILE.c DIR`: the program's code with the main() of a file beside it, and that is what runs,
  * on this thread. The program's globals are as before init. No window, no socket, no ticks. */
-int cb_run_main(const char *lib, const char *dir, int argc, char **argv) {
+int cb_run_main(const char *lib, int fd, const char *dir, int argc, char **argv) {
     cb_leaks_wanted = 1;
     Buf why = { 0 };
     buf_puts(&why, "");
@@ -2659,7 +2659,9 @@ int cb_run_main(const char *lib, const char *dir, int argc, char **argv) {
     run_opts = &none;
     prog_dir = dir;
     unsafe_allowed = 1;
+    if (fd >= 0 && access(lib, F_OK)) lib = xfmt("/proc/self/fd/%d", fd);       /* a newer one has just taken its place */
     if (lib_open(lib, &cur, &why)) { fprintf(stderr, "cbang: %s\n", why.p); return 126; }
+    if (fd >= 0) close(fd);
     int (**entry)(int, char **, char **) = (int (**)(int, char **, char **))dlsym(cur.dl, "cbang_main");
     if (!entry) { fprintf(stderr, "cbang: %s has no main()\n", lib); return 126; }
     fill_host();

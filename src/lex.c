@@ -85,7 +85,7 @@ Token *cb_lex(const char *file, const char *src, int *ntok) {
                 }
                 char *txt = xstrndup(s, (size_t)(p - s));
                 if (*p == 'd' || *p == 'D') { p++; t.kind = T_DOUBLE; t.fval = strtod(txt, NULL); }
-                else if (is_float) { if (*p == 'f') p++; t.kind = T_FLOAT; t.fval = strtod(txt, NULL); }
+                else if (is_float) { if (*p == 'f') { p++; t.ival = 1; } t.kind = T_FLOAT; t.fval = strtod(txt, NULL); }
                 else {
                     int uns = *p == 'u';
                     if (uns) p++;

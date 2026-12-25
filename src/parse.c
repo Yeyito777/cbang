@@ -268,6 +268,7 @@ static Expr *parse_primary(void) {
         advance();
         e = new_expr(t->kind == T_FLOAT ? EX_FLOAT : EX_DOUBLE, t->loc);
         e->fval = t->fval;
+        e->hex = t->kind == T_FLOAT && t->ival;
         return e;
     case T_STR:
         advance();
@@ -1374,6 +1375,20 @@ void cb_parse(Program *p, const char *file, const char *src) {
             if (toks[i].kind != T_IDENT || nmap_get(&seen, toks[i].text)) continue;
             nmap_put(&seen, toks[i].text, &toks[i]);
             PUSH(c->words, c->nwords, toks[i].text);
+        }
+        for (int i = 0; i + 1 < ntoks; i++) {
+            if (toks[i].kind != T_IDENT || toks[i + 1].kind != T_PUNCT || strcmp(toks[i + 1].text, "(") || nmap_get(&c->calls, toks[i].text)) continue;
+            Buf x = { 0 };
+            buf_puts(&x, "(");
+            int k = i + 2, depth = 1, some = 0;
+            for (; k < ntoks && depth; k++) {
+                const char *t = toks[k].kind == T_PUNCT ? toks[k].text : "";
+                depth += (*t && strchr("([{", *t) && !t[1]) - (*t && strchr(")]}", *t) && !t[1]);
+                if (depth && !some++) buf_puts(&x, C_ANY);
+                if (depth == 1 && !strcmp(t, ",")) buf_puts(&x, ", " C_ANY);
+            }
+            buf_puts(&x, ")");
+            nmap_put(&c->calls, toks[i].text, x.p);
         }
         nmap_clear(&seen);
     }
