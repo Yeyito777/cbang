@@ -71,13 +71,25 @@ static int entries(char names[2][32]) {
     return n;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     char program[4096], dir[4096], names[2][32], error[64];
     /* Both empty directories are owned by the test script. */
     assert(realpath("program",program) && realpath("cache",dir));
     assert(!chdir(dir));
     setenv("CBANG_STAGE_CACHE",dir,1);
     cb_stage_open(program,CB_MSL,"A",1);
+    /* Entries written by the portable build must also hit in the build
+     * with system SHA-256, including a payload larger than a block. */
+    if (argc == 2) {
+        int miss = !strcmp(argv[1],"write");
+        char src[128*1024];
+        memset(src,'x',sizeof src - 1);
+        src[sizeof src - 1] = 0;
+        assert(cb_stage_validate(src,strlen(src),error,sizeof error) && checks == miss);
+        check(src,CB_FRAGMENT,miss);
+        cb_stage_close();
+        return 0;
+    }
     check("one",CB_VERTEX,1);
     check("one",CB_VERTEX,0);
     check("one",CB_FRAGMENT,1);

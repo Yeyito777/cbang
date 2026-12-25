@@ -73,6 +73,10 @@ graphics code, backend, device, driver and device features. On Metal they
 include the OS build and math policy. Reuse is disabled if neither
 `sha256sum` nor `shasum` could identify the build at link time.
 
+On macOS the holder uses CommonCrypto for SHA-256. A Linux build with
+OpenSSL 3 headers can load `libcrypto.so.3` when it opens the cache.
+The built-in SHA-256 works without either and uses the same records.
+
 An absent, damaged or incompatible entry goes through the normal checker
 or translator. Reads need no lock. A writer skips publication when another
 writer is busy and publishes complete files by atomic rename. At most

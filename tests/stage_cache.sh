@@ -4,6 +4,17 @@ set -eu
 d=$(mktemp -d /tmp/cbang-stages.XXXXXX)
 trap 'rm -rf "$d"' EXIT
 mkdir -m 700 "$d/program" "$d/cache"
-${CC:-cc} -std=gnu11 ${CFLAGS:--O1} -DCB_STAGE_BUILD='"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"' \
-    tests/stage_cache.c src/stage_cache.c src/cccache.c src/util.c -o "$d/test"
+build() {
+    ${CC:-cc} -std=gnu11 ${CFLAGS:--O1} -DCB_STAGE_BUILD='"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"' \
+        tests/stage_cache.c src/stage_cache.c src/cccache.c src/util.c "$@" -o "$d/test"
+}
+build
+(cd "$d" && ./test write)
+if [ "$(uname -s)" = Darwin ]; then
+    build -DCB_STAGE_COMMONCRYPTO
+elif pkg-config --atleast-version=3.0 libcrypto 2>/dev/null; then
+    build -DCB_STAGE_OPENSSL $(pkg-config --cflags libcrypto) -ldl
+fi
+(cd "$d" && ./test read)
+rm -f "$d"/cache/stage@*
 (cd "$d" && ./test)
