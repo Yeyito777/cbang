@@ -460,6 +460,13 @@ static inline void cb_raise(CbCtx *c, int32_t code, const char *fn, int32_t line
     c->err_code = code; c->err_fn = fn; c->err_line = line;
 }
 
+/* The same in a light build: the function's name and first line are in the
+ * library's tables, and only the distance from that line in its code. */
+typedef struct { int32_t line; char fn[]; } CbAt;
+static inline void cb_raise_at(CbCtx *c, int32_t code, const CbAt *at, int32_t line) {
+    c->err_code = code; c->err_fn = at->fn; c->err_line = at->line + line;
+}
+
 /* Split only the budget still available. Quotient first to avoid overflow
  * even with a very large CBANG_BUDGET. Return unused work at the boundary. */
 static inline int64_t cb_phase_share(int64_t budget, int pct) {

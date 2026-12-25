@@ -5,6 +5,8 @@ CB="${CBANG:-$(pwd)/cbang}"
 # a change that moves the memory layout starts a background build for fresh starts; only the test of it wants one
 export CBANG_NO_BACKGROUND_BUILD=1
 T="$(mktemp -d /tmp/cbang-test.XXXXXX)"
+# what is compiled here is not kept for others, nor taken from them
+export CBANG_CACHE="$T/.cache"
 PASS=0
 FAIL=0
 trap 'for d in "$T"/*/; do "$CB" quit "$d" >/dev/null 2>&1; done; [ -n "$KEEP" ] || rm -rf "$T"' EXIT

@@ -2,12 +2,14 @@
  * The generated C must never rely on undefined behaviour. */
 #include "cbang.h"
 #include "rt.h"
+#include <ctype.h>
 #include <math.h>
 
 static Buf *out;
 static Program *P;
 static Func *F;
-static int label;
+static int label, nvars;     /* numbers within one function, so that its C stays the same when another function changes */
+static int light;           /* pieces that name only what they use (cb_emit_light) */
 static int tgt[256];        /* where a failure jumps: 0 = leave the function, n = catch n */
 static int ntgt;
 static int loops[256];
@@ -20,6 +22,62 @@ static int nloops;
 static int calls_from = -1;
 static int *call_edges, ncall_edges;
 static int call_unknown;    /* a call to a function not found by its index: everything is kept external */
+
+static void note_call(Func *fn) {
+    if (calls_from < 0) return;
+    if (fn->index < 0 || fn->index >= P->nfuncs || P->funcs[fn->index] != fn) { call_unknown = 1; return; }
+    PUSH(call_edges, ncall_edges, calls_from);
+    PUSH(call_edges, ncall_edges, fn->index);
+}
+
+/* What a piece of a light build may need at file scope, by the name its C has
+ * for it: a piece gets those whose names occur in it, and what they name. */
+typedef struct { const char *name, *text; int *needs, nneeds, scanned, piece; } Decl;
+static Decl *decls;
+static int ndecls;
+static NameMap decl_at;     /* name -> its index + 1 */
+
+static void decl(const char *name, const char *text) {
+    if (!light) return;
+    Decl d = { .name = name, .text = xstrdup(text), .piece = -1 };
+    PUSH(decls, ndecls, d);
+    nmap_put(&decl_at, name, (void *)(intptr_t)ndecls);
+}
+
+/* the declarations that C names, each once, added to list */
+static void named_in(const char *s, int **list, int *n) {
+    char name[256];
+    while (*s) {
+        if (!isalpha((unsigned char)*s) && *s != '_') {
+            if (isdigit((unsigned char)*s)) while (isalnum((unsigned char)*s) || *s == '_') s++;
+            else s++;
+            continue;
+        }
+        const char *b = s;
+        while (isalnum((unsigned char)*s) || *s == '_') s++;
+        size_t len = (size_t)(s - b);
+        if (len >= sizeof name) continue;
+        memcpy(name, b, len);
+        name[len] = 0;
+        int d = (int)(intptr_t)nmap_get(&decl_at, name) - 1;
+        if (d >= 0) PUSH(*list, *n, d);
+    }
+}
+
+/* writes a declaration into a piece, after those it needs */
+static void put_decl(Buf *b, int i, int piece) {
+    if (decls[i].piece == piece) return;
+    decls[i].piece = piece;
+    if (!decls[i].scanned) {
+        decls[i].scanned = 1;
+        int *needs = NULL, n = 0;
+        named_in(decls[i].text, &needs, &n);
+        decls[i].needs = needs;
+        decls[i].nneeds = n;
+    }
+    for (int k = 0; k < decls[i].nneeds; k++) put_decl(b, decls[i].needs[k], piece);
+    buf_puts(b, decls[i].text);
+}
 
 static const char *sname(StructDecl *sd) {
     return xfmt("struct %s_%s", sd->is_old ? "O" : "S", sd->name);
@@ -52,12 +110,42 @@ static const char *cdecl(Type *t, const char *name) {
     return xfmt("%s %s", ctype(t), name);
 }
 
+/* a variable's number in its function: its parameters come first, then as they are met */
+static int vnum(Var *v) {
+    if (F && v->fn != F) { v->fn = F; v->num = ++nvars; }
+    return v->num;
+}
+
 static const char *vname(Var *v) {
-    if (v->is_ref) return xfmt("(*l_%s_%d)", v->name, v->id);
-    return xfmt("l_%s_%d", v->name, v->id);
+    if (v->is_ref) return xfmt("(*l_%s_%d)", v->name, vnum(v));
+    return xfmt("l_%s_%d", v->name, vnum(v));
 }
 
 static const char *fname(void) { return F->name; }
+
+/* What a function's C says about the rest of the program. In a light build
+ * places, numbers and lines are names that the linker fills in, so that the C
+ * of a function that did not change does not change either. */
+static const char *own_name(Func *f) { return f->is_migrate ? xfmt("mig_%s", f->mig_type) : cb_cname(f->name); }
+static const char *pool_of(StructDecl *sd) { return light ? xfmt("%s_%s", sd->is_old ? "po" : "pi", sd->name) : xfmt("%d", sd->index); }
+static const char *vec_of(Type *t) {
+    int i = t->storage - P->nstructs - 1;
+    if (!light || t->kind != TY_VECTOR) return xfmt("%d", t->storage);
+    return xfmt("%s_%s", i >= 0 && i < P->nstorage && P->storage[i] == t ? "pv" : "pw", cb_cname(t->storage_name + strlen("!vec_")));
+}
+static const char *depth_of(Func *f) { return light ? xfmt("dp_%s", cb_cname(f->name)) : xfmt("%d", f->depth_slot); }
+static const char *global_at(Field *f) {
+    if (!light) return xfmt("st->f_%s", cb_cname(f->name));
+    return xfmt("(*(%s)(st + go_%s))", cdecl(f->type, f->type->kind == TY_ARRAY ? "(*)" : "*"), cb_cname(f->name));
+}
+static const char *state_decl(void) {
+    return light ? "char *st = (char *)c->state; (void)st;\n" : "struct S_state *st = (struct S_state *)c->state; (void)st;\n";
+}
+/* the statement that says where an Error was raised */
+static const char *raised(const char *code, int line) {
+    if (light) return xfmt("cb_raise_at(c, %s, &ln_%s, %d);", code, own_name(F), line - F->loc.line);
+    return xfmt("cb_raise(c, %s, \"%s\", %d);", code, fname(), line);
+}
 
 static void jump(const char *code) {
     int t = tgt[ntgt - 1];
@@ -66,7 +154,7 @@ static void jump(const char *code) {
 }
 
 static void raise(const char *code, int line) {
-    O("{ cb_raise(c, %s, \"%s\", %d); ", code, fname(), line);
+    O("{ %s ", raised(code, line));
     jump(code);
     O(" }");
 }
@@ -176,8 +264,8 @@ static void emit_call(Expr *e) {
             case TY_ENUM: {
                 /* print the member name */
                 buf_puts(&fmt, "%s");
-                buf_printf(&args, ", ((uint32_t)__a%d_%d < %du ? cb_enums[%d].members[__a%d_%d] : \"?\")", id, k,
-                           a->type->ed->n, a->type->ed->index, id, k);
+                buf_printf(&args, ", ((uint32_t)__a%d_%d < %du ? cb_enum_%s[__a%d_%d] : \"?\")", id, k,
+                           a->type->ed->n, a->type->ed->name, id, k);
                 break;
             }
             default: buf_puts(&fmt, "%d"); buf_printf(&args, ", (int)__a%d_%d", id, k); break;
@@ -188,35 +276,35 @@ static void emit_call(Expr *e) {
         return;
     }
     if (e->is_alive) {
-        O("(cb_alive(c, %d, ", e->args[0]->type->sd->index);
+        O("(cb_alive(c, %s, ", pool_of(e->args[0]->type->sd));
         ee(e->args[0]);
         O(") != 0)");
         return;
     }
     if (e->sd && !e->fn && !e->bi) {    /* count(Type) */
-        O("((int32_t)c->pools[%d].live)", e->sd->index);
+        O("((int32_t)c->pools[%s].live)", pool_of(e->sd));
         return;
     }
     if (e->special == SP_PUSH || e->special == SP_RESIZE) {
         Type *t = e->args[0]->type;
-        int pool = t->storage;
+        const char *pool = vec_of(t);
         const char *et = ctype(e->args[1]->type);
         O("({ %s __v%d = ", et, id);
         ee(e->args[1]);
-        O("; int __c%d = cb_vec_resize(c, %d, ", id, pool);
-        if (e->special == SP_PUSH) O("(int64_t)c->pools[%d].hi + 1", pool);
+        O("; int __c%d = cb_vec_resize(c, %s, ", id, pool);
+        if (e->special == SP_PUSH) O("(int64_t)c->pools[%s].hi + 1", pool);
         else O("__v%d", id);
-        O("); if (__c%d) { cb_raise(c, __c%d, \"%s\", %d); ", id, id, fname(), e->loc.line);
+        O("); if (__c%d) { %s ", id, raised(xfmt("__c%d", id), e->loc.line));
         jump(xfmt("__c%d", id));
         O(" } ");
         if (e->special == SP_PUSH)
-            O("*(%s *)cb_vec_at(&c->pools[%d], c->pools[%d].hi - 1) = __v%d; ", et, pool, pool, id);
+            O("*(%s *)cb_vec_at(&c->pools[%s], c->pools[%s].hi - 1) = __v%d; ", et, pool, pool, id);
         O("(void)0; })");
         return;
     }
     if (e->special == SP_LEN) {
         Type *t = e->args[0]->type;
-        if (t->kind == TY_VECTOR) { O("((int32_t)c->pools[%d].hi)", t->storage); return; }
+        if (t->kind == TY_VECTOR) { O("((int32_t)c->pools[%s].hi)", vec_of(t)); return; }
         if (t->kind == TY_ARRAY) { O("((void)("); ee(e->args[0]); O("), %d)", t->count); return; }
         O("((int32_t)(");
         ee(e->args[0]);
@@ -264,6 +352,7 @@ static void emit_call(Expr *e) {
     for (int i = 0; i < e->nargs; i++) {
         if (e->bi && e->bi->sig[i + 1] == 'W') {
             buf_printf(&args, ", fn_%s", cb_cname(e->args[i]->fn->name));
+            note_call(e->args[i]->fn);
             continue;
         }
         O("%s __a%d_%d = ", ctype(e->args[i]->type), id, i);
@@ -291,8 +380,8 @@ static void emit_call(Expr *e) {
             return;
         }
         if (has_ret) O("%s __r%d = 0; ", b->sig[0] == 'f' ? "float" : b->sig[0] == 'l' ? "int64_t" : "int32_t", id);
-        O("int __c%d = %s(c%s%s%s); if (__c%d) { cb_raise(c, __c%d, \"%s\", %d); ", id, callee, comma, args.p,
-          has_ret ? xfmt(", &__r%d", id) : "", id, id, fname(), e->loc.line);
+        O("int __c%d = %s(c%s%s%s); if (__c%d) { %s ", id, callee, comma, args.p,
+          has_ret ? xfmt(", &__r%d", id) : "", id, raised(xfmt("__c%d", id), e->loc.line));
         jump(xfmt("__c%d", id));
         O(" } %s; })", has_ret ? xfmt("__r%d", id) : "(void)0");
         return;
@@ -302,11 +391,7 @@ static void emit_call(Expr *e) {
         O("%s(%s); })", extern_name(fn), e->nargs ? args.p + 2 : "");
         return;
     }
-    if (calls_from >= 0 && fn->index >= 0 && fn->index < P->nfuncs && P->funcs[fn->index] == fn) {
-        int edge[2] = { calls_from, fn->index };
-        PUSH(call_edges, ncall_edges, edge[0]);
-        PUSH(call_edges, ncall_edges, edge[1]);
-    } else if (calls_from >= 0) call_unknown = 1;
+    note_call(fn);
     if (fn->is_unsafe) {
         O("fn_%s(c%s); })", cb_cname(fn->name), args.p);
         return;
@@ -413,7 +498,7 @@ static void ee(Expr *e) {
     case EX_IDENT:
         switch (e->ident_kind) {
         case ID_VAR: O("%s", vname(e->var)); break;
-        case ID_GLOBAL: O("st->f_%s", cb_cname(e->field->name)); break;
+        case ID_GLOBAL: O("%s", global_at(e->field)); break;
         default: emit_int(e->ival); break;
         }
         break;
@@ -423,14 +508,14 @@ static void ee(Expr *e) {
             ee(e->a);
             O(")%sf_%s", e->via_ptr ? "->" : ".", cb_cname(e->name));
         } else if (e->unchecked) {
-            O("((%s *)cb_at(c, %d, ", sname(e->sd), e->sd->index);
+            O("((%s *)cb_at(c, %s, ", sname(e->sd), pool_of(e->sd));
             ee(e->a);
             O(", sizeof(%s)))->f_%s", sname(e->sd), cb_cname(e->name));
         } else {
             int id = ++label;
             O("(*({ CbHandle __h%d = ", id);
             ee(e->a);
-            O("; %s *__p%d = (%s *)cb_deref(c, %d, __h%d); if (!__p%d) ", sname(e->sd), id, sname(e->sd), e->sd->index, id, id);
+            O("; %s *__p%d = (%s *)cb_deref(c, %s, __h%d); if (!__p%d) ", sname(e->sd), id, sname(e->sd), pool_of(e->sd), id, id);
             raise("CB_E_STALE", e->loc.line);
             O(" __p%d; })).f_%s", id, cb_cname(e->name));
         }
@@ -478,7 +563,7 @@ static void ee(Expr *e) {
         }
         if (e->unchecked) {
             if (e->a->type->kind == TY_VECTOR) {
-                O("(*(%s)cb_vec_raw(&c->pools[%d], (uint32_t)", cdecl(e->type, "(*)"), e->a->type->storage);
+                O("(*(%s)cb_vec_raw(&c->pools[%s], (uint32_t)", cdecl(e->type, "(*)"), vec_of(e->a->type));
                 ee(e->b);
                 O(", sizeof(%s)))", cdecl(e->type, ""));
                 break;
@@ -493,7 +578,7 @@ static void ee(Expr *e) {
             int id = ++label;
             O("(*({ int32_t __i%d = ", id);
             ee(e->b);
-            O("; void *__p%d = cb_vec_at(&c->pools[%d], (uint32_t)__i%d); if (!__p%d) ", id, e->a->type->storage, id, id);
+            O("; void *__p%d = cb_vec_at(&c->pools[%s], (uint32_t)__i%d); if (!__p%d) ", id, vec_of(e->a->type), id, id);
             raise("CB_E_BOUNDS", e->loc.line);
             O(" (%s)__p%d; }))", cdecl(e->type, "(*)"), id);
             break;
@@ -538,7 +623,7 @@ static void ee(Expr *e) {
         if (e->cast_to->kind == TY_PTR) {
             Type *ta = e->a->type;
             O("((%s)", ctype(e->cast_to));
-            if (ta->kind == TY_HANDLE) { O("cb_at(c, %d, ", ta->sd->index); ee(e->a); O(", sizeof(%s))", sname(ta->sd)); }
+            if (ta->kind == TY_HANDLE) { O("cb_at(c, %s, ", pool_of(ta->sd)); ee(e->a); O(", sizeof(%s))", sname(ta->sd)); }
             else if (e->a->kind == EX_NULL) O("0");
             else if (ta->kind == TY_SLICE) { O("("); ee(e->a); O(").p"); }
             else if (ta->kind == TY_LONG || ta->kind == TY_INT || ta->kind == TY_UINT || ta->kind == TY_ULONG) { O("(intptr_t)("); ee(e->a); O(")"); }
@@ -560,8 +645,8 @@ static void ee(Expr *e) {
         break;
     case EX_NEW: {
         int id = ++label;
-        O("({ CbHandle __h%d; int __c%d = c->host->alloc(c, %d, &__h%d); if (__c%d) { cb_raise(c, __c%d, \"%s\", %d); ",
-          id, id, e->sd->index, id, id, id, fname(), e->loc.line);
+        O("({ CbHandle __h%d; int __c%d = c->host->alloc(c, %s, &__h%d); if (__c%d) { %s ",
+          id, id, pool_of(e->sd), id, id, raised(xfmt("__c%d", id), e->loc.line));
         jump(xfmt("__c%d", id));
         O(" } __h%d; })", id);
         break;
@@ -613,7 +698,7 @@ static void emit_default_init(Type *t, const char *lv) {
 }
 
 static void budget_check(int line) {
-    O("if (--c->budget < 0) { cb_raise(c, CB_E_BUDGET, \"%s\", %d); __e = CB_E_BUDGET; goto __out; }\n", fname(), line);
+    O("if (--c->budget < 0) { %s __e = CB_E_BUDGET; goto __out; }\n", raised("CB_E_BUDGET", line));
 }
 
 static void emit_core(Stmt *s) {
@@ -675,7 +760,7 @@ static void emit_core(Stmt *s) {
         int id = ++label;
         O("{ int32_t __f%d = ", id);
         ee(s->e);
-        O("; if (__f%d == 0) __f%d = CB_E_USER; cb_raise(c, __f%d, \"%s\", %d); __e = __f%d; goto __out; }", id, id, id, fname(), s->loc.line, id);
+        O("; if (__f%d == 0) __f%d = CB_E_USER; %s __e = __f%d; goto __out; }", id, id, raised(xfmt("__f%d", id), s->loc.line), id);
         break;
     }
     case ST_FREE: {
@@ -683,8 +768,8 @@ static void emit_core(Stmt *s) {
         int id = ++label;
         O("{ CbHandle __h%d = ", id);
         ee(s->e);
-        O("; int __c%d = c->host->free_(c, %d, __h%d); if (__c%d) { cb_raise(c, __c%d, \"%s\", %d); ", id,
-          s->e->type->sd->index, id, id, id, fname(), s->loc.line);
+        O("; int __c%d = c->host->free_(c, %s, __h%d); if (__c%d) { %s ", id,
+          pool_of(s->e->type->sd), id, id, raised(xfmt("__c%d", id), s->loc.line));
         jump(xfmt("__c%d", id));
         O(" } }");
         break;
@@ -701,6 +786,7 @@ static Buf outlined;        /* bodies of parallel statements, emitted ahead of t
  * function's locals from a copy, under the same names. */
 static void emit_parallel(Stmt *s) {
     int id = ++label;
+    const char *own = xfmt("%s_%d", own_name(F), id);      /* names outside of the function */
     Buf fn = { 0 };
     Buf *save_out = out;
     int save_tgt[256], save_ntgt = ntgt, save_loops[256], save_nloops = nloops;
@@ -711,19 +797,19 @@ static void emit_parallel(Stmt *s) {
     ntgt = 0;
     tgt[ntgt++] = 0;
     nloops = 0;
-    O("struct Env%d {\n", id);
-    for (int i = 0; i < s->ncaps; i++) O("    %s;\n", cdecl(s->caps[i]->type, xfmt("l_%s_%d", s->caps[i]->name, s->caps[i]->id)));
+    O("struct Env_%s {\n", own);
+    for (int i = 0; i < s->ncaps; i++) O("    %s;\n", cdecl(s->caps[i]->type, xfmt("l_%s_%d", s->caps[i]->name, vnum(s->caps[i]))));
     if (!s->ncaps) O("    char _empty;\n");
-    O("};\nstatic int par%d(CbCtx *c, void *__envp, int64_t __b, int64_t __n) {\n", id);
-    O("    int __e = 0;\n    struct S_state *st = (struct S_state *)c->state; (void)st;\n");
-    O("    struct Env%d *__env = (struct Env%d *)__envp; (void)__env;\n", id, id);
+    O("};\nstatic int par_%s(CbCtx *c, void *__envp, int64_t __b, int64_t __n) {\n", own);
+    O("    int __e = 0;\n    %s", state_decl());
+    O("    struct Env_%s *__env = (struct Env_%s *)__envp; (void)__env;\n", own, own);
     for (int i = 0; i < s->ncaps; i++) {
-        const char *n = xfmt("l_%s_%d", s->caps[i]->name, s->caps[i]->id);
+        const char *n = xfmt("l_%s_%d", s->caps[i]->name, vnum(s->caps[i]));
         O("    %s = __env->%s; (void)%s;\n", cdecl(s->caps[i]->type, n), n, n);
     }
     O("    for (int64_t __s = __b; __s < __n; __s++) {\n");
     if (s->kind == ST_FOREACH) {
-        O("        CbPool *__pool = &c->pools[%d];\n", s->pool_sd->index);
+        O("        CbPool *__pool = &c->pools[%s];\n", pool_of(s->pool_sd));
         O("        if (!(__pool->gens[__s] & 1u)) continue;\n");
         O("        CbHandle %s = { (uint32_t)__s, __pool->gens[__s] };\n", vname(s->var));
     } else if (s->kind == ST_FOR) {
@@ -756,18 +842,18 @@ static void emit_parallel(Stmt *s) {
     memcpy(tgt, save_tgt, sizeof tgt);
     memcpy(loops, save_loops, sizeof loops);
 
-    O("{\nstruct Env%d __env%d;\n", id, id);
-    for (int i = 0; i < s->ncaps; i++) O("__env%d.l_%s_%d = %s;\n", id, s->caps[i]->name, s->caps[i]->id, vname(s->caps[i]));
+    O("{\nstruct Env_%s __env%d;\n", own, id);
+    for (int i = 0; i < s->ncaps; i++) O("__env%d.l_%s_%d = %s;\n", id, s->caps[i]->name, vnum(s->caps[i]), vname(s->caps[i]));
     if (s->kind == ST_FOREACH) {
-        O("int __c%d = c->host->par_run(c, 0, (int64_t)c->pools[%d].hi, 0, par%d, &__env%d);\n", id, s->pool_sd->index, id, id);
+        O("int __c%d = c->host->par_run(c, 0, (int64_t)c->pools[%s].hi, 0, par_%s, &__env%d);\n", id, pool_of(s->pool_sd), own, id);
     } else if (s->kind == ST_FOR) {
         O("int64_t __lo%d = ", id);
         ee(s->init->e);
         O(";\nint64_t __hi%d = ", id);
         ee(s->range_end);
-        O(";\nint __c%d = c->host->par_run(c, __lo%d, __hi%d, 0, par%d, &__env%d);\n", id, id, id, id, id);
+        O(";\nint __c%d = c->host->par_run(c, __lo%d, __hi%d, 0, par_%s, &__env%d);\n", id, id, id, own, id);
     } else {
-        O("int __c%d = c->host->par_run(c, 0, %d, 1, par%d, &__env%d);\n", id, s->nbody, id, id);
+        O("int __c%d = c->host->par_run(c, 0, %d, 1, par_%s, &__env%d);\n", id, s->nbody, own, id);
     }
     O("if (__c%d) { __e = __c%d; goto __out; }\n}\n", id, id);
 }
@@ -777,12 +863,12 @@ static void emit_parallel(Stmt *s) {
 static void emit_phase(Stmt *s) {
     int id = ++label;
     O("{ int __e%d = 0; int64_t __share = cb_phase_share(c->budget, %d);\n", id, s->phase_pct);
-    O("if (__share <= %d) { cb_raise(c, CB_E_BUDGET, \"tick\", %d); __e%d = CB_E_BUDGET; } else {\n",
-      s->protect_cost, s->loc.line, id);
+    O("if (__share <= %d) { %s __e%d = CB_E_BUDGET; } else {\n",
+      s->protect_cost, raised("CB_E_BUDGET", s->loc.line), id);
     O("int64_t __reserve = c->budget - __share; c->budget = __share - %d; c->err_code = 0;\n", s->protect_cost);
     for (int i = 0; i < s->nprotected; i++) {
-        const char *name = cb_cname(s->protected_globals[i]->name);
-        O("unsigned char __backup%d[sizeof st->f_%s]; memcpy(__backup%d, &st->f_%s, sizeof __backup%d);\n",
+        const char *name = global_at(s->protected_globals[i]->field);
+        O("unsigned char __backup%d[sizeof %s]; memcpy(__backup%d, &%s, sizeof __backup%d);\n",
           i, name, i, name, i);
     }
     /* Even an explicit try inside an argument must rejoin this boundary. */
@@ -792,12 +878,12 @@ static void emit_phase(Stmt *s) {
     O("\n__catch%d: ;\n", id);
     /* The last operation can cross the limit without another loop check,
      * or the callee can catch its child's exhaustion and return normally. */
-    O("if (!__e%d && c->budget < 0) { if (c->err_code != CB_E_BUDGET) cb_raise(c, CB_E_BUDGET, \"tick\", %d); __e%d = CB_E_BUDGET; }\n",
-      id, s->loc.line, id);
+    O("if (!__e%d && c->budget < 0) { if (c->err_code != CB_E_BUDGET) %s __e%d = CB_E_BUDGET; }\n",
+      id, raised("CB_E_BUDGET", s->loc.line), id);
     O("c->budget = __reserve + (c->budget > 0 ? c->budget : 0);\n");
     for (int i = 0; i < s->nprotected; i++)
-        O("if (__e%d) memcpy(&st->f_%s, __backup%d, sizeof __backup%d);\n",
-          id, cb_cname(s->protected_globals[i]->name), i, i);
+        O("if (__e%d) memcpy(&%s, __backup%d, sizeof __backup%d);\n",
+          id, global_at(s->protected_globals[i]->field), i, i);
     O("}\nif (__e%d) { c->host->phase_error(__e%d, \"%s\");\n", id, id, s->e->fn->name);
     if (s->catch_var) O("int32_t %s = __e%d; (void)%s;\n", vname(s->catch_var), id, vname(s->catch_var));
     if (s->catch_block) es(s->catch_block);
@@ -842,7 +928,7 @@ static void es(Stmt *s) {
     }
     case ST_FOREACH: {
         int id = ++label;
-        O("{\nCbPool *__pool%d = &c->pools[%d];\n", id, s->pool_sd->index);
+        O("{\nCbPool *__pool%d = &c->pools[%s];\n", id, pool_of(s->pool_sd));
         O("for (uint32_t __n%d = 0; __n%d < __pool%d->hi; __n%d++) {\n", id, id, id, id);
         O("if (!(__pool%d->gens[__n%d] & 1u)) continue;\n", id, id);
         O("CbHandle %s = { __n%d, __pool%d->gens[__n%d] };\n", vname(s->var), id, id, id);
@@ -939,6 +1025,8 @@ static void emit_struct(StructDecl *sd) {
         while (t->kind == TY_ARRAY) t = t->elem;
         if (t->kind == TY_STRUCT) emit_struct(t->sd);
     }
+    Buf *all = out, one = { 0 };
+    out = &one;
     O("%s {\n", sname(sd));
     if (sd->laid) emit_laid(sd);
     else {
@@ -949,6 +1037,8 @@ static void emit_struct(StructDecl *sd) {
     }
     O("_Static_assert(sizeof(%s) <= %lldu, \"%s is larger than the checker counted\");\n", sname(sd), (long long)CB_MAX_TYPE_BYTES, sd->name);
     const char *pre = sd->is_old ? "O" : "S";
+    decl(sname(sd) + strlen("struct "), one.p);
+    size_t init_at = one.n;
     O("static void init_%s_%s(%s *p) {\n    memset(p, 0, sizeof *p);\n", pre, sd->name, sname(sd));
     for (int i = 0; i < sd->nfields; i++) {
         Field *f = sd->fields[i];
@@ -967,6 +1057,10 @@ static void emit_struct(StructDecl *sd) {
         }
     }
     O("}\n");
+    decl(xfmt("init_%s_%s", pre, sd->name), one.p + init_at);
+    out = all;
+    buf_putn(out, one.p, one.n);
+    free(one.p);
 }
 
 static void field_kind(Type *t, const char **kind, int *ref) {
@@ -996,12 +1090,18 @@ static void field_kind(Type *t, const char **kind, int *ref) {
 static void emit_schema(void) {
     for (int i = 0; i < P->nenums; i++) {
         EnumDecl *ed = P->enums[i];
-        O("static const char *const cb_enum_%d[] = {", i);
+        Buf one = { 0 }, *all = out;
+        out = &one;
+        O("static const char *const cb_enum_%s[] = {", ed->name);
         for (int k = 0; k < ed->n; k++) O(" \"%s\",", ed->members[k]);
         O(" 0 };\n");
+        out = all;
+        decl(xfmt("cb_enum_%s", ed->name), one.p);
+        buf_putn(out, one.p, one.n);
+        free(one.p);
     }
     O("static const CbEnum cb_enums[] = {\n");
-    for (int i = 0; i < P->nenums; i++) O("    { \"%s\", %d, cb_enum_%d },\n", P->enums[i]->name, P->enums[i]->n, i);
+    for (int i = 0; i < P->nenums; i++) O("    { \"%s\", %d, cb_enum_%s },\n", P->enums[i]->name, P->enums[i]->n, P->enums[i]->name);
     O("    { 0, 0, 0 }\n};\n");
 }
 
@@ -1080,12 +1180,13 @@ static void emit_extern(Func *f) {
 static void emit_func(Func *f) {
     if (f->is_extern) return;
     F = f;
+    label = nvars = 0;
     ntgt = 0;
     tgt[ntgt++] = 0;
     nloops = 0;
     emit_sig(f);
     if (f->is_unsafe) {
-        O(" {\n    struct S_state *st = (struct S_state *)c->state; (void)st;\n");
+        O(" {\n    %s", state_decl());
         es(f->body);
         O("}\n\n");
         F = NULL;
@@ -1094,20 +1195,20 @@ static void emit_func(Func *f) {
     if (f->is_migrate) {
         O(" {\n    int __e = 0; (void)c;\n");
         Var *vo = f->params[0], *vn = f->params[1];
-        O("    const %s *l_%s_%d = __old; %s *l_%s_%d = __new;\n", sname(f->mig_old_sd), vo->name, vo->id, sname(f->mig_sd), vn->name, vn->id);
-        O("    (void)l_%s_%d; (void)l_%s_%d;\n", vo->name, vo->id, vn->name, vn->id);
+        O("    const %s *l_%s_%d = __old; %s *l_%s_%d = __new;\n", sname(f->mig_old_sd), vo->name, vnum(vo), sname(f->mig_sd), vn->name, vnum(vn));
+        O("    (void)l_%s_%d; (void)l_%s_%d;\n", vo->name, vnum(vo), vn->name, vnum(vn));
     } else {
-        O(" {\n    int __e = 0;\n    struct S_state *st = (struct S_state *)c->state; (void)st;\n");
+        O(" {\n    int __e = 0;\n    %s", state_decl());
         if (f->recursive) {
-            O("    if (c->depth[%d] >= %du) { cb_raise(c, CB_E_DEPTH, \"%s\", %d); return CB_E_DEPTH; }\n", f->depth_slot,
-              (unsigned)f->depth_limit, f->name, f->loc.line);
-            O("    c->depth[%d]++;\n    ", f->depth_slot);
+            O("    if (c->depth[%s] >= %du) { %s return CB_E_DEPTH; }\n", depth_of(f),
+              (unsigned)f->depth_limit, raised("CB_E_DEPTH", f->loc.line));
+            O("    c->depth[%s]++;\n    ", depth_of(f));
             budget_check(f->loc.line);
         }
     }
     es(f->body);
     O("__out: ;\n");
-    if (f->recursive && !f->is_migrate) O("    c->depth[%d]--;\n", f->depth_slot);
+    if (f->recursive && !f->is_migrate) O("    c->depth[%s]--;\n", depth_of(f));
     O("    return __e;\n}\n\n");
     F = NULL;
 }
@@ -1165,12 +1266,8 @@ char *cb_emit(Program *p, const char *code_hash, const char *source_hash, const 
     return cb_emit_units(p, code_hash, source_hash, schema_hash, from_hash, 1, 0);
 }
 
-char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, const char *schema_hash, const char *from_hash,
-                    int max_units, size_t unit_min) {
-    Buf b = { 0 };
-    out = &b;
-    P = p;
-    label = 0;
+/* what every file of generated C begins with */
+static void emit_types(Program *p) {
     O("/* generated by %s: do not edit */\n#include \"rt.h\"\n\n", CB_VERSION);
     /* A function called from another piece is CB_FN, hidden inside the library;
      * the rest are static, as free to inline as in one piece. */
@@ -1191,15 +1288,18 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     O("\n");
     emit_schema();
     O("\n");
+}
 
-    /* every function's C on its own first (parallel bodies found inside one come before it) */
+/* Every function's C on its own (parallel bodies found inside one come before
+ * it), and which functions each one names. sig_at: where the definition's
+ * linkage goes, once it is known. */
+static Buf *emit_texts(Program *p, size_t *sig_at) {
     int n = p->nfuncs + p->nmigrates;
-    Buf *texts = xalloc(sizeof *texts * (size_t)(n + 1));
-    size_t *sig_at = xalloc(sizeof *sig_at * (size_t)(n + 1));
+    Buf *all = out, *texts = xalloc(sizeof *texts * (size_t)(n + 1));
+    free(call_edges);
     call_edges = NULL;
     ncall_edges = 0;
     call_unknown = 0;
-    size_t total = 0;
     for (int i = 0; i < n; i++) {
         Buf body = { 0 };
         buf_puts(&body, "");
@@ -1213,80 +1313,31 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
         if (outlined.n) buf_putn(&texts[i], outlined.p, outlined.n);
         sig_at[i] = texts[i].n;     /* the definition's linkage goes here, once it is known */
         buf_putn(&texts[i], body.p, body.n);
-        total += texts[i].n;
         free(body.p);
     }
-    out = &b;
+    out = all;
+    return texts;
+}
 
-    int units = max_units < 1 ? 1 : max_units;
-    if (unit_min && (size_t)units > total / unit_min) units = (int)(total / unit_min);
-    if (units > n) units = n;
-    if (units < 1) units = 1;
-    int *unit_of = xalloc(sizeof(int) * (size_t)(n + 1));
-    if (units > 1) assign_units(p, texts, n, units, unit_of);
+/* called by the holder, not by the program's own functions */
+static int is_root(Program *p, int i) {
+    if (i >= p->nfuncs) return 1;
+    const char *name = p->funcs[i]->name;
+    return !strcmp(name, "init") || !strcmp(name, "tick") || !strcmp(name, "cbang_restore") || !strcmp(name, "cbang_prewarm");
+}
 
-    /* A small function is copied, static, into every piece that calls it, so
-     * that it is inlined as it would be in one piece; the rest live in one
-     * piece, and are CB_FN if a function in another piece calls them. */
-    char *small = xalloc((size_t)(n + 1));
-    for (int i = 0; i < p->nfuncs && units > 1 && !call_unknown; i++)
-        small[i] = !p->funcs[i]->island_entry && texts[i].n <= DUP_MAX && strcmp(p->funcs[i]->name, "init") && strcmp(p->funcs[i]->name, "tick") && strcmp(p->funcs[i]->name, "cbang_restore") && strcmp(p->funcs[i]->name, "cbang_prewarm");
+static Func *func_at(Program *p, int i) { return i < p->nfuncs ? p->funcs[i] : p->migrates[i - p->nfuncs]; }
+
+/* callees[i][..ncallees[i]]: the functions that function i names */
+static int **list_callees(int n, int **ncallees_out) {
     int *ncallees = xalloc(sizeof(int) * (size_t)(n + 1)), **callees = xalloc(sizeof(int *) * (size_t)(n + 1));
     for (int e = 0; e + 1 < ncall_edges; e += 2) PUSH(callees[call_edges[e]], ncallees[call_edges[e]], call_edges[e + 1]);
-    char *in = xalloc((size_t)units * (size_t)(n + 1));     /* in[k * n + i]: function i is in piece k */
-    int *todo = xalloc(sizeof(int) * (size_t)(n + 1));
-    for (int k = 0; k < units; k++) {
-        char *ink = in + (size_t)k * (size_t)n;
-        int ntodo = 0;
-        for (int i = 0; i < n; i++)
-            if (unit_of[i] == k) { ink[i] = 1; todo[ntodo++] = i; }
-        while (ntodo) {
-            int f = todo[--ntodo];
-            for (int c = 0; c < ncallees[f]; c++) {
-                int g = callees[f][c];
-                if (small[g] && !ink[g]) { ink[g] = 1; todo[ntodo++] = g; }
-            }
-        }
-    }
-    char *external = xalloc((size_t)(n + 1));
-    for (int i = 0; i < n; i++)
-        external[i] = i >= p->nfuncs || p->funcs[i]->island_entry || !strcmp(p->funcs[i]->name, "init") || !strcmp(p->funcs[i]->name, "tick") || !strcmp(p->funcs[i]->name, "cbang_restore") || !strcmp(p->funcs[i]->name, "cbang_prewarm") || call_unknown;
-    for (int k = 0; k < units; k++)
-        for (int e = 0; e + 1 < ncall_edges; e += 2)
-            if (in[(size_t)k * (size_t)n + (size_t)call_edges[e]] && !small[call_edges[e + 1]] && unit_of[call_edges[e + 1]] != k)
-                external[call_edges[e + 1]] = 1;
+    *ncallees_out = ncallees;
+    return callees;
+}
 
-    for (int i = 0; i < p->nfuncs; i++)
-        if (p->funcs[i]->is_extern) emit_extern(p->funcs[i]);
-    for (int i = 0; i < n; i++)
-        if (external[i] && !(i < p->nfuncs && p->funcs[i]->is_extern)) { O("CB_FN "); emit_sig(i < p->nfuncs ? p->funcs[i] : p->migrates[i - p->nfuncs]); O(";\n"); }
-    for (int k = 0; k < units; k++) {
-        char *ink = in + (size_t)k * (size_t)n;
-        O("%s", CB_UNIT_MARK);
-        for (int i = 0; i < n; i++)
-            if (ink[i] && !external[i] && !p->funcs[i]->is_extern) { O("static "); emit_sig(p->funcs[i]); O(";\n"); }
-        O("\n");
-        for (int i = 0; i < n; i++) {
-            if (!ink[i] || (i < p->nfuncs && p->funcs[i]->is_extern)) continue;
-            buf_putn(&b, texts[i].p, sig_at[i]);
-            O("%s", external[i] ? "CB_FN " : "static ");
-            buf_putn(&b, texts[i].p + sig_at[i], texts[i].n - sig_at[i]);
-        }
-    }
-    for (int i = 0; i < n; i++) free(texts[i].p);
-    free(texts);
-    free(sig_at);
-    free(unit_of);
-    free(external);
-    free(small);
-    for (int i = 0; i < n; i++) free(callees[i]);
-    free(callees);
-    free(ncallees);
-    free(in);
-    free(todo);
-    free(call_edges);
-    call_edges = NULL;
-
+/* the library's tables, and what the holder finds it by */
+static void emit_module(Program *p, const char *code_hash, const char *source_hash, const char *schema_hash, const char *from_hash) {
     emit_tables();
     O("static const CbErrName cb_errors[] = {\n");
     O("    { CB_E_BOUNDS, \"OutOfBounds\" }, { CB_E_DIVZERO, \"DivByZero\" }, { CB_E_STALE, \"StaleHandle\" },\n");
@@ -1350,5 +1401,282 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     O("    %d, cb_migrates,\n", p->nmigrates);
     O("    %d, cb_old_sizes, cb_renames, cb_wide_defaults\n};\n", nold);
     O("const CbModule *cbang_module(void) { return &cb_module; }\n");
+}
+
+char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, const char *schema_hash, const char *from_hash,
+                    int max_units, size_t unit_min) {
+    Buf b = { 0 };
+    out = &b;
+    P = p;
+    light = 0;
+    emit_types(p);
+    int n = p->nfuncs + p->nmigrates;
+    size_t *sig_at = xalloc(sizeof *sig_at * (size_t)(n + 1)), total = 0;
+    Buf *texts = emit_texts(p, sig_at);
+    int *ncallees, **callees = list_callees(n, &ncallees);
+
+    /* A function that nothing calls is left out. */
+    char *used = xalloc((size_t)(n + 1));
+    int *todo = xalloc(sizeof(int) * (size_t)(n + 1)), ntodo = 0;
+    for (int i = 0; i < n; i++)
+        if (is_root(p, i) || call_unknown) { used[i] = 1; todo[ntodo++] = i; }
+    while (ntodo) {
+        int f = todo[--ntodo];
+        for (int c = 0; c < ncallees[f]; c++)
+            if (!used[callees[f][c]]) { used[callees[f][c]] = 1; todo[ntodo++] = callees[f][c]; }
+    }
+    for (int i = 0; i < n; i++) {
+        if (!used[i]) { texts[i].n = 0; ncallees[i] = 0; }
+        total += texts[i].n;
+    }
+
+    int units = max_units < 1 ? 1 : max_units;
+    if (unit_min && (size_t)units > total / unit_min) units = (int)(total / unit_min);
+    if (units > n) units = n;
+    if (units < 1) units = 1;
+    int *unit_of = xalloc(sizeof(int) * (size_t)(n + 1));
+    if (units > 1) assign_units(p, texts, n, units, unit_of);
+
+    /* A small function is copied, static, into every piece that calls it, so
+     * that it is inlined as it would be in one piece; the rest live in one
+     * piece, and are CB_FN if a function in another piece calls them. */
+    char *small = xalloc((size_t)(n + 1));
+    for (int i = 0; i < p->nfuncs && units > 1 && !call_unknown; i++)
+        small[i] = !p->funcs[i]->island_entry && texts[i].n <= DUP_MAX && !is_root(p, i);
+    char *in = xalloc((size_t)units * (size_t)(n + 1));     /* in[k * n + i]: function i is in piece k */
+    for (int k = 0; k < units; k++) {
+        char *ink = in + (size_t)k * (size_t)n;
+        ntodo = 0;
+        for (int i = 0; i < n; i++)
+            if (unit_of[i] == k && used[i]) { ink[i] = 1; todo[ntodo++] = i; }
+        while (ntodo) {
+            int f = todo[--ntodo];
+            for (int c = 0; c < ncallees[f]; c++) {
+                int g = callees[f][c];
+                if (small[g] && !ink[g]) { ink[g] = 1; todo[ntodo++] = g; }
+            }
+        }
+    }
+    char *external = xalloc((size_t)(n + 1));
+    for (int i = 0; i < n; i++)
+        external[i] = used[i] && (is_root(p, i) || p->funcs[i]->island_entry || call_unknown);
+    for (int k = 0; k < units; k++)
+        for (int e = 0; e + 1 < ncall_edges; e += 2)
+            if (used[call_edges[e]] && in[(size_t)k * (size_t)n + (size_t)call_edges[e]] && !small[call_edges[e + 1]] && unit_of[call_edges[e + 1]] != k)
+                external[call_edges[e + 1]] = 1;
+
+    for (int i = 0; i < p->nfuncs; i++)
+        if (p->funcs[i]->is_extern) emit_extern(p->funcs[i]);
+    for (int i = 0; i < n; i++)
+        if (external[i] && !(i < p->nfuncs && p->funcs[i]->is_extern)) { O("CB_FN "); emit_sig(i < p->nfuncs ? p->funcs[i] : p->migrates[i - p->nfuncs]); O(";\n"); }
+    for (int k = 0; k < units; k++) {
+        char *ink = in + (size_t)k * (size_t)n;
+        O("%s", CB_UNIT_MARK);
+        for (int i = 0; i < n; i++)
+            if (ink[i] && !external[i] && !p->funcs[i]->is_extern) { O("static "); emit_sig(p->funcs[i]); O(";\n"); }
+        O("\n");
+        for (int i = 0; i < n; i++) {
+            if (!ink[i] || (i < p->nfuncs && p->funcs[i]->is_extern)) continue;
+            buf_putn(&b, texts[i].p, sig_at[i]);
+            O("%s", external[i] ? "CB_FN " : "static ");
+            buf_putn(&b, texts[i].p + sig_at[i], texts[i].n - sig_at[i]);
+        }
+    }
+    for (int i = 0; i < n; i++) free(texts[i].p);
+    free(texts);
+    free(sig_at);
+    free(unit_of);
+    free(external);
+    free(small);
+    for (int i = 0; i < n; i++) free(callees[i]);
+    free(callees);
+    free(ncallees);
+    free(in);
+    free(todo);
+    free(used);
+
+    emit_module(p, code_hash, source_hash, schema_hash, from_hash);
     return b.p;
+}
+
+/* ---------- light builds ----------
+ * For a program that is changed and built over and over (CBANG_LIGHT, compile.c):
+ * many small pieces, each a file of its own that is the same text as long as
+ * its functions and what they use are, in whatever program they are, so that
+ * compile.c finds most of them compiled already. */
+
+static void light_pools(Program *p) {
+    for (int i = 0; i < p->nstructs; i++) {
+        const char *name = pool_of(p->structs[i]);
+        decl(name, xfmt("CB_FN extern const int %s;\n", name));
+        O("CB_FN const int %s = %d;\n", name, p->structs[i]->index);
+    }
+    for (int i = 0; i < p->nstorage; i++) {
+        if (p->storage[i]->kind != TY_VECTOR) continue;
+        const char *name = vec_of(p->storage[i]);
+        decl(name, xfmt("CB_FN extern const int %s;\n", name));
+        O("CB_FN const int %s = %d;\n", name, p->storage[i]->storage);
+    }
+}
+
+/* what a piece may need, by name; the tables of the library then hold the values */
+static void light_decls(Program *p, const char *small) {
+    for (int k = 0; k < p->state->nfields; k++) {
+        const char *name = xfmt("go_%s", cb_cname(p->state->fields[k]->name));
+        decl(name, xfmt("CB_FN extern const size_t %s;\n", name));
+        O("CB_FN const size_t %s = offsetof(struct S_state, f_%s);\n", name, name + 3);
+    }
+    light_pools(p);
+    if (p->old && p->nmigrates) light_pools(p->old);
+    for (int i = 0; i < p->nfuncs + p->nmigrates; i++) {
+        Func *f = func_at(p, i);
+        Buf *all = out, one = { 0 };
+        out = &one;
+        if (f->is_extern) {
+            emit_extern(f);
+            out = all;
+            if (one.n) decl(extern_name(f), one.p);
+            free(one.p);
+            continue;
+        }
+        const char *name = xfmt("ln_%s", own_name(f));
+        decl(name, xfmt("CB_FN extern const CbAt %s;\n", name));
+        if (f->recursive && !f->is_migrate) {
+            decl(depth_of(f), xfmt("CB_FN extern const int %s;\n", depth_of(f)));
+            buf_printf(all, "CB_FN const int %s = %d;\n", depth_of(f), f->depth_slot);
+        }
+        if (!small[i]) {
+            O("CB_FN ");
+            emit_sig(f);
+            O(";\n");
+            decl(f->is_migrate ? own_name(f) : xfmt("fn_%s", own_name(f)), one.p);
+            if (is_root(p, i)) buf_putn(all, one.p, one.n);
+        }
+        free(one.p);
+        out = all;
+        O("CB_FN const struct { int32_t line; char fn[%zu]; } %s = { %d, \"%s\" };\n", strlen(f->name) + 1, name, f->loc.line, f->name);
+    }
+}
+
+static Program *sorted_in;
+static int cmp_func_place(const void *a, const void *b) {
+    int i = *(const int *)a, j = *(const int *)b;
+    Func *f = func_at(sorted_in, i), *g = func_at(sorted_in, j);
+    if (f->is_migrate != g->is_migrate) return f->is_migrate - g->is_migrate;
+    int c = strcmp(f->loc.file ? f->loc.file : "", g->loc.file ? g->loc.file : "");
+    if (c) return c;
+    if (f->loc.line != g->loc.line) return f->loc.line - g->loc.line;
+    c = f->name && g->name ? strcmp(f->name, g->name) : 0;
+    return c ? c : i - j;
+}
+
+/* Up to this many bytes of C a function is copied into the pieces that call it, to be inlined there. */
+#define LIGHT_DUP 600
+/* A piece ends with its source file, or past LIGHT_MIN bytes at a function
+ * whose name says so, so that a function added or removed moves no other
+ * boundary; and past LIGHT_MAX at any. */
+#define LIGHT_MIN (64 * 1024)
+#define LIGHT_MAX (256 * 1024)
+
+/* The program's pieces, each a file of its own; the last has the library's tables. */
+char **cb_emit_light(Program *p, const char *code_hash, const char *source_hash, const char *schema_hash, const char *from_hash, int *npieces) {
+    Buf b = { 0 };
+    out = &b;
+    P = p;
+    light = 1;
+    ndecls = 0;
+    nmap_clear(&decl_at);
+    emit_types(p);
+    int n = p->nfuncs + p->nmigrates;
+    size_t *sig_at = xalloc(sizeof *sig_at * (size_t)(n + 1));
+    Buf *texts = emit_texts(p, sig_at);
+    int *ncallees, **callees = list_callees(n, &ncallees);
+
+    char *small = xalloc((size_t)(n + 1));
+    int *order = xalloc(sizeof(int) * (size_t)(n + 1)), nhome = 0;
+    for (int i = 0; i < n; i++) {
+        Func *f = func_at(p, i);
+        small[i] = !is_root(p, i) && !f->island_entry && texts[i].n <= LIGHT_DUP && !call_unknown;
+        if (!small[i] && !f->is_extern) order[nhome++] = i;
+    }
+    sorted_in = p;
+    qsort(order, (size_t)nhome, sizeof *order, cmp_func_place);
+    light_decls(p, small);
+
+    /* which piece each function is in, and where each piece begins in `order` */
+    int *piece_of = xalloc(sizeof(int) * (size_t)(n + 1)), *from = NULL, np = 0;
+    size_t size = 0;
+    for (int k = 0; k < nhome; k++) {
+        Func *f = func_at(p, order[k]), *g = k ? func_at(p, order[k - 1]) : NULL;
+        if (!g || f->is_migrate != g->is_migrate || strcmp(f->loc.file ? f->loc.file : "", g->loc.file ? g->loc.file : "") || size >= LIGHT_MAX ||
+            (size >= LIGHT_MIN && fnv1a(own_name(f), strlen(own_name(f)), FNV_SEED) % 4 == 0)) {
+            PUSH(from, np, k);
+            size = 0;
+        }
+        piece_of[order[k]] = np - 1;
+        size += texts[order[k]].n;
+    }
+    PUSH(from, np, nhome);
+    np--;
+
+    /* The pieces with what the holder calls, and those they call: whole, as a
+     * piece is the same in every program only if all of it is there. */
+    char *wanted = xalloc((size_t)(np + 1)), **pieces = xalloc(sizeof *pieces * (size_t)(np + 1));
+    int *todo = xalloc(sizeof(int) * (size_t)(np + 1)), ntodo = 0, nout = 0;
+    int *in = xalloc(sizeof(int) * (size_t)(n + 1)), *list = xalloc(sizeof(int) * (size_t)(n + 1));     /* in[i]: the last piece, + 1, that function i was put in */
+    for (int k = 0; k < nhome; k++)
+        if ((is_root(p, order[k]) || call_unknown) && !wanted[piece_of[order[k]]]) { wanted[piece_of[order[k]]] = 1; todo[ntodo++] = piece_of[order[k]]; }
+    char **by_piece = xalloc(sizeof *by_piece * (size_t)(np + 1));
+    while (ntodo) {
+        int k = todo[--ntodo], nl = 0;
+        for (int j = from[k]; j < from[k + 1]; j++) { in[order[j]] = k + 1; list[nl++] = order[j]; }
+        int nown = nl;
+        for (int j = 0; j < nl; j++)
+            for (int c = 0; c < ncallees[list[j]]; c++) {
+                int g = callees[list[j]][c];
+                if (small[g]) { if (in[g] != k + 1) { in[g] = k + 1; list[nl++] = g; } }
+                else if (!func_at(p, g)->is_extern && !wanted[piece_of[g]]) { wanted[piece_of[g]] = 1; todo[ntodo++] = piece_of[g]; }
+            }
+        qsort(list + nown, (size_t)(nl - nown), sizeof *list, cmp_func_place);
+        Buf body = { 0 }, t = { 0 };
+        out = &body;
+        for (int j = nown; j < nl; j++) { O("static "); emit_sig(func_at(p, list[j])); O(";\n"); }
+        O("\n");
+        for (int j = nown; j < nl + nown; j++) {        /* the copies first */
+            int i = list[j < nl ? j : j - nl];
+            buf_putn(&body, texts[i].p, sig_at[i]);
+            O("%s", small[i] ? "static " : "CB_FN ");
+            buf_putn(&body, texts[i].p + sig_at[i], texts[i].n - sig_at[i]);
+        }
+        buf_puts(&t, "#include \"rt.h\"\n\n#define CB_FN __attribute__((visibility(\"hidden\")))\n\n");
+        int *needs = NULL, nneeds = 0;
+        named_in(body.p, &needs, &nneeds);
+        for (int j = 0; j < nneeds; j++) put_decl(&t, needs[j], k);
+        free(needs);
+        buf_putn(&t, body.p, body.n);
+        free(body.p);
+        by_piece[k] = t.p;
+    }
+    out = &b;
+    for (int k = 0; k < np; k++)
+        if (by_piece[k]) pieces[nout++] = by_piece[k];
+    emit_module(p, code_hash, source_hash, schema_hash, from_hash);
+    pieces[nout++] = b.p;
+    for (int i = 0; i < n; i++) { free(texts[i].p); free(callees[i]); }
+    free(texts);
+    free(callees);
+    free(ncallees);
+    free(sig_at);
+    free(small);
+    free(order);
+    free(piece_of);
+    free(from);
+    free(wanted);
+    free(todo);
+    free(in);
+    free(list);
+    free(by_piece);
+    light = 0;
+    *npieces = nout;
+    return pieces;
 }
