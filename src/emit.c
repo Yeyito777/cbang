@@ -502,6 +502,7 @@ static void ee(Expr *e) {
             as_ours(e, row_to_c(e->type) ? CH_CAST : CH_SAME, 1, 0);
             break;
         case ID_C:
+            if (e->cn->kind == CN_BRACES) { O("(%s)%s", ctype(e->type), e->name); break; }
             as_ours(e, e->cn->how, e->cn->lvalue, 1);
             c_place(e);
             as_ours(e, e->cn->how, e->cn->lvalue, 0);

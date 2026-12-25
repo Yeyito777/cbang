@@ -1641,6 +1641,7 @@ static Type *cx(Expr *e, int cov) {
             case CN_FUNC: only_unsafe(e->loc, "a function's address"); e->ident_kind = ID_FUNC; e->fn = n->fn; t = function_type(n->fn); break;
             case CN_VAR: case CN_EXPR: only_unsafe(e->loc, "C's memory"); e->ident_kind = ID_C; break;
             case CN_TYPE: diag(e->loc, "%s is a type", e->name); t = &t_bad; break;
+            case CN_BRACES: diag(e->loc, "%s is what a struct of C's begins with: `T name = %s;`", e->name, e->name); t = &t_bad; break;
             case CN_MACRO: diag(e->loc, "%s is a macro that takes arguments", e->name); t = &t_bad; break;
             default: diag(e->loc, "%s is %s in C, which C! cannot use", e->name, n->why); t = &t_bad; break;
             }
@@ -2009,7 +2010,12 @@ static void cs(Stmt *s) {
                 }
             }
         }
-        if (s->e) {
+        CName *braces = s->e && s->e->kind == EX_IDENT && ty->kind == TY_STRUCT && ty->sd->c_key ? cinc_name(P, s->e->loc, s->e->name) : NULL;
+        if (braces && braces->kind == CN_BRACES) {
+            s->e->cn = braces;
+            s->e->ident_kind = ID_C;
+            s->e->type = ty;
+        } else if (s->e) {
             cx(s->e, cov);
             if (ty->kind == TY_ARRAY) diag(s->loc, "arrays start zeroed and cannot be given an initial value");
             else if (!coerce(&s->e, ty))

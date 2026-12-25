@@ -241,6 +241,7 @@ static CName *macro(Program *p, CInc *inc, CName *n, const char *text) {
     while (*text == ' ') text++;
     if (!*text) return other(n, "a macro that stands for nothing");
     if (!strcmp(text, n->name)) { n->kind = CN_MACRO; return n; }
+    if (*text == '{') { n->kind = CN_BRACES; return n; }
     CEx *e = cf_value(text);
     if (!e || !e->ty || e->ty->kind == K_UNK) return other(n, "a macro that is not a value");
     if (e->kind == X_ID && e->sym && e->sym->kind == S_FUNC) return symbol(p, inc, n, e->sym);

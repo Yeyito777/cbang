@@ -52,6 +52,7 @@ struct CfBuild {
     NameMap by_path;
     Unit *u; int nu;
     uint64_t names;         /* of the list of files */
+    uint64_t hnames, cnames;    /* of those that are not C files: a new one can be what an #include means; and of those that are */
     const char *from;       /* the version that is running, or NULL */
     LProg *prog;
     const char **cbang; int ncbang;             /* the C! files, as clayout.h has them */
@@ -182,7 +183,7 @@ CfBuild *cfb_open(const char *changeable, int also) {
     b->dir = xstrdup(changeable);
     scan(b, "");
     qsort(b->src, (size_t)b->nsrc, sizeof *b->src, cmp_src);
-    b->names = FNV_SEED;
+    b->names = b->hnames = b->cnames = FNV_SEED;
     for (int i = 0; i < b->nsrc; i++) {
         size_t n;
         char *text = read_file(xfmt("%s/%s", b->dir, b->src[i].path), &n);
@@ -190,6 +191,8 @@ CfBuild *cfb_open(const char *changeable, int also) {
         free(text);
         nmap_put(&b->by_path, b->src[i].path, &b->src[i]);
         b->names = fnv1a(b->src[i].path, strlen(b->src[i].path) + 1, b->names);
+        uint64_t *of = has_end(b->src[i].path, ".c") ? &b->cnames : &b->hnames;
+        *of = fnv1a(b->src[i].path, strlen(b->src[i].path) + 1, *of);
         if (has_end(b->src[i].path, ".c")) { Unit u = { .path = b->src[i].path, .unit = b->src[i].path }; PUSH(b->u, b->nu, u); }
     }
     return b;
@@ -310,10 +313,12 @@ static uint64_t cc_id(void) {
     static uint64_t id;
     if (id) return id;
     const char *cc = cc_name();
+    char *first = xstrdup(cc);              /* without options, in CBANG_CC="gcc -fsanitize=address" */
+    first[strcspn(first, " ")] = 0;
     struct stat st = { 0 };
     char *path = xstrdup(getenv("PATH") ? getenv("PATH") : "/usr/bin:/bin"), *save;
-    if (strchr(cc, '/')) { if (stat(cc, &st)) st.st_size = 0; }
-    else for (char *d = strtok_r(path, ":", &save); d; d = strtok_r(NULL, ":", &save)) if (!stat(xfmt("%s/%s", d, cc), &st)) break;
+    if (strchr(first, '/')) { if (stat(first, &st)) st.st_size = 0; }
+    else for (char *d = strtok_r(path, ":", &save); d; d = strtok_r(NULL, ":", &save)) if (!stat(xfmt("%s/%s", d, first), &st)) break;
     int64_t what[2] = { (int64_t)st.st_size, (int64_t)st.st_mtime };
     return id = fnv1a(what, sizeof what, fnv1a(cc, strlen(cc), FNV_SEED));
 }
@@ -341,7 +346,7 @@ static uint64_t unit_key(const CfBuild *b, const Unit *u) {
     h = fnv1a(u->path, strlen(u->path) + 1, h);
     h = fnv1a(u->flags, strlen(u->flags) + 1, h);
     if (u->gen) h = fnv1a(u->gen, strlen(u->gen) + 1, h);
-    return fnv1a(&b->names, sizeof b->names, h);
+    return fnv1a(&b->hnames, sizeof b->hnames, h);
 }
 
 /* is what the file was made of unchanged? Its hash, or 0 */
@@ -359,7 +364,8 @@ static uint64_t read_dep(const CfBuild *b, const Unit *u) {
         char kind = *s;
         uint64_t want = strtoull(s + 2, &s, 16);
         s++;
-        if (kind == 'p') {
+        if (kind == 'c') { if (want != b->cnames) { pp = 0; break; } }
+        else if (kind == 'p') {
             Src *f = nmap_get(&b->by_path, s);
             if (!f || f->hash != want) { pp = 0; break; }
         } else {
@@ -411,6 +417,7 @@ static int write_dep(CfBuild *b, Unit *u, const char *text, size_t n, int i) {
             }
             if (!f) { fail(b, i, xfmt("%s includes %s, which cannot be a part of the program: names of included files end in .h, .inc, .def or .c, and they are in changeable/", u->path, name)); return -1; }
             buf_printf(&d, "p %016llx %s\n", (unsigned long long)f->hash, f->path);
+            if (has_end(f->path, ".c") && strcmp(f->path, u->path)) buf_printf(&d, "c %016llx .\n", (unsigned long long)b->cnames);
         } else {
             struct stat st;
             if (!stat(p, &st)) buf_printf(&d, "s %016llx %s\n", (unsigned long long)((uint64_t)st.st_mtime ^ (uint64_t)st.st_size << 32), p);
@@ -535,7 +542,7 @@ static void plan_unit(CfBuild *b, Unit *u) {
     }
     u->plan = code.p;
     u->mem_plan = mem.p;
-    uint64_t h = fnv1a(&u->pp, sizeof u->pp, unit_key(b, u) ^ b->names);
+    uint64_t h = fnv1a(&u->pp, sizeof u->pp, unit_key(b, u));
     h = fnv1a(CG, strlen(CG), fnv1a(code.p, code.n, h));
     u->code_o = xfmt("%s/%s.o", b->cache, hex(h));
     u->su = u->gen ? xfmt("%s/%s.su", b->cache, hex(h)) : NULL;

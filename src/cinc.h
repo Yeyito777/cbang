@@ -13,7 +13,7 @@ enum {
     CH_RAW,         /* only as C's: a bit-field, volatile, atomic */
     CH_FIRST,       /* an array without a length: the address of its first element */
 };
-enum { CN_NONE, CN_TYPE, CN_FUNC, CN_VAR, CN_INT, CN_REAL, CN_EXPR, CN_MACRO, CN_OTHER };
+enum { CN_NONE, CN_TYPE, CN_FUNC, CN_VAR, CN_INT, CN_REAL, CN_EXPR, CN_MACRO, CN_BRACES /* `{ ... }`, what a struct begins with */, CN_OTHER };
 typedef struct CName {
     int kind;
     const char *name;

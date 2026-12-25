@@ -989,7 +989,7 @@ static void parse_toplevel(void) {
     if (at("(")) {
         advance();
         Func *f = fn_attr ? fn_attr : xalloc(sizeof *f);
-        f->name = member_name(name, nt->loc, exported, f);
+        f->name = member_name(name, nt->loc, exported || is_export, f);     /* who can be called from C can be called from here */
         f->module = scope;
         f->ret = ty;
         f->loc = nt->loc;
