@@ -482,6 +482,15 @@ static void emit_binary(Expr *e) {
         O("))");
         return;
     }
+    if ((e->b->kind == EX_INT || e->b->kind == EX_LONG) && (*op == '=' || *op == '!' || ((*op == '<' || *op == '>') && op[1] != *op))) {
+        /* with nothing to keep in order; gcc makes one test of `c >= '0' && c <= '9'` only if it is written so */
+        O("((");
+        ee(e->a);
+        O(") %s (", op);
+        ee(e->b);
+        O("))");
+        return;
+    }
     int id = ++label;
     O("({ %s __x%d = ", ctype(ta), id);
     ee(e->a);
@@ -1345,7 +1354,7 @@ static int reaches(Func *f, int (*what)(Func *), char *seen) {
     return 0;
 }
 static int wants_context(Func *f) { return !f->is_unsafe || f->ctx & 2; }
-static int counts_depth(Func *f) { return f->recursive; }
+static int never(Func *f) { (void)f; return 0; }
 static int any_reaches(Func *f, int (*what)(Func *)) {
     char *seen = xalloc((size_t)P->nfuncs + 1);
     int r = reaches(f, what, seen);
@@ -1377,52 +1386,71 @@ static void emit_export_sig(Func *f, int *nc) {
 }
 
 /* C's side of an export: C's own types, a context for the call, and what stands in for an Error. */
+/* The call did not do its work: C gets what stands in for an Error. Away from the way
+ * that is mostly taken, and with a context of its own: the call's need not be in memory then. */
+static void emit_no(Func *f, const char *code, const char *fn, const char *line) {
+    O("cb_export_failed(%s, %s, %s, \"%s\"); ", code, fn, line, cinc_short(f->name));
+    if (f->ret->kind == TY_VOID) O("return; }\n");
+    else if (f->otherwise) { O("return %s", f->ret->kind == TY_PTR || f->ret->kind == TY_CFUNC ? "(void *)" : ""); ee(f->otherwise); O("; }\n"); }
+    else O("memset(&__r, 0, sizeof __r); return __r; }\n");
+}
 static void emit_export(Func *f) {
     int nc, ret = f->ret->kind != TY_VOID, pointer = f->ret->kind == TY_PTR || f->ret->kind == TY_CFUNC;
-    const char *name = cinc_short(f->name);
+    const char *here = xfmt("\"%s\"", cinc_short(f->name)), *line = xfmt("%d", f->loc.line);
     O("\n# %d \"%s\"\n", f->loc.line, border->path);
     emit_export_sig(f, &nc);
     O(" {\n");
-    int own = any_reaches(f, wants_context);
-    if (own) {
-        if (f->is_main) O("    CbCtx __x = { .state = cb_export_env.c->state, .pools = cb_export_env.c->pools, .host = cb_export_env.c->host, .depth = cb_export_env.c->depth,");
-        else {
-            int deep = any_reaches(f, counts_depth);
-            if (deep) O("    uint32_t __depth[%d] = { 0 };\n", P->ndepth);
-            O("    CbCtx __x = { .host = cb_export_env.c->host, .depth = %s, .in_parallel = 1,", deep ? "__depth" : "0");
-        }
-        if (f->budget) O(" .budget = %lldLL };\n", (long long)f->budget);
-        else O(" .budget = cb_export_env.budget };\n");
-    }
+    if (!f->is_unsafe && ret) O("    %s __r;\n", to_c(f->ret) ? "void *" : ctype(f->ret));
+    if (!f->is_unsafe && f->is_main) { O("    if (CB_RARE(cb_export_env.thread != cb_self())) { "); emit_no(f, "CB_E_NOTALLOWED", here, line); }
     Buf args = { 0 };
-    buf_puts(&args, own ? "&__x" : "cb_export_env.c");
-    if (!f->is_unsafe) {
-        O("    int __e = 0;\n");
-        if (ret) O("    %s __r;\n", to_c(f->ret) ? "void *" : ctype(f->ret));
-        if (f->is_main) O("    if (cb_export_env.thread != cb_self()) { cb_raise(&__x, CB_E_NOTALLOWED, \"%s\", %d); __e = CB_E_NOTALLOWED; }\n", name, f->loc.line);
-    }
     for (int i = 0, k = 0; i < f->nparams; i++) {
         Type *t = f->params[i]->type;
         if (t->kind == TY_SLICE && t->one) {
-            if (!f->is_unsafe) O("    if (!a%d) { cb_raise(&__x, CB_E_BOUNDS, \"%s\", %d); __e = CB_E_BOUNDS; }\n", k, name, f->loc.line);
+            if (!f->is_unsafe) { O("    if (CB_RARE(!a%d)) { ", k); emit_no(f, "CB_E_BOUNDS", here, line); }
             buf_printf(&args, ", (CbSlice){ (void *)a%d, 1u }", k++);
         } else if (t->kind == TY_SLICE) {
             if (!f->is_unsafe) {
-                O("    if ((uint64_t)a%d > INT32_MAX) { cb_raise(&__x, CB_E_TOOBIG, \"%s\", %d); __e = CB_E_TOOBIG; }\n", k + 1, name, f->loc.line);
-                O("    else if (!a%d && a%d) { cb_raise(&__x, CB_E_BOUNDS, \"%s\", %d); __e = CB_E_BOUNDS; }\n", k, k + 1, name, f->loc.line);
+                O("    if (CB_RARE((uint64_t)a%d > INT32_MAX)) { ", k + 1);
+                emit_no(f, "CB_E_TOOBIG", here, line);
+                O("    if (CB_RARE(!a%d && a%d)) { ", k, k + 1);
+                emit_no(f, "CB_E_BOUNDS", here, line);
             }
             buf_printf(&args, ", (CbSlice){ (void *)a%d, (uint32_t)a%d }", k, k + 1);
             k += 2;
         } else buf_printf(&args, ", %sa%d", t->kind == TY_PTR || t->kind == TY_CFUNC ? "(void *)" : "", k++);
     }
-    if (f->is_unsafe) O("    %s%sfn_%s(%s);\n}\n", ret ? "return " : "", pointer ? "(void *)" : "", cb_cname(f->name), args.p);
+    const char *ctx = "cb_export_env.c";
+    if (any_reaches(f, wants_context)) {
+        ctx = "&__x";
+        O("    CbCtx __x;\n");         /* field by field: the rest is only read after an Error, which sets it */
+        if (f->is_main) O("    __x.state = cb_export_env.c->state;\n    __x.pools = cb_export_env.c->pools;\n    __x.depth = cb_export_env.c->depth;\n    __x.in_parallel = 0;\n");
+        else {
+            /* a counter for each recursive function it can come to, which mostly lie side by side */
+            char *seen = xalloc((size_t)P->nfuncs + 1);
+            int lo = P->ndepth, hi = -1;
+            reaches(f, never, seen);
+            for (int i = 0; i < P->nfuncs; i++) {
+                int slot = P->funcs[i]->depth_slot;
+                if (!P->funcs[i]->recursive || (P->funcs[i] != f && !seen[i])) continue;
+                if (slot < lo) lo = slot;
+                if (slot > hi) hi = slot;
+            }
+            free(seen);
+            if (hi >= 0) O("    uint32_t __depth[%d] = { 0 };\n    __x.depth = (uint32_t *)((uintptr_t)__depth - %uu * sizeof(uint32_t));\n", hi - lo + 1, (unsigned)lo);
+            else O("    __x.depth = 0;\n");
+            O("    __x.state = 0;\n    __x.pools = 0;\n    __x.in_parallel = 1;\n");
+        }
+        O("    __x.host = cb_export_env.c->host;\n");
+        if (f->budget) O("    __x.budget = %lldLL;\n", (long long)f->budget);
+        else O("    __x.budget = cb_export_env.budget;\n");
+    }
+    const char *more = args.p ? args.p : "";
+    if (f->is_unsafe) O("    %s%sfn_%s(%s%s);\n}\n", ret ? "return " : "", pointer ? "(void *)" : "", cb_cname(f->name), ctx, more);
     else {
-        if (by_pair(f)) O("    if (!__e) { %s __p = fn_%s(%s); __e = __p.e; __r = __p.v; }\n", pair_type(f->ret), cb_cname(f->name), args.p);
-        else O("    if (!__e) __e = fn_%s(%s%s);\n", cb_cname(f->name), args.p, ret ? ", &__r" : "");
-        O("    if (CB_RARE(__e != 0)) {\n        __x.host->export_error(&__x, __e, \"%s\");\n", name);
-        if (ret && f->otherwise) { O("        return "); if (pointer) O("(void *)"); ee(f->otherwise); O(";\n"); }
-        else if (ret) O("        memset(&__r, 0, sizeof __r);\n");
-        O("    }\n");
+        if (by_pair(f)) O("    %s __p = fn_%s(%s%s);\n    int __e = __p.e;\n    __r = __p.v;\n", pair_type(f->ret), cb_cname(f->name), ctx, more);
+        else O("    int __e = fn_%s(%s%s%s);\n", cb_cname(f->name), ctx, more, ret ? ", &__r" : "");
+        O("    if (CB_RARE(__e != 0)) { ");
+        emit_no(f, "__e", "__x.err_fn", "__x.err_line");
         if (ret) O("    return %s__r;\n", pointer ? "(void *)" : "");
         O("}\n");
     }
@@ -1565,7 +1593,9 @@ static void finish_border(Program *p, CInc *c, Buf *all, Buf *piece) {
     want(piece->p, piece->n);
     out = &c->text;
     O("/* generated by %s: do not edit */" ABROAD "#define CB_EXPORTS\n#include <cbang_rt.h>" ABROAD, CB_VERSION);
-    O("#define CB_FN __attribute__((visibility(\"hidden\")))\nextern CbExportEnv cb_export_env CB_FN;\n");
+    O("#define CB_FN __attribute__((visibility(\"hidden\")))\nextern CbExportEnv cb_export_env CB_FN;\n"
+      "static __attribute__((noinline, cold, unused)) void cb_export_failed(int32_t code, const char *fn, int32_t line, const char *name) {\n"
+      "    CbCtx x = { .host = cb_export_env.c->host, .err_fn = fn, .err_line = line, .in_parallel = 1 };\n    x.host->export_error(&x, code, name);\n}\n");
     for (int i = 0; i < ntold; i++) if (told[i].want) buf_putn(out, all->p + told[i].at, told[i].end - told[i].at);
     for (int i = 0; i < c->nheaders; i++) O("# %d \"%s\"\n#include \"%s\"\n", c->lines[i], c->path, c->headers[i]);
     O("# 1 \"%s\"\n", c->path);
