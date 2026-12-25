@@ -34,7 +34,12 @@
 #include <time.h>
 #include <unistd.h>
 
-typedef struct { void *dl; const CbModule *m; const CbPlaces *places; } Lib;     /* places: only with CB_ABI_POINTERS */
+typedef struct {
+    void *dl;
+    const CbModule *m;
+    const CbPlaces *places;         /* only with CB_ABI_POINTERS */
+    const struct CbCFiles *cfiles;  /* what it says of its C files, or NULL (native.h) */
+} Lib;
 
 static Lib cur;
 static int report_fd = -1;
@@ -1045,6 +1050,7 @@ static int built_unsafe(const char *path) {
     return is;
 }
 
+static int cfiles_open(Lib *l);
 static int lib_open(const char *path, Lib *l, Buf *why) {
     static const char refused[] = "this program has unsafe code, which can do anything you can: start it with --allow unsafe if you trust it";
     if (!unsafe_allowed && built_unsafe(path)) { buf_puts(why, refused); return -1; }
@@ -1060,6 +1066,7 @@ static int lib_open(const char *path, Lib *l, Buf *why) {
         return -1;
     }
     if (abi != CB_ABI && !(abi == CB_ABI_WIDE && floor_level() >= CB_WIDE_LEVEL)) { buf_printf(why, "%s was built for a different cbang", path); dlclose(l->dl); return -1; }
+    if (cfiles_open(l)) { buf_printf(why, "%s was built for a different cbang", path); dlclose(l->dl); return -1; }
     l->places = NULL;
     if (l->m->abi & CB_ABI_POINTERS) {
         l->places = dlsym(l->dl, "cbang_places_v1");

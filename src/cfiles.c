@@ -24,7 +24,7 @@
 #include <unistd.h>
 
 /* raised with every change of what cfront.c, cfemit.c or clayout.c write */
-#define CF_VERSION "cf7"
+#define CF_VERSION "cf9"
 #define STATE "# " CF_VERSION "\n"
 
 typedef struct { const char *path; uint64_t hash; } Src;        /* path: within changeable/ */
@@ -45,6 +45,7 @@ struct CfBuild {
     NameMap by_path;
     Unit *u; int nu;
     uint64_t names;         /* of the list of files */
+    const char *from;       /* the version that is running, or NULL */
     LProg *prog;
     const char **clearing; int nclearing;       /* functions c.flags says return cleared memory */
     const char *cache, *tmp;
@@ -473,21 +474,29 @@ static char *stubs(CfBuild *b, const char *code, const char *from, LProg *was) {
         buf_printf(&s, "\t.p2align 4\n\t.globl cbs.%s\n\t.type cbs.%s, %%function\ncbs.%s:\n", f->at, f->at, f->at);
         STUB_JUMP(&s, i);
     }
-    buf_puts(&s, "\t.data\n\t.p2align 3\n");
+    int own = 0;
+    buf_puts(&s, "\t.data\n\t.p2align 3\n.Lown:\n");
     for (int i = 0; i < p->nfuncs; i++) {
         LFunc *f = p->funcs[i];
         if (!f->stub || f->old_stub) continue;
-        buf_printf(&s, "\t.globl cbt.%s\n\t.type cbt.%s, %%object\n\t.size cbt.%s, 8\ncbt.%s:\n.Lt%d:\t.quad %s\n", f->at, f->at, f->at, f->at, i, fn_symbol(f));
+        buf_printf(&s, ".Lt%d:\t.quad %s\n", i, fn_symbol(f));
+        f->lib = code;
+        f->slot = own++;
     }
     int slots = 0, images = 0, ctors = 0;
-    buf_puts(&s, "\t.section .data.rel.ro, \"aw\", %progbits\n\t.p2align 3\n.Lslots:\n");
+    /* as numbers, not as addresses: those would be memory of its own for every version, and a name to look up each */
+    buf_puts(&s, "\t.section .rodata, \"a\", %progbits\n\t.p2align 2\n.Lslots:\n");
     for (int i = 0; i < p->nfuncs; i++) {
         LFunc *f = p->funcs[i];
         if (!f->old_stub || !f->defined || (f->isstatic && !f->taken)) continue;
-        buf_printf(&s, "\t.quad cbt.%s, %s\n", f->at, fn_symbol(f));
+        int lib = 0;
+        while (strcmp(p->libs[lib], f->lib)) lib++;
+        buf_printf(&s, "\t.long %d, %d\n\t.long %s - .\n", lib, f->slot, fn_symbol(f));
         slots++;
     }
-    buf_puts(&s, ".Limages:\n");
+    buf_puts(&s, ".Llibs:\n");
+    for (int i = 0; i < p->nlibs; i++) buf_printf(&s, "\t.asciz \"%s\"\n", p->libs[i]);
+    buf_puts(&s, "\t.section .data.rel.ro, \"aw\", %progbits\n\t.p2align 3\n.Limages:\n");
     for (int i = 0; i < p->nvars; i++) {
         LVar *v = p->vars[i];
         if (!v->again) continue;
@@ -503,8 +512,8 @@ static char *stubs(CfBuild *b, const char *code, const char *from, LProg *was) {
         buf_printf(&s, "\t.quad %s\n", p->ctors[i]);
         ctors++;
     }
-    buf_printf(&s, "\t.globl cb_cfiles\n\t.type cb_cfiles, %%object\n\t.size cb_cfiles, %d\ncb_cfiles:\n\t.quad %d, .Lcode, .Lfrom, %d, .Lslots, %d, .Limages, %d, .Lctors\n",
-               (int)sizeof(CbCFiles), CB_CFILES, slots, images, ctors);
+    buf_printf(&s, "\t.globl cb_cfiles\n\t.type cb_cfiles, %%object\n\t.size cb_cfiles, %d\ncb_cfiles:\n\t.quad %d, .Lcode, .Lfrom, %d, .Lslots, %d, .Limages, %d, .Lctors, %d, .Llibs, %d, .Lown\n",
+               (int)sizeof(CbCFiles), CB_CFILES, slots, images, ctors, p->nlibs, own);
     buf_printf(&s, "\t.globl cb_code_id\n\t.type cb_code_id, %%object\n\t.size cb_code_id, 17\ncb_code_id:\n.Lcode:\t.asciz \"%s\"\n.Lfrom:\t.asciz \"%s\"\n\t.section .note.GNU-stack, \"\", %%progbits\n", code, from ? from : "");
     return s.p;
 }
@@ -524,6 +533,37 @@ static void old_files(const char *dir) {        /* what no build has used for a 
     }
     closedir(d);
 }
+/* Versions of a large program take room on the disk. The newest stay, and those that the running program's later
+ * versions are linked with; it can do without the files of the others, though it has them loaded. */
+#define VERSIONS 20
+typedef struct { const char *code; time_t at; } Version;
+static int newer(const void *a, const void *b) { const Version *x = a, *y = b; return (x->at < y->at) - (x->at > y->at); }
+static void old_versions(const char *bin, const LProg *p, const char *code, const char *from) {
+    DIR *d = opendir(bin);
+    if (!d) return;
+    Version *v = NULL;
+    int n = 0;
+    struct dirent *de;
+    struct stat st;
+    while ((de = readdir(d))) {
+        const char *dot = strrchr(de->d_name, '.');
+        if (!dot || strcmp(dot, ".cstate") || stat(xfmt("%s/%s", bin, de->d_name), &st)) continue;
+        Version x = { xstrndup(de->d_name, (size_t)(dot - de->d_name)), st.st_mtime };
+        PUSH(v, n, x);
+    }
+    closedir(d);
+    if (n) qsort(v, (size_t)n, sizeof *v, newer);
+    for (int i = VERSIONS; i < n; i++) {
+        int needed = !strcmp(v[i].code, code) || !strcmp(v[i].code, from);
+        for (int k = 0; k < p->nlibs; k++) needed |= !strcmp(p->libs[k], v[i].code);
+        if (needed) continue;
+        static const char *ends[] = { "so", "meta", "c", "cstate" };
+        for (size_t k = 0; k < sizeof ends / sizeof *ends; k++) unlink(xfmt("%s/%s.%s", bin, v[i].code, ends[k]));
+        unlink(xfmt("%s/c/%s.stubs.o", bin, v[i].code));
+        unlink(xfmt("%s/c/%s.link", bin, v[i].code));
+    }
+}
+
 static void used(const char *path) {
     struct stat st;
     if (!stat(path, &st) && time(NULL) - st.st_mtime > 86400) utimensat(AT_FDCWD, path, NULL, 0);
@@ -545,6 +585,7 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
     return -1;
 #endif
     took(NULL);
+    b->from = from;
     Buf note = { 0 };
     buf_puts(&note, "");
     if (read_flags(b)) return -1;
@@ -626,7 +667,7 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
     buf_printf(&l, "'%s'\n", stubs_o);
     if (was) for (int i = was->nlibs - 1; i >= 0; i--) buf_printf(&l, "'%s/%s.so'\n", root, was->libs[i]);
     const char *rsp = xfmt("%s/%s.link", b->cache, code), *map = xfmt("%s/exports", b->cache);
-    static const char exports[] = "{ global: cbang_module; cb_cfiles; cbs.*; cbt.*; cbv.*; local: *; };\n";
+    static const char exports[] = "{ global: cbang_module; cb_cfiles; cbs.*; cbv.*; local: *; };\n";
     if (write_file(rsp, l.p, l.n) || put_file(map, exports, sizeof exports - 1)) { diag(nowhere, "cannot write into %s", b->cache); goto out; }
     const char *ld = !sh("command -v ld.lld > /dev/null 2>&1") ? " -fuse-ld=lld" : !sh("command -v mold > /dev/null 2>&1") ? " -fuse-ld=mold" : "";
     *link = xfmt(" '@%s'%s -Wl,-Bsymbolic,-z,defs,--version-script='%s',-soname,%s.so,-rpath,'$ORIGIN'", rsp, ld, map, code);
@@ -655,7 +696,9 @@ int cfb_built(CfBuild *b, const char *bin, const char *code) {
         p->nlibs = n;
     }
     char *s = xfmt(STATE "%s", cl_save(p));
-    return put_file(xfmt("%s/%s.cstate", bin, code), s, strlen(s));
+    if (put_file(xfmt("%s/%s.cstate", bin, code), s, strlen(s))) return -1;
+    if (b->from) old_versions(bin, p, code, b->from);
+    return 0;
 }
 
 #ifdef __linux__
