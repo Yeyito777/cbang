@@ -813,8 +813,19 @@ static void ee(Expr *e) {
             break;
         }
         if (e->a->type->kind == TY_SLICE) {
-            /* the view is a parameter, so naming it twice evaluates nothing twice */
             int id = ++label;
+            if (e->a->kind != EX_IDENT && e->a->kind != EX_STR) {
+                /* A computed view can select a different row on each evaluation.
+                 * Check the length of the very view whose element we take. */
+                O("(*({ CbSlice __v%d = ", id);
+                ee(e->a);
+                O("; int32_t __i%d = ", id);
+                ee(e->b);
+                O("; if ((uint32_t)__i%d >= __v%d.n) ", id, id);
+                raise("CB_E_BOUNDS", e->loc.line);
+                O(" ((%s)__v%d.p) + __i%d; }))", cdecl(e->type, "(*)"), id, id);
+                break;
+            }
             O("((%s *)(", ctype(e->type));
             ee(e->a);
             O(").p)[({ int32_t __i%d = ", id);

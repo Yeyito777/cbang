@@ -35,6 +35,24 @@ reject 'every job shares' 'int x[5][5]; void init() {} void tick() { parallel fo
 reject 'outside the job' 'int x[*]; void init() {} void tick() { parallel for (int i=0; i<5; i++) { try x[i] = x[i+1]; } }'
 reject 'const' 'void edit(const int[] a) { try a[0] = 1; } void init() {} void tick() {}'
 
+# Indexing a computed view must select the row just once, for reads and writes.
+cat >"$main" <<'CB'
+int rows[*][2];
+int fallback[1];
+int cursor;
+int next_row() { cursor++; return cursor - 1; }
+void init() {
+    try resize(rows, 1);
+    try rows[0][1] = 42;
+    int x = (rows[next_row()][:] catch fallback)[1] catch -1;
+    try (rows[next_row()][:] catch fallback)[0] = 7;
+    print(x, cursor, fallback[0]);
+}
+void tick() {}
+CB
+"$CB" "$d" --headless --ticks 1 >"$d/result" 2>&1
+grep -Fqx '42 2 7' "$d/result" || { cat "$d/result"; exit 1; }
+
 cat >"$main" <<'CB'
 int numbers[*];
 void init() {
