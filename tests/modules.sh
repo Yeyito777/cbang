@@ -314,7 +314,7 @@ mv "$D/new" "$main"
 echo 'migrate A::T(old, new) { new.extra = (float)old.x; }' > "$D/changeable/migrate.cbang"
 "$CB" apply "$D" --quick
 "$CB" dump "$D" >"$D/after"
-sed 's/A::T/A::Thing/g; s/\bT\b\(.*here\)/T\1/; /^module A/,/^}/s/\bT\b/Thing/g' "$main" > "$D/new"
+sed -e 's/A::T/A::Thing/g' -e '/^module A/,/^}/{' -e 's/T@/Thing@/g; s/T&/Thing\&/g; s/struct T /struct Thing /; s/new T;/new Thing;/; s/count(T)/count(Thing)/; s/in T)/in Thing)/; s/pub T /pub Thing /' -e '}' "$main" > "$D/new"
 mv "$D/new" "$main"
 echo 'migrate A::T to A::Thing;' > "$D/changeable/migrate.cbang"
 "$CB" apply "$D" --quick
