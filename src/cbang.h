@@ -51,7 +51,7 @@ void diag_reset(void);
     (a)[(n)++] = (v); } while (0)
 
 /* ---------- lexer ---------- */
-enum { T_EOF, T_IDENT, T_INT, T_FLOAT, T_STR, T_PUNCT, T_KW, T_LONG, T_DOUBLE, T_LONG_MIN_MAG };
+enum { T_EOF, T_IDENT, T_INT, T_FLOAT, T_STR, T_PUNCT, T_KW, T_LONG, T_DOUBLE, T_LONG_MIN_MAG, T_UINT, T_ULONG };
 typedef struct { int kind; Loc loc; const char *text; int64_t ival; double fval; } Token;
 Token *cb_lex(const char *file, const char *src, int *ntok);
 
@@ -68,15 +68,16 @@ typedef struct Program Program;
 typedef struct Module Module;
 
 enum { TY_VOID, TY_INT, TY_FLOAT, TY_BOOL, TY_ERR, TY_ENUM, TY_STRUCT, TY_HANDLE, TY_ARRAY,
-       TY_STR, TY_NULL, TY_NAMED, TY_BAD, TY_BYTE, TY_SLICE, TY_VECTOR, TY_LONG, TY_DOUBLE };
+       TY_STR, TY_NULL, TY_NAMED, TY_BAD, TY_BYTE, TY_SLICE, TY_VECTOR, TY_LONG, TY_DOUBLE, TY_PTR,
+       TY_SHORT, TY_USHORT, TY_SBYTE, TY_UINT, TY_ULONG };
 struct Type {
     int kind;
     const char *name;       /* TY_NAMED: unresolved name */
     int is_handle;          /* TY_NAMED with '@' */
     StructDecl *sd;         /* TY_STRUCT, TY_HANDLE */
     EnumDecl *ed;           /* TY_ENUM */
-    Type *elem;             /* TY_ARRAY, TY_SLICE, TY_VECTOR */
-    int readonly;           /* TY_SLICE declared const */
+    Type *elem;             /* TY_ARRAY, TY_SLICE, TY_VECTOR, TY_PTR */
+    int readonly;           /* TY_SLICE, TY_PTR declared const */
     int count;
     Expr *count_expr;
     int storage;            /* schema index of a row or a growable array's pool */
@@ -134,7 +135,8 @@ struct Var {
 };
 
 enum { EX_INT, EX_FLOAT, EX_BOOL, EX_NULL, EX_STR, EX_IDENT, EX_FIELD, EX_INDEX, EX_CALL,
-       EX_UNARY, EX_BINARY, EX_CAST, EX_NEW, EX_TRY, EX_CATCH, EX_COND, EX_VIEW, EX_LONG, EX_DOUBLE };
+       EX_UNARY, EX_BINARY, EX_CAST, EX_NEW, EX_TRY, EX_CATCH, EX_COND, EX_VIEW, EX_LONG, EX_DOUBLE,
+       EX_ADDR, EX_DEREF, EX_SIZEOF };
 enum { SP_NONE, SP_LEN, SP_COPY, SP_FILL, SP_PUSH, SP_RESIZE };
 enum { ID_VAR, ID_GLOBAL, ID_CONST, ID_ENUM, ID_ERR, ID_BUILTIN };
 
@@ -153,7 +155,9 @@ typedef struct Builtin {
 /* The floor only grows. A running game's holder has the floor it was started
  * with, so a program may use a function only if that holder has it. Levels up
  * to 5 predate this scheme. */
-#define CB_FLOOR_LEVEL 31
+#define CB_FLOOR_LEVEL 32
+#define CB_UNSAFE_LEVEL 32
+#define CB_KINDS_LEVEL 32       /* short, ushort, sbyte, uint and ulong in memory */
 #define CB_PHASE_LEVEL 17
 
 /* A struct, or all globals together, may be at most 1 GB. The layout tables
@@ -183,6 +187,9 @@ struct Expr {
     const Builtin *bi;
     StructDecl *sd;         /* EX_NEW target; EX_FIELD: struct that owns the field */
     int via_handle;         /* EX_FIELD through a handle */
+    int via_ptr;            /* EX_FIELD through a pointer */
+    int unchecked;          /* unsafe code: no test before it; EX_CAST from a real number: as the machine does it */
+    int hex;                /* EX_INT written 0x...: its bits, for an unsigned type */
     int static_ok;          /* EX_INDEX proven safe, ival stores its checked index */
     int is_alive;           /* EX_CALL alive(h) */
     int is_print;
@@ -213,6 +220,8 @@ struct Stmt {
     Case **cases;
     int ncases;
     int is_try;
+    int is_unsafe;          /* ST_BLOCK written `unsafe { }`; a loop in unsafe code, which spends no budget;
+                             * ST_ASSIGN whose division is not tested */
     int phase_pct;           /* capped call in tick, 0 for ordinary statements */
     Expr **protected_globals;
     int nprotected;
@@ -236,6 +245,11 @@ struct Func {
     int nparams;
     Stmt *body;
     Loc loc;
+    int is_unsafe;          /* returns its value directly, cannot fail, spends no budget */
+    int is_extern;          /* a C function, with no body here */
+    int variadic;           /* is_extern, declared with ... */
+    const char *c_name;     /* is_extern, `= "free"`: what C calls it */
+    int can_fail;           /* emit.c: an Error can leave it (0 unknown, 1 no, 2 yes) */
     int has_phase;
     int has_depth;
     Expr *depth_expr;
@@ -310,6 +324,9 @@ struct Program {
     int ndepth;
     int nscc;
     int wide_schema;           /* long or double fields, including arrays */
+    int more_kinds;            /* short, ushort, sbyte, uint or ulong in memory */
+    int uses_unsafe;           /* unsafe code or C functions: the holder asks for --allow unsafe */
+    const char **links; int nlinks;    /* libraries named with `link` */
     int floor_needed;           /* the newest floor level any call needs */
     const char *floor_needed_by;
 };
@@ -330,6 +347,8 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
                     int max_units, size_t unit_min);
 #define CB_UNIT_MARK "\n/*@cbang-unit@*/\n"
 Type *ty_prim(int kind);
+int cb_number_name(const char *name);  /* the kind of a number type that is not a keyword (long, uint...), or 0 */
+
 const char *type_str(Type *t);
 long cb_stack_bound(Program *p, const char *su_text);
 
@@ -399,7 +418,7 @@ typedef struct {
     int argc;           /* what follows `--`: the program's own arguments */
     char **argv;
 } RunOpts;
-enum { CB_ALLOW_PTY = 1, CB_ALLOW_CLIPBOARD = 2, CB_ALLOW_FILES = 4, CB_ALLOW_MICROPHONE = 8 };
+enum { CB_ALLOW_PTY = 1, CB_ALLOW_CLIPBOARD = 2, CB_ALLOW_FILES = 4, CB_ALLOW_MICROPHONE = 8, CB_ALLOW_UNSAFE = 16 };
 #define CB_MAX_COPIES 256
 
 /* macOS: the calling thread joins the game's work interval, if there is one (holder.c); nothing elsewhere */

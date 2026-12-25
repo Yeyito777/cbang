@@ -58,6 +58,8 @@ first frame came. With `--headless` there is no window and no boot picture;
 | `double` | 64-bit floating point (`0.1d`) |
 | `bool` | `true` / `false` |
 | `byte` | 0 to 255; arithmetic is done as `int`, storing back wraps |
+| `uint`, `ulong` | 32 and 64 bits, never negative (`5u`, `5uL`) |
+| `short`, `ushort`, `sbyte` | 2, 2 and 1 bytes in memory; arithmetic is done as `int` |
 | `Error` | an error value |
 | `enum Name { A, B }` | members are global names; convert with `(int)` |
 | `struct Name { ... }` | a value; copied on assignment and when passed |
@@ -66,7 +68,8 @@ first frame came. With `--headless` there is no window and no boot picture;
 | `T grid[H][W]` | fixed array of rows |
 | `T items[*]` | growable global array |
 
-There are no pointers or function values. See [arrays with dimensions and
+There are no function values, and pointers only in
+[unsafe code](#unsafe-code). See [arrays with dimensions and
 growth](COLLECTIONS.md) for indexing, row views, `push`, `resize` and swaps.
 Text is bytes, described below.
 
@@ -89,11 +92,11 @@ Monster@ boss;
 int cells[240][W];
 ```
 
-See [64-bit numbers](NUMBERS.md) for literals, mixed arithmetic, casts,
+See [Numbers](NUMBERS.md) for literals, mixed arithmetic, casts,
 precision and live changes.
 
-Everything starts zeroed unless it has a default. Only `int`, `float`, `long`, `double`, `bool`,
-`byte`, enum and `Error` fields can have defaults; locals can use
+Everything starts zeroed unless it has a default. Only number, `bool`,
+enum and `Error` fields can have defaults; locals can use
 array initializers. Initialize composite state in setup code.
 
 Limits: a fixed array has at most 16,777,216 elements; a struct, or all globals
@@ -207,7 +210,7 @@ int s = try get_int(buf, 0);
 float f = try get_float(buf, 4);
 int h = try get_short(buf, 8);
 int bits = float_bits(1.0);         // a float's 32 bits as an int, and back:
-float one = bits_float(bits);
+float one = bits_float(bits);       // double_bits and bits_double do so for a double and a long
 ```
 
 They are how a program writes a packet or a save file.
@@ -389,6 +392,13 @@ In `tick`, [`phase(50) simulate();`](PHASES.md) lets the call spend up to half
 the remaining budget. An Error goes to `cbang errors` and the tick continues.
 Use an explicit `protect` list for a small group of globals that must stay
 consistent if the call fails.
+
+## Unsafe code
+
+`unsafe { }` and `unsafe` functions have pointers, call C functions, and make
+only the checks that are asked for with `try` or `catch`. They are as fast as
+C, and as easy to crash. A program that has any runs only when it is started
+with `cbang --allow unsafe DIR`. See [UNSAFE.md](UNSAFE.md).
 
 ## The floor
 

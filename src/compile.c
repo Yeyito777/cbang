@@ -389,6 +389,7 @@ again:
         Buf objs = { 0 };
         buf_puts(&objs, "");
         for (int k = 0; k < nobj; k++) buf_printf(&objs, " '%s'", unit_o[k]);
+        for (int k = 0; k < p->nlinks; k++) buf_printf(&objs, " -l%s", p->links[k]);
         bad = run_cc(xfmt("%s -shared -o '%s'%s -lm", cc, tmp_lib, objs.p), err_path);
         free(objs.p);
     }
@@ -436,7 +437,7 @@ again:
         goto again;
     }
     if (bad) return -1;
-    char *meta = xfmt("schema=%s\nfrom=%s\nstack=%ld\nplatform=%s\n", schema_hash, changed ? from_schema : "", res->stack_bound, platform());
+    char *meta = xfmt("schema=%s\nfrom=%s\nstack=%ld\nplatform=%s\n%s", schema_hash, changed ? from_schema : "", res->stack_bound, platform(), p->uses_unsafe ? "unsafe=1\n" : "");
     write_file(meta_path, meta, strlen(meta));
     res->ok = 1;
     return 0;

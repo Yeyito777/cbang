@@ -127,6 +127,7 @@ static void *legacy_warm(void *arg) {
 
 void cb_prewarm_legacy(const char *dir, const char *path, char id[17]) {
     Buf why = {0};
+    unsafe_allowed = 1;     /* the entry itself never reaches unsafe code */
     if (lib_open(path, &cur, &why)) { free(why.p); return; }
     if (dlsym(cur.dl, "cbang_prewarm_v1")) {
         Manifest *now = cb_manifest_load(dir, id);

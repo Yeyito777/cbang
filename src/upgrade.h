@@ -410,6 +410,7 @@ int cb_upgrade(const char *dir, int report) {
     if (!copy_no) copy_no = 1;
     /* prepare installs driver-specific function pointers. They must
      * belong to the same driver that restores the handle generations. */
+    unsafe_allowed = o.allow & CB_ALLOW_UNSAFE;
     if (gpu_configure() || prepare(dir)) return 1;
     if (strcmp(schema, cur.m->schema_hash) || layout_id() != layout || strcmp(aid, assets->id)) {
         fprintf(stderr, "cbang: upgrade requires matching schema, layout and assets (apply edits separately)\n");

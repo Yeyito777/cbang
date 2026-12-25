@@ -13,6 +13,10 @@
  * modules using the new field kinds even if loaded outside ordinary apply. */
 #define CB_ABI_WIDE (CB_ABI | 0x10000)
 #define CB_WIDE_LEVEL 19
+/* Code that can do anything the process can: loaded only by a holder started with --allow unsafe. */
+#define CB_ABI_UNSAFE 0x20000
+/* Its memory has numbers of the kinds after CB_K_DOUBLE. */
+#define CB_ABI_KINDS 0x40000
 
 /* Built-in Error codes. User errors are >= CB_E_USER (stable hash of the name). */
 enum {
@@ -367,7 +371,8 @@ struct CbCtx {
 };
 
 /* Schema tables: the layout of every type, readable by the holder. */
-enum { CB_K_INT = 1, CB_K_FLOAT, CB_K_BOOL, CB_K_ERR, CB_K_ENUM, CB_K_STRUCT, CB_K_HANDLE, CB_K_BYTE, CB_K_LONG, CB_K_DOUBLE };
+enum { CB_K_INT = 1, CB_K_FLOAT, CB_K_BOOL, CB_K_ERR, CB_K_ENUM, CB_K_STRUCT, CB_K_HANDLE, CB_K_BYTE, CB_K_LONG, CB_K_DOUBLE,
+       CB_K_SHORT, CB_K_USHORT, CB_K_SBYTE, CB_K_UINT, CB_K_ULONG };
 
 typedef struct CbField {
     const char *name;
@@ -433,6 +438,13 @@ typedef struct CbModule {
 
 /* ---- helpers used by generated code; all have defined behaviour ---- */
 
+#define CB_RARE(x) __builtin_expect(!!(x), 0)
+#ifdef __APPLE__
+#define CB_C_NAME(n) "_" n
+#else
+#define CB_C_NAME(n) n
+#endif
+
 static inline void cb_raise(CbCtx *c, int32_t code, const char *fn, int32_t line) {
     c->err_code = code; c->err_fn = fn; c->err_line = line;
 }
@@ -447,6 +459,15 @@ static inline void *cb_deref(CbCtx *c, int pool, CbHandle h) {
     CbPool *p = &c->pools[pool];
     if (h.idx >= p->hi || !(h.gen & 1u) || p->gens[h.idx] != h.gen) return 0;
     return p->chunks[h.idx >> p->shift] + (size_t)(h.idx & ((1u << p->shift) - 1u)) * p->slot_size;
+}
+
+/* unsafe code: the author knows that the handle is good and the index inside */
+static inline void *cb_at(CbCtx *c, int pool, CbHandle h, size_t size) {
+    CbPool *p = &c->pools[pool];
+    return p->chunks[h.idx >> p->shift] + (size_t)(h.idx & ((1u << p->shift) - 1u)) * size;
+}
+static inline void *cb_vec_raw(CbPool *p, uint32_t i, size_t size) {
+    return p->chunks[i >> p->shift] + (size_t)(i & ((1u << p->shift) - 1u)) * size;
 }
 
 static inline int32_t cb_alive(CbCtx *c, int pool, CbHandle h) {
@@ -489,11 +510,8 @@ static inline int32_t cb_neg(int32_t a) { return (int32_t)(0u - (uint32_t)a); }
 static inline int32_t cb_div(int32_t a, int32_t b) { return b == -1 ? cb_neg(a) : a / b; }
 static inline int32_t cb_mod(int32_t a, int32_t b) { return b == -1 ? 0 : a % b; }
 static inline int32_t cb_shl(int32_t a, int32_t b) { return (int32_t)((uint32_t)a << ((uint32_t)b & 31u)); }
-static inline int32_t cb_shr(int32_t a, int32_t b) {
-    uint32_t s = (uint32_t)b & 31u, u = (uint32_t)a >> s;
-    if (a < 0 && s) u |= ~(0xFFFFFFFFu >> s);
-    return (int32_t)u;
-}
+/* both compilers shift a negative number arithmetically */
+static inline int32_t cb_shr(int32_t a, int32_t b) { return a >> ((uint32_t)b & 31u); }
 /* Long follows int: wrap in unsigned arithmetic, mask shifts and avoid
  * evaluating signed MIN / -1 or MIN % -1. */
 static inline int64_t cb_ladd(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
@@ -504,17 +522,20 @@ static inline int64_t cb_labs(int64_t a) { return a < 0 ? cb_lneg(a) : a; }
 static inline int64_t cb_ldiv(int64_t a, int64_t b) { return b == -1 ? cb_lneg(a) : a / b; }
 static inline int64_t cb_lmod(int64_t a, int64_t b) { return b == -1 ? 0 : a % b; }
 static inline int64_t cb_lshl(int64_t a, int64_t b) { return (int64_t)((uint64_t)a << ((uint64_t)b & 63u)); }
-static inline int64_t cb_lshr(int64_t a, int64_t b) {
-    unsigned s = (unsigned)b & 63u;
-    uint64_t u = (uint64_t)a >> s;
-    if (a < 0) u |= ~(UINT64_MAX >> s);
-    return (int64_t)u;
-}
+static inline int64_t cb_lshr(int64_t a, int64_t b) { return a >> ((uint64_t)b & 63u); }
 static inline int64_t cb_d2l(double d) {
     if (isnan(d)) return 0;
     if (d >= 0x1p63) return INT64_MAX;
     if (d <= -0x1p63) return INT64_MIN;
     return (int64_t)d;
+}
+static inline uint32_t cb_d2u(double d) {
+    if (!(d > 0)) return 0;
+    return d >= 4294967296.0 ? UINT32_MAX : (uint32_t)d;
+}
+static inline uint64_t cb_d2ul(double d) {
+    if (!(d > 0)) return 0;
+    return d >= 0x1p64 ? UINT64_MAX : (uint64_t)d;
 }
 static inline float cb_d2f(double d) {
     if (d > FLT_MAX) return INFINITY;
@@ -553,6 +574,8 @@ static inline int32_t cb_iabs(int32_t a) { return a < 0 ? cb_neg(a) : a; }
 /* numbers as bytes, low byte first: for packets and files */
 static inline int32_t cb_float_bits(float f) { int32_t i; memcpy(&i, &f, 4); return i; }
 static inline float cb_bits_float(int32_t i) { float f; memcpy(&f, &i, 4); return f; }
+static inline int64_t cb_double_bits(double f) { int64_t i; memcpy(&i, &f, 8); return i; }
+static inline double cb_bits_double(int64_t i) { double f; memcpy(&f, &i, 8); return f; }
 static inline int cb_put_int(CbCtx *c, CbSlice dst, int32_t at, int32_t v) {
     (void)c;
     if (at < 0 || (int64_t)at + 4 > (int64_t)dst.n) return CB_E_BOUNDS;

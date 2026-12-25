@@ -76,8 +76,39 @@ static int is_type_kw(Token *t) {
                                !strcmp(t->text, "Error"));
 }
 
-/* type := ('int'|'float'|'bool'|'void'|'Error'|IDENT) '@'? */
+static Type *pointer_to(Type *elem, Loc loc) {
+    Type *ty = xalloc(sizeof *ty);
+    ty->kind = TY_PTR;
+    ty->elem = elem;
+    ty->loc = loc;
+    return ty;
+}
+
+/* `const T*`: what is pointed to, the last * aside, is only read */
+static int make_readonly(Type *ty) {
+    if (ty->kind != TY_PTR) return 0;
+    while (ty->elem->kind == TY_PTR) ty = ty->elem;
+    ty->readonly = 1;
+    return 1;
+}
+
+static Type *parse_base_type(void);
+
+/* type := 'const'? base '*'* */
 static Type *parse_type(void) {
+    Token *t = peek();
+    int is_const = accept("const");
+    Type *ty = parse_base_type();
+    while (!panic_stop && at("*")) ty = pointer_to(ty, advance()->loc);
+    if (is_const && !make_readonly(ty) && !panic_stop) {
+        diag(t->loc, "'const' in front of a type is for what a pointer points to: `const %s*`", ty->kind == TY_NAMED ? ty->name : "T");
+        panic_stop = 1;
+    }
+    return ty;
+}
+
+/* base := ('int'|'float'|'bool'|'void'|'Error'|IDENT) '@'? */
+static Type *parse_base_type(void) {
     Token *t = advance();
     Type *ty = xalloc(sizeof *ty);
     ty->loc = t->loc;
@@ -139,9 +170,14 @@ static Type *parse_array_suffix(Type *base, int local, int global) {
 
 static int starts_decl(void) {
     Token *t = peek();
-    if (is_type_kw(t)) return 1;
+    if (is_type_kw(t) || is_tok(t, "const")) return 1;
     if (t->kind != T_IDENT) return 0;
     Token *n = peekn(1);
+    if (is_tok(n, "*") || (is_tok(n, "@") && is_tok(peekn(2), "*"))) {     /* T* p: a product is not a statement */
+        int k = is_tok(n, "*") ? 1 : 2;
+        while (is_tok(peekn(k), "*")) k++;
+        return peekn(k)->kind == T_IDENT && (is_tok(peekn(k + 1), "=") || is_tok(peekn(k + 1), ";") || is_tok(peekn(k + 1), "[") || is_tok(peekn(k + 1), "catch"));
+    }
     if (n->kind == T_IDENT) return 1;
     if (is_tok(n, "@") && peekn(2)->kind == T_IDENT) return 1;
     return 0;
@@ -154,9 +190,17 @@ static Expr *parse_primary(void) {
     case T_LONG_MIN_MAG:
         diag(t->loc, "integer literal %s does not fit in long", t->text);
         /* fall through */
+    case T_UINT: case T_ULONG:
+        advance();
+        e = new_expr(EX_CAST, t->loc);
+        e->cast_to = ty_prim(t->kind == T_UINT ? TY_UINT : TY_ULONG);
+        e->a = new_expr(EX_LONG, t->loc);
+        e->a->ival = t->ival;
+        return e;
     case T_LONG: case T_INT:
         advance();
         e = new_expr(t->kind == T_INT ? EX_INT : EX_LONG, t->loc);
+        e->hex = t->kind == T_INT && t->text[0] == '0' && (t->text[1] == 'x' || t->text[1] == 'X');
         e->ival = t->ival;
         return e;
     case T_DOUBLE: case T_FLOAT:
@@ -172,6 +216,13 @@ static Expr *parse_primary(void) {
         return e;
     case T_IDENT:
         advance();
+        if (!strcmp(t->text, "sizeof") && at("(") && (is_type_kw(peekn(1)) || (peekn(1)->kind == T_IDENT && (is_tok(peekn(2), ")") || is_tok(peekn(2), "@") || is_tok(peekn(2), "*"))))) {
+            advance();
+            e = new_expr(EX_SIZEOF, t->loc);
+            e->cast_to = parse_type();
+            expect(")");
+            return e;
+        }
         e = new_expr(EX_IDENT, t->loc);
         e->name = qualified(t->text);
         if (accept("(")) {
@@ -225,18 +276,49 @@ static Expr *parse_postfix(void) {
     return e;
 }
 
-/* long and double are ordinary identifiers outside type positions. When
+/* long, double and the other number types with no keyword are ordinary identifiers outside type positions. When
  * (long) could be a parenthesized value followed by subtraction, preserve
- * that reading. Write (long)(-x) to convert a negative operand. */
+ * that reading. Write (long)(-x) to convert a negative operand. An & or *
+ * that touches what follows it, as in (long)&x, is an address or what a
+ * pointer points to; with spaces around it, `(long) & x`, it is between two values. */
 static int wide_cast(Token *name, Token *arg) {
-    if (name->kind != T_IDENT || (strcmp(name->text, "long") && strcmp(name->text, "double"))) return 0;
+    int kind = name->kind == T_IDENT ? cb_number_name(name->text) : 0;
+    if (!kind) return 0;
+    if (kind != TY_LONG && kind != TY_DOUBLE && is_tok(arg, "-")) return 1;
     return arg->kind == T_IDENT || arg->kind == T_INT || arg->kind == T_FLOAT ||
-           arg->kind == T_LONG || arg->kind == T_DOUBLE || is_tok(arg, "try") || is_tok(arg, "true") || is_tok(arg, "false") ||
-           is_tok(arg, "(") || is_tok(arg, "~") || is_tok(arg, "!");
+           arg->kind == T_LONG || arg->kind == T_DOUBLE || arg->kind == T_UINT || arg->kind == T_ULONG || is_tok(arg, "try") || is_tok(arg, "true") || is_tok(arg, "false") ||
+           is_tok(arg, "(") || is_tok(arg, "~") || is_tok(arg, "!") ||
+           ((is_tok(arg, "&") || is_tok(arg, "*")) && arg[1].loc.line == arg->loc.line && arg[1].loc.col == arg->loc.col + 1);
+}
+
+/* `(T*)`, `(const T*)`, `(T@*)`: nothing else can have a * before the closing parenthesis */
+static int pointer_cast(void) {
+    if (!at("(")) return 0;
+    int k = is_tok(peekn(1), "const") ? 2 : 1;
+    if (peekn(k)->kind != T_IDENT && !is_type_kw(peekn(k))) return 0;
+    k++;
+    if (is_tok(peekn(k), "@")) k++;
+    if (!is_tok(peekn(k), "*")) return 0;
+    while (is_tok(peekn(k), "*")) k++;
+    return is_tok(peekn(k), ")");
 }
 
 static Expr *parse_unary(void) {
     Token *t = peek();
+    if (pointer_cast()) {
+        advance();
+        Expr *e = new_expr(EX_CAST, t->loc);
+        e->cast_to = parse_type();
+        expect(")");
+        e->a = parse_unary();
+        return e;
+    }
+    if (at("&") || at("*")) {
+        advance();
+        Expr *e = new_expr(t->text[0] == '&' ? EX_ADDR : EX_DEREF, t->loc);
+        e->a = parse_unary();
+        return e;
+    }
     if (at("-") && peekn(1)->kind == T_LONG_MIN_MAG) {
         advance();
         advance();
@@ -256,7 +338,7 @@ static Expr *parse_unary(void) {
         Expr *e = new_expr(EX_CAST, t->loc);
         e->cast_to = parse_type();
         if (e->cast_to->kind == TY_NAMED)
-            e->cast_to->kind = !strcmp(e->cast_to->name, "long") ? TY_LONG : TY_DOUBLE;
+            e->cast_to->kind = cb_number_name(e->cast_to->name);
         expect(")");
         e->a = parse_unary();
         return e;
@@ -533,6 +615,22 @@ static Stmt *parse_stmt(void) {
         return s;
     }
     if (at("{")) return parse_block();
+    if (t->kind == T_IDENT && !strcmp(t->text, "unsafe") && is_tok(peekn(1), "{")) {
+        advance();
+        Stmt *s = parse_block();
+        s->is_unsafe = 1;
+        return s;
+    }
+    if (t->kind == T_IDENT && !strcmp(t->text, "unsafe")) {      /* unsafe byte buf[4096]; is not cleared */
+        int save = pos;
+        advance();
+        if (starts_decl()) {
+            Stmt *s = parse_handled(1);
+            s->is_unsafe = 1;
+            return s;
+        }
+        pos = save;
+    }
     if (accept("if")) {
         Stmt *s = new_stmt(ST_IF, t->loc);
         expect("(");
@@ -716,6 +814,17 @@ static void parse_toplevel(void) {
     }
     int exported = scope && !scope->is_registry && t->kind == T_IDENT && !strcmp(t->text, "pub");
     if (exported) advance();
+    /* Contextual like module: a type, variable or function may still be called unsafe, extern or link. */
+    if (!scope && ident_is(t, "link") && peekn(1)->kind == T_STR && is_tok(peekn(2), ";")) {
+        advance();
+        const char *lib = advance()->text;
+        advance();
+        if (!lib[0] || strspn(lib, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_+-.") != strlen(lib))
+            diag(t->loc, "link takes the name of a library, as in `link \"m\";`");
+        PUSH(prog->links, prog->nlinks, lib);
+        prog->uses_unsafe = 1;
+        return;
+    }
     if (scope && (at("struct") || at("enum") || at("error") || at("migrate") ||
                   (scope->is_registry && (at("const") || at("depth"))))) {
         diag(t->loc, scope->is_registry ? "a registry contains function signatures" :
@@ -789,7 +898,13 @@ static void parse_toplevel(void) {
         expect(")");
         if (panic_stop) return;
     }
-    if (!is_type_kw(peek()) && peek()->kind != T_IDENT) {
+    int is_unsafe = 0, is_extern = 0;
+    if ((ident_is(peek(), "unsafe") || ident_is(peek(), "extern")) && (is_type_kw(peekn(1)) || is_tok(peekn(1), "const") || (peekn(1)->kind == T_IDENT && !is_tok(peekn(2), "(")))) {
+        is_unsafe = 1;
+        is_extern = ident_is(advance(), "extern");
+        prog->uses_unsafe = 1;
+    }
+    if (!is_type_kw(peek()) && peek()->kind != T_IDENT && !(is_unsafe && at("const"))) {
         diag(t->loc, "expected a declaration but found '%s'", t->text);
         panic_stop = 1;
         return;
@@ -806,8 +921,16 @@ static void parse_toplevel(void) {
         f->module = scope;
         f->ret = ty;
         f->loc = nt->loc;
+        f->is_unsafe = is_unsafe;
+        f->is_extern = is_extern;
+        if (is_unsafe && scope && scope->is_registry) diag(nt->loc, "a registry's functions are ordinary ones; they can hold unsafe blocks");
         if (!at(")")) {
             do {
+                if (is_extern && at(".") && is_tok(peekn(1), ".") && is_tok(peekn(2), ".") && is_tok(peekn(3), ")")) {
+                    advance(); advance(); advance();
+                    f->variadic = 1;
+                    break;
+                }
                 /* `const T[] name` and `T[] name` are views of an array */
                 int is_const = accept("const");
                 Type *pt = parse_type();
@@ -819,7 +942,7 @@ static void parse_toplevel(void) {
                     view->loc = advance()->loc;
                     advance();
                     pt = view;
-                } else if (is_const) {
+                } else if (is_const && !make_readonly(pt)) {
                     diag(peek()->loc, "'const' applies to array views only: write `const %s[] name`", pt->kind == TY_NAMED ? pt->name : "T");
                     panic_stop = 1;
                 }
@@ -837,10 +960,19 @@ static void parse_toplevel(void) {
             PUSH(scope->methods, scope->nmethods, f);
             return;
         }
-        f->body = parse_block();
+        if (is_extern) {
+            if (accept("=")) {
+                if (peek()->kind != T_STR || !peek()->text[0] || strspn(peek()->text, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != strlen(peek()->text))
+                    diag(peek()->loc, "C's own name for the function goes here, as in `extern void c_free(void* p) = \"free\";`");
+                f->c_name = advance()->text;
+            }
+            expect(";");
+        }
+        else f->body = parse_block();
         PUSH(prog->funcs, prog->nfuncs, f);
         return;
     }
+    if (is_unsafe) { diag(nt->loc, "'%s' is for functions; memory is declared as ever", is_extern ? "extern" : "unsafe"); panic_stop = 1; return; }
     if (fn_attr) diag(nt->loc, "'depth' applies to functions only");
     /* a global: part of the program's state */
     Field *g = xalloc(sizeof *g);

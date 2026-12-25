@@ -13,6 +13,9 @@ A language for games that an AI rewrites while they run.
 Only these two guarantees are promised. A change that runs fine but ruins the
 game is accepted and out of scope.
 
+A program can give the second one up, in the places it names, for the full
+speed of C: see "Unsafe code". One that has none of it keeps both.
+
 ## Model
 
 A program is `[memory] <- [code]`: code is swapped, memory stays. Every rule
@@ -25,7 +28,8 @@ below exists to keep the two cleanly separable.
 - **Memory holds data only.** No function pointers, closures, coroutines or
   anything else that is code-to-execute. Dispatch is an enum plus a switch.
 - **The runtime knows every reference.** No pointer arithmetic, casts between
-  pointer types or untagged unions. Objects are reached through checked handles.
+  pointer types or untagged unions outside unsafe code, and never in memory.
+  Objects are reached through checked handles.
 - **Arrays reach functions as views** that exist only for the duration of a
   call. A view cannot be stored or returned, so memory never points into memory.
 - **Every fallible operation returns Error:** calls, indexing, integer
@@ -39,6 +43,21 @@ below exists to keep the two cleanly separable.
 - **Budget.** Each tick has a budget, spent on loop iterations, recursive calls
   and work done by the floor. Running out returns Error, so nothing can hang.
 - **C-like and compiled.** Native speed, no interpreter.
+
+## Unsafe code
+
+- [Unsafe code](UNSAFE.md) is for programs that are engines, not games: an
+  interpreter or a parser that has to be as fast as it would be in C. The
+  checks cost those 1.3 to 1.7 times C, and most of it is not the tests
+  themselves but what stands in the way of the C compiler.
+- It is marked where it is, `unsafe { }` or an `unsafe` function, and off
+  unless whoever starts the program says `--allow unsafe`. Nothing changes for
+  a program without it: not its rules, not the code it is compiled to.
+- **Memory still holds data only.** A pointer lives in a local variable or a
+  parameter, never in a struct or a global, so between ticks there are none. A
+  change can therefore move any memory while the program runs, as ever.
+- So it gives up the guarantee that no change crashes the program, and only
+  that one: anything can still be changed while it runs.
 
 ## Swapping
 

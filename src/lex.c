@@ -1,5 +1,6 @@
 #include "cbang.h"
 #include <ctype.h>
+#include <errno.h>
 
 static const char *keywords[] = {
     "struct", "enum", "error", "const", "migrate", "depth", "if", "else", "while", "for", "in",
@@ -65,11 +66,13 @@ Token *cb_lex(const char *file, const char *src, int *ntok) {
                     digits++;
                     p++;
                 }
+                int uns = *p == 'u';
+                if (uns) p++;
                 int wide = *p == 'L';
                 if (wide) p++;
                 if (digits == 0 || digits > (wide ? 16 : 8)) diag(t.loc, "hex literal must have 1 to %d digits", wide ? 16 : 8);
-                t.kind = wide ? T_LONG : T_INT;
-                t.ival = wide ? (int64_t)v : (int32_t)(uint32_t)v;   /* 0xFFFFFFFF wraps to -1 */
+                t.kind = uns ? (wide ? T_ULONG : T_UINT) : wide ? T_LONG : T_INT;
+                t.ival = wide || uns ? (int64_t)v : (int32_t)(uint32_t)v;   /* 0xFFFFFFFF wraps to -1 */
             } else {
                 int is_float = 0;
                 while (isdigit((unsigned char)*p)) p++;
@@ -84,15 +87,20 @@ Token *cb_lex(const char *file, const char *src, int *ntok) {
                 if (*p == 'd' || *p == 'D') { p++; t.kind = T_DOUBLE; t.fval = strtod(txt, NULL); }
                 else if (is_float) { if (*p == 'f') p++; t.kind = T_FLOAT; t.fval = strtod(txt, NULL); }
                 else {
+                    int uns = *p == 'u';
+                    if (uns) p++;
                     int wide = *p == 'L';
                     if (wide) p++;
-                    t.kind = wide ? T_LONG : T_INT;
+                    t.kind = uns ? (wide ? T_ULONG : T_UINT) : wide ? T_LONG : T_INT;
+                    errno = 0;
                     unsigned long long v = strtoull(txt, NULL, 10);
-                    if (v > (wide ? 9223372036854775808ULL : 2147483648ULL)) {
+                    if (uns) {
+                        if (errno || (!wide && v > UINT32_MAX)) { diag(t.loc, "integer literal %s does not fit in %s", txt, wide ? "ulong" : "uint"); v = 0; }
+                    } else if (v > (wide ? 9223372036854775808ULL : 2147483648ULL)) {
                         diag(t.loc, "integer literal %s does not fit in %s", txt, wide ? "long" : "int");
                         v = 0;
                     }
-                    if (v == 9223372036854775808ULL) t.kind = T_LONG_MIN_MAG;
+                    if (!uns && v == 9223372036854775808ULL) t.kind = T_LONG_MIN_MAG;
                     t.ival = (int64_t)v;
                 }
             }

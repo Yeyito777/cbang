@@ -4,7 +4,9 @@
  * Memory is divided into regions: each global, each field of each pooled
  * struct, each pool's bookkeeping (changed by new and free), and each floor
  * device. Because C! has no pointers and no function values, the regions a
- * function can touch are known exactly from its text and its callees.
+ * function can touch are known exactly from its text and its callees. Unsafe
+ * code is the exception: what it does through a pointer, or in C, is not seen
+ * here, and its author answers for it.
  *
  * A function's effects through a handle or view parameter are kept apart from
  * the rest, so that a call can be judged by what was passed: move(z) inside
@@ -215,6 +217,7 @@ static Path fx_path(Expr *e) {
         }
         return p;
     case EX_FIELD:
+        if (e->via_ptr) { fx_expr(e->a); return p; }        /* where a pointer goes is the author's word */
         if (!e->via_handle) return fx_path(e->a);
         fx_expr(e->a);
         record(pool_region(e->sd), 0, ABS, NULL, e->loc);      /* the liveness check */
@@ -222,6 +225,7 @@ static Path fx_path(Expr *e) {
         p.o = origin_of(e->a);
         return p;
     case EX_INDEX:
+        if (e->a->type && e->a->type->kind == TY_PTR) { fx_expr(e->a); fx_expr(e->b); return p; }
         p = fx_path(e->a);
         fx_expr(e->b);
         if (!p.indexed && p.region >= 0 && p.region < P->state->nfields)
@@ -362,6 +366,7 @@ static void fx_call(Expr *e) {
             record_set(g->fx->pw[i], 1, o, a->loc);
         } else fx_expr(a);
     }
+    for (int i = g->nparams; i < e->nargs; i++) fx_expr(e->args[i]);
     if (check_range_call(e)) return;
     record_set(g->fx->r, 0, ABS, e->loc);
     record_set(g->fx->w, 1, ABS, e->loc);
@@ -371,7 +376,8 @@ static void fx_expr(Expr *e) {
     if (!e) return;
     switch (e->kind) {
     case EX_IDENT: case EX_FIELD: case EX_INDEX: touch(e, 0); break;
-    case EX_VIEW: fx_path(e->a); break;
+    case EX_VIEW: case EX_ADDR: fx_path(e->a); break;
+    case EX_DEREF: fx_expr(e->a); break;
     case EX_CALL: fx_call(e); break;
     case EX_UNARY: case EX_CAST: case EX_TRY: fx_expr(e->a); break;
     case EX_BINARY: case EX_CATCH: fx_expr(e->a); fx_expr(e->b); break;
