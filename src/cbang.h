@@ -264,6 +264,7 @@ struct Func {
     int is_extern;          /* a C function, with no body here */
     int variadic;           /* is_extern, declared with ... */
     const char *c_name;     /* is_extern, `= "free"`: what C calls it */
+    int in_loop;            /* emit.c: some call of it is in a loop */
     int can_fail;           /* emit.c: an Error can leave it (0 unknown, 1 no, 2 yes) */
     int has_phase;
     int has_depth;

@@ -333,6 +333,7 @@ static void emit_call(Expr *e) {
         int edge[2] = { calls_from, fn->index };
         PUSH(call_edges, ncall_edges, edge[0]);
         PUSH(call_edges, ncall_edges, edge[1]);
+        if (nloops) fn->in_loop = 1;
     } else if (calls_from >= 0) call_unknown = 1;
     if (fn->is_unsafe) {
         O("fn_%s(c%s); })", cb_cname(fn->name), args.p);
@@ -1245,9 +1246,10 @@ typedef struct { int from, to; size_t size; } Run;
  * tick against one piece): no copies +8-10%, 2 KB +1-3%, 6 KB -0.5..+0.6%,
  * 12 KB +0.6..+1.5% and a third more compile work. */
 #define DUP_MAX 6144
-/* Functions up to this many bytes of C are `inline`: gcc then weighs copying one into its callers against a
- * limit made for C, not for C with its checks written out. */
-#define INLINE_MAX 3000
+/* A function called in a loop, of up to this many bytes of C, is `inline`: gcc then weighs copying one into its
+ * callers against a limit made for C, not for C with its checks written out. More is not faster (3000 was slower on
+ * an interpreter) and costs compile time: st 1000 +6%, 3000 +15%. */
+#define INLINE_MAX 1000
 static int cmp_run_size(const void *a, const void *b) {
     const Run *x = a, *y = b;
     if (x->size != y->size) return x->size < y->size ? 1 : -1;
@@ -1396,7 +1398,7 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
         for (int i = 0; i < n; i++) {
             if (!ink[i] || (i < p->nfuncs && p->funcs[i]->is_extern)) continue;
             buf_putn(&b, texts[i].p, sig_at[i]);
-            O("%s", external[i] ? "CB_FN " : texts[i].n <= INLINE_MAX ? "static inline " : "static ");
+            O("%s", external[i] ? "CB_FN " : p->funcs[i]->in_loop && texts[i].n <= INLINE_MAX ? "static inline " : "static ");
             buf_putn(&b, texts[i].p + sig_at[i], texts[i].n - sig_at[i]);
         }
     }
