@@ -598,7 +598,8 @@ start "$d" && {
     s1=$(date +%s)
     out=$("$CB" dump "$d")
     has "loops of expensive floor calls are stopped" "$out" "stopped = 40"
-    [ $((s1 - s0)) -le 20 ] && ok || bad "20 hostile ticks took $((s1 - s0))s"
+    case "${CBANG_CC:-}" in *sanitize*) most=90 ;; *) most=20 ;; esac
+    [ $((s1 - s0)) -le $most ] && ok || bad "20 hostile ticks took $((s1 - s0))s"
     "$CB" quit "$d" >/dev/null
 }
 
