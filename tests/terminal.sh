@@ -124,7 +124,7 @@ stty -g > $d/before; cp $d/before $d/first
 $cb $d/inner --terminal
 stty -g > $d/stopped1; echo '<shell>'; fg >/dev/null
 stty -g > $d/stopped2; echo '<shell again>'; fg >/dev/null
-echo '<third>'; stty sane; stty -g > $d/sane; fg >/dev/null
+echo '<third>'; stty sane; stty -g > $d/before; fg >/dev/null
 stty -g > $d/after; echo '<done>'; sleep 0.1
 J
 : > "$d/out"
@@ -140,9 +140,7 @@ kill -TSTP "$inner"; wait_for "<shell again>"; wait_for "<back 2 >"
 [ "$(modes "$d/first")" = "$(modes "$d/stopped2")" ] || fail "the shell did not get its terminal back (kill -TSTP)"
 kill -STOP "$inner"; wait_for "<third>"; wait_for "<back 3 >"
 "$cb" type "$d/outer" "$(printf '\003')" >/dev/null; wait_for "<back 3 ><byte 3 >"
-# the program puts back what it began with; some shells (bash) then what they had themselves when they went on with it
-"$cb" type "$d/outer" "q" >/dev/null; wait_for "<done>"; wait $outer || true
-[ "$(modes "$d/after")" = "$(modes "$d/sane")" ] || same_modes "stopped and continued"
+"$cb" type "$d/outer" "q" >/dev/null; wait_for "<done>"; same_modes "stopped and continued"
 
 # told to stop, and crashing
 run; "$cb" quit "$d/inner" >/dev/null; wait_for "<END><rc 0>"; same_modes "cbang quit"
