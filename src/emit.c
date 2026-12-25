@@ -184,6 +184,14 @@ static void emit_int(int64_t v) {
     else O("(%d)", (int32_t)v);
 }
 
+static void emit_const(Type *t, int64_t i, double f) {
+    if (t->kind == TY_DOUBLE) emit_double(f);
+    else if (t->kind == TY_LONG) emit_long(i);
+    else if (t->kind == TY_UINT || t->kind == TY_ULONG) O("%lluULL", (unsigned long long)i);
+    else if (t->kind == TY_FLOAT) emit_float(f);
+    else emit_int(i);
+}
+
 static void emit_cstring(const char *s, size_t n) {
     O("\"");
     for (const char *end = s + n; s < end; s++) {
@@ -495,10 +503,28 @@ static void ee(Expr *e) {
         ee(e->a);
         O("), %uu })", (unsigned)e->a->type->count);
         break;
+    case EX_PART: {     /* from <= to <= how many there are, else OutOfBounds */
+        int id = ++label;
+        O("({ CbSlice __v%d = ", id);
+        if (e->a->type->kind == TY_SLICE) ee(e->a);
+        else { O("{ (void *)("); ee(e->a); O("), %uu }", (unsigned)e->a->type->count); }
+        O("; int32_t __f%d = ", id);
+        if (e->b) ee(e->b); else O("0");
+        O("; int32_t __t%d = ", id);
+        if (e->c) ee(e->c); else O("(int32_t)__v%d.n", id);
+        O("; ");
+        if (!e->unchecked) {
+            O("if ((uint32_t)__f%d > (uint32_t)__t%d || (uint32_t)__t%d > __v%d.n) ", id, id, id, id);
+            raise("CB_E_BOUNDS", e->loc.line);
+        }
+        O(" (CbSlice){ (%s *)__v%d.p + __f%d, (uint32_t)(__t%d - __f%d) }; })", ctype(e->a->type->elem), id, id, id, id);
+        break;
+    }
     case EX_IDENT:
         switch (e->ident_kind) {
         case ID_VAR: O("%s", vname(e->var)); break;
         case ID_GLOBAL: O("%s", global_at(e->field)); break;
+        case ID_TABLE: O("cbk_%s", cb_cname(e->table->name)); break;
         default: emit_int(e->ival); break;
         }
         break;
@@ -1044,11 +1070,7 @@ static void emit_struct(StructDecl *sd) {
         Field *f = sd->fields[i];
         if (f->has_default) {
             O("    p->f_%s = ", cb_cname(f->name));
-            if (f->type->kind == TY_DOUBLE) emit_double(f->def_f);
-            else if (f->type->kind == TY_LONG) emit_long(f->def_i);
-            else if (f->type->kind == TY_UINT || f->type->kind == TY_ULONG) O("%lluULL", (unsigned long long)f->def_i);
-            else if (f->type->kind == TY_FLOAT) emit_float(f->def_f);
-            else emit_int(f->def_i);
+            emit_const(f->type, f->def_i, f->def_f);
             O(";\n");
         } else if (has_init(f->type)) {
             O("    ");
@@ -1084,6 +1106,84 @@ static void field_kind(Type *t, const char **kind, int *ref) {
     case TY_ULONG: *kind = "CB_K_ULONG"; break;
     case TY_PTR: *kind = "CB_K_PTR"; break;
     default: *kind = "CB_K_INT"; break;
+    }
+}
+
+/* a value of type t that nothing is said about: zero, or what its struct says */
+static void emit_unsaid(Type *t) {
+    if (t->kind == TY_ARRAY) {
+        if (!cb_has_default(t)) { O("{ 0 }"); return; }
+        O("{ [0 ... %d] = ", t->count - 1);
+        emit_unsaid(t->elem);
+        O(" }");
+    } else if (t->kind == TY_STRUCT) {
+        O("{ 0");
+        for (int i = 0; i < t->sd->nfields; i++) {
+            Field *f = t->sd->fields[i];
+            if (!f->has_default && !cb_has_default(f->type)) continue;
+            O(", .f_%s = ", cb_cname(f->name));
+            if (!f->has_default) emit_unsaid(f->type);
+            else emit_const(f->type, f->def_i, f->def_f);
+        }
+        O(" }");
+    } else O("0");
+}
+
+static void emit_init(Type *t, Init *in) {
+    if (in->e && t->kind == TY_ARRAY) { emit_cstring(in->e->name, (size_t)in->e->ival); return; }
+    if (in->e) { emit_const(t, in->i, in->f); return; }
+    O("{ ");
+    if (!in->n) O("0");
+    if (t->kind == TY_STRUCT) {
+        int said = 0;
+        for (int i = 0; i < t->sd->nfields; i++) {
+            Field *f = t->sd->fields[i];
+            Init *it = NULL;
+            for (int k = 0; k < in->n; k++)
+                if (!strcmp(in->items[k]->field, f->name)) it = in->items[k];
+            if (!it && !f->has_default && !cb_has_default(f->type)) continue;
+            O("%s.f_%s = ", said++ || !in->n ? ", " : "", cb_cname(f->name));
+            if (it) emit_init(f->type, it);
+            else if (f->has_default) emit_const(f->type, f->def_i, f->def_f);
+            else emit_unsaid(f->type);
+        }
+        O(" }");
+        return;
+    }
+    int next = 0, each = cb_has_default(t->elem);
+    for (int i = 0; i < in->n; i++) {
+        Init *it = in->items[i];
+        if (it->place > next) {
+            if (each) { O("[%d ... %d] = ", next, it->place - 1); emit_unsaid(t->elem); O(", "); }
+            O("[%d] = ", it->place);
+        }
+        emit_init(t->elem, it);
+        O(i + 1 == in->n ? "" : i % 16 == 15 ? ",\n  " : ", ");
+        next = it->place + 1;
+    }
+    if (each && next < t->count) { O(", [%d ... %d] = ", next, t->count - 1); emit_unsaid(t->elem); }
+    O(" }");
+}
+
+/* A small table is in every piece, so that what is known of it is folded; a
+ * large one is in the last, and the others know its name. */
+#define TABLE_EACH 1024
+static int is_large(ConstDecl *cd) {
+    int64_t align;
+    return cb_type_layout(cd->type, &align) > TABLE_EACH;
+}
+static void emit_table(ConstDecl *cd, int whole) {
+    int large = is_large(cd);
+    const char *decl = cdecl(cd->type, xfmt("cbk_%s", cb_cname(cd->name)));
+    if (!whole) { O("CB_FN extern const %s;\n", decl); return; }
+    O("%sconst %s = ", large ? "CB_FN " : "__attribute__((unused)) static ", decl);
+    emit_init(cd->type, cd->table);
+    O(";\n");
+}
+static void emit_consts(int last) {
+    for (int i = 0; i < P->nconsts; i++) {
+        ConstDecl *cd = P->consts[i];
+        if (cd->table && (is_large(cd) || !last)) emit_table(cd, last || !is_large(cd));
     }
 }
 
@@ -1465,6 +1565,7 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
             if (used[call_edges[e]] && in[(size_t)k * (size_t)n + (size_t)call_edges[e]] && !small[call_edges[e + 1]] && unit_of[call_edges[e + 1]] != k)
                 external[call_edges[e + 1]] = 1;
 
+    emit_consts(0);
     for (int i = 0; i < p->nfuncs; i++)
         if (p->funcs[i]->is_extern) emit_extern(p->funcs[i]);
     for (int i = 0; i < n; i++)
@@ -1495,6 +1596,7 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     free(todo);
     free(used);
 
+    emit_consts(1);
     emit_module(p, code_hash, source_hash, schema_hash, from_hash);
     return b.p;
 }
@@ -1528,6 +1630,15 @@ static void light_decls(Program *p, const char *small) {
     }
     light_pools(p);
     if (p->old && p->nmigrates) light_pools(p->old);
+    for (int i = 0; i < p->nconsts; i++) {
+        if (!p->consts[i]->table) continue;
+        Buf *all = out, one = { 0 };
+        out = &one;
+        emit_table(p->consts[i], !is_large(p->consts[i]));
+        out = all;
+        decl(xfmt("cbk_%s", cb_cname(p->consts[i]->name)), one.p);
+        free(one.p);
+    }
     for (int i = 0; i < p->nfuncs + p->nmigrates; i++) {
         Func *f = func_at(p, i);
         Buf *all = out, one = { 0 };
@@ -1578,6 +1689,19 @@ static int cmp_func_place(const void *a, const void *b) {
 #define LIGHT_MIN (64 * 1024)
 #define LIGHT_MAX (256 * 1024)
 
+/* C as a file of its own, with the declarations it needs */
+static char *light_file(Buf *body, int piece) {
+    Buf t = { 0 };
+    buf_puts(&t, "#include \"rt.h\"\n\n#define CB_FN __attribute__((visibility(\"hidden\")))\n\n");
+    int *needs = NULL, nneeds = 0;
+    named_in(body->p, &needs, &nneeds);
+    for (int j = 0; j < nneeds; j++) put_decl(&t, needs[j], piece);
+    free(needs);
+    buf_putn(&t, body->p, body->n);
+    free(body->p);
+    return t.p;
+}
+
 /* The program's pieces, each a file of its own; the last has the library's tables. */
 char **cb_emit_light(Program *p, const char *code_hash, const char *source_hash, const char *schema_hash, const char *from_hash, int *npieces) {
     Buf b = { 0 };
@@ -1621,7 +1745,7 @@ char **cb_emit_light(Program *p, const char *code_hash, const char *source_hash,
 
     /* The pieces with what the holder calls, and those they call: whole, as a
      * piece is the same in every program only if all of it is there. */
-    char *wanted = xalloc((size_t)(np + 1)), **pieces = xalloc(sizeof *pieces * (size_t)(np + 1));
+    char *wanted = xalloc((size_t)(np + 1)), **pieces = xalloc(sizeof *pieces * (size_t)(np + p->nconsts + 1));
     int *todo = xalloc(sizeof(int) * (size_t)(np + 1)), ntodo = 0, nout = 0;
     int *in = xalloc(sizeof(int) * (size_t)(n + 1)), *list = xalloc(sizeof(int) * (size_t)(n + 1));     /* in[i]: the last piece, + 1, that function i was put in */
     for (int k = 0; k < nhome; k++)
@@ -1638,7 +1762,7 @@ char **cb_emit_light(Program *p, const char *code_hash, const char *source_hash,
                 else if (!func_at(p, g)->is_extern && !wanted[piece_of[g]]) { wanted[piece_of[g]] = 1; todo[ntodo++] = piece_of[g]; }
             }
         qsort(list + nown, (size_t)(nl - nown), sizeof *list, cmp_func_place);
-        Buf body = { 0 }, t = { 0 };
+        Buf body = { 0 };
         out = &body;
         for (int j = nown; j < nl; j++) { O("static "); emit_sig(func_at(p, list[j])); O(";\n"); }
         O("\n");
@@ -1648,18 +1772,22 @@ char **cb_emit_light(Program *p, const char *code_hash, const char *source_hash,
             O("%s", small[i] ? "static " : "CB_FN ");
             buf_putn(&body, texts[i].p + sig_at[i], texts[i].n - sig_at[i]);
         }
-        buf_puts(&t, "#include \"rt.h\"\n\n#define CB_FN __attribute__((visibility(\"hidden\")))\n\n");
-        int *needs = NULL, nneeds = 0;
-        named_in(body.p, &needs, &nneeds);
-        for (int j = 0; j < nneeds; j++) put_decl(&t, needs[j], k);
-        free(needs);
-        buf_putn(&t, body.p, body.n);
-        free(body.p);
-        by_piece[k] = t.p;
+        by_piece[k] = light_file(&body, k);
     }
     out = &b;
     for (int k = 0; k < np; k++)
         if (by_piece[k]) pieces[nout++] = by_piece[k];
+    /* a large constant table is a piece by itself, if one names it */
+    for (int i = 0; i < p->nconsts; i++) {
+        if (!p->consts[i]->table || !is_large(p->consts[i])) continue;
+        int d = (int)(intptr_t)nmap_get(&decl_at, xfmt("cbk_%s", cb_cname(p->consts[i]->name))) - 1;
+        if (d < 0 || decls[d].piece < 0) continue;
+        Buf body = { 0 };
+        out = &body;
+        emit_table(p->consts[i], 1);
+        out = &b;
+        pieces[nout++] = light_file(&body, np + i);
+    }
     emit_module(p, code_hash, source_hash, schema_hash, from_hash);
     pieces[nout++] = b.p;
     for (int i = 0; i < n; i++) { free(texts[i].p); free(callees[i]); }

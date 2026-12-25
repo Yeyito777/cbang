@@ -75,7 +75,8 @@ void net_stats(Buf *b);
 void net_shutdown(void);
 void net_restart(void);
 
-int net_poll(struct pollfd *p, int max);
+int net_poll(struct pollfd *p, int max, int *held);
+void net_wakes(const struct pollfd *p, int n);
 int cb_waiting(void);                   /* the program asked to sleep until something happens (holder.c) */
 void floor_doze(int on);
 void floor_link_rest(int on);

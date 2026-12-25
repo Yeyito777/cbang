@@ -645,6 +645,7 @@ static CTag *new_tag(int kind, CId *name, int tok) {
     g->file = g->named_in = T[tok].file;
     g->line = T[tok].line;
     g->index = -1;
+    g->named = cur_decl;
     if (name) { undo_push(name, 1); if (!depth) nundo--; name->tag = g; }
     return g;
 }

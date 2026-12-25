@@ -580,6 +580,7 @@ static int const_ident(Expr *e, CV *out, int quiet) {
     ConstDecl *cd = find_const(e->name);
     int v;
     EnumDecl *ed;
+    if (cd && cd->table) return 0;
     if (cd) {
         if (!cd->resolved) {
             if (!quiet) diag(e->loc, "constant '%s' is used before it is defined", e->name);
@@ -971,7 +972,7 @@ static Type *promote(Expr **pe) {
 /* names a place in memory, whether or not it may be written */
 static int is_lvalue_path(Expr *e) {
     switch (e->kind) {
-    case EX_IDENT: return e->ident_kind == ID_GLOBAL || e->ident_kind == ID_VAR;
+    case EX_IDENT: return e->ident_kind == ID_GLOBAL || e->ident_kind == ID_VAR || e->ident_kind == ID_TABLE;
     case EX_FIELD: return e->via_handle || e->via_ptr || is_lvalue_path(e->a);
     case EX_INDEX: return (e->a->type && e->a->type->kind == TY_PTR) || is_lvalue_path(e->a);
     case EX_DEREF: return 1;
@@ -992,6 +993,7 @@ static int is_lvalue(Expr *e, int report) {
             if (e->var->readonly) { if (report) diag(e->loc, "'%s' is read-only", e->name); return 0; }
             return 1;
         }
+        if (e->ident_kind == ID_TABLE) { if (report) diag(e->loc, "'%s' is constant", e->name); return 0; }
         break;
     case EX_FIELD:
         if (e->via_handle) {
@@ -1444,7 +1446,13 @@ static Type *cx(Expr *e, int cov) {
             if (v->par_level < par_level) capture(v, e->loc);
             break;
         }
-        if ((cd = find_const(e->name))) {
+        if ((cd = find_const(e->name)) && cd->table) {
+            e->ident_kind = ID_TABLE;
+            e->table = cd;
+            t = cd->type;
+            break;
+        }
+        if (cd) {
             e->ident_kind = ID_CONST;
             if (integral(cd->type->kind) && cd->type->kind != TY_INT) { e->kind = EX_LONG; e->ival = cd->i; t = ty_prim(cd->type->kind); }
             else if (cd->type->kind == TY_DOUBLE) { e->kind = EX_DOUBLE; e->fval = cd->f; t = &t_double; }
@@ -1497,8 +1505,30 @@ static Type *cx(Expr *e, int cov) {
         if (t->kind == TY_VECTOR) diag(e->loc, "migrate cannot access a growable array directly; migrate its element struct");
         break;
     }
+    case EX_PART: {
+        Type *ta = cx(e->a, cov);
+        for (int k = 0; k < 2; k++) {
+            Expr **at = k ? &e->c : &e->b;
+            if (!*at) continue;
+            cx(*at, cov);
+            Type *tn = promote(at);
+            if (tn->kind != TY_BAD && !coerce(at, &t_int)) diag((*at)->loc, "a part begins and ends at an int, not %s", type_str(tn));
+        }
+        if (ta->kind == TY_BAD) break;
+        if (ta->kind != TY_ARRAY && ta->kind != TY_SLICE) { diag(e->loc, "only an array or a view has parts, not %s", type_str(ta)); break; }
+        if (ta->kind == TY_ARRAY && !is_lvalue_path(e->a)) { diag(e->loc, "only an array held in a variable, field or global has parts"); break; }
+        e->unchecked = need_check(cov, e->loc, "a part of an array");
+        Type *part = xalloc(sizeof *part);
+        part->kind = TY_SLICE;
+        part->elem = ta->elem;
+        part->readonly = ta->kind == TY_SLICE ? ta->readonly : !is_lvalue(e->a, 0);
+        if (ta->kind == TY_ARRAY) kept(e->a, 1);
+        t = part;
+        break;
+    }
     case EX_INDEX: {
         Type *ta = cx(e->a, cov);
+        if (e->a->kind == EX_PART) { diag(e->loc, "index the array itself, not a part of it"); break; }
         cx(e->b, cov);
         Type *tb = promote(&e->b);
         if (ta->kind == TY_PTR) {
@@ -2049,33 +2079,102 @@ static int cmp_struct(const void *a, const void *b) { return strcmp((*(StructDec
 static int cmp_enum(const void *a, const void *b) { return strcmp((*(EnumDecl **)a)->name, (*(EnumDecl **)b)->name); }
 static int cmp_field(const void *a, const void *b) { return strcmp((*(Field **)a)->name, (*(Field **)b)->name); }
 
+static int one_value(Type *t) { return is_numeric(t) || t->kind == TY_BOOL || t->kind == TY_ENUM || t->kind == TY_ERR || small(t->kind); }
+
+/* the constant v, written as e, as a t: into i or f */
+static int const_as(Type *t, Expr *e, CV v, int64_t *i, double *f) {
+    if (t->kind == TY_DOUBLE && numeric(v.kind)) *f = as_double(v);
+    else if (t->kind == TY_LONG && integral(v.kind)) *i = v.i;
+    else if (t->kind == TY_FLOAT && (v.kind == TY_FLOAT || v.kind == TY_INT)) *f = cb_d2f(as_double(v));
+    else if (small(t->kind) && v.kind == TY_INT && in_range(t->kind, v.i)) *i = (int32_t)v.i;
+    else if (unsigned_const(t->kind, e, &v) || (unsign(t->kind) && v.kind == t->kind)) *i = v.i;
+    else if (t->kind == v.kind && (t->kind != TY_ENUM || t->ed == v.ed)) *i = (int32_t)v.i;
+    else return 0;
+    return 1;
+}
+
 static void check_default(Field *f, const char *owner) {
     if (!f->def) return;
     CV cv;
     Type *t = f->type;
     if (t->kind == TY_BAD) return;
-    if (!is_numeric(t) && t->kind != TY_BOOL && t->kind != TY_ENUM && t->kind != TY_ERR && !small(t->kind)) {
+    if (!one_value(t)) {
         diag(f->loc, "%s.%s: only number, bool, enum and Error fields can have a default; others start zeroed", owner, f->name);
         return;
     }
     if (!const_eval(f->def, &cv, 0)) return;
-    f->has_default = 1;
-    if (t->kind == TY_DOUBLE && numeric(cv.kind)) {
-        f->def_f = as_double(cv);
-    } else if (t->kind == TY_LONG && integral(cv.kind)) {
-        f->def_i = cv.i;
-    } else if (t->kind == TY_FLOAT && (cv.kind == TY_FLOAT || cv.kind == TY_INT)) {
-        f->def_f = cb_d2f(as_double(cv));
-    } else if (small(t->kind) && cv.kind == TY_INT && in_range(t->kind, cv.i)) {
-        f->def_i = (int32_t)cv.i;
-    } else if (unsigned_const(t->kind, f->def, &cv) || (unsign(t->kind) && cv.kind == t->kind)) {
-        f->def_i = cv.i;
-    } else if (t->kind == cv.kind && (t->kind != TY_ENUM || t->ed == cv.ed)) {
-        f->def_i = (int32_t)cv.i;
-    } else {
-        diag(f->def->loc, "the default for %s.%s must be a constant %s", owner, f->name, type_str(t));
-        f->has_default = 0;
+    f->has_default = const_as(t, f->def, cv, &f->def_i, &f->def_f);
+    if (!f->has_default) diag(f->def->loc, "the default for %s.%s must be a constant %s", owner, f->name, type_str(t));
+}
+
+/* what in a table names no memory of the program: numbers, and structs and arrays of them */
+static int plain(Type *t) {
+    if (t->kind == TY_ARRAY) return plain(t->elem);
+    if (t->kind != TY_STRUCT) return one_value(t) || t->kind == TY_BAD;
+    for (int i = 0; i < t->sd->nfields; i++)
+        if (!plain(t->sd->fields[i]->type)) return 0;
+    return 1;
+}
+
+/* one value or list of a constant table, for a place of type t */
+static void check_init(ConstDecl *cd, Type *t, Init *in) {
+    if (t->kind == TY_BAD) return;
+    if (one_value(t)) {
+        CV cv;
+        if (!in->e) { diag(in->loc, "%s wants a %s here, not a list", cd->name, type_str(t)); return; }
+        if (in->e->kind == EX_STR) diag(in->loc, "%s wants a %s here, not text", cd->name, type_str(t));
+        else if (const_eval(in->e, &cv, 0) && !const_as(t, in->e, cv, &in->i, &in->f)) diag(in->loc, "%s wants a constant %s here", cd->name, type_str(t));
+        return;
     }
+    if (in->e) {
+        if (in->e->kind == EX_STR && t->kind == TY_ARRAY && t->elem->kind == TY_BYTE) {
+            if (t->count < 0) t->count = in->e->ival ? (int)in->e->ival : 1;
+            if (in->e->ival > t->count) diag(in->loc, "this text has %d bytes, and there is room for %d", (int)in->e->ival, t->count);
+        } else diag(in->loc, "%s wants a list in braces here, for %s", cd->name, type_str(t));
+        return;
+    }
+    int next = 0;
+    for (int i = 0; i < in->n; i++) {
+        Init *item = in->items[i];
+        if (t->kind == TY_STRUCT) {
+            if (item->at) { diag(item->loc, "%s is a struct: name a field, as in .%s =", type_str(t), t->sd->fields[0]->name); return; }
+            if (item->field) {
+                for (next = 0; next < t->sd->nfields && strcmp(t->sd->fields[next]->name, item->field); next++) { }
+                if (next == t->sd->nfields) { diag(item->loc, "%s has no field '%s'", t->sd->name, item->field); return; }
+            }
+            if (next >= t->sd->nfields) { diag(item->loc, "%s has only %d fields", t->sd->name, t->sd->nfields); return; }
+            item->field = t->sd->fields[next]->name;
+            for (int k = 0; k < i; k++)
+                if (!strcmp(in->items[k]->field, item->field)) { diag(item->loc, "%s is given twice", item->field); return; }
+            check_init(cd, t->sd->fields[next++]->type, item);
+            continue;
+        }
+        if (item->field) { diag(item->loc, "%s is an array: name an element, as in [2] =", type_str(t)); return; }
+        if (item->at) {
+            CV cv;
+            if (!const_eval(item->at, &cv, 0)) return;
+            if (cv.kind != TY_INT && cv.kind != TY_ENUM) { diag(item->at->loc, "which element it is must be an int or a member of an enum"); return; }
+            if (cv.i < next) { diag(item->at->loc, cv.i < 0 ? "there is no element %d" : "element %d comes after a later one: give them in order, each once", (int)cv.i); return; }
+            if (cv.i >= MAX_ARRAY) { diag(item->at->loc, "an array can have at most %d elements", MAX_ARRAY); return; }
+            next = (int)cv.i;
+        }
+        if (t->count >= 0 && next >= t->count) { diag(item->loc, "%s has only %d elements", type_str(t), t->count); return; }
+        item->place = next++;
+        check_init(cd, t->elem, item);
+    }
+    if (t->kind == TY_ARRAY && t->count < 0) {
+        if (!next) diag(in->loc, "%s is empty", cd->name);
+        t->count = next ? next : 1;
+    }
+}
+
+static void check_table(Program *p, ConstDecl *cd) {
+    int errors = cb_nerrors;
+    resolve_type(p, cd->type, 0);
+    if (cb_nerrors != errors) return;
+    if (!plain(cd->type)) { diag(cd->loc, "constant %s: a table holds numbers, bools, enums, Errors, and structs and arrays of them", cd->name); return; }
+    check_init(cd, cd->type, cd->table);
+    if (cb_nerrors == errors && cb_type_layout(cd->type, &(int64_t){ 0 }) < 0) diag(cd->loc, "constant %s is larger than %lld MB", cd->name, (long long)(CB_MAX_TYPE_BYTES >> 20));
 }
 
 #define MAX_TYPE_BYTES CB_MAX_TYPE_BYTES
@@ -2154,6 +2253,7 @@ static void declare_types(Program *p) {
         if (cd->task_count != bounds) continue;
         CV cv;
         if (find_const(cd->name) != cd) diag(cd->loc, "constant %s is defined twice", cd->name);
+        if (cd->table) continue;    /* once the structs are known */
         if (cd->type->kind == TY_NAMED) resolve_type(p, cd->type, 0);
         if (!is_numeric(cd->type) && cd->type->kind != TY_BOOL) {
             diag(cd->loc, "a constant must be int, uint, long, ulong, float, double or bool");
@@ -2241,6 +2341,8 @@ static void declare_types(Program *p) {
     for (int i = 0; i < p->nstructs; i++)
         for (int k = 0; k < p->structs[i]->nfields; k++) check_default(p->structs[i]->fields[k], p->structs[i]->name);
     for (int k = 0; k < st->nfields; k++) check_default(st->fields[k], "state");
+    for (int i = 0; i < p->nconsts; i++)
+        if (p->consts[i]->table) check_table(p, p->consts[i]);
 }
 
 /* ---------- recursion ---------- */

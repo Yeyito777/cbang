@@ -130,7 +130,10 @@ struct EnumDecl {
 };
 
 typedef struct { const char *name; int code; Loc loc; } ErrorDecl;
-typedef struct { const char *name; Type *type; Expr *value; Loc loc; int is_float; int64_t i; double f; int resolved, task_count; } ConstDecl;
+/* what stands between the braces of a constant table: a value, or a list for an array or a struct */
+typedef struct Init Init;
+struct Init { Loc loc; const char *field; Expr *at; Expr *e; Init **items; int n; int place; int64_t i; double f; };   /* `.field = `, `[at] = ` */
+typedef struct { const char *name; Type *type; Expr *value; Loc loc; int is_float; int64_t i; double f; int resolved, task_count; Init *table; } ConstDecl;
 
 struct Var {
     const char *name;
@@ -148,9 +151,9 @@ struct Var {
 
 enum { EX_INT, EX_FLOAT, EX_BOOL, EX_NULL, EX_STR, EX_IDENT, EX_FIELD, EX_INDEX, EX_CALL,
        EX_UNARY, EX_BINARY, EX_CAST, EX_NEW, EX_TRY, EX_CATCH, EX_COND, EX_VIEW, EX_LONG, EX_DOUBLE,
-       EX_ADDR, EX_DEREF, EX_SIZEOF, EX_NEWMEM, EX_RESIZE };
+       EX_ADDR, EX_DEREF, EX_SIZEOF, EX_NEWMEM, EX_RESIZE, EX_PART };
 enum { SP_NONE, SP_LEN, SP_COPY, SP_FILL, SP_PUSH, SP_RESIZE };
-enum { ID_VAR, ID_GLOBAL, ID_CONST, ID_ENUM, ID_ERR, ID_BUILTIN };
+enum { ID_VAR, ID_GLOBAL, ID_CONST, ID_ENUM, ID_ERR, ID_BUILTIN, ID_TABLE };
 
 typedef struct Builtin {
     const char *name;
@@ -196,6 +199,7 @@ struct Expr {
     int ident_kind;
     Var *var;
     Field *field;
+    ConstDecl *table;       /* ID_TABLE */
     Func *fn;
     const Builtin *bi;
     StructDecl *sd;         /* EX_NEW target; EX_FIELD: struct that owns the field */
@@ -446,6 +450,7 @@ typedef struct {
     double started_ms;  /* CLOCK_MONOTONIC when the process began, for the start-up times in `cbang perf` */
     int allow;          /* CB_ALLOW_*: what the person who started it lets it do beyond its own directory */
     int many;           /* others may already be running from the same directory */
+    int quiet;          /* no word of its own about starting and stopping */
     int bare;           /* macOS: the picture fills the whole window, with no title bar */
     int hidden;         /* the window is made but not shown: the program shows it (window_show) */
     int spare;          /* 1: use a copy that waits, and see to it that another does; 2: be the one that waits */
