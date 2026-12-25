@@ -509,7 +509,10 @@ static CDecl **need;
 static int nneed;
 
 static void want(CDecl *d);
-static void want_tag(CTag *g) { if (g->decl) want(g->decl); }
+static void want_tag(CTag *g) {
+    if (g->named) want(g->named);
+    if (g->decl) want(g->decl);
+}
 static void want_sym(CSym *s) {
     if (!s->decl) return;
     want(s->decl);

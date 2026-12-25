@@ -87,6 +87,7 @@ struct CTag {
     int sized;              /* SZ_* */
     int index;
     CDecl *decl;            /* the declaration it is defined in */
+    CDecl *named;           /* the one that first names it: outside of it, another prototype's `struct S` would be another S */
     int moved;              /* its members are not in the order they are written in: initialisers need names */
 };
 
