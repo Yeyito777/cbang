@@ -201,6 +201,10 @@ static const char *platform(void) {
     return name;
 }
 
+static char *const *mains;      /* cb_compile_main */
+static int nmains;
+static const char *main_flags;
+
 /* Might it include C headers, or define functions for C? What C files there are is then part of what it is. */
 static int knows_c(const char *src) { return strstr(src, "include \"") != NULL || strstr(src, "export ") != NULL; }
 
@@ -235,9 +239,9 @@ static Program *load_program(const char *dir, const char *from_text, char **main
         cb_parse(p, name, src);
     }
     if (p->use_scheduler) cb_parse(p, "(scheduler)", (const char *)cb_scheduler);
-    cfiles = cfb_open(changeable, may);
+    cfiles = cfb_open(changeable, may || nmains);
     if (cfiles) h ^= cfb_hash(cfiles);
-    if (cfiles && !cfb_units(cfiles) && !p->nincs) cfiles = NULL;
+    if (cfiles && !cfb_units(cfiles) && !p->nincs && !nmains) cfiles = NULL;
     if (cfiles) p->uses_unsafe = 1;
     *src_hash = h;
     if (p->nmigrates || p->nrenames)
@@ -310,6 +314,18 @@ int cb_compile_cached(const char *dir, CompileResult *res) {
     return 0;
 }
 
+int cb_compile_main(const char *dir, int n, char *const *of, const char *flags, CompileResult *res) {
+    mains = of;
+    nmains = n;
+    main_flags = flags;
+    int rc = cb_compile(dir, NULL, NULL, NULL, NULL, 0, res);
+    const char *bin = xfmt("%s/binary", dir);
+    unlink(xfmt("%s/%s.c", bin, res->code_hash));
+    unlink(xfmt("%s/c/%s.stubs.o", bin, res->code_hash));
+    unlink(xfmt("%s/c/%s.link", bin, res->code_hash));
+    return rc;
+}
+
 int cb_compile(const char *dir, const char *from_code, const char *from_source, const char *from_schema, const char *from_text, int holder_level, CompileResult *res) {
     memset(res, 0, sizeof *res);
     diag_reset();
@@ -372,6 +388,7 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
     /* what C files are built to depends on what the running program has in memory */
     if (cfiles && from_code) h = fnv1a(from_code, strlen(from_code), h);
     res->has_c = cfiles != NULL;
+    if (nmains) { int me = (int)getpid(); h = fnv1a(&me, sizeof me, fnv1a(mains[0], strlen(mains[0]), h)); }      /* this run's alone */
     hash_hex(h, res->code_hash);
     strcpy(res->schema_hash, schema_hash);
     res->schema_changed = changed;
@@ -426,6 +443,7 @@ again:
             const Field *f = p->state->fields[i];
             if (f->loc.file && strstr(f->loc.file, "/changeable/")) cfb_global(cfiles, f->loc.file + strlen(dir) + strlen("/changeable/"), cinc_short(f->name), f->type, i);
         }
+        for (int i = 0; i < nmains; i++) cfb_main(cfiles, mains[i], main_flags);
         if (cb_nerrors || cfb_build(cfiles, bin, res->code_hash, from_code, jobs, &c_link, &notes)) return -1;
         if (notes && *notes) res->notes = notes;
     }
@@ -535,6 +553,7 @@ again:
     if (cfiles) {
         res->tls = cfb_tls(res->lib_path);
         of_c = xfmt("cfiles=1\ntls=%ld\n", res->tls);
+        if (nmains) { res->has_c = res->ok = 1; return 0; }
         if (cfb_built(cfiles, bin, res->code_hash)) { diag(none, "cannot write into %s", bin); return -1; }
     }
     char *meta = xfmt("schema=%s\nfrom=%s\nstack=%ld\nplatform=%s\n%s%s", schema_hash, changed ? from_schema : "", res->stack_bound, platform(), p->uses_unsafe ? "unsafe=1\n" : "", of_c);

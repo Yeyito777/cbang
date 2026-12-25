@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <sys/mman.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -43,6 +44,7 @@ typedef struct {
     int need_code, need_mem, have_pp;
     const char *gen;        /* its text, if the compiler wrote it: the functions of a C! file that knows C's names (cinc.c) */
     const char *unit;       /* what its names for the linker are made of: x.cbang is what x.c was */
+    const char *extra;      /* it comes with the program for one run (cfb_main): the flags for it */
     const char *su;         /* gen: how much stack its functions use, as the C compiler says */
 } Unit;
 typedef struct { const char *what, *flags; int skip; } FlagLine;
@@ -51,6 +53,7 @@ struct CfBuild {
     Src *src; int nsrc;
     NameMap by_path;
     Unit *u; int nu;
+    int nextra;             /* the last ones come with the program for one run */
     uint64_t names;         /* of the list of files */
     uint64_t hnames, cnames;    /* of those that are not C files: a new one can be what an #include means; and of those that are */
     const char *from;       /* the version that is running, or NULL */
@@ -153,7 +156,7 @@ static int use_flags(CfBuild *b) {
     int n = 0;
     for (int i = 0; i < b->nu; i++) {
         Unit *u = &b->u[i];
-        u->flags = flags_of(b, u->path);
+        u->flags = u->extra ? xfmt("%s %s", flags_of(b, "") ? flags_of(b, "") : "", u->extra) : flags_of(b, u->path);
         if (!u->flags && u->gen) u->flags = "-std=gnu11 -O2 -I.";
         if (u->flags) b->u[n++] = *u;
     }
@@ -209,6 +212,12 @@ int cfb_add(CfBuild *b, const char *path, const char *text, Loc loc) {
     Unit u = { .path = xstrdup(path), .unit = c, .gen = text };
     PUSH(b->u, b->nu, u);
     return 0;
+}
+
+void cfb_main(CfBuild *b, const char *path, const char *extra) {
+    Unit u = { .path = xstrdup(path), .unit = xstrdup(path), .extra = xstrdup(extra) };
+    PUSH(b->u, b->nu, u);
+    b->nextra++;
 }
 
 /* A C! file that takes the place of a C one, statics and all (clayout.c, carry). */
@@ -614,6 +623,7 @@ static char *stubs(CfBuild *b, const char *code, const char *from, LProg *was) {
     }
     buf_printf(&s, "\t.globl cb_cfiles\n\t.type cb_cfiles, %%object\n\t.size cb_cfiles, %d\ncb_cfiles:\n\t.quad %d, .Lcode, .Lfrom, %d, .Lslots, %d, .Limages, %d, .Lctors, %d, .Llibs, %d, .Lown, cb_export_env, %d, .Lcarry\n",
                (int)sizeof(CbCFiles), CB_CFILES, slots, images, ctors, p->nlibs, own, p->ncarry);
+    if (b->nextra) buf_puts(&s, "\t.globl cbang_main\n\t.type cbang_main, %object\n\t.size cbang_main, 8\ncbang_main:\n\t.quad main\n");
     buf_printf(&s, "\t.globl cb_code_id\n\t.type cb_code_id, %%object\n\t.size cb_code_id, 17\ncb_code_id:\n.Lcode:\t.asciz \"%s\"\n.Lfrom:\t.asciz \"%s\"\n\t.section .note.GNU-stack, \"\", %%progbits\n", code, from ? from : "");
     return s.p;
 }
@@ -726,6 +736,16 @@ char *cfb_stack(const CfBuild *b) {
 }
 
 static double secs(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec / 1e9; }
+/* Many runs of one program's tests begin at once: the first compiles what they share, the others wait for it. */
+static int one_at_a_time(CfBuild *b) {
+    int fd = open(xfmt("%s/lock", b->cache), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd >= 0) flock(fd, LOCK_EX);
+    return fd;
+}
+static int all_read(CfBuild *b, int n) {
+    for (int i = 0; i < n; i++) { uint64_t pp = read_dep(b, &b->u[i]); if (!pp || !file_exists(sum_of(b, &b->u[i], pp))) return 0; }
+    return 1;
+}
 static void took(const char *what) {
     static double last;
     double now = secs();
@@ -753,7 +773,10 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
 
     /* read what changed */
     for (int i = 0; i < b->nu; i++) b->u[i].dep = xfmt("%s/%s.dep", b->cache, hex(unit_key(b, &b->u[i])));
-    if (in_parallel(b, b->nu, jobs, job_read)) { say_failures(b, b->nu); goto out; }
+    int own = b->nu - b->nextra, lock = -1;
+    if (b->nextra && !all_read(b, own)) lock = one_at_a_time(b);
+    int failed = in_parallel(b, b->nu, jobs, job_read);
+    if (failed) { say_failures(b, b->nu); goto out; }
     took("reading");
     b->prog = xalloc(sizeof *b->prog);
     b->prog->cbang = b->cbang;
@@ -768,7 +791,7 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
         if (!u->sum) { diag(nowhere, "%s changed while it was compiled; run this again", u->path); goto out; }
         used(u->dep);
         used(sum_of(b, u, u->pp));
-        cl_read(b->prog, u->sum);
+        if (i < own) cl_read(b->prog, u->sum);
     }
 
     /* and hold it against what is running */
@@ -799,8 +822,14 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
         if (*left) buf_printf(&note, "note: no global of the C! has the name of %s, which the C kept: what is in it is left behind\n", left);
     }
     cl_plan(b->prog);
+    if (b->nextra) {
+        char **sums = xalloc(sizeof *sums * (size_t)b->nextra);
+        for (int i = 0; i < b->nextra; i++) sums[i] = b->u[own + i].sum;
+        cl_extra(b->prog, sums, b->nextra);
+    }
     LFunc *m = nmap_get(&b->prog->fmap, "main");
-    if (m && m->defined && !from) buf_puts(&note, "note: main() of the C files is not called: a program begins with init()\n");
+    if (b->nextra && !(m && m->defined)) { diag(nowhere, "%s defines no main()", b->u[own].path); goto out; }
+    if (m && m->defined && !from && !b->nextra) buf_puts(&note, "note: main() of the C files is not called: a program begins with init()\n");
     took("comparing");
 
     /* compile what is not there yet */
@@ -810,9 +839,21 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
         plan_unit(b, &b->u[i]);
         if (b->u[i].need_code || b->u[i].need_mem) todo[ntodo++] = i;
     }
+    if (b->nextra && ntodo && todo[0] < own) {
+        if (lock < 0) lock = one_at_a_time(b);
+        ntodo = 0;
+        for (int i = 0; i < b->nu; i++) {
+            Unit *u = &b->u[i];
+            u->need_code = u->need_code && (!file_exists(u->code_o) || (u->su && !file_exists(u->su)));
+            u->need_mem = u->need_mem && !file_exists(u->mem_o);
+            if (u->need_code || u->need_mem) todo[ntodo++] = i;
+        }
+    }
     took("planning");
     if (in_parallel(b, ntodo, jobs, job_write)) { say_failures(b, b->nu); goto out; }
     took(xfmt("compiling %d", ntodo));
+    if (lock >= 0) close(lock);
+    lock = -1;
 
     /* and what the linker is given */
     char *s_path = xfmt("%s/stubs.s", b->tmp), *stubs_o = xfmt("%s/%s.stubs.o", b->cache, code), *s = stubs(b, code, from, was);
@@ -820,7 +861,8 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
     if (getenv("CBANG_KEEP_C")) rename(s_path, xfmt("%s/%s.stubs.s", b->cache, code));
     Buf l = { 0 };
     buf_puts(&l, "");
-    for (int i = 0; i < b->nu; i++) {
+    for (int k = 0; k < b->nu; k++) {
+        int i = (k + own) % b->nu;
         buf_printf(&l, "'%s'\n", b->u[i].code_o);
         used(b->u[i].code_o);
         if (b->u[i].su) used(b->u[i].su);
@@ -830,14 +872,18 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
     if (was) for (int i = was->nlibs - 1; i >= 0; i--) buf_printf(&l, "'%s/%s.so'\n", root, was->libs[i]);
     const char *rsp = xfmt("%s/%s.link", b->cache, code), *map = xfmt("%s/exports", b->cache);
     static const char exports[] = "{ global: cbang_module; cbang_*; cb_cfiles; cbs.*; cbv.*; local: *; };\n";
-    if (write_file(rsp, l.p, l.n) || put_file(map, exports, sizeof exports - 1)) { diag(nowhere, "cannot write into %s", b->cache); goto out; }
+    static const char fewer[] = "{ global: cbang_module; cbang_*; cb_cfiles; local: *; };\n";
+    if (b->nextra) map = xfmt("%s/exports.main", b->cache);
+    const char *names = b->nextra ? fewer : exports;
+    if (write_file(rsp, l.p, l.n) || put_file(map, names, strlen(names))) { diag(nowhere, "cannot write into %s", b->cache); goto out; }
     const char *ld = !sh("command -v ld.lld > /dev/null 2>&1") ? " -fuse-ld=lld" : !sh("command -v mold > /dev/null 2>&1") ? " -fuse-ld=mold" : "";
-    *link = xfmt(" '@%s'%s -Wl,-Bsymbolic,-z,defs,--version-script='%s',-soname,%s.so,-rpath,'$ORIGIN'", rsp, ld, map, code);
+    *link = xfmt(" '@%s'%s -Wl,-Bsymbolic,-z,defs,--version-script='%s',-soname,%s.so,-rpath,'$ORIGIN'%s", rsp, ld, map, code, b->nextra ? ",-z,muldefs" : "");
     *notes = note.p;
     took("stubs");
     old_files(b->cache);
     bad = 0;
 out:
+    if (lock >= 0) close(lock);
     sh(xfmt("rm -rf '%s'", b->tmp));
     return bad;
 }

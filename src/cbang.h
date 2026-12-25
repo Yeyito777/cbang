@@ -421,6 +421,9 @@ typedef struct {
     int has_c;              /* it has C files */
     char *notes;            /* what to say about the change, or NULL */
 } CompileResult;
+/* The program with C files of any place beside it, as a library of its own that nothing keeps (`cbang --main`). */
+int cb_compile_main(const char *dir, int n, char *const *files, const char *flags, CompileResult *res);
+int cb_run_main(const char *lib, const char *dir, int argc, char **argv);      /* holder.c: calls their main() */
 
 /* from_code, from_source: the version that is running, its library's hash and its source's;
  * from_schema, from_text: schema hash and layout of the running program; or

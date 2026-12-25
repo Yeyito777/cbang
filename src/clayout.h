@@ -85,6 +85,7 @@ void cl_read(LProg *p, const char *summary);            /* one file's; all of th
 extern int cl_rows;
 void cl_settle(LProg *p, int spares);                   /* who is held, what is fixed, where everything lies */
 int cl_against(LProg *now, LProg *was, LRefusal **out);     /* now, laid out so that it can go on with was's memory */
+void cl_extra(LProg *p, char *const *summaries, int n);     /* files beside the program (--main), once it is settled and planned: they change nothing for it */
 void cl_plan(LProg *p);                                 /* writes the types' plans */
 const char *cl_left(const LProg *now, const LProg *was);    /* what x.c kept and x.cbang does not, for people; "" if nothing */
 char *cl_save(LProg *p);                                /* all of it, as a program that runs it has it */
