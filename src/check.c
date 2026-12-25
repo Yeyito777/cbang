@@ -482,6 +482,11 @@ static Field *find_field(StructDecl *sd, const char *name) {
     for (; sd->fmap_n < sd->nfields; sd->fmap_n++) nmap_put(&sd->fmap, sd->fields[sd->fmap_n]->name, sd->fields[sd->fmap_n]);
     return nmap_get(&sd->fmap, name);
 }
+/* how the program says it: a module's enum has the module in front of its members too */
+static const char *member_of(const EnumDecl *ed, int i) {
+    const char *in = strstr(ed->name, "::");
+    return in ? xfmt("%.*s::%s", (int)(in - ed->name), ed->name, ed->members[i]) : ed->members[i];
+}
 static int find_enum_member(const char *name, EnumDecl **ed, int *val) {
     int total = 0;
     for (int i = 0; i < P->nenums; i++) total += P->enums[i]->n;
@@ -495,7 +500,7 @@ static int find_enum_member(const char *name, EnumDecl **ed, int *val) {
                 EnumAt *at = xalloc(sizeof *at);
                 at->ed = P->enums[i];
                 at->val = j;
-                nmap_put(&enum_idx.m, P->enums[i]->members[j], at);
+                nmap_put(&enum_idx.m, member_of(P->enums[i], j), at);
             }
     }
     EnumAt *at = nmap_get(&enum_idx.m, name);
@@ -1068,7 +1073,33 @@ static int through_pointer(Expr *e, Type *t, int report) {
     return !t->readonly;
 }
 
+static int c_struct(Type *t) {
+    while (t && t->kind == TY_ARRAY) t = t->elem;
+    return t && t->kind == TY_STRUCT && t->sd->c_key;
+}
+
+/* Whether writing e changes a struct of C's that a reference or a view leads
+ * to: C trusts what is in there, so only unsafe code writes it. One in this
+ * program's own variables, globals and pools is C!'s. */
+static int is_cs(Expr *e) {
+    int c = c_struct(e->type);
+    for (;;) {
+        if (e->kind == EX_FIELD) {
+            if (e->via_handle || e->via_ptr) return 0;
+            c |= e->sd && e->sd->c_key;
+        } else if (e->kind == EX_INDEX) {
+            if (e->a->type && e->a->type->kind == TY_SLICE) return c;
+            if (e->a->type && e->a->type->kind == TY_PTR) return 0;
+        } else return 0;
+        e = e->a;
+    }
+}
+
 static int is_lvalue(Expr *e, int report) {
+    if (!unsafe_level && !c_struct(e->type) && is_cs(e)) {      /* a whole one may be passed on: who gets it has the same rule */
+        if (report) only_unsafe(e->loc, "writing a struct of C's");
+        return 0;
+    }
     switch (e->kind) {
     case EX_IDENT:
         if (e->ident_kind == ID_GLOBAL) return 1;
@@ -2119,6 +2150,7 @@ static void cs(Stmt *s) {
         if (tl->kind == TY_BAD || tr->kind == TY_BAD) break;
         if (tl->kind == TY_SLICE) { diag(s->loc, "a view cannot be reassigned; write to its elements"); break; }
         if (!is_lvalue(s->lhs, 1)) break;
+        if (c_struct(tl) && is_cs(s->lhs)) only_unsafe(s->loc, "writing a struct of C's");
         if (!written_here(s->lhs, s->loc)) break;
         if (tl->kind == TY_ARRAY || tl->kind == TY_VECTOR) { diag(s->loc, "a whole array cannot be assigned; use copy(dst, src) or assign its elements"); break; }
         if (!strcmp(s->op, "=")) {
@@ -2487,7 +2519,7 @@ static void declare_types(Program *p) {
         for (int a = 0; a < ed->n; a++) {
             EnumDecl *other;
             int v;
-            if (find_enum_member(ed->members[a], &other, &v) && (other != ed || v != a))
+            if (find_enum_member(member_of(ed, a), &other, &v) && (other != ed || v != a))
                 diag(ed->loc, "enum member '%s' is defined twice", ed->members[a]);
         }
     }
@@ -2804,7 +2836,7 @@ void cb_check(Program *p, const char *entry_file) {
         ErrorDecl *ed = p->errors[i];
         int dummy;
         for (int j = 0; builtin_errors[j].name; j++)
-            if (!strcmp(builtin_errors[j].name, ed->name)) diag(ed->loc, "'%s' is a built-in Error", ed->name);
+            if (!strcmp(builtin_errors[j].name, cinc_short(ed->name))) diag(ed->loc, "'%s' is a built-in Error", ed->name);
         for (int j = 0; j < i; j++)
             if (!strcmp(p->errors[j]->name, ed->name)) diag(ed->loc, "error %s is defined twice", ed->name);
         /* a stable code derived from the name, so stored Errors survive swaps */

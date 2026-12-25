@@ -12,6 +12,7 @@
 #include "cfront.h"
 #include "cfiles.h"
 #include "cinc.h"
+#include <ctype.h>
 
 static Loc nowhere;
 
@@ -47,8 +48,10 @@ const char *cinc_spell(StructDecl *sd) { return sd->c_key && strncmp(sd->c_key, 
 
 static StructDecl *struct_of(Program *p, const CTag *g) {
     const char *key = key_of(g, file_of);
-    StructDecl *sd = nmap_get(&p->ctypes, key);
-    if (sd) return sd;
+    StructDecl *sd = nmap_get(&p->ctags, key);
+    if (sd && !g->complete) return sd;
+    if (sd) diag(sd->loc, "C has a %s of its own, with all that is in it: use that one, or have the header only name it", key);
+    if ((sd = nmap_get(&p->ctypes, key))) return sd;
     sd = xalloc(sizeof *sd);
     sd->name = g->name ? xstrdup(g->name->s) : key;
     sd->c_key = key;
@@ -124,7 +127,7 @@ int cinc_same(Type *t, const void *cty) {
         if (t->kind == TY_CFUNC) return c->base->kind == K_FUNC;
         return t->kind == TY_PTR && (c->base->kind == K_VOID ? t->elem->kind == TY_VOID : cinc_same(t->elem, c->base));
     case K_ARRAY: return t->kind == TY_ARRAY && t->count == c->len && cinc_same(t->elem, c->base);
-    case K_STRUCT: case K_UNION: return t->kind == TY_STRUCT;
+    case K_STRUCT: case K_UNION: return t->kind == TY_STRUCT && t->sd->c_key;       /* or C! has given the name its struct */
     case K_CHAR: case K_LLONG: case K_ULLONG: case K_ENUM: case K_BOOL: return 0;
     case K_VECTOR: case K_LDOUBLE: case K_COMPLEX: case K_INT128: case K_UINT128: case K_F16: case K_F128: case K_VALIST: return t->kind == TY_COTHER;
     default: return t->kind == kind_of(c);
@@ -359,6 +362,24 @@ static int answer(Program *p, CInc *c, char *text) {
     return 0;
 }
 
+/* `struct T;` in a header and `struct T { ... }` in a C! file that includes it are one type */
+static void ours(Program *p, CInc *c, const char *text) {
+    for (int i = 0; i < p->nstructs; i++) {
+        StructDecl *sd = p->structs[i];
+        if (cinc_at(p, sd->loc) != c) continue;
+        const char *key = xfmt("struct %s", cinc_short(sd->name));
+        size_t n = strlen(key);
+        const char *s = text;
+        while ((s = strstr(s, key)) && (isalnum((unsigned char)s[n]) || s[n] == '_' || (s > text && (isalnum((unsigned char)s[-1]) || s[-1] == '_')))) s += n;
+        if (!s) continue;
+        StructDecl *other = nmap_get(&p->ctags, key);
+        if (other) { diag(sd->loc, "C knows one %s, and %s is one already", key, other->name); continue; }
+        nmap_put(&p->ctags, key, sd);
+        sd->c_name = xstrdup(cinc_short(sd->name));
+        sd->pointed = 1;
+    }
+}
+
 int cinc_read(Program *p, const char *changeable, const char *bin, CfBuild *b, int jobs) {
     int n = 0;
     CInc **with = xalloc(sizeof *with * (size_t)(p->nincs + 1));
@@ -374,6 +395,7 @@ int cinc_read(Program *p, const char *changeable, const char *bin, CfBuild *b, i
         texts[n++] = question(c);
     }
     if (n && cfb_names(b, bin, n, paths, texts, jobs)) return -1;
+    for (int i = 0; i < n; i++) ours(p, with[i], texts[i]);
     for (int i = 0; i < n; i++) if (answer(p, with[i], texts[i])) return -1;
     return 0;
 }

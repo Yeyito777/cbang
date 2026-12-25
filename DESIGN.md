@@ -82,6 +82,9 @@ below exists to keep the two cleanly separable.
 - Libraries with C files are never unloaded: a thread or a table may be in them.
   What they have in the file goes out of memory a second after the change, and
   comes back from the file if something still wants it.
+- C! reads C's headers itself, so that a file can go from one to the other and
+  nobody who uses it notices. What C calls is checked like all C!, with an
+  Error turned into a value at the border; only writing into C's memory is not.
 - Room in structs costs time where many lie close together. Measured on a page
   engine: an eighth in every struct of 128 bytes cost up to 9 %, an eighth from 32 bytes
   but none in arrays up to 4 %, and with the hottest types marked about 1 %.

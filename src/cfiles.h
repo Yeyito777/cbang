@@ -38,6 +38,7 @@ int cfb_units(const CfBuild *b);                        /* how many files */
 int cfb_add(CfBuild *b, const char *path, const char *text, Loc loc);     /* one more: a C! file's functions as C */
 /* texts[i], C that belongs beside paths[i], as the C preprocessor leaves it */
 int cfb_names(CfBuild *b, const char *bin, int n, const char *const *paths, char **texts, int jobs);
+void cfb_ours(CfBuild *b, const StructDecl *sd);         /* a struct of C!'s that C only names, laid out */
 void cfb_cbang(CfBuild *b, const char *path);           /* there is this C! file, */
 void cfb_global(CfBuild *b, const char *path, const char *name, const Type *t, int field);     /* and this global in it */
 char *cfb_stack(const CfBuild *b);                      /* what the C compiler says of the stack that cfb_add's texts use */

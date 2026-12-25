@@ -1,7 +1,7 @@
 # Modules and registries
 
-A module gives a group of functions, constants and globals its own names.
-Only members marked `pub` can be named from outside the module.
+A module gives a group of functions, constants, globals, structs, enums and
+errors its own names. Only members marked `pub` can be named from outside the module.
 
 ```c
 module Score {
@@ -28,9 +28,38 @@ control writes, keep the global private and export functions instead.
 
 Each module occupies one block in one source file. Module and registry names
 must be unique across the program. Members must be unique within their
-block. Declare structs, enums, errors, migrations and the program entry
-points at the top level. The usual rules for constants apply, including
+block. Migrations and the program entry points stand at the top level. The usual rules for constants apply, including
 definition before use in another constant.
+
+## Types
+
+A struct, an enum or an error in a module is private like the rest. With `pub`
+the others can use it by its whole name, and two modules can each have a `Node`.
+
+```c
+module Lamps {
+    pub enum Mode { OFF, ON }
+    pub error Broken;
+    pub struct Lamp { Mode mode; int hours; }
+    struct Spare { int left; }
+
+    pub Lamp@ make() {
+        Lamp@ l = try new Lamp;
+        try l.mode = ON;
+        return l;
+    }
+}
+
+void tick() {
+    Lamps::Lamp@ l = try Lamps::make();
+    if (try l.mode == Lamps::ON) print(count(Lamps::Lamp));
+    for (Lamps::Lamp@ x in Lamps::Lamp) try x.hours += 1;
+}
+```
+
+An enum's members belong to the module, as its functions do: `Lamps::ON`. A
+`pub` struct can have fields of a private type. The fields themselves are open
+to everybody who has the struct.
 
 ## Register implementations
 
@@ -97,6 +126,9 @@ migrate state(old, new) {
     new.Score::total = old.points;
 }
 ```
+
+The same goes for structs and enums: `migrate Lamps::Lamp(old, new) { ... }`, and
+`migrate Lamp to Lamps::Lamp;` for one that has moved into the module.
 
 Replacing only the methods or changing their registration order leaves
 the existing memory layout intact.

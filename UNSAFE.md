@@ -144,7 +144,8 @@ extern int __builtin_ctz(int n);
 name here. `link` names a library it is in; C's own needs none. Write the types
 as they are in C: `int`, `long`, `float`, `double`, `byte` (`char`), `bool`,
 `uint`, `ulong` (`size_t`), `short`, `ushort`, pointers, and structs with the same fields in the same order. Nothing compares the
-declaration with C's.
+declaration with C's. In a program with [C files](CFILES.md), `include "x.h";` reads
+the header instead.
 `const char*` is `const byte*`. Text from C ends with a zero, as text here does
 when there is room for one.
 

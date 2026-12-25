@@ -2474,6 +2474,7 @@ static void declaration(int local) {
             PUSH(s->defs, s->ndefs, def);
             if (is('{')) {
                 if (local) err_at(P, "a function inside a function");
+                s->fallback = at.weak;
                 d->fnbody = P;
                 d->nrefs_head = d->nrefs;
                 d->ntrefs_head = d->ntrefs;
