@@ -639,9 +639,14 @@ int hash(const void *p, size_t n, unsigned char out[4]);
 void wipe(void *p, int n);
 void add16(unsigned char *a, const unsigned char *b, int n);
 int misc(int x);
+int said(char *out);
 C
 cat > "$src/s.cbang" <<'C'
 include "s.h";
+include "stdio.h";
+struct Pair { int a; float b; }
+unsafe int says(const Pair& p, int& n, byte* out) { return snprintf(out, 20uL, "%d %g %d %s", p.a, p.b, n, "x"); }
+unsafe export int said(byte* out) { Pair p; p.a = 7; p.b = 1.5; int n = -3; return says(p, n, out); }
 export int letters(const byte[] s) else -1 { return len(s); }
 export int joined(const byte[] a, const byte[] b, int more) else -1 { return len(a) * 100 + len(b) * 10 + more; }
 unsafe export int two(const byte[] a, const byte[] b) { return len(a) * 10 + len(b); }
@@ -681,6 +686,9 @@ int main(void) {
     wipe(w, 2);
     printf("%d %d %s\n", hash("abab", 4, out), hash(NULL, 1, out), w);
     if (out[3] != 4) printf("out\n");
+    char line[20];
+    int n = said(line);
+    printf("%d %s\n", n, line);
     return 0;
 }
 C
@@ -710,6 +718,7 @@ C
 fi
 same "5 0 -1 237
 40 80 0 -1 8
-2 -1 wwc" "$("$CB" --main "$d/s.c" "$d" 2>"$d/err" || cat "$d/err")"
+2 -1 wwc
+10 7 1.5 -3 x" "$("$CB" --main "$d/s.c" "$d" 2>"$d/err" || cat "$d/err")"
 
 echo 'C headers passed'

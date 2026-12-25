@@ -1289,7 +1289,8 @@ static void check_args(Expr *e, Func *fn, int cov) {
         }
     } else if (e->nargs != fn->nparams)
         diag(e->loc, "%s takes %d argument%s, not %d", fn->name, fn->nparams, fn->nparams == 1 ? "" : "s", e->nargs);
-    for (int k = 0; k < e->nargs; k++) {
+    int rest = fn->variadic ? fn->nparams : e->nargs;       /* those after them are done above, and once is all */
+    for (int k = 0; k < e->nargs && k < rest; k++) {
         cx(e->args[k], cov);
         if (k < fn->nparams && !coerce(&e->args[k], fn->params[k]->type))
             diag(e->args[k]->loc, "argument %d of %s must be %s, not %s", k + 1, fn->name,
