@@ -540,6 +540,10 @@ static void took(const char *what) {
 static const char *short_name(const char *link) { const char *dot = strrchr(link, '.'); return dot && dot[1] && !(dot[1] >= '0' && dot[1] <= '9') ? dot + 1 : link; }
 
 int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, int jobs, char **link, char **notes) {
+#ifndef __linux__
+    diag(nowhere, "a program can have C files only on Linux yet");
+    return -1;
+#endif
     took(NULL);
     Buf note = { 0 };
     buf_puts(&note, "");

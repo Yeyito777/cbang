@@ -503,7 +503,6 @@ static void compare_type(LProg *now, LProg *was, LType *t) {
     if (t->kind == 'u') { refuse("union", "union %s changed", name); return; }
     if ((t->flags | w->flags) & (LT_PACKED | LT_MULTI) || t->pack || w->pack) { refuse("packed", "%s is packed, or differs from file to file, and changed", name); return; }
     int64_t at = w->spare_at, end = w->spare_at + w->spare;
-    int fresh = 0;
     for (int i = 0; i < t->nf; i++) {
         LField *f = &t->f[i], *o = NULL;
         if (*f->name) o = field_named(w->f, w->nf, f->name);
@@ -520,7 +519,6 @@ static void compare_type(LProg *now, LProg *was, LType *t) {
         int al;
         sig_size(now, f->sig, &size, &al);
         if (f->align > al) al = f->align;
-        fresh++;
         /* new bit-fields share a unit of their own */
         if (f->width >= 0) {
             LField *b = i && t->f[i - 1].width >= 0 && !field_named(w->f, w->nf, t->f[i - 1].name) ? &t->f[i - 1] : NULL;
