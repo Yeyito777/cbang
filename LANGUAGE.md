@@ -244,6 +244,25 @@ void shout(byte[] text) {
 print("name:", name);               // byte arrays print as text, up to a zero byte
 ```
 
+Searching and comparing have functions, on views and arrays of bytes. They are as
+fast as C's `memchr` and `memcmp`, much faster than a loop, and cannot fail:
+
+```c
+int at = find(line, ':');           // where the first one is, -1 if there is none
+at = find(line, "://", at);         // text too, here from `at` on
+at = find_any(html, "<&");          // the first of any of these
+at = skip(line, " \t", at);         // the first from `at` on that is none of these; len(line) if all are
+int n = count(text, '\n');          // how many there are
+if (equal(a, b)) { }                // the same bytes, and as many of them
+if (equal_nocase(tag, "script")) { }    // A to Z are a to z
+int order = compare(a, b);          // -1, 0 or 1, as in a dictionary
+if (starts_with(url, "http") || ends_with(url, ".png")) { }
+```
+
+They take all of what they are given: `byte name[16]` with "wizard" in it ends in ten
+zeros, so compare `name[0:n]`. All that look for something can begin at a place.
+A function of your own with one of these names is the one that is called.
+
 An `int` becomes a `byte` only through `(byte)x`, which keeps the low 8 bits,
 or when it is a constant from 0 to 255.
 

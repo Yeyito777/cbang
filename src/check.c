@@ -378,6 +378,25 @@ static const Builtin builtins[] = {
     { NULL, NULL, NULL }
 };
 
+/* On bytes; which of a name's is meant shows in what it is called with. A function of the program's or of C's with the name wins. */
+static const Builtin on_bytes[] = {
+    { "find", "isi", "cb_find(c, %s, 0)", .pure = 1 },
+    { "find", "isii", "cb_find(c, %s)", .pure = 1 },
+    { "find", "iss", "cb_find_text(c, %s, 0)", .pure = 1 },
+    { "find", "issi", "cb_find_text(c, %s)", .pure = 1 },
+    { "find_any", "iss", "cb_find_any(c, %s, 0)", .pure = 1 },
+    { "find_any", "issi", "cb_find_any(c, %s)", .pure = 1 },
+    { "skip", "iss", "cb_skip(c, %s, 0)", .pure = 1 },
+    { "skip", "issi", "cb_skip(c, %s)", .pure = 1 },
+    { "count", "isi", "cb_count(c, %s)", .pure = 1 },
+    { "equal", "bss", "cb_equal(c, %s)", .pure = 1 },
+    { "equal_nocase", "bss", "cb_equal_nocase(c, %s)", .pure = 1 },
+    { "compare", "iss", "cb_compare(c, %s)", .pure = 1 },
+    { "starts_with", "bss", "cb_starts(c, %s)", .pure = 1 },
+    { "ends_with", "bss", "cb_ends(c, %s)", .pure = 1 },
+    { NULL, NULL, NULL }
+};
+
 static const struct { const char *name; int code; } builtin_errors[] = {
     { "OutOfBounds", CB_E_BOUNDS }, { "DivByZero", CB_E_DIVZERO }, { "StaleHandle", CB_E_STALE },
     { "OutOfMemory", CB_E_NOMEM }, { "DepthExceeded", CB_E_DEPTH }, { "OutOfBudget", CB_E_BUDGET },
@@ -1455,6 +1474,30 @@ static Type *check_call(Expr *e, int cov) {
             diag(e->loc, "migrate can only inspect old handles");
         pool_schema();
         return &t_bool;
+    }
+    const Builtin *bytes = on_bytes;
+    while (bytes->name && strcmp(bytes->name, e->name)) bytes++;
+    if (bytes->name && !(e->nargs == 1 && !strcmp(e->name, "count")) && !find_func(e->name) && !cinc_name(P, e->loc, e->name)) {
+        context(2);
+        for (int i = 0; i < e->nargs; i++) if (cx(e->args[i], cov)->kind == TY_BAD) return sig_type(bytes->sig[0]);
+        const char *name = bytes->name;
+        const Builtin *b = NULL;
+        for (; bytes->name && !strcmp(bytes->name, name); bytes++) {
+            if ((int)strlen(bytes->sig) - 1 != e->nargs) continue;
+            int text = e->nargs > 1 && (e->args[1]->kind == EX_STR || e->args[1]->type->kind == TY_ARRAY || e->args[1]->type->kind == TY_SLICE);
+            if (!b || (bytes->sig[2] == 's') == text) b = bytes;
+        }
+        if (!b) {
+            diag(e->loc, !strcmp(name, "find") ? "find takes bytes and the byte or the text to look for, and where to begin if not at 0" :
+                         !strcmp(name, "count") ? "count takes the name of a struct, or bytes and the byte to count" :
+                         !strcmp(name, "find_any") || !strcmp(name, "skip") ? "%s takes bytes and a set of bytes, and where to begin if not at 0" : "%s takes two views of bytes", name);
+            return sig_type(bytes[-1].sig[0]);
+        }
+        for (int i = 0; i < e->nargs; i++)
+            if (!coerce(&e->args[i], sig_type(b->sig[i + 1])))
+                diag(e->args[i]->loc, "argument %d of %s must be %s, not %s", i + 1, name, type_str(sig_type(b->sig[i + 1])), type_str(e->args[i]->type));
+        e->bi = b;
+        return sig_type(b->sig[0]);
     }
     if (!strcmp(e->name, "count")) {
         Program *p = pool_schema();
