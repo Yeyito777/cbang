@@ -1360,7 +1360,8 @@ static void a_loop(Stmt *s) {
         }
         if (!again) {
             memset(&s->counted, 0, sizeof s->counted);
-            for (int p = 0; p < np && s->e && s->kind != ST_FOREACH; p++)
+            /* a `for` with nothing else in its condition: others are mostly over before what it takes to begin is worth it */
+            for (int p = 0; p < np && s->kind == ST_FOR && s->e && s->e->kind == EX_BINARY && is_cmp(s->e->op); p++)
                 if (w[p] && h->mode[p] == STEADY && !dead && place[p].cls == P_LOCAL && !place[p].depth && place[p].type->kind != TY_LONG && place[p].type->kind != TY_ULONG) {
                     Expr *to = end_of(s->e, p, by[p] > 0, w, &s->counted.strict);
                     if (!to || !by[p] || by[p] > INT32_MAX || by[p] < -INT32_MAX) continue;
