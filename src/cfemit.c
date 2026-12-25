@@ -763,7 +763,7 @@ char *cf_summary(CUnit *unit, const CEmit *opt) {
             continue;
         }
         buf_printf(&b, "T\t%s\t%c\t%d\t%d\t%d\t", k, g->kind == K_STRUCT ? 's' : 'u',
-                   (g->fixed || g->sized & SZ_OUTSIDE ? 1 : 0) | (g->packed ? 2 : 0) | (g->flexible ? 4 : 0) | (g->depth ? 8 : 0) | (g->sized & SZ_USED ? 32 : 0), g->pack, g->align_attr);
+                   (g->fixed || g->sized & SZ_OUTSIDE ? 1 : 0) | (g->packed ? 2 : 0) | (g->flexible ? 4 : 0) | (g->depth ? 8 : 0) | (g->sized & SZ_USED ? 32 : 0) | g->room << 16, g->pack, g->align_attr);
         body(&b, g, 0);
         buf_puts(&b, "\n");
     }

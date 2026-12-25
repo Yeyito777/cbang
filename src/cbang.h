@@ -359,7 +359,7 @@ void cb_layout(Program *p);     /* where everything lies in a program whose memo
 int64_t cb_type_layout(Type *t, int64_t *align);
 /* The size of a struct whose fields end at `end` and that cannot move once it
  * exists: with room for fields still to come. For C! (layout.c) and C (clayout.c). */
-int64_t cb_roomy_size(int64_t end, int64_t align);
+int64_t cb_roomy_size(int64_t end, int64_t align, int64_t min);
 #define CB_SAY_FIELD_TYPE "%s.%s cannot change from %s to %s while the program runs: something may point to a %s, so those that exist stay as they are. Give the field another name, or start the program again"
 #define CB_SAY_FIELD_ROOM "%s.%s does not fit into the %s structs that exist: something may point to them, so they stay as they are, with %lld bytes to spare, and this takes %lld. Start the program again for it"
 #define CB_SAY_GLOBAL_TYPE "global '%s' cannot change from %s to %s while the program runs: something may point to it, so it stays as it is. Use another name, or start the program again"

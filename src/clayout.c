@@ -88,7 +88,8 @@ void cl_read(LProg *p, const char *s) {
                 t = xalloc(sizeof *t);
                 t->key = key;
                 t->kind = k;
-                t->flags = kind == 'T' ? flags : 0;
+                t->flags = kind == 'T' ? flags & 0xffff : 0;
+                t->room = kind == 'T' ? flags >> 16 : 0;
                 t->pack = pack;
                 t->align_attr = al;
                 t->body = str(q, n);
@@ -220,14 +221,28 @@ static void place(LProg *p, int kind, LField *f, int n, int packed_all, int pack
 
 /* May it have room for members to come? The rule for how much is C!'s own
  * (layout.c). A size that is asserted is kept: so a program says a type is tight. */
-int cl_rows = 1;
-static int roomy(const LType *t) { if (!cl_rows && t->flags & LT_ROW) return 0; return t->flags & LT_HELD && !(t->flags & (LT_FIXED | LT_PACKED | LT_FLEX | LT_MULTI)) && !t->pack; }
+#define SPARE_MIN 32
+int cl_rows;             /* room for those in rows as well (for measuring) */
+static int roomy(const LType *t) { if (!cl_rows && !t->room && t->flags & LT_ROW) return 0; return t->flags & LT_HELD && !(t->flags & (LT_FIXED | LT_PACKED | LT_FLEX | LT_MULTI)) && !t->pack; }
 
-/* an array of the program can grow into what lies behind it */
-static int64_t room_for(const LVar *v) {
+/* an array of the program can grow into what lies behind it: half as much again, or a few */
+static int64_t room_for(LProg *p, const LVar *v) {
+    int64_t el, few;
+    int al;
     if (*v->sig != '[' || v->thread) return 0;
-    int64_t n = v->size / 4 < 16 ? 16 : v->size / 4;
-    return up(n > 16384 ? 16384 : n, 16);
+    sig_size(p, strchr(v->sig, ']') + 1, &el, &al);
+    few = el * 8 > 1024 ? 1024 / (el ? el : 1) * el : el * 8;
+    if (few < 16) few = 16;
+    int64_t n = v->size / 2 > 65536 ? 65536 : v->size / 2;
+    return up(n > few ? n : few, 16);
+}
+
+/* the bytes of a variable, with the room that its structs have */
+static void size_of(LProg *p, LVar *v) {
+    int64_t n;
+    int al;
+    sig_size(p, v->sig, &n, &al);
+    if (n > 0) v->size = n;
 }
 
 static int with_spares;
@@ -248,7 +263,10 @@ static void lay(LProg *p, LType *t) {
         for (int i = 0; i < t->nf; i++) { int64_t e = end_of(p, &t->f[i]); if (e > end) end = e; }
         end = up(end, 8) / 8;
         t->spare_at = end;
-        if (with_spares && roomy(t)) { int64_t size = cb_roomy_size(end, t->align); if (size > t->size) t->size = size; }
+        if (with_spares && roomy(t)) {
+            int64_t size = t->room ? up(end + t->room - 1, t->align) : cb_roomy_size(end, t->align, SPARE_MIN);
+            if (size > t->size) t->size = size;
+        }
         t->spare = t->size - end;
     }
 }
@@ -268,6 +286,18 @@ static void hold_sig(LProg *p, const char *s) {
         int n = read_body(s + 2, &f);
         for (int i = 0; i < n; i++) hold_sig(p, f[i].sig);
     }
+}
+
+/* There are many of these one behind the other, and of what is in them. */
+static void row_sig(LProg *p, const char *s);
+static void row(LProg *p, LType *t) {
+    if (!t || t->flags & LT_ROW) return;
+    t->flags |= LT_ROW;
+    for (int i = 0; i < t->nf; i++) row_sig(p, t->f[i].sig);
+}
+static void row_sig(LProg *p, const char *s) {
+    while (*s == '[') s = strchr(s, ']') + 1;
+    if (*s == '{') row(p, nmap_get(&p->tmap, key_in(s)));
 }
 
 /* does this function return cleared memory? */
@@ -306,7 +336,9 @@ static void dirty(LProg *p, LType *t, const char *where, int only_arrays) {
 
 void cl_settle(LProg *p, int spares) {
     with_spares = spares;
-    for (int i = 0; i < p->nrows; i++) { LType *t = nmap_get(&p->tmap, p->rows[i]); if (t) t->flags |= LT_ROW; }
+    for (int i = 0; i < p->nrows; i++) row(p, nmap_get(&p->tmap, p->rows[i]));
+    for (int i = 0; i < p->ntypes; i++)
+        for (int k = 0; k < p->types[i]->nf; k++) if (*p->types[i]->f[k].sig == '[') row_sig(p, p->types[i]->f[k].sig);
     for (int i = 0; i < p->nvars; i++) hold_sig(p, p->vars[i]->sig);
     for (int i = 0; i < p->ntypes; i++) if (p->types[i]->flags & LT_HELD) hold(p, p->types[i], 1);
     for (int i = 0; i < p->ntypes; i++) lay(p, p->types[i]);
@@ -321,9 +353,10 @@ void cl_settle(LProg *p, int spares) {
     }
     for (int i = 0; i < p->nvars; i++) {
         LVar *v = p->vars[i];
+        size_of(p, v);
         if (!v->cls && v->constant && nmap_get(&p->known, v->link)) v->cls = 2;
         v->define = v->cls != 0;
-        v->room = v->define ? room_for(v) : 0;
+        v->room = v->define ? room_for(p, v) : 0;
     }
     for (int i = 0; i < p->nfuncs; i++) p->funcs[i]->stub = p->funcs[i]->taken && p->funcs[i]->defined;
 }
@@ -698,8 +731,11 @@ int cl_against(LProg *now, LProg *was, LRefusal **out) {
     match_moved(now, was);
     for (int i = 0; i < now->nvars; i++) {
         LVar *v = now->vars[i], *w = v->old;
-        if (!w || (!w->cls && !v->cls)) continue;
-        if (!w->cls) continue;                      /* only now somebody keeps its address: from now on it has one place */
+        if (!w || !w->cls) {                        /* new; or only now somebody keeps its address: from now on it has one place */
+            size_of(now, v);
+            if (v->define) v->room = room_for(now, v);
+            continue;
+        }
         if (!v->cls) v->cls = w->cls;
         if (v->thread != w->thread) { refuse("variable", "%s moved into or out of thread-local storage; give it a new name", var_name(v->link)); continue; }
         int64_t cap = w->size + w->room;

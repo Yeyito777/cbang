@@ -82,6 +82,7 @@ struct CTag {
     CSym **members; int nmembers;
     CTy *ety;               /* the integer type of an enum */
     CTag *outer;            /* a tag defined inside another's members */
+    int room;               /* one more than the spare bytes it asks for, or 0 */
     int fixed;              /* its size is asserted somewhere */
     int sized;              /* SZ_* */
     int index;

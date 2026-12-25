@@ -24,7 +24,7 @@
 #include <unistd.h>
 
 /* raised with every change of what cfront.c, cfemit.c or clayout.c write */
-#define CF_VERSION "cf6"
+#define CF_VERSION "cf7"
 #define STATE "# " CF_VERSION "\n"
 
 typedef struct { const char *path; uint64_t hash; } Src;        /* path: within changeable/ */
@@ -296,7 +296,7 @@ static uint64_t read_dep(const CfBuild *b, const Unit *u) {
 static const char *pp_path(const CfBuild *b, const Unit *u) { return xfmt("%s/%s.i", b->tmp, hex(fnv1a(u->path, strlen(u->path), FNV_SEED))); }
 
 static int preprocess(CfBuild *b, Unit *u, int i) {
-    if (!sh(xfmt("cd '%s' && %s -E %s '%s' -o '%s' 2> '%s/%d.err'", b->dir, cc_name(), u->flags, u->path, pp_path(b, u), b->tmp, i))) return 0;
+    if (!sh(xfmt("cd '%s' && %s -E -D__CBANG__=1 %s '%s' -o '%s' 2> '%s/%d.err'", b->dir, cc_name(), u->flags, u->path, pp_path(b, u), b->tmp, i))) return 0;
     return -1;
 }
 

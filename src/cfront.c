@@ -505,7 +505,8 @@ static CSym *declare(CId *id, int kind, int st, CTy *ty, int tok) {
 }
 
 /* ---------- attributes ---------- */
-typedef struct { int packed, align, vec, weak, ctor, noreturn, constructor; CId *alias; int seen; CId *mode; } Attr;
+typedef struct { int packed, align, vec, weak, ctor, noreturn, constructor; CId *alias; int seen; CId *mode;     int room;               /* `cb_room(n)`: one more than n */
+} Attr;
 static CEx *cond_expr(void);
 static CEx *expr(void);
 static CEx *assign_expr(void);
@@ -543,6 +544,14 @@ static void attributes(Attr *at) {
                 expect(')');
                 continue;
             } else if (is_id("aligned")) at->align = 16;
+            else if (is_id("cb_room") && is_at(P + 1, '(')) {
+                P += 2;
+                int64_t v = const_int(cond_expr(), "how many bytes");
+                if (v < 0 || v > 16384) err_at(P, "cb_room is from 0 to 16384 bytes");
+                at->room = (int)v + 1;
+                expect(')');
+                continue;
+            }
             else if (is_id("vector_size") && is_at(P + 1, '(')) {
                 P += 2;
                 at->vec = (int)const_int(cond_expr(), "a vector's size");
@@ -712,6 +721,7 @@ static CTy *struct_spec(CTag **out) {
         attributes(&at);
         g->packed = at.packed;
         g->align_attr = at.align;
+        g->room = at.room;
         g->complete = 1;
         g->index = u->ntags;
         g->decl = cur_decl;

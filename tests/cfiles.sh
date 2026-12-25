@@ -291,6 +291,13 @@ static const Def defs[] = { { "a", V }, { "b", V + 1 }, { "c", V + 2 } };
 static const Def one = { "one", V }, two = { "two", V };
 static const struct { Def d[2]; } inside = { { { "x", V }, { "y", V } } };
 static const Def *def_held, *one_held, *inside_held;
+/* structs with room behind their members, in tables: one that is constant, and one that grows */
+typedef struct { long a[6]; const char *name; } Big;
+static const Big big[] = { { { V }, "0" }, { { V + 1 }, "1" }, { { V + 2 }, "2" }, { { V + 3 }, "3" } }, *big_held;
+static Big grows[4 + V / 20] = { { { 7 }, "first" } };
+/* hot: no room, though it is large enough for some */
+typedef struct { long a[8]; } __attribute__((cb_room(0))) Tight;
+static Tight tight = { { 1 } };
 static const Def *def_of(int i) { return &defs[i]; }
 static const Def *plain_of(int i) { return i ? &one : &two; }
 void where_tick(int n) {
@@ -300,8 +307,17 @@ void where_tick(int n) {
         def_held = def_of(1);
         one_held = plain_of(1);
         inside_held = &inside.d[1];
+        big_held = &big[3];
+        for (int i = 0; i < 4; i++) { MUST(grows[i].a[0], i ? 0 : 7); grows[i].a[5] = 5 + i; }
     }
     MUST(minus_held - minus, 1);
+    MUST(big_held - big, 3);
+    MUST(big_held->a[0], V + 3);
+    MUST(big_held->name[0], '3');
+    for (int i = 0; i < 4 + V / 20; i++) MUST(grows[i].a[5], i < 4 ? 5 + i : 0);
+    MUST(tight.a[0]++, n);
+    MUST(sizeof(Tight), 64);
+    MUST(sizeof(Big) > 56, 1);
     MUST((const char *)bytes_held - (const char *)bytes, sizeof(int));
     MUST(range_held >= range && range_held < range + 4, 1);
     MUST(first_held - &first[0], 1);
@@ -447,5 +463,35 @@ has "$out" 'note: count starts out differently now'
 [ "$(global errors)" = 0 ] || { cat "$d/err"; exit 1; }
 out=$("$CB" upgrade "$d" 2>&1) && { echo 'upgraded a program with C files'; exit 1; }
 has "$out" 'C files'
+stop
+
+# asleep until the C code's own descriptor has something
+rm -rf "$src"
+mkdir -p "$src"
+cat > "$src/main.cbang" <<'C'
+extern int wake_fd();
+extern int wake_take();
+int woken;
+int ticks;
+void init() { unsafe { tick_wait_fd(wake_fd()); } }
+void tick() { ticks++; unsafe { woken += wake_take(); } tick_wait(60000); }
+C
+cat > "$src/wake.c" <<'C'
+#include <pthread.h>
+#include <unistd.h>
+#include <fcntl.h>
+static int ends[2];
+static void *writer(void *arg) { for (int i = 0; i < 5; i++) { usleep(60000); if (write(ends[1], "x", 1) != 1) break; } return arg; }
+int wake_fd(void) {
+    pthread_t t;
+    if (pipe2(ends, O_NONBLOCK | O_CLOEXEC)) return -1;
+    pthread_create(&t, 0, writer, 0);
+    return ends[0];
+}
+int wake_take(void) { char c[8]; ssize_t n = read(ends[0], c, sizeof c); return n > 0 ? (int)n : 0; }
+C
+start --allow unsafe
+i=0
+until [ "$(global woken)" = 5 ]; do i=$((i+1)); [ "$i" -lt 100 ] || { echo "woken $(global woken) times"; exit 1; }; sleep .05; done
 stop
 echo "C files: ok"

@@ -400,6 +400,9 @@ only the checks that are asked for with `try` or `catch`. They are as fast as
 C, and as easy to crash. A program that has any runs only when it is started
 with `cbang --allow unsafe DIR`. See [UNSAFE.md](UNSAFE.md).
 
+Whole files of C can be part of a program too, `.c` and `.h` files beside the
+`.cbang` ones: see [CFILES.md](CFILES.md).
+
 ## The floor
 
 The floor is the fixed set of devices under every program. It knows nothing
@@ -554,6 +557,7 @@ sleeps no longer than what it has queued.
 | Function | |
 |---|---|
 | `tick_wait_us(us)` | the same in microseconds, for a time that is not in whole milliseconds |
+| `tick_wait_fd(fd)` | also wakes the program when something can be read from this file descriptor of its [C code](CFILES.md), or its epoll descriptor has news. It counts for every sleep from then on; -1 ends it |
 | `tick_wait_frame()` | until the display's next refresh, or until something happens if that comes first. For a program that sleeps when it is still and moves in step with the display when it is not. Where no display says when it refreshes, the clock stands in for it |
 | `tick_early()` | whether this tick came because something happened, before the time the last one asked for |
 | `refresh_us()` | the time between two of the display's refreshes, in microseconds (of a display at 60 Hz where there is none) |

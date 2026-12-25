@@ -108,6 +108,8 @@ finishes the file. The recorder never reads the desktop or microphone.
 - [Unsafe code](UNSAFE.md): pointers, C functions and no checks, at C's speed,
   for a program started with `--allow unsafe`. It can still be changed while it runs:
   what pointers in its memory may point to stays where it is.
+- [C files](CFILES.md): existing C as a part of a program, at C's speed and
+  changed while it runs like the rest.
 - Live swap between ticks: code-only swaps, automatic layout migration by
   field name, `migrate` functions for changed types, and refusal with nothing
   changed when a migration fails.

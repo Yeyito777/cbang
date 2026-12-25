@@ -27,6 +27,7 @@ struct LType {
     LField *f; int nf;
     const char *body;       /* as the summary has it */
     int64_t size; int align;
+    int room;               /* 0: none asked for; else one more than the bytes its source asks for */
     int64_t spare_at, spare;    /* unused bytes at its end, zero in every object */
     int laid;
     const char *dirty_at;   /* where memory of it comes from that may hold anything */

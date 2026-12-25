@@ -17,12 +17,14 @@
  * The running program's places are part of its schema text. */
 #include "cbang.h"
 
-#define SPARE_MIN 128       /* structs of this size and more get spare room, an eighth: smaller ones would be slower */
+#define SPARE_MIN 128       /* structs of this size and more get spare room: smaller ones would be slower */
 
 static int64_t up(int64_t v, int64_t a) { return (v + a - 1) / a * a; }
 
-int64_t cb_roomy_size(int64_t end, int64_t align) {
-    if (end < SPARE_MIN) return end ? up(end, align) : 1;
+/* An eighth, for structs of `min` bytes and more. C files give it to smaller ones too: they know which of
+ * their structs lie in rows, where every byte counts (clayout.c). */
+int64_t cb_roomy_size(int64_t end, int64_t align, int64_t min) {
+    if (end < min) return end ? up(end, align) : 1;
     return up(end + (end / 8 > 16 ? end / 8 : 16), align);
 }
 
@@ -132,7 +134,7 @@ static void lay(Program *p, StructDecl *sd) {
     if (!sd->pointed) return;
     int64_t align, end = natural(sd, &align);
     if (end >= SPARE_MIN && align < 8) align = 8;
-    sd->size = cb_roomy_size(end, align);
+    sd->size = cb_roomy_size(end, align, SPARE_MIN);
     sd->used = end;
     sd->align = (int)align;
     sd->laid = 1;
