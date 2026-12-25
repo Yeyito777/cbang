@@ -390,6 +390,13 @@ the remaining budget. An Error goes to `cbang errors` and the tick continues.
 Use an explicit `protect` list for a small group of globals that must stay
 consistent if the call fails.
 
+## Unsafe code
+
+`unsafe { }` and `unsafe` functions have pointers, call C functions, and make
+only the checks that are asked for with `try` or `catch`. They are as fast as
+C, and as easy to crash. A program that has any runs only when it is started
+with `cbang --allow unsafe DIR`. See [UNSAFE.md](UNSAFE.md).
+
 ## The floor
 
 The floor is the fixed set of devices under every program. It knows nothing

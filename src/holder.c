@@ -1029,13 +1029,32 @@ static int32_t h_asset_version(CbCtx *c, CbSlice name) {
 static int32_t h_assets_version(CbCtx *c) { (void)c; return assets ? assets->version : 0; }
 
 /* ---------- loading ---------- */
+static int unsafe_allowed;
+
+/* said by the library's .meta, before loading it runs any of its code */
+static int built_unsafe(const char *path) {
+    size_t n = strlen(path);
+    char *meta = n > 3 ? read_file(xfmt("%.*s.meta", (int)(n - 3), path), NULL) : NULL;
+    int is = meta && strstr(meta, "\nunsafe=1\n");
+    free(meta);
+    return is;
+}
+
 static int lib_open(const char *path, Lib *l, Buf *why) {
+    static const char refused[] = "this program has unsafe code, which can do anything you can: start it with --allow unsafe if you trust it";
+    if (!unsafe_allowed && built_unsafe(path)) { buf_puts(why, refused); return -1; }
     l->dl = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!l->dl) { buf_printf(why, "cannot load %s: %s", path, dlerror()); return -1; }
     const CbModule *(*get)(void) = (const CbModule *(*)(void))dlsym(l->dl, "cbang_module");
     if (!get) { buf_printf(why, "%s is not a cbang binary", path); dlclose(l->dl); return -1; }
     l->m = get();
-    if (l->m->abi != CB_ABI && !(l->m->abi == CB_ABI_WIDE && floor_level() >= CB_WIDE_LEVEL)) { buf_printf(why, "%s was built for a different cbang", path); dlclose(l->dl); return -1; }
+    int abi = l->m->abi & ~CB_ABI_UNSAFE;
+    if (abi != l->m->abi && !unsafe_allowed) {
+        buf_puts(why, refused);
+        dlclose(l->dl);
+        return -1;
+    }
+    if (abi != CB_ABI && !(abi == CB_ABI_WIDE && floor_level() >= CB_WIDE_LEVEL)) { buf_printf(why, "%s was built for a different cbang", path); dlclose(l->dl); return -1; }
     return 0;
 }
 
@@ -2549,6 +2568,7 @@ int cb_run(const char *dir, RunOpts *o) {
     wake_open();
     pty_allow(o->allow & CB_ALLOW_PTY);
     files_allowed = o->allow & CB_ALLOW_FILES;
+    unsafe_allowed = o->allow & CB_ALLOW_UNSAFE;
     desk_allow((o->allow & CB_ALLOW_CLIPBOARD) != 0);
     mic_allow((o->allow & CB_ALLOW_MICROPHONE) != 0);
     desk_args(o->argc, o->argv);

@@ -68,8 +68,8 @@ copy has its own window and memory, `apply` changes them all, and `DIR@2` names
 the second. With `--spare` too, a copy waits hidden, ready, for the next start to take: that
 one is there in milliseconds. What follows `--` is given to the program. `--allow pty` lets it
 start other programs in terminals of its own, `--allow clipboard` lets it read
-the clipboard, `--allow files` lets it read any file you can and `--allow microphone` lets it
-listen. `--hidden` starts it with its window
+the clipboard, `--allow files` lets it read any file you can, `--allow microphone` lets it
+listen and `--allow unsafe` runs its [unsafe code](UNSAFE.md), which can do anything you can. `--hidden` starts it with its window
 off the screen, for it to show itself, and `--bare` with an ordinary window that is all
 picture, for programs that are not games.
 
@@ -105,6 +105,9 @@ finishes the file. The recorder never reads the desktop or microphone.
 - [Checked migrations](MIGRATIONS.md) support explicit renames, pure helpers
   and read-only traversal of old objects. [Runtime upgrades](UPGRADE.md)
   preserve memory between compatible holders on the same machine.
+- [Unsafe code](UNSAFE.md): pointers, C functions and no checks, at C's speed,
+  for a program started with `--allow unsafe`. Memory never holds a pointer, so
+  such a program can still be changed while it runs.
 - Live swap between ticks: code-only swaps, automatic layout migration by
   field name, `migrate` functions for changed types, and refusal with nothing
   changed when a migration fails.
