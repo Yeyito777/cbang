@@ -640,12 +640,15 @@ void wipe(void *p, int n);
 void add16(unsigned char *a, const unsigned char *b, int n);
 int misc(int x);
 int said(char *out);
+const unsigned char *rest(const char *s);
 C
 cat > "$src/s.cbang" <<'C'
 include "s.h";
 include "stdio.h";
 struct Pair { int a; float b; }
 unsafe int says(const Pair& p, int& n, byte* out) { return snprintf(out, 20uL, "%d %g %d %s", p.a, p.b, n, "x"); }
+const byte BLANK[] = " \t\n\f\r";
+export const byte* rest(const byte[] s) else null { int at = skip(s, BLANK); const byte* p = null; if (at < len(s)) { unsafe { p = &s[at]; } } return p; }
 unsafe export int said(byte* out) { Pair p; p.a = 7; p.b = 1.5; int n = -3; return says(p, n, out); }
 export int letters(const byte[] s) else -1 { return len(s); }
 export int joined(const byte[] a, const byte[] b, int more) else -1 { return len(a) * 100 + len(b) * 10 + more; }
@@ -689,6 +692,7 @@ int main(void) {
     char line[20];
     int n = said(line);
     printf("%d %s\n", n, line);
+    if (*rest("\f\r\n two") != 't' || rest(" \f")) printf("rest\n");
     return 0;
 }
 C

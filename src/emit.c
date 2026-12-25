@@ -295,6 +295,27 @@ static const char *pair_type(Type *t) {
     }
 }
 
+/* The set of find_any and skip as a bit for each byte, when it is text or a constant table: not made at every
+ * call. Up to 4 are compared one by one instead (cb_scan_in in rt.h). */
+static int known_set(Expr *e, uint64_t has[4]) {
+    if (e->kind == EX_VIEW) e = e->a;
+    memset(has, 0, 4 * sizeof *has);
+    int n = 0;
+    if (e->kind == EX_IDENT && e->ident_kind == ID_TABLE && e->table->type->kind == TY_ARRAY && e->table->type->elem->kind == TY_BYTE) {
+        Init *in = e->table->table;
+        n = e->table->type->count;
+        if (in->e) e = in->e;
+        else for (int i = 0; i < in->n; i++) has[(in->items[i]->i & 255) >> 6] |= 1ull << (in->items[i]->i & 63);
+        if (n > (in->e ? in->e->ival : in->n)) has[0] |= 1;     /* those not written are 0 */
+    }
+    if (e->kind == EX_STR) {
+        const unsigned char *s = (const unsigned char *)e->name;
+        if (!n) n = (int)e->ival;
+        for (int64_t i = 0; i < e->ival; i++) has[s[i] >> 6] |= 1ull << (s[i] & 63);
+    }
+    return n > 4;
+}
+
 static void emit_call(Expr *e) {
     int id = ++label;
     if (e->is_print) {
@@ -448,7 +469,14 @@ static void emit_call(Expr *e) {
     O("({ ");
     Buf args = { 0 };
     buf_puts(&args, "");
+    uint64_t has[4];
+    int map = e->bi && e->bi->cfmt && (!strcmp(e->bi->name, "find_any") || !strcmp(e->bi->name, "skip")) && known_set(e->args[1], has);
     for (int i = 0; i < e->nargs; i++) {
+        if (map && i == 1) {
+            O("static const uint64_t __a%d_1[4] = { 0x%llxu, 0x%llxu, 0x%llxu, 0x%llxu }; ", id, (unsigned long long)has[0], (unsigned long long)has[1], (unsigned long long)has[2], (unsigned long long)has[3]);
+            buf_printf(&args, ", __a%d_1", id);
+            continue;
+        }
         if (e->bi && e->bi->sig[i + 1] == 'W') {
             buf_printf(&args, ", fn_%s", cb_cname(e->args[i]->fn->name));
             note_call(e->args[i]->fn);
@@ -467,6 +495,7 @@ static void emit_call(Expr *e) {
     if (e->bi && e->bi->cfmt) {
         char call[512];
         const char *fmt = e->type->kind == TY_DOUBLE || e->type->kind == TY_LONG ? (e->bi->wide_cfmt ? e->bi->wide_cfmt : e->bi->cfmt) : e->bi->cfmt;
+        if (map) fmt = xfmt("cb_%s_map%s", e->bi->name, strchr(fmt, '('));
         if (strstr(fmt, "%s")) snprintf(call, sizeof call, fmt, args.p);
         else snprintf(call, sizeof call, "%s", fmt);
         O("%s; })", call);

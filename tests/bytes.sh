@@ -48,6 +48,25 @@ void round(const byte[] v, const byte[] w, const byte[] s, int x, int from) {
     try is(starts_with(v, w) == (len(v) >= len(w) && try s_text(v, w, 0) == 0), 12);
     try is(ends_with(v, w) == (len(v) >= len(w) && try s_text(v, w, len(v) - len(w)) == len(v) - len(w)), 13);
 }
+/* sets that the compiler knows: written down, or a constant table */
+const byte BLANK[] = " \t\n\f\r";
+const byte SOME[] = { 0, 'A', 'B', 63, 64, 127, 128, 0xff };
+const byte FEW[8] = { 'A', [3] = 'C', 'D' };
+const byte PADDED[7] = "ABC";
+void with(const byte[] v, const byte[] s, int from, int any, int not) {
+    try is(any == try s_any(v, s, from, true), 14);
+    int k = try s_any(v, s, from < 0 ? 0 : from, false);
+    try is(not == (k < 0 ? len(v) : k), 15);
+}
+void known(const byte[] v, int from) {
+    try with(v, BLANK, from, find_any(v, BLANK, from), skip(v, BLANK, from));
+    try with(v, SOME, from, find_any(v, SOME, from), skip(v, SOME, from));
+    try with(v, FEW, from, find_any(v, FEW, from), skip(v, FEW, from));
+    try with(v, PADDED, from, find_any(v, PADDED, from), skip(v, PADDED, from));
+    try with(v, " \t\n\x0c\r\0\xfF\x80", from, find_any(v, " \t\n\x0c\r\0\xfF\x80", from), skip(v, " \t\n\x0c\r\0\xfF\x80", from));
+    try with(v, BLANK, 0, find_any(v, " \t\n\f\r"), skip(v, " \t\n\f\r"));
+    try is(find_any(v, "ABCDE") == try s_any(v, "ABCDE", 0, true), 16);
+}
 void init() { }
 int ticks;
 void tick() {
@@ -63,6 +82,9 @@ void tick() {
         int s = try next(500);
         try round(a[at:at + n], b[k:k + m], a[s:s + try next(8)], base + try next(letters), try next(60) - 5);
     }
+    for (int r = 0; r < 20; r++) { int at = try next(300); try known(a[at:at + try next(300)], try next(60) - 5); }
+    for (int i = 0; i < 600; i++) { try b[i] = try next(30) == 0 ? (byte)(try next(256)) : try BLANK[try next(5)]; }
+    for (int r = 0; r < 20; r++) { int at = try next(300); try known(b[at:at + try next(300)], try next(60) - 5); }
     if (ticks == 60) { print(wrong, tests > 30000); }
     if (ticks == 60) {
         byte name[16];
@@ -101,5 +123,6 @@ refuse 'find takes bytes and the byte or the text to look for' 'find(t);'
 refuse 'argument 2 of equal must be const byte[], not int' 'equal(t, 3);'
 refuse 'find_any takes bytes and a set of bytes' 'find_any(t, "ab", 1, 2);'
 refuse 'compare takes two views of bytes' 'compare(t);'
+refuse '\x takes two hex digits' 'equal(t, "\x4");'
 refuse 'count takes the name of a struct, or bytes and the byte to count' 'count(t, 1, 2);'
 echo "bytes: ok"

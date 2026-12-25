@@ -448,7 +448,7 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
     /* what C files are built to depends on what the running program has in memory */
     if (cfiles && from_code) h = fnv1a(from_code, strlen(from_code), h);
     res->has_c = cfiles != NULL;
-    if (nmains) { int me = (int)getpid(); h = fnv1a(&me, sizeof me, fnv1a(mains[0], strlen(mains[0]), h)); }      /* this run's alone */
+    if (nmains) { const char *me = process_name(); h = fnv1a(me, strlen(me), fnv1a(mains[0], strlen(mains[0]), h)); }      /* this run's alone */
     hash_hex(h, res->code_hash);
     strcpy(res->schema_hash, schema_hash);
     res->schema_changed = changed;
@@ -499,11 +499,11 @@ again:
     if (!cc) cc = "cc";
     /* the compiler's own files are this process's: two builds of one version at once (a start and
      * `cbang build`) each make their own, and the library is moved into place whole */
-    int me = (int)getpid();
-    char *err_path = xfmt("%s/%s.%d.err", bin, res->code_hash, me);
-    char *tmp_lib = xfmt("%s/%s.so.tmp%d", bin, res->code_hash, me);
+    const char *me = process_name();
+    char *err_path = xfmt("%s/%s.%s.err", bin, res->code_hash, me);
+    char *tmp_lib = xfmt("%s/%s.so.tmp%s", bin, res->code_hash, me);
     char *rt_path = xfmt("%s/rt.h", bin);
-    char *head_path = xfmt("%s/%s.%d.h", bin, res->code_hash, me);
+    char *head_path = xfmt("%s/%s.%s.h", bin, res->code_hash, me);
     const char *flags = xfmt(" -std=gnu11 %s -falign-functions=64 -fPIC -fwrapv -fno-strict-aliasing -fno-math-errno -w -fstack-usage", light ? "-O1" : "-O2");
     int nobj = 1, bad = write_file(rt_path, (const char *)cb_rt_h, cb_rt_h_len);
     CcJob *cj = NULL;
@@ -529,7 +529,7 @@ again:
         } else {
             bad |= write_file(head_path, head.p, head.n);
             for (int k = 0; k < nobj; k++) {
-                buf_printf(&cj[k].text, "#include \"%s.%d.h\"\n", res->code_hash, me);
+                buf_printf(&cj[k].text, "#include \"%s.%s.h\"\n", res->code_hash, me);
                 buf_putn(&cj[k].text, pcs[k].p, pcs[k].n);
             }
         }
@@ -549,10 +549,10 @@ again:
     const char *identity = bad ? NULL : cb_cc_identity(cc, flags, rt_path);
     for (int k = 0; k < nobj; k++) {
         CcJob *u = &cj[k];
-        if (!u->c) u->c = xfmt("%s/%s.%d.u%d.c", bin, res->code_hash, me, k);
-        u->o = xfmt("%s/%s.%d.u%d.o", bin, res->code_hash, me, k);
-        u->su = xfmt("%s/%s.%d.u%d.su", bin, res->code_hash, me, k);
-        u->err = xfmt("%s/%s.%d.u%d.err", bin, res->code_hash, me, k);
+        if (!u->c) u->c = xfmt("%s/%s.%s.u%d.c", bin, res->code_hash, me, k);
+        u->o = xfmt("%s/%s.%s.u%d.o", bin, res->code_hash, me, k);
+        u->su = xfmt("%s/%s.%s.u%d.su", bin, res->code_hash, me, k);
+        u->err = xfmt("%s/%s.%s.u%d.err", bin, res->code_hash, me, k);
         u->cmd = xfmt("%s%s -c '%s' -o '%s'", cc, flags, u->c, u->o);
         if (!identity) continue;
         CbSha sha;

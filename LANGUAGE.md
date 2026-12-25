@@ -227,8 +227,8 @@ try parse(packet[20:]);
 ```
 
 Text is an array of `byte`. A string literal is a `const byte[]`, and a
-character literal such as `'a'` is an `int`. In both, `\n`, `\r`, `\t`, `\e` (escape, 27), `\0`,
-`\\`, `\"` and `\'` stand for those characters:
+character literal such as `'a'` is an `int`. In both, `\n`, `\r`, `\t`, `\f`, `\e` (escape, 27), `\0`,
+`\\`, `\"` and `\'` stand for those characters, and `\x` with two hex digits for any byte (`\x7f`):
 
 ```c
 byte name[16];
