@@ -699,9 +699,13 @@ static int const_eval(Expr *e, CV *out, int quiet) {
         const char *op = e->op;
         if (!numeric(a.kind) || !numeric(b.kind)) break;
         int shift = !strcmp(op, "<<") || !strcmp(op, ">>");
-        if (unsign(a.kind)) { if (!shift) unsigned_const(a.kind, e->b, &b); }
-        else if (unsign(b.kind) && !shift) unsigned_const(b.kind, e->a, &a);
         out->kind = shift && (unsign(a.kind) || unsign(b.kind)) ? a.kind : common_kind(a.kind, b.kind);
+        /* As in common_number, a fitting constant only decides the type if there is no common one. */
+        if (out->kind == TY_BAD) {
+            if (unsigned_const(a.kind, e->b, &b)) out->kind = a.kind;
+            else if (unsigned_const(b.kind, e->a, &a)) out->kind = b.kind;
+            else break;
+        }
         if (unsign(out->kind)) {
             uint64_t x = (uint64_t)a.i, y = (uint64_t)b.i, r = 0;
             uint64_t bits = out->kind == TY_UINT ? 31 : 63;

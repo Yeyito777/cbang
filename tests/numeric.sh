@@ -177,6 +177,8 @@ cat > "$main" <<'X'
 const uint BASIS = 2166136261u;
 const ulong TOP = 0x8000000000000000uL;
 const uint ALL = 0xFFFFFFFF;
+const long COUNT = ALL + 1L;
+const long DELTA = 1L - ALL;
 struct Small { sbyte a = -5; short b = -300; ushort c = 65535; uint d = 4000000000u; ulong e = 18446744073709551615uL; short row[3]; }
 Small one; Small many[3];
 ushort text[8]; uint hashes[4]; ulong big; short n16 = 7;
@@ -191,6 +193,7 @@ void init() {
     short = 3;
     print("defaults", one.a, one.b, one.c, one.d, one.e, many[2].b);
     print("hash", try hash("hello"), BASIS, TOP, ALL);
+    print("mixed", COUNT, ALL + 1L, DELTA, 1L - ALL);
     uint u = 1; u -= 2; print("wrap", u, u + 2, u * 2, -5u, ~0u, u / 2, u % 10, u >> 28, u << 4, 1u << 33);
     ulong w = 0; w -= 1; print("wide", w, w / 3, w >> 60, w % 10, (long)w, TOP > 1, TOP / 2 > 1uL);
     int slots[] = {10, 20, 30, 40};
@@ -213,6 +216,7 @@ start
 out=$(cat "$d/out" "$d/err")
 has "$out" 'defaults -5 -300 65535 4000000000 18446744073709551615 -300'
 has "$out" 'hash 1335831723 2166136261 9223372036854775808 4294967295'
+has "$out" 'mixed 4294967296 4294967296 -4294967294 -4294967294'
 has "$out" 'wrap 4294967295 1 4294967294 4294967291 4294967295 2147483647 5 15 4294967280 2'
 has "$out" 'wide 18446744073709551615 6148914691236517205 15 5 -1 true true'
 has "$out" 'folded 1 20'
