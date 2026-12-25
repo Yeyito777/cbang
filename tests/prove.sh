@@ -123,6 +123,7 @@ int again_after_new(Node@ n) { try n.v = 1; try free n; Node@ m = try new Node; 
 int in_node(Node@ n, int i) { if (i >= 0 && i <= 4) { return try n.a[i]; } return -7; }
 int div_rest(int a, int b) { if (b <= 0) { return -7; } return try (a / b) + try (a % b); }
 int div(int a, int b) { if (b < 0) { return -7; } return try (a / b); }
+int div_in_place(int a, int b) { if (b < 0) { return -7; } try a /= b; try a %= b; return a; }
 int ok_table() { int t[8]; int s = 0; for (int i = 0; i < 8; i++) { try t[i] = 7 - i; } for (int i = 0; i < 8; i++) { s += try t[try t[i] & 7]; } return s; }
 int in_table(int x) { int t[8]; for (int i = 0; i < 8; i++) { try t[i] = i; } try t[3] = x; return try T[try t[3]]; }
 int gives(int x) { if (x > 15) { return 15; } if (x < 0) { return 0; } return x; }
@@ -235,6 +236,8 @@ in_node(m, 3) => 0 0
 in_node(m, 4) => OutOfBounds 0
 div_rest(7, 2) => 4 0
 div(7, 0) => DivByZero 0
+div_in_place(17, 5) => 3 0
+div_in_place(7, 0) => DivByZero 0
 ok_table() => 28 0
 in_table(15) => 20 0
 in_table(16) => OutOfBounds 0
