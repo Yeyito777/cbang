@@ -438,6 +438,35 @@ static void ee(Expr *e) {
     case EX_ADDR: O("(&("); ee(e->a); O("))"); break;
     case EX_DEREF: O("(*("); ee(e->a); O("))"); break;
     case EX_SIZEOF: O("((int32_t)sizeof(%s))", cdecl(e->cast_to, "")); break;
+    case EX_NEWMEM: {
+        int id = ++label;
+        const char *t = ctype(e->cast_to);
+        if (!cb_has_default(e->cast_to)) {
+            O("((%s *)__builtin_calloc((size_t)(", t);
+            ee(e->a);
+            O("), sizeof(%s)))", t);
+            break;
+        }
+        O("({ size_t __n%d = (size_t)(", id);
+        ee(e->a);
+        O("); %s *__m%d = __builtin_calloc(__n%d, sizeof(%s)); if (__m%d) for (size_t __i%d = 0; __i%d < __n%d; __i%d++) init_S_%s(&__m%d[__i%d]); __m%d; })",
+          t, id, id, t, id, id, id, id, id, e->cast_to->sd->name, id, id, id);
+        break;
+    }
+    case EX_RESIZE: {
+        int id = ++label;
+        Type *elem = e->type->elem;
+        O("({ size_t __o%d = (size_t)(", id);
+        ee(e->args[1]);
+        O("), __n%d = (size_t)(", id);
+        ee(e->args[2]);
+        O("); %s *__m%d = cb_resize(", ctype(elem), id);
+        ee(e->args[0]);
+        O(", __o%d, __n%d, sizeof(%s)); ", id, id, ctype(elem));
+        if (cb_has_default(elem)) O("if (__m%d) for (size_t __i%d = __o%d; __i%d < __n%d; __i%d++) init_S_%s(&__m%d[__i%d]); ", id, id, id, id, id, id, elem->sd->name, id, id);
+        O("__m%d; })", id);
+        break;
+    }
     case EX_INDEX:
         if (e->a->type->kind == TY_PTR) {
             O("(");
@@ -650,6 +679,7 @@ static void emit_core(Stmt *s) {
         break;
     }
     case ST_FREE: {
+        if (s->e->type->kind == TY_PTR) { O("__builtin_free((void *)("); ee(s->e); O("));"); break; }
         int id = ++label;
         O("{ CbHandle __h%d = ", id);
         ee(s->e);
@@ -875,6 +905,32 @@ static void es(Stmt *s) {
 }
 
 /* ---------- declarations ---------- */
+static int cmp_place(const void *a, const void *b) {
+    int64_t x = (*(Field *const *)a)->at, y = (*(Field *const *)b)->at;
+    return x < y ? -1 : x > y;
+}
+
+/* the fields of a struct with places of their own (layout.c), and what is between them */
+static void emit_laid(StructDecl *sd) {
+    Field **f = xalloc(sizeof *f * (size_t)(sd->nfields + 1));
+    if (sd->nfields) memcpy(f, sd->fields, sizeof *f * (size_t)sd->nfields);
+    qsort(f, (size_t)sd->nfields, sizeof *f, cmp_place);
+    int64_t at = 0;
+    int gap = 0;
+    for (int i = 0; i <= sd->nfields; i++) {
+        int64_t to = i < sd->nfields ? f[i]->at : sd->size, a;
+        if (to > at) O("    uint8_t _gap%d[%lld];\n", gap++, (long long)(to - at));
+        if (i == sd->nfields) break;
+        O("    %s;\n", cdecl(f[i]->type, xfmt("f_%s", cb_cname(f[i]->name))));
+        at = to + cb_type_layout(f[i]->type, &a);
+    }
+    O("} __attribute__((aligned(%d)));\n", sd->align);
+    O("_Static_assert(sizeof(%s) == %lld, \"%s: size\");\n", sname(sd), (long long)sd->size, sd->name);
+    for (int i = 0; i < sd->nfields; i++)
+        O("_Static_assert(offsetof(%s, f_%s) == %lld, \"%s.%s: place\");\n", sname(sd), cb_cname(f[i]->name), (long long)f[i]->at, sd->name, f[i]->name);
+    free(f);
+}
+
 static void emit_struct(StructDecl *sd) {
     if (sd->emitted) return;
     sd->emitted = 1;
@@ -884,10 +940,13 @@ static void emit_struct(StructDecl *sd) {
         if (t->kind == TY_STRUCT) emit_struct(t->sd);
     }
     O("%s {\n", sname(sd));
-    for (int i = 0; i < sd->nfields; i++)
-        O("    %s;\n", cdecl(sd->fields[i]->type, xfmt("f_%s", cb_cname(sd->fields[i]->name))));
-    if (!sd->nfields) O("    char _empty;\n");
-    O("};\n");
+    if (sd->laid) emit_laid(sd);
+    else {
+        for (int i = 0; i < sd->nfields; i++)
+            O("    %s;\n", cdecl(sd->fields[i]->type, xfmt("f_%s", cb_cname(sd->fields[i]->name))));
+        if (!sd->nfields) O("    char _empty;\n");
+        O("};\n");
+    }
     O("_Static_assert(sizeof(%s) <= %lldu, \"%s is larger than the checker counted\");\n", sname(sd), (long long)CB_MAX_TYPE_BYTES, sd->name);
     const char *pre = sd->is_old ? "O" : "S";
     O("static void init_%s_%s(%s *p) {\n    memset(p, 0, sizeof *p);\n", pre, sd->name, sname(sd));
@@ -929,6 +988,7 @@ static void field_kind(Type *t, const char **kind, int *ref) {
     case TY_USHORT: *kind = "CB_K_USHORT"; break;
     case TY_UINT: *kind = "CB_K_UINT"; break;
     case TY_ULONG: *kind = "CB_K_ULONG"; break;
+    case TY_PTR: *kind = "CB_K_PTR"; break;
     default: *kind = "CB_K_INT"; break;
     }
 }
@@ -1254,6 +1314,21 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
         O("    { %d, %d, \"%s\" },\n", r->type_index, r->field_index, r->from);
     }
     O("    { 0, 0, NULL }\n};\n");
+    if (p->pointers) {
+        O("static const uint8_t cb_stays[] = {");
+        for (int i = 0; i < p->nstructs; i++) O(" %d,", p->structs[i]->laid);
+        O(" 0 };\nstatic const uint8_t cb_pinned[] = {");
+        for (int k = 0; k < p->state->nfields; k++) O(" %d,", p->state->fields[k]->pinned);
+        O(" 0 };\nstatic const char cb_text[] =");
+        char *text = cb_schema_text(p), *line = text;
+        while (line && *line) {
+            size_t len = strcspn(line, "\n");
+            O("\n    \"%.*s\\n\"", (int)len, line);
+            line += len + (line[len] == '\n');
+        }
+        O(";\nconst CbPlaces cbang_places_v1 = { cb_text, cb_stays, cb_pinned };\n");
+        free(text);
+    }
     O("static int cb_init_entry(CbCtx *c) { return fn_init(c); }\n");
     O("static int cb_tick_entry(CbCtx *c) { return fn_tick(c); }\n");
     /* Optional, outside CbModule so code still loads into older holders. */
@@ -1266,7 +1341,7 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     }
     O("static const CbModule cb_module = {\n");
     if (p->migration_v2) from_hash = xfmt(CB_MIG_V2 "%s", from_hash);
-    O("    %s, \"%s\", \"%s\", \"%s\", \"%s\",\n", xfmt("%s%s", p->wide_schema ? "CB_ABI_WIDE" : "CB_ABI", p->uses_unsafe && p->more_kinds ? " | CB_ABI_UNSAFE | CB_ABI_KINDS" : p->uses_unsafe ? " | CB_ABI_UNSAFE" : p->more_kinds ? " | CB_ABI_KINDS" : ""), code_hash, source_hash, schema_hash, from_hash ? from_hash : "");
+    O("    %s, \"%s\", \"%s\", \"%s\", \"%s\",\n", xfmt("%s%s%s%s", p->wide_schema ? "CB_ABI_WIDE" : "CB_ABI", p->uses_unsafe ? " | CB_ABI_UNSAFE" : "", p->more_kinds ? " | CB_ABI_KINDS" : "", p->pointers ? " | CB_ABI_POINTERS" : ""), code_hash, source_hash, schema_hash, from_hash ? from_hash : "");
     O("    %d, cb_types, %d,\n", p->nstructs + 1 + p->nstorage, p->nstructs);
     O("    %d, cb_enums,\n", p->nenums);
     O("    %d,\n", p->ndepth);

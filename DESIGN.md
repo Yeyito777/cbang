@@ -28,7 +28,7 @@ below exists to keep the two cleanly separable.
 - **Memory holds data only.** No function pointers, closures, coroutines or
   anything else that is code-to-execute. Dispatch is an enum plus a switch.
 - **The runtime knows every reference.** No pointer arithmetic, casts between
-  pointer types or untagged unions outside unsafe code, and never in memory.
+  pointer types or untagged unions outside unsafe code.
   Objects are reached through checked handles.
 - **Arrays reach functions as views** that exist only for the duration of a
   call. A view cannot be stored or returned, so memory never points into memory.
@@ -53,9 +53,18 @@ below exists to keep the two cleanly separable.
 - It is marked where it is, `unsafe { }` or an `unsafe` function, and off
   unless whoever starts the program says `--allow unsafe`. Nothing changes for
   a program without it: not its rules, not the code it is compiled to.
-- **Memory still holds data only.** A pointer lives in a local variable or a
-  parameter, never in a struct or a global, so between ticks there are none. A
-  change can therefore move any memory while the program runs, as ever.
+- **Memory with pointers in it does not move.** (Dec 2026) At first memory
+  could hold none, only indexes, which cost a page engine's style matching a
+  quarter: one multiplication for each step from node to node. The other way was
+  to move memory and correct every pointer to it, which is exact only while
+  every pointer is known: not those a C library keeps, not tagged ones, not hash
+  tables ordered by address. A missed one is silent damage. Leaving memory where it is
+  has no such cases; what it costs is known when compiling, and refused there.
+  A program without pointers in memory keeps free layout changes.
+- The compiler decides where everything lies (`src/layout.c`), from the running
+  program's places, which are part of its schema text. The holder only checks.
+- `new T[n]` is C's `calloc`: a heap of our own would have to be better than
+  it to be worth its bugs, and C code must be able to free what it is given.
 - So it gives up the guarantee that no change crashes the program, and only
   that one: anything can still be changed while it runs.
 

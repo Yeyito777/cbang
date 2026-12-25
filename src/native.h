@@ -3,7 +3,6 @@
  * here looks into it. A swap gives the new library's functions to the stubs
  * that exist, and that is all of it. */
 #include "cfiles.h"
-#include <sys/mman.h>
 
 static const CbCFiles *cfiles_of(const Lib *l) {
     const CbCFiles *c = l->dl ? dlsym(l->dl, "cb_cfiles") : NULL;

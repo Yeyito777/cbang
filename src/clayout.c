@@ -200,13 +200,9 @@ static void place(LProg *p, int kind, LField *f, int n, int packed_all, int pack
     *size = up(up(max, 8) / 8, *align);
 }
 
-/* Room for members to come. None in what is passed in registers, and none
- * where a size is asserted: that is how a program says that a type is tight. */
-static int64_t spare_for(const LType *t) {
-    if (t->kind != 's' || !(t->flags & LT_HELD) || t->flags & (LT_FIXED | LT_PACKED | LT_FLEX | LT_MULTI) || t->pack || t->size <= 16) return 0;
-    int64_t n = t->size < 32 ? 8 : t->size < 64 ? 16 : t->size < 128 ? 32 : t->size / 4;
-    return up(n > 4096 ? 4096 : n, t->align > 8 ? t->align : 8);
-}
+/* May it have room for members to come? The rule for how much is C!'s own
+ * (layout.c). A size that is asserted is kept: so a program says a type is tight. */
+static int roomy(const LType *t) { return t->flags & LT_HELD && !(t->flags & (LT_FIXED | LT_PACKED | LT_FLEX | LT_MULTI)) && !t->pack; }
 
 /* an array of the program can grow into what lies behind it */
 static int64_t room_for(const LVar *v) {
@@ -232,9 +228,8 @@ static void lay(LProg *p, LType *t) {
         int64_t end = 0;
         for (int i = 0; i < t->nf; i++) { int64_t e = end_of(p, &t->f[i]); if (e > end) end = e; }
         end = up(end, 8) / 8;
-        int64_t more = with_spares ? spare_for(t) : 0;
         t->spare_at = end;
-        t->size += more;
+        if (with_spares && roomy(t)) { int64_t size = cb_roomy_size(end, t->align); if (size > t->size) t->size = size; }
         t->spare = t->size - end;
     }
 }
@@ -417,12 +412,11 @@ static void compare_type(LProg *now, LProg *was, LType *t) {
         if (*f->name) o = field_named(w->f, w->nf, f->name);
         else if (f->width < 0) { const char *inner = first_name(f->sig); for (int k = 0; k < w->nf && !o; k++) if (!*w->f[k].name && !strcmp(first_name(w->f[k].sig), inner)) o = &w->f[k]; }
         else continue;
-        if (o && o->gone && !(f->width == o->width && f->align == o->align && same_sig(now, was, f->sig, o->sig))) o = NULL;
         if (o) {
             if (f->width == o->width && f->align == o->align && same_sig(now, was, f->sig, o->sig)) { f->bit = o->bit; continue; }
-            if (*f->sig == '[' && *o->sig == '[' && atoll(f->sig + 1) > atoll(o->sig + 1)) refuse("array member", "%s.%s grew from %s to %s", name, f->name, say(o->sig), say(f->sig));
+            if (*f->sig == '[' && *o->sig == '[' && atoll(f->sig + 1) > atoll(o->sig + 1)) refuse("array member", CB_SAY_FIELD_TYPE, name, f->name, say(o->sig), say(f->sig), name);
             else if ((*f->sig == 's' || *f->sig == 'n') && *f->sig == *o->sig) refuse(*f->sig == 's' ? "inner struct" : "inner union", "the members inside %s.%s changed", name, *f->name ? f->name : "{ }");
-            else refuse("type", "%s.%s changed from %s to %s", name, f->name, say(o->sig), say(f->sig));
+            else refuse("type", CB_SAY_FIELD_TYPE, name, f->name, say(o->sig), say(f->sig), name);
             continue;
         }
         int64_t size;
@@ -437,17 +431,11 @@ static void compare_type(LProg *now, LProg *was, LType *t) {
         }
         int64_t to = up(at, al);
         if (al > w->align || to + size > end) {
-            refuse(w->size >= 128 ? "no room (large)" : "no room", "%s (%lld bytes) has no room for the new member %s (%lld bytes)", name, (long long)w->size, *f->name ? f->name : "{ }", (long long)size);
+            refuse(w->size >= 128 ? "no room (large)" : "no room", CB_SAY_FIELD_ROOM, name, *f->name ? f->name : "{ }", name, (long long)(end - at), (long long)size);
             continue;
         }
         f->bit = 8 * to;
         at = to + size;
-    }
-    for (int i = 0; i < w->nf; i++) {
-        LField g = w->f[i];
-        if (!*g.name || field_named(t->f, t->nf, g.name)) continue;
-        g.gone = 1;
-        PUSH(t->f, t->nf, g);
     }
     t->size = w->size;
     t->align = w->align;
@@ -506,7 +494,7 @@ int cl_against(LProg *now, LProg *was, LRefusal **out) {
         int64_t cap = w->size + w->room;
         if (!same_sig(now, was, v->sig, w->sig)) {
             if (*v->sig != '[' || *w->sig != '[' || !same_sig(now, was, strchr(v->sig, ']') + 1, strchr(w->sig, ']') + 1)) {
-                refuse("variable type", "%s changed from %s to %s; give it a new name", var_name(v->link), say(w->sig), say(v->sig));
+                refuse("variable type", CB_SAY_GLOBAL_TYPE, var_name(v->link), say(w->sig), say(v->sig));
                 continue;
             }
             int64_t el, n = atoll(v->sig + 1);
@@ -514,7 +502,7 @@ int cl_against(LProg *now, LProg *was, LRefusal **out) {
             sig_size(now, strchr(v->sig, ']') + 1, &el, &al);
             v->size = el * n;
             if (v->size > cap) {
-                refuse(v->constant ? "constant array" : "array", "%s grew from %s to %s, more than there is room for; give it a new name", var_name(v->link), say(w->sig), say(v->sig));
+                refuse(v->constant ? "constant array" : "array", CB_SAY_GLOBAL_TYPE, var_name(v->link), say(w->sig), say(v->sig));
                 continue;
             }
             if (v->size > w->size && v->inited) { v->again = 1; v->from = w->size; }
@@ -573,7 +561,7 @@ void cl_plan(LProg *p) {
         if (t->moved) {
             Buf b = { 0 };
             buf_printf(&b, "L\t%s\t%lld %d ", t->key, (long long)t->size, t->align);
-            for (int k = 0; k < t->nf; k++) if (!t->f[k].gone) buf_printf(&b, "%lld,", (long long)t->f[k].bit);
+            for (int k = 0; k < t->nf; k++) buf_printf(&b, "%lld,", (long long)t->f[k].bit);
             buf_puts(&b, "\n");
             t->plan = b.p;
         } else if (t->spare > 0 && t->nf) t->plan = xfmt("S\t%s\t%lld\n", t->key, (long long)t->spare);
@@ -581,11 +569,6 @@ void cl_plan(LProg *p) {
 }
 
 /* ---------- what a program runs with, in a file ---------- */
-static void put_body(Buf *b, const LField *f, int n, int gone) {
-    for (int i = 0; i < n; i++)
-        if (f[i].gone == gone) buf_printf(b, "%s\x1f%d\x1f%d\x1f%d\x1f%s\x1e", f[i].name, f[i].width, f[i].align, f[i].packed, f[i].sig);
-}
-
 char *cl_save(LProg *p) {
     Buf b = { 0 };
     buf_printf(&b, "H\t%d\n", p->threads);
@@ -594,10 +577,8 @@ char *cl_save(LProg *p) {
         LType *t = p->types[i];
         if (t->kind == 'e') { buf_printf(&b, "E\t%s\t%lld\t%s\n", t->key, (long long)t->size, t->body); continue; }
         buf_printf(&b, "T\t%s\t%c\t%d\t%d\t%d\t%lld\t%d\t%lld\t%lld\t%d\t", t->key, t->kind, t->flags, t->pack, t->align_attr, (long long)t->size, t->align, (long long)t->spare_at, (long long)t->spare, t->moved);
-        for (int gone = 0; gone < 2; gone++) for (int k = 0; k < t->nf; k++) if (t->f[k].gone == gone) buf_printf(&b, "%lld,", (long long)t->f[k].bit);
-        buf_printf(&b, "\t%s\t", t->body);
-        put_body(&b, t->f, t->nf, 1);
-        buf_puts(&b, "\n");
+        for (int k = 0; k < t->nf; k++) buf_printf(&b, "%lld,", (long long)t->f[k].bit);
+        buf_printf(&b, "\t%s\n", t->body);
     }
     for (int i = 0; i < p->nvars; i++) {
         LVar *v = p->vars[i];
@@ -633,11 +614,8 @@ LProg *cl_load(const char *s) {
                 t->spare = atoll(next_tab(&q));
                 t->moved = atoi(next_tab(&q));
                 const char *bits = next_tab(&q);
-                t->body = next_tab(&q);
+                t->body = str(q, (size_t)(eol - q));
                 t->nf = read_body(t->body, &t->f);
-                LField *gone;
-                int n = read_body(str(q, (size_t)(eol - q)), &gone);
-                for (int i = 0; i < n; i++) { gone[i].gone = 1; PUSH(t->f, t->nf, gone[i]); }
                 for (int i = 0; i < t->nf; i++) { t->f[i].bit = strtoll(bits, (char **)&bits, 10); if (*bits == ',') bits++; }
             }
             PUSH(p->types, p->ntypes, t);

@@ -24,7 +24,7 @@ reject() {
 reject 'first dimension' 'void init() { int x[*]; } void tick() {}'
 reject 'first dimension' 'struct S { int x[*]; } void init() {} void tick() {}'
 reject 'outside the array' 'int x[2][3]; void init() { x[0][3] = 4; } void tick() {}'
-reject 'in all dimensions' 'int x[5000][5000]; void init() {} void tick() {}'
+reject 'in all dimensions' 'int x[50000][50000]; void init() {} void tick() {}'
 reject 'contains itself' 'struct S { S x[2][3]; } void init() {} void tick() {}'
 reject 'indexing can fail' 'int x[*]; void init() { x[0] = 4; } void tick() {}'
 reject 'push can fail' 'int x[*]; void init() { push(x, 4); } void tick() {}'

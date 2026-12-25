@@ -94,6 +94,9 @@ struct Field {
     int64_t def_i;
     double def_f;
     int slot;               /* effects.c: its place in the struct that holds it */
+    int pinned;             /* a global: something may keep its address (1), or did in the running program */
+    int viewed;             /* a global passed as a view */
+    int64_t at;             /* where it lies, in a struct or globals with a layout of their own (layout.c) */
 };
 
 struct StructDecl {
@@ -104,6 +107,13 @@ struct StructDecl {
     int is_old;
     int index;              /* type index == pool index */
     int visiting, emitted;
+    int pointed;            /* something may point into one: it stays where it is, and what is in it too */
+    int viewed;             /* an array in one was passed as a view */
+    int uncleared;          /* its spare room may hold anything */
+    int laid;               /* layout.c gave its fields their places: `at`, size, align, used */
+    int64_t size, used;     /* used: the end of all it ever held; from there to size are zeros */
+    int align;
+    Loc uncleared_at;
     Func *migrate;
     StructDecl *renamed_from;
     NameMap fmap;           /* check.c: fields by name, for the first fmap_n fields */
@@ -136,7 +146,7 @@ struct Var {
 
 enum { EX_INT, EX_FLOAT, EX_BOOL, EX_NULL, EX_STR, EX_IDENT, EX_FIELD, EX_INDEX, EX_CALL,
        EX_UNARY, EX_BINARY, EX_CAST, EX_NEW, EX_TRY, EX_CATCH, EX_COND, EX_VIEW, EX_LONG, EX_DOUBLE,
-       EX_ADDR, EX_DEREF, EX_SIZEOF };
+       EX_ADDR, EX_DEREF, EX_SIZEOF, EX_NEWMEM, EX_RESIZE };
 enum { SP_NONE, SP_LEN, SP_COPY, SP_FILL, SP_PUSH, SP_RESIZE };
 enum { ID_VAR, ID_GLOBAL, ID_CONST, ID_ENUM, ID_ERR, ID_BUILTIN };
 
@@ -155,9 +165,10 @@ typedef struct Builtin {
 /* The floor only grows. A running game's holder has the floor it was started
  * with, so a program may use a function only if that holder has it. Levels up
  * to 5 predate this scheme. */
-#define CB_FLOOR_LEVEL 32
+#define CB_FLOOR_LEVEL 33
 #define CB_UNSAFE_LEVEL 32
 #define CB_KINDS_LEVEL 32       /* short, ushort, sbyte, uint and ulong in memory */
+#define CB_POINTERS_LEVEL 33    /* pointers in memory */
 #define CB_PHASE_LEVEL 17
 
 /* A struct, or all globals together, may be at most 1 GB. The layout tables
@@ -327,6 +338,11 @@ struct Program {
     int more_kinds;            /* short, ushort, sbyte, uint or ulong in memory */
     int uses_unsafe;           /* unsafe code or C functions: the holder asks for --allow unsafe */
     const char **links; int nlinks;    /* libraries named with `link` */
+    Program *running;          /* what `old` was, also while it is not compared with */
+    int pointers;              /* memory holds pointers: nothing they can point to moves */
+    int view_pointers;         /* a view is made a pointer somewhere */
+    int own_layout;            /* its memory is not laid out as on a fresh start */
+    int64_t state_used;        /* pointers: the end of all globals it ever had */
     int floor_needed;           /* the newest floor level any call needs */
     const char *floor_needed_by;
 };
@@ -339,6 +355,17 @@ const char *cb_cname(const char *name);
 void cb_check(Program *p, const char *entry_file);
 void cb_effects(Program *p);
 char *cb_schema_text(Program *p);
+void cb_layout(Program *p);     /* where everything lies in a program whose memory holds pointers */
+int64_t cb_type_layout(Type *t, int64_t *align);
+/* The size of a struct whose fields end at `end` and that cannot move once it
+ * exists: with room for fields still to come. For C! (layout.c) and C (clayout.c). */
+int64_t cb_roomy_size(int64_t end, int64_t align);
+#define CB_SAY_FIELD_TYPE "%s.%s cannot change from %s to %s while the program runs: something may point to a %s, so those that exist stay as they are. Give the field another name, or start the program again"
+#define CB_SAY_FIELD_ROOM "%s.%s does not fit into the %s structs that exist: something may point to them, so they stay as they are, with %lld bytes to spare, and this takes %lld. Start the program again for it"
+#define CB_SAY_GLOBAL_TYPE "global '%s' cannot change from %s to %s while the program runs: something may point to it, so it stays as it is. Use another name, or start the program again"
+StructDecl *cb_find_struct(Program *p, const char *name);
+Field *cb_find_field(StructDecl *sd, const char *name);
+int cb_has_default(Type *t);
 char *cb_emit(Program *p, const char *code_hash, const char *source_hash, const char *schema_hash, const char *from_hash);
 /* The same C laid out in up to max_units pieces of at least unit_min bytes (0:
  * any size), each after a CB_UNIT_MARK: everything before the first mark,

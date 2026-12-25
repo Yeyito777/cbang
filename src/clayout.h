@@ -11,7 +11,6 @@ typedef struct {
     int width, align, packed;
     const char *sig;        /* its type, see clayout.c */
     int64_t bit;            /* where it is, in bits */
-    int gone;               /* a member of an earlier version: its bytes stay its own */
 } LField;
 
 enum { LT_FIXED = 1,        /* something outside counts on its size */

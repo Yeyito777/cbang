@@ -220,7 +220,7 @@ static Program *load_program(const char *dir, const char *from_text, char **main
         old->is_old = 1;
         cb_parse(old, "(running program)", xstrdup(from_text));
         if (cb_nerrors) return NULL;
-        p->old = old;
+        p->old = p->running = old;
     }
     return p;
 }
@@ -331,6 +331,7 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
     if (!changed) p->old = NULL;    /* same layout: nothing to migrate */
 
     hash_hex(h, res->source_hash);
+    if (p->own_layout) h = fnv1a(schema_hash, 16, h);       /* the same source with other places is other code */
     if (changed) {
         h = fnv1a(from_schema, strlen(from_schema), h);
         if (with_migrate) h = fnv1a(migrate_src, strlen(migrate_src) + 1, h);
@@ -425,7 +426,7 @@ again:
         unit_o[k] = xfmt("%s/%s.%d.u%d.o", bin, res->code_hash, me, k);
         unit_su[k] = xfmt("%s/%s.%d.u%d.su", bin, res->code_hash, me, k);
         unit_err[k] = xfmt("%s/%s.%d.u%d.err", bin, res->code_hash, me, k);
-        cmds[k] = xfmt("%s -std=gnu11 -O2 -fPIC -fwrapv -fno-strict-aliasing -fno-math-errno -w -fstack-usage -c '%s' -o '%s'", cc, unit_c[k], unit_o[k]);
+        cmds[k] = xfmt("%s -std=gnu11 -O2 -falign-functions=64 -fPIC -fwrapv -fno-strict-aliasing -fno-math-errno -w -fstack-usage -c '%s' -o '%s'", cc, unit_c[k], unit_o[k]);
     }
     if (bad) diag(none, "cannot write into %s", bin);
     if (!bad) bad = run_cc_all(cmds, unit_err, nobj);

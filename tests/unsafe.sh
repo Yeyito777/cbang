@@ -37,12 +37,17 @@ accept() {
     out=$("$CB" check "$d" 2>&1) || { echo "unexpectedly refused: $1 $2"; echo "$out"; exit 1; }
 }
 
-# pointers live in unsafe code, and never in memory
+# pointers are followed and made in unsafe code only
 reject '' 'int a; int* p = null;' 'belongs in unsafe code'
 reject '' 'int a = 1; print((long)&a);' 'belongs in unsafe code'
-reject 'int* p;' '' 'memory cannot hold a pointer'
-reject 'struct A { int n; A* next; }' '' 'memory cannot hold a pointer'
-reject 'int f(int* p) { return 0; }' '' 'memory cannot hold a pointer'
+reject 'int* p;' 'print(p[0]);' 'belongs in unsafe code'
+reject 'struct A { int n; A* next; } A* first;' 'print(first.next.n);' 'belongs in unsafe code'
+reject 'struct A { int n; } A* first;' 'free first;' 'belongs in unsafe code'
+reject 'int* p;' 'p = new int[4];' 'belongs in unsafe code'
+reject 'int* p;' 'unsafe { p = new long[4]; }' 'cannot assign'
+reject 'int* p;' 'unsafe { p = new int[1.5]; }' 'whole number'
+reject 'int* p;' 'unsafe { p = resize(p, 1); }' 'growable'
+accept 'struct A { int n; A* next; } A* first; int f(A* p) { return p == null ? 0 : 1; }' 'A a; a.next = null; print(try f(first), first == null);'
 reject 'unsafe int f() { return 1; }' 'print(f());' 'calling f belongs in unsafe code'
 reject 'extern int getpid();' 'print(getpid());' 'calling getpid belongs in unsafe code'
 # what the types still say
@@ -98,7 +103,7 @@ unsafe int sum(const int* p, int n) {
 unsafe void bump(Pair* p, int by) { p.a += by; p.b = (long)p.a * 2; }
 unsafe Pair both(int a) { Pair p; p.a = a; p.b = a + 1; return p; }
 depth(5000) unsafe int fib(int n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }
-unsafe int div(int a, int b) { return a / b; }
+unsafe int div(int a, int b) { int r = 9; r %= 5; r /= 4; return a / b * r + a % 7; }
 unsafe int caught(int[] a, int i) { return a[i] catch -7; }
 unsafe int trunc_(double d) { return (int)d; }
 int ordinary(int i) { if (i > 3) { fail OutOfBounds; } return i; }

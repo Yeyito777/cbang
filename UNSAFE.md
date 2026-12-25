@@ -25,8 +25,8 @@ damage its memory, and a loop that does not end hangs it. It runs only in a
 program started with `cbang --allow unsafe DIR`; `check` and `build` work
 without that. A program with no unsafe code is not affected by any of this.
 
-It can be changed while it runs like all other code, and so can the layout of
-the memory it works on.
+It can be changed while it runs like all other code, and so can the memory it
+works on, with [limits](#changing-the-program-while-it-runs) where pointers are kept in it.
 
 ## Where
 
@@ -76,20 +76,59 @@ An array or a view is the address of its first element where a pointer is
 wanted, and text that of its first byte, with a zero after the last. `*(long*)&d`
 is the bits of `d`, and so is `double_bits(d)`; `bits_double(n)` goes back.
 
-**Memory cannot hold a pointer.** They are locals, parameters and results, never
-a field or a global, because a change that adds a field moves what they point
-to. Keep an index or a handle in memory and take the address where you use it:
+## Pointers in memory
+
+A field or a global can be a pointer. Reading and comparing one is ordinary
+code; following it is not.
 
 ```c
-struct Frame { int pc; int base; }     // where in `code` and `stack`
-...
-const int* pc = &code[f.pc];           // for as long as the loop runs
-...
-f.pc = (int)(pc - code);               // put away
+struct Node { Node* parent; Node* next; const byte* text; int tag; }
+Node* root;
+
+unsafe Node* node_new(Node* parent, int tag) {
+    Node* n = new Node[1];
+    n.parent = parent;
+    n.tag = tag;
+    return n;
+}
 ```
 
-This costs nothing that can be measured: the loop works on the locals. Memory
-that C hands out does not move; keep its address as a `long`.
+| | |
+|---|---|
+| `new T[n]` | room for `n`, as a `T*`: zeros, or the defaults a struct has. `null` if there is no memory |
+| `resize(p, from, to)` | the same with another length, perhaps elsewhere; what is added is new. `null` if there is no memory, and then `p` is as it was |
+| `free p;` | gives it back |
+
+This is C's `calloc`, `realloc` and `free`: just as fast, and C may free what
+`new T[n]` made. It does not count towards `CBANG_MEM_MB`. `new T` without a
+number is a [handle](LANGUAGE.md) to a pooled object, as ever.
+
+### Changing the program while it runs
+
+A change can move any memory as long as the runtime knows every reference
+to it. It cannot know every pointer. So in a program that has one in its
+memory **nothing a pointer may point to moves**: structs the program uses
+through a pointer, globals and pooled objects it takes the address of. The
+rest is as free as ever.
+
+- Code: anything.
+- A **new field** in such a struct goes into its spare room, wherever it is
+  written. A struct of 128 bytes or more has some, an eighth of its size; a
+  smaller one only what alignment leaves. It starts as zero in the structs that
+  exist, so it cannot have a default.
+- A field that is gone leaves a hole, and the others stay.
+- New globals: any. A global nothing points to can also change its type and
+  length.
+- Enums: new members at the end.
+
+What does not fit is refused by `apply`, which names it, and the program goes on
+as it was. Starting it again takes any change. A struct that memory from
+elsewhere is cast to (`(Node*)malloc(n)`) gets no new fields either while it
+runs, for nobody knows what lies in its spare room: use `new`.
+
+If nothing in memory is a pointer, a change can move everything, and `cbang
+upgrade` works. Indexes and handles do that; a chain of them costs about a
+quarter more time than a chain of pointers.
 
 ## C functions
 
@@ -104,8 +143,8 @@ extern int __builtin_ctz(int n);
 `extern` declares a C function by its name, `= "name"` one that goes by another
 name here. `link` names a library it is in; C's own needs none. Write the types
 as they are in C: `int`, `long`, `float`, `double`, `byte` (`char`), `bool`,
-`uint`, `ulong` (`size_t`), `short`, `ushort`, pointers, and structs with the same fields in the same order. A field that is a
-pointer there is a `long` here. Nothing compares the declaration with C's.
+`uint`, `ulong` (`size_t`), `short`, `ushort`, pointers, and structs with the same fields in the same order. Nothing compares the
+declaration with C's.
 `const char*` is `const byte*`. Text from C ends with a zero, as text here does
 when there is room for one.
 

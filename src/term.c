@@ -35,7 +35,7 @@
 typedef struct { uint8_t *p; size_t cap, at, n; } Queue;    /* the bytes are p[at .. at + n) */
 
 static int on, in_fd = -1, out_fd = -1, wake[2] = { -1, -1 };
-static struct termios before;
+static struct termios before, raw;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;      /* guards the queues and the two flags after them */
 static pthread_cond_t more = PTHREAD_COND_INITIALIZER, drained = PTHREAD_COND_INITIALIZER;
 static Queue typed, shown;
@@ -44,6 +44,10 @@ static uint8_t end_text[END_CAP];
 static volatile sig_atomic_t end_n;
 static int restored;
 static uint64_t bytes_in, bytes_out;
+static int held;                /* under mu: the shell has the terminal, nothing is written */
+static int32_t resumes;
+static pthread_mutex_t stopping = PTHREAD_MUTEX_INITIALIZER;
+static volatile sig_atomic_t stop_wanted, continued;
 
 static size_t queue_put(Queue *q, const uint8_t *src, size_t n, size_t max) {
     if (n > max - q->n) n = max - q->n;
@@ -71,14 +75,17 @@ static void queue_drop(Queue *q, size_t n) {
 /* ---- giving it back ---- */
 
 /* Everything here is allowed in a signal handler. */
-static void give_back(void) {
-    if (__atomic_exchange_n(&restored, 1, __ATOMIC_SEQ_CST)) return;
+static void leave(void) {
     for (int at = 0; at < end_n; ) {
         ssize_t n = write(out_fd, end_text + at, (size_t)(end_n - at));
         if (n > 0) at += (int)n;
         else if (n == 0 || errno != EINTR) break;
     }
     tcsetattr(in_fd, TCSANOW, &before);
+}
+
+static void give_back(void) {
+    if (!__atomic_exchange_n(&restored, 1, __ATOMIC_SEQ_CST)) leave();
 }
 
 static void on_crash(int sig) {
@@ -92,6 +99,60 @@ static void on_resize(int sig) {
     int e = errno;
     if (write(wake[1], "", 1) < 0) { }
     errno = e;
+}
+
+static void on_stop(int sig) { stop_wanted = 1; on_resize(sig); }
+static void on_continue(int sig) { continued = 1; on_resize(sig); }
+
+static void handle(int sig, void (*fn)(int)) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler = fn;
+    sa.sa_flags = SA_RESTART;
+    sigaction(sig, &sa, NULL);
+}
+
+/* what the program has written is on the terminal, or a second has passed; with mu held */
+static void drain(void) {
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += 1;
+    while ((shown.n || writing) && !gone)
+        if (pthread_cond_timedwait(&drained, &mu, &until)) break;
+}
+
+/* It is the program's again. What it wrote for the screen it no longer has is dropped: it draws anew. */
+static void take(void) {
+    continued = 0;
+    tcsetattr(in_fd, TCSANOW, &raw);
+    pthread_mutex_lock(&mu);
+    shown.n = shown.at = 0;
+    held = 0;
+    resumes++;
+    pthread_cond_signal(&more);
+    pthread_mutex_unlock(&mu);
+    cb_notify();
+}
+
+/* The shell gets the terminal as if the program had ended, and the program
+ * stops, with whatever started it, until the shell lets it go on. */
+static void suspend(void) {
+    pthread_mutex_lock(&stopping);
+    pthread_mutex_lock(&mu);
+    drain();
+    held = 1;
+    pthread_mutex_unlock(&mu);
+    leave();
+    handle(SIGTSTP, SIG_DFL);
+    continued = 0;
+    kill(0, SIGTSTP);
+    /* The signal may take a moment to arrive. It never does where no shell could continue the program: then it just goes on. */
+    for (int i = 0; i < 50 && !continued; i++) nanosleep(&(struct timespec){ 0, 10000000 }, NULL);
+    handle(SIGTSTP, on_stop);
+    stop_wanted = 0;
+    take();
+    pthread_mutex_unlock(&stopping);
 }
 
 /* ---- its two threads ---- */
@@ -121,6 +182,11 @@ static void *read_main(void *arg) {
         if (select((in_fd > wake[0] ? in_fd : wake[0]) + 1, &rd, NULL, NULL, NULL) < 0) { if (errno == EINTR) continue; break; }
         if (FD_ISSET(wake[0], &rd)) {
             while (read(wake[0], buf, 64) == 64) { }
+            if (stop_wanted) suspend();
+            else if (continued && !pthread_mutex_trylock(&stopping)) {      /* stopped by SIGSTOP: the shell may have changed its modes */
+                if (continued) take();
+                pthread_mutex_unlock(&stopping);
+            }
             cb_notify();                /* a new size; or room to read again, which wakes nobody who sleeps */
         }
         if (!FD_ISSET(in_fd, &rd)) continue;
@@ -141,7 +207,7 @@ static void *write_main(void *arg) {
     static uint8_t buf[65536];
     pthread_mutex_lock(&mu);
     for (;;) {
-        while (!shown.n) { pthread_cond_broadcast(&drained); pthread_cond_wait(&more, &mu); }
+        while (!shown.n || held) { pthread_cond_broadcast(&drained); pthread_cond_wait(&more, &mu); }
         size_t n = shown.n < sizeof buf ? shown.n : sizeof buf;
         int full = shown.n > sizeof buf;
         memcpy(buf, shown.p + shown.at, n);
@@ -196,10 +262,10 @@ int term_open(const char *dir) {
     sigemptyset(&sa.sa_mask);
     sa.sa_handler = on_crash;
     for (size_t i = 0; i < sizeof serious / sizeof *serious; i++) sigaction(serious[i], &sa, NULL);
-    sa.sa_handler = on_resize;
-    sa.sa_flags = SA_RESTART;
-    sigaction(SIGWINCH, &sa, NULL);
-    struct termios raw = before;
+    handle(SIGWINCH, on_resize);
+    handle(SIGTSTP, on_stop);
+    handle(SIGCONT, on_continue);
+    raw = before;
     raw.c_iflag &= ~(tcflag_t)(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
     raw.c_oflag &= ~(tcflag_t)OPOST;
     raw.c_lflag &= ~(tcflag_t)(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
@@ -219,12 +285,8 @@ int term_open(const char *dir) {
  * most, then the terminal is the shell's again. */
 void term_shutdown(void) {
     if (!on) return;
-    struct timespec until;
-    clock_gettime(CLOCK_REALTIME, &until);
-    until.tv_sec += 1;
     pthread_mutex_lock(&mu);
-    while ((shown.n || writing) && !gone)
-        if (pthread_cond_timedwait(&drained, &mu, &until)) break;
+    drain();
     shown.n = shown.at = 0;
     pthread_mutex_unlock(&mu);
     give_back();
@@ -297,6 +359,16 @@ static int t_at_end(CbCtx *c, CbSlice data, int32_t n) {
     return 0;
 }
 
+static void t_suspend(CbCtx *c) { (void)c; if (on) suspend(); }
+
+static int32_t t_resumes(CbCtx *c) {
+    (void)c;
+    pthread_mutex_lock(&mu);
+    int32_t n = resumes;
+    pthread_mutex_unlock(&mu);
+    return n;
+}
+
 int term_in_use(void) { return on; }
 
 void term_stats(Buf *b) {
@@ -315,4 +387,6 @@ void term_fill_host(CbHost *h) {
     h->term_write = t_write;
     h->term_queued = t_queued;
     h->term_at_end = t_at_end;
+    h->term_suspend = t_suspend;
+    h->term_resumes = t_resumes;
 }

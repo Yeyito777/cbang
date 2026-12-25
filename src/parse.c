@@ -38,6 +38,12 @@ static const char *expect_ident(const char *what) {
     return "_error_";
 }
 
+static int64_t take_int(void) {
+    if (panic_stop) return 0;
+    if (peek()->kind != T_INT) { diag(peek()->loc, "expected a number but found '%s'", peek()->text); panic_stop = 1; return 0; }
+    return advance()->ival;
+}
+
 static const char *qualified(const char *name) {
     if (!accept("::")) return name;
     return xfmt("%s::%s", name, expect_ident("a member name"));
@@ -166,6 +172,12 @@ static Type *parse_array_suffix(Type *base, int local, int global) {
     }
     *next = base;
     return result;
+}
+
+/* `new T[n]`, for unsafe code: n of any type, beside `new Struct` for a handle */
+static int new_memory(void) {
+    Token *t = peek(), *n = peekn(1);
+    return is_type_kw(t) || (t->kind == T_IDENT && (is_tok(n, "[") || is_tok(n, "*") || (is_tok(n, "@") && (is_tok(peekn(2), "[") || is_tok(peekn(2), "*")))));
 }
 
 static int starts_decl(void) {
@@ -372,6 +384,14 @@ static Expr *parse_unary(void) {
         return e;
     }
     if (accept("new")) {
+        if (new_memory()) {
+            Expr *e = new_expr(EX_NEWMEM, t->loc);
+            e->cast_to = parse_type();
+            expect("[");
+            e->a = parse_expr();
+            expect("]");
+            return e;
+        }
         Expr *e = new_expr(EX_NEW, t->loc);
         e->name = expect_ident("a struct name after 'new'");
         e->name = pool_type(e->name, t->loc);
@@ -717,6 +737,14 @@ static void parse_struct(void) {
     sd->loc = peek()->loc;
     sd->name = expect_ident("a struct name");
     sd->is_old = prog->is_old;
+    if (sd->is_old && !at("{")) {       /* `struct Node fixed SIZE USED ALIGN {`: one that stays where it is */
+        expect_ident("fixed");
+        sd->laid = sd->pointed = 1;
+        sd->size = take_int();
+        sd->used = take_int();
+        sd->align = (int)take_int();
+        sd->uncleared = accept("!");
+    }
     expect("{");
     while (!panic_stop && !at("}") && peek()->kind != T_EOF) {
         Field *f = xalloc(sizeof *f);
@@ -727,6 +755,7 @@ static void parse_struct(void) {
         f->type = parse_array_suffix(ty, 0, 0);
         if (at("=") && is_tok(peekn(1), "{")) { diag(peek()->loc, "a field's array cannot be given values here; fill it after `new`"); panic_stop = 1; break; }
         if (accept("=")) f->def = parse_expr();
+        if (sd->laid && accept("@")) f->at = take_int();
         expect(";");
         PUSH(sd->fields, sd->nfields, f);
     }
@@ -833,6 +862,13 @@ static void parse_toplevel(void) {
         return;
     }
     if (accept("struct")) { parse_struct(); return; }
+    if (prog->is_old && ident_is(t, "fixed") && peekn(1)->kind == T_INT) {      /* `fixed USED;`: globals that stay where they are */
+        advance();
+        prog->pointers = 1;
+        prog->state_used = take_int();
+        expect(";");
+        return;
+    }
     if (accept("enum")) { parse_enum(); return; }
     if (accept("error")) {
         do {
@@ -844,7 +880,8 @@ static void parse_toplevel(void) {
         expect(";");
         return;
     }
-    if (accept("const")) {
+    int const_pointer = at("const") && is_tok(peekn(is_tok(peekn(2), "@") ? 3 : 2), "*");     /* a global `const T* p` */
+    if (!const_pointer && accept("const")) {
         ConstDecl *cd = xalloc(sizeof *cd);
         cd->type = parse_type();
         cd->loc = peek()->loc;
@@ -904,7 +941,7 @@ static void parse_toplevel(void) {
         is_extern = ident_is(advance(), "extern");
         prog->uses_unsafe = 1;
     }
-    if (!is_type_kw(peek()) && peek()->kind != T_IDENT && !(is_unsafe && at("const"))) {
+    if (!is_type_kw(peek()) && peek()->kind != T_IDENT && !((is_unsafe || const_pointer) && at("const"))) {
         diag(t->loc, "expected a declaration but found '%s'", t->text);
         panic_stop = 1;
         return;
@@ -990,6 +1027,10 @@ static void parse_toplevel(void) {
         return;
     }
     if (accept("=")) g->def = parse_expr();
+    if (prog->is_old && prog->pointers && accept("@")) {
+        g->at = take_int();
+        g->pinned = accept("!");
+    }
     expect(";");
     PUSH(prog->globals, prog->nglobals, g);
 }

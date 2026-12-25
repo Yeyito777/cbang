@@ -171,7 +171,7 @@ void tick() { a = b; }
 X
 
 reject "bad array length does not cascade" "1 error" <<'X'
-int a[100000000];
+int a[1000000000];
 void init() { }
 void tick() { a[5] = 1; }
 X

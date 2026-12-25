@@ -99,7 +99,7 @@ Everything starts zeroed unless it has a default. Only number, `bool`,
 enum and `Error` fields can have defaults; locals can use
 array initializers. Initialize composite state in setup code.
 
-Limits: a fixed array has at most 16,777,216 elements; a struct, or all globals
+Limits: a fixed array has at most 134,217,728 elements; a struct, or all globals
 together, at most 1 GB, counted as laid out (a `byte` or `bool` is one byte,
 an `int`, `float`, enum or `Error` four, a handle, `long` or `double` eight, with the padding
 between fields); pools together 1 GB (`CBANG_MEM_MB`); the stack 60 MiB (6 MiB on holders before level 18).
@@ -1140,6 +1140,8 @@ Time is real and `play` can be heard. `print` and what cbang itself says go to
 | `term_write(data, n)` | *can fail.* Show `n` bytes; returns how many were taken (all, until 48 MB wait to be shown). Never waits |
 | `term_queued()` | how many bytes have not reached the terminal yet. A program that draws often holds a frame back while the last one is still on its way; it is woken when they have gone, if there were many |
 | `term_at_end(data, n)` | *can fail.* Bytes to send last, however the program ends, a crash included, 4096 at most: show the cursor again, leave the other screen |
+| `term_suspend()` | what Ctrl+Z does elsewhere: the terminal is the shell's as at the end, `term_at_end` included, and the program stops until the shell continues it |
+| `term_resumes()` | how often it was continued. When this changes the program's screen is gone: write again what `init` wrote, and draw all of it. `kill -TSTP` stops a program the same way |
 
 When it ends, the terminal gets the settings it had. If the terminal goes away, the
 program ends as if its window had been closed.

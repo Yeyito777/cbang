@@ -24,7 +24,7 @@
 #include <unistd.h>
 
 /* raised with every change of what cfront.c, cfemit.c or clayout.c write */
-#define CF_VERSION "cf1"
+#define CF_VERSION "cf2"
 
 typedef struct { const char *path; uint64_t hash; } Src;        /* path: within changeable/ */
 typedef struct {

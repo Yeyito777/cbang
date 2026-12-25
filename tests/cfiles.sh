@@ -69,7 +69,7 @@ struct Obj {
 #endif
     Kind kind;
     int (*step)(Obj *, int);
-#if V % 10 >= 5
+#if V % 10 >= 5 && V < 80
     int comes_and_goes;
 #endif
 #if V >= 20
@@ -80,6 +80,7 @@ struct Obj {
     int retired;
 #endif
     long calls;
+    long pad[50];                       /* a large one: with room for a few more */
     char tail[13];
 #if V >= 80
     short pair[2];
@@ -152,7 +153,7 @@ static const Op ops[] = {
 };
 static const Op *kept;                  /* into whichever table was there first */
 static int (*kept_fn)(int);
-static int grid[10 + V / 8];
+static int grid[64 + V / 8];
 static const char *names[] = { "a", "b", "c",
 #if V >= 25
     "d",
@@ -252,7 +253,7 @@ int work_tick(int n) {
     MUST(kept->fn(1), 1 + V);
     MUST(strcmp(kept->name, "ver"), 0);
     for (int i = 0; i < 10; i++) MUST(grid[i], i * i);
-    for (int i = 10; i < 10 + V / 8; i++) { if (grid[i] && grid[i] != 5) wrong("new elements", i, grid[i]); grid[i] = 5; }
+    for (int i = 64; i < 64 + V / 8; i++) { if (grid[i] && grid[i] != 5) wrong("new elements", i, grid[i]); grid[i] = 5; }
     for (size_t i = 0; i < sizeof names / sizeof *names; i++) MUST(names[i][0], 'a' + i);
     Op sorted[sizeof ops / sizeof *ops];
     memcpy(sorted, ops, sizeof ops);
@@ -302,13 +303,13 @@ refused() {     # file, sed script, a part of what is said
     has "$out" 'the running program is unchanged'
     cp "$d/good/$1" "$src/$1"
 }
-refused work/obj.h 's/    long calls;/    double calls;/' 'Obj.calls changed from long to double'
-refused work/obj.h 's/char tail\[13\]/char tail[500]/' 'Obj.tail grew from char[13] to char[500]'
-refused work/obj.h 's/    unsigned magic;/    unsigned magic; char big[300];/' 'has no room for the new member big'
+refused work/obj.h 's/    long calls;/    double calls;/' 'Obj.calls cannot change from long to double'
+refused work/obj.h 's/char tail\[13\]/char tail[500]/' 'Obj.tail cannot change from char[13] to char[500]'
+refused work/obj.h 's/    unsigned magic;/    unsigned magic; char big[300];/' 'Obj.big does not fit into the Obj structs that exist'
 refused work/obj.h 's/K_ONE, K_TWO/K_TWO, K_ONE/' 'have other values than before'
-refused work/obj.h 's/int (\*step)(Obj \*, int)/int (*step)(Obj *, long)/; s/int, int (\*step)(Obj \*, int)/X/' 'step'
-refused work/main.c 's/static long ticks_seen/static int ticks_seen/' 'ticks_seen changed from long to int'
-refused work/main.c 's/static int grid\[/static int grid[9000 + /' 'grid grew'
+refused work/main.c 's/static int op_dec(int x)/static int op_dec(long x)/' 'op_dec is called through pointers'
+refused work/main.c 's/static long ticks_seen/static int ticks_seen/' "global 'ticks_seen' cannot change from long to int"
+refused work/main.c 's/static int grid\[/static int grid[9000 + /' "global 'grid' cannot change"
 refused work/main.c 's/int work_errors(void) { return bad; }/int work_errors(void) { return bad + nowhere(); }/' 'nowhere is used but is nowhere'
 refused work/main.c 's/int work_errors(void) { return bad; }/int work_errors(void) { return bad + ; }/' 'main.c'
 [ "$(global errors)" = 0 ] || { cat "$d/err"; exit 1; }

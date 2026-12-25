@@ -37,7 +37,7 @@ FEATURES += -DCB_AVCODEC $(shell pkg-config --cflags libavcodec libavutil)
 endif
 endif
 
-SRC = src/main.c src/util.c src/lex.c src/parse.c src/modules.c src/check.c src/emit.c src/cfront.c src/cfemit.c src/clayout.c src/cfiles.c src/compile.c src/holder.c src/floor.c src/assets.c src/gpu_cuda.c src/net.c src/effects.c src/keys.c src/pty.c src/term.c src/desk.c src/decode.c src/opus.c src/sound.c src/speaker.c src/mic.c
+SRC = src/main.c src/util.c src/lex.c src/parse.c src/modules.c src/check.c src/layout.c src/emit.c src/cfront.c src/cfemit.c src/clayout.c src/cfiles.c src/compile.c src/holder.c src/floor.c src/assets.c src/gpu_cuda.c src/net.c src/effects.c src/keys.c src/pty.c src/term.c src/desk.c src/decode.c src/opus.c src/sound.c src/speaker.c src/mic.c
 ifeq ($(UNAME_S),Darwin)
 SRC += src/paste_mac.m src/menu_mac.m
 LIBS += -framework AppKit -framework ImageIO -framework CoreGraphics

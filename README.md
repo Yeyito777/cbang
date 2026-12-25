@@ -106,8 +106,8 @@ finishes the file. The recorder never reads the desktop or microphone.
   and read-only traversal of old objects. [Runtime upgrades](UPGRADE.md)
   preserve memory between compatible holders on the same machine.
 - [Unsafe code](UNSAFE.md): pointers, C functions and no checks, at C's speed,
-  for a program started with `--allow unsafe`. Memory never holds a pointer, so
-  such a program can still be changed while it runs.
+  for a program started with `--allow unsafe`. It can still be changed while it runs:
+  what pointers in its memory may point to stays where it is.
 - Live swap between ticks: code-only swaps, automatic layout migration by
   field name, `migrate` functions for changed types, and refusal with nothing
   changed when a migration fails.

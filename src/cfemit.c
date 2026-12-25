@@ -663,7 +663,7 @@ char *cf_summary(CUnit *unit, const CEmit *opt) {
     int threads = 0;
     for (int i = 0; i < u->nfuncs; i++) {
         CSym *f = u->funcs[i];
-        if (!strcmp(f->id->s, "pthread_create") && f->nuse) threads = 1;
+        if (f->refd && (!strcmp(f->id->s, "pthread_create") || !strcmp(f->id->s, "thrd_create") || !strcmp(f->id->s, "clone"))) threads = 1;
         if (f->sys || f->asmname) continue;
         if (!f->defined && f->refd && !f->weak) buf_printf(&b, "U\t%s\n", f->id->s);
         if (f->ctor && f->defined) buf_printf(&b, "I\t%s\n", f->st == ST_STATIC ? cf_fmt("cbf.%s", fn_link(f)) : f->id->s);
