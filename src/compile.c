@@ -1,6 +1,7 @@
 /* compile.c: source directory -> checked C -> shared library in binary/. */
 #include "cbang.h"
 #include "cfiles.h"
+#include "cccache.h"
 #include "cinc.h"
 #include <dirent.h>
 #include <sys/stat.h>
@@ -48,50 +49,96 @@ static void scan_dir(const char *dir, int depth) {
 volatile pid_t cb_cc_pid;
 int cb_cc_group;
 
-/* Runs the n commands at once, each with its errors in its own file. With
- * cb_cc_group set they share one process group, the first one's, which
- * cb_cc_pid names while they run. */
-static int run_cc_all(char **cmds, char **errfiles, int n) {
+/* One file for the C compiler. */
+typedef struct {
+    Buf text;                   /* what to compile: written to `c` when it is; empty if `c` is there already */
+    char *c, *o, *su, *err;     /* its files; c is not deleted if there is no text */
+    char *cmd;
+    char key[65];               /* its place among what was compiled before (cccache.c); "" for none */
+    enum { CC_WAITS, CC_RUNS, CC_DONE, CC_FAILED } state;
+    pid_t pid;
+} CcJob;
+
+/* With cb_cc_group set, all that run at one time share a process group, the
+ * first one's, which cb_cc_pid names while they run. */
+static pid_t start_cc(const CcJob *job, pid_t *group) {
     extern char **environ;
-    pid_t *pids = xalloc(sizeof *pids * (size_t)n);
+    char *argv[] = { "sh", "-c", xfmt("%s 2> '%s'", job->cmd, job->err), NULL };
+    pid_t pid = 0;
+    for (int try = 0; try < 2 && !pid; try++) {
+        posix_spawnattr_t attr;
+        posix_spawnattr_init(&attr);
+        if (cb_cc_group) {
+            posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+            posix_spawnattr_setpgroup(&attr, try ? 0 : *group);   /* the first's group may already be gone */
+        }
+        if (posix_spawn(&pid, "/bin/sh", NULL, &attr, argv, environ)) pid = 0;
+        posix_spawnattr_destroy(&attr);
+    }
+    if (pid && !*group) {
+        *group = pid;
+        __atomic_store_n(&cb_cc_pid, pid, __ATOMIC_RELAXED);
+    }
+    return pid;
+}
+
+/* Is it compiled already? Else starts it, unless another process is compiling the same just now. */
+static void begin_cc(CcJob *job, pid_t *group) {
+    if (job->key[0]) {
+        if (!cb_cache_get(job->key, job->o, job->su)) { job->state = CC_DONE; return; }
+        if (cb_cache_lock(job->key)) return;
+        if (!cb_cache_get(job->key, job->o, job->su)) { cb_cache_unlock(job->key); job->state = CC_DONE; return; }
+    }
+    job->state = CC_RUNS;
+    if (!job->text.n || !write_file(job->c, job->text.p, job->text.n)) job->pid = start_cc(job, group);
+    if (!job->pid) { job->state = CC_FAILED; if (job->key[0]) cb_cache_unlock(job->key); }
+}
+
+/* Compiles all that is not compiled yet, `most` at once. */
+static int run_cc_jobs(CcJob *jobs, int n, int most) {
     pid_t group = 0;
-    for (int i = 0; i < n; i++) {
-        char *argv[] = { "sh", "-c", xfmt("%s 2> '%s'", cmds[i], errfiles[i]), NULL };
-        for (int try = 0; try < 2 && !pids[i]; try++) {
-            posix_spawnattr_t attr;
-            posix_spawnattr_init(&attr);
-            if (cb_cc_group) {
-                posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
-                posix_spawnattr_setpgroup(&attr, try ? 0 : group);   /* the first's group may already be gone */
+    int running = 0, failed = -1;
+    for (;;) {
+        int waiting = 0, news = 0;
+        for (int i = 0; i < n; i++) {
+            CcJob *job = &jobs[i];
+            if (job->state == CC_WAITS && failed < 0 && running < most) {
+                begin_cc(job, &group);
+                if (job->state == CC_RUNS) running++;
+                if (job->state != CC_WAITS) news = 1;
+            } else if (job->state == CC_RUNS) {
+                int st = -1;
+                pid_t r = waitpid(job->pid, &st, WNOHANG);
+                if (!r || (r < 0 && errno == EINTR)) continue;
+                news = 1;
+                job->state = r > 0 && WIFEXITED(st) && !WEXITSTATUS(st) ? CC_DONE : CC_FAILED;
+                if (job->key[0]) {
+                    if (job->state == CC_DONE) cb_cache_put(job->key, job->o, job->su);
+                    cb_cache_unlock(job->key);
+                }
+                if (!--running) {       /* the group ends with its last process */
+                    group = 0;
+                    __atomic_store_n(&cb_cc_pid, 0, __ATOMIC_RELAXED);
+                }
             }
-            if (posix_spawn(&pids[i], "/bin/sh", NULL, &attr, argv, environ)) pids[i] = 0;
-            posix_spawnattr_destroy(&attr);
+            if (job->state == CC_FAILED && failed < 0) failed = i;
+            if (job->state == CC_WAITS) waiting++;
         }
-        if (pids[i] && !group) {
-            group = pids[i];
-            __atomic_store_n(&cb_cc_pid, group, __ATOMIC_RELAXED);
-        }
+        if (!running && (!waiting || failed >= 0)) break;
+        if (!news) usleep(running ? 3000 : 30000);
     }
-    int bad = -1;
-    for (int i = 0; i < n; i++) {
-        int st = -1;
-        if (pids[i]) while (waitpid(pids[i], &st, 0) < 0 && errno == EINTR) { }
-        if (bad < 0 && !(pids[i] && WIFEXITED(st) && WEXITSTATUS(st) == 0)) bad = i;
-    }
-    __atomic_store_n(&cb_cc_pid, 0, __ATOMIC_RELAXED);
-    free(pids);
-    if (bad >= 0) {
-        char *err = read_file(errfiles[bad], NULL);
+    if (failed >= 0) {
+        char *err = read_file(jobs[failed].err, NULL);
         Loc none = { 0 };
-        diag(none, "the C compiler rejected the generated code (this is a cbang bug):\n%s\n%.2000s", cmds[bad], err ? err : "");
+        diag(none, "the C compiler rejected the generated code (this is a cbang bug):\n%s\n%.2000s", jobs[failed].cmd, err ? err : "");
         return -1;
     }
     return 0;
 }
 
 static int run_cc(const char *cmd, const char *errfile) {
-    char *c = (char *)cmd, *e = (char *)errfile;
-    return run_cc_all(&c, &e, 1);
+    CcJob job = { .cmd = (char *)cmd, .err = (char *)errfile };
+    return run_cc_jobs(&job, 1, 1);
 }
 
 static int run_cc_quiet(const char *cmd, const char *errfile, const char *outfile) {
@@ -170,6 +217,16 @@ static int split_units(const char *src, Span *head, Span **out) {
     *out = pcs;
     return n;
 }
+
+/* CBANG_LIGHT=1: a build for a program that is changed and tried over and over.
+ * Its C is in many small pieces that name only what they use (cb_emit_light),
+ * so that most are found compiled already, and is compiled with -O1. It does
+ * the same as any build, more slowly, and has a hash of its own. */
+static int light_build(void) {
+    const char *env = getenv("CBANG_LIGHT");
+    return env && *env && strcmp(env, "0");
+}
+static uint64_t build_kind(uint64_t h) { return light_build() ? fnv1a("light", 5, h) : h; }
 
 static const char *meta_get(const char *meta, const char *key, char *out, size_t n) {
     out[0] = 0;
@@ -261,8 +318,8 @@ static Program *load_program(const char *dir, const char *from_text, char **main
 }
 
 /* A fresh start's library, if it is already built, found without parsing or
- * checking anything. On a fresh start the code hash is the source hash: this
- * cbang's version, rt.h, and the name and bytes of every source file except
+ * checking anything. On a fresh start the code hash is the source hash (of a
+ * light build, made from it): this cbang's version, rt.h, and the name and bytes of every source file except
  * migrate.cbang, hashed exactly as load_program does. A library under that
  * hash is what cb_compile would return after checking the same bytes, so this
  * cannot give older code than the source. Returns 0 if found; the source's
@@ -293,8 +350,8 @@ int cb_compile_cached(const char *dir, CompileResult *res) {
     cfiles = cfb_open(changeable, may);
     if (cfiles) h ^= cfb_hash(cfiles);
     char hash[17];
-    hash_hex(h, hash);
-    memcpy(res->source_hash, hash, 17);
+    hash_hex(h, res->source_hash);
+    hash_hex(build_kind(h), hash);
     char *bin = xfmt("%s/binary", dir);
     char *meta = read_file(xfmt("%s/%s.meta", bin, hash), NULL);
     char schema[64], from[64], built_for[160], stack[64];
@@ -382,6 +439,7 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
     if (!changed) p->old = NULL;    /* same layout: nothing to migrate */
 
     hash_hex(h, res->source_hash);
+    h = build_kind(h);
     if (p->own_layout) h = fnv1a(schema_hash, 16, h);       /* the same source with other places is other code */
     if (changed) {
         h = fnv1a(from_schema, strlen(from_schema), h);
@@ -427,7 +485,7 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
     }
 
     size_t unit_min;
-    int jobs = cc_jobs(&unit_min), retry_whole;
+    int jobs = cc_jobs(&unit_min), retry_whole, light = light_build() && !p->nincs;      /* C's headers are read once for a whole file */
     char *c_link = "", *notes = NULL;
     /* Compiled in pieces, a function inlined in one file can be left out of line
      * (it is called from another piece), and the stack bound counts its frame
@@ -437,9 +495,47 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
      * always built, so what built before still builds. */
 again:
     retry_whole = 0;
-    char *c_src = cb_emit_units(p, res->code_hash, res->source_hash, schema_hash, changed ? from_schema : "", jobs, unit_min);
+    const char *cc = getenv("CBANG_CC");
+    if (!cc) cc = "cc";
+    /* the compiler's own files are this process's: two builds of one version at once (a start and
+     * `cbang build`) each make their own, and the library is moved into place whole */
+    int me = (int)getpid();
+    char *err_path = xfmt("%s/%s.%d.err", bin, res->code_hash, me);
+    char *tmp_lib = xfmt("%s/%s.so.tmp%d", bin, res->code_hash, me);
+    char *rt_path = xfmt("%s/rt.h", bin);
+    char *head_path = xfmt("%s/%s.%d.h", bin, res->code_hash, me);
+    const char *flags = xfmt(" -std=gnu11 %s -falign-functions=64 -fPIC -fwrapv -fno-strict-aliasing -fno-math-errno -w -fstack-usage", light ? "-O1" : "-O2");
+    int nobj = 1, bad = write_file(rt_path, (const char *)cb_rt_h, cb_rt_h_len);
+    CcJob *cj = NULL;
+    Span head = { 0 };
+    if (light) {
+        char **pieces = cb_emit_light(p, res->code_hash, res->source_hash, schema_hash, changed ? from_schema : "", &nobj);
+        cj = xalloc(sizeof *cj * (size_t)nobj);
+        for (int k = 0; k < nobj; k++) cj[k].text = (Buf){ .p = pieces[k], .n = strlen(pieces[k]) };
+    } else {
+        /* The whole file is kept as the program's C; what is compiled is that file
+         * cut into one piece for each core, compiled at once (a large game is
+         * hundreds of thousands of lines, a minute for one compiler). */
+        char *c_src = cb_emit_units(p, res->code_hash, res->source_hash, schema_hash, changed ? from_schema : "", jobs, unit_min);
+        char *c_path = xfmt("%s/%s.c", bin, res->code_hash);
+        bad |= write_file(c_path, c_src, strlen(c_src));
+        Span *pcs = NULL;
+        nobj = split_units(c_src, &head, &pcs);
+        if (nobj < 2) nobj = 1;         /* one piece: the whole file is compiled as it is */
+        cj = xalloc(sizeof *cj * (size_t)nobj);
+        if (nobj == 1) {
+            cj[0].c = c_path;
+            head = (Span){ c_src, strlen(c_src) };
+        } else {
+            bad |= write_file(head_path, head.p, head.n);
+            for (int k = 0; k < nobj; k++) {
+                buf_printf(&cj[k].text, "#include \"%s.%d.h\"\n", res->code_hash, me);
+                buf_putn(&cj[k].text, pcs[k].p, pcs[k].n);
+            }
+        }
+    }
     if (cfiles && !*c_link) {
-        for (int i = 0; i < p->nincs; i++) if (p->incs[i]->text.n && cfb_add(cfiles, p->incs[i]->path, p->incs[i]->text.p, (Loc){ p->incs[i]->file, 1, 1 })) return -1;
+        for (int i = 0; i < p->nincs; i++) if (p->incs[i]->text.n && cfb_add(cfiles, p->incs[i]->path, p->incs[i]->text.p, (Loc){ p->incs[i]->file, 1, 1 })) { unlink(head_path); return -1; }
         for (int i = 0; i < nfiles; i++) cfb_cbang(cfiles, files[i] + strlen(dir) + strlen("/changeable/"));
         for (int i = 0; i < p->state->nfields; i++) {
             const Field *f = p->state->fields[i];
@@ -447,55 +543,34 @@ again:
         }
         for (int i = 0; i < p->ctags.cap; i++) if (p->ctags.keys[i]) cfb_ours(cfiles, p->ctags.vals[i]);
         for (int i = 0; i < nmains; i++) cfb_main(cfiles, mains[i], main_flags);
-        if (cb_nerrors || cfb_build(cfiles, bin, res->code_hash, from_code, jobs, &c_link, &notes)) return -1;
+        if (cb_nerrors || cfb_build(cfiles, bin, res->code_hash, from_code, jobs, &c_link, &notes)) { unlink(head_path); return -1; }
         if (notes && *notes) res->notes = notes;
     }
-    /* the compiler's own files are this process's: two builds of one version at once (a start and
-     * `cbang build`) each make their own, and the library is moved into place whole */
-    int me = (int)getpid();
-    char *c_path = xfmt("%s/%s.c", bin, res->code_hash);
-    char *err_path = xfmt("%s/%s.%d.err", bin, res->code_hash, me);
-    char *tmp_lib = xfmt("%s/%s.so.tmp%d", bin, res->code_hash, me);
-    char *rt_path = xfmt("%s/rt.h", bin);
-    if (write_file(c_path, c_src, strlen(c_src)) || write_file(rt_path, (const char *)cb_rt_h, cb_rt_h_len)) {
-        diag(none, "cannot write into %s", bin);
-        return -1;
-    }
-    const char *cc = getenv("CBANG_CC");
-    if (!cc) cc = "cc";
-
-    /* The whole file is kept as the program's C; what is compiled is that file
-     * cut into one piece for each core, compiled at once (a large game is
-     * hundreds of thousands of lines, a minute for one compiler). */
-    Span head, *pcs = NULL;
-    int nunits = split_units(c_src, &head, &pcs);
-    if (nunits < 2) nunits = 0;     /* one piece: the whole file is compiled as it is */
-    char *head_path = xfmt("%s/%s.%d.h", bin, res->code_hash, me);
-    char **unit_c = xalloc(sizeof(char *) * (size_t)(nunits + 1)), **unit_o = xalloc(sizeof(char *) * (size_t)(nunits + 1));
-    char **unit_su = xalloc(sizeof(char *) * (size_t)(nunits + 1)), **unit_err = xalloc(sizeof(char *) * (size_t)(nunits + 1));
-    char **cmds = xalloc(sizeof(char *) * (size_t)(nunits + 1));
-    int nobj = nunits ? nunits : 1, bad = 0;
-    if (nunits && write_file(head_path, head.p, head.n)) bad = 1;
-    for (int k = 0; k < nobj && !bad; k++) {
-        if (nunits) {
-            unit_c[k] = xfmt("%s/%s.%d.u%d.c", bin, res->code_hash, me, k);
-            Buf u = { 0 };
-            buf_printf(&u, "#include \"%s.%d.h\"\n", res->code_hash, me);
-            buf_putn(&u, pcs[k].p, pcs[k].n);
-            if (write_file(unit_c[k], u.p, u.n)) bad = 1;
-            free(u.p);
-        } else unit_c[k] = c_path;
-        unit_o[k] = xfmt("%s/%s.%d.u%d.o", bin, res->code_hash, me, k);
-        unit_su[k] = xfmt("%s/%s.%d.u%d.su", bin, res->code_hash, me, k);
-        unit_err[k] = xfmt("%s/%s.%d.u%d.err", bin, res->code_hash, me, k);
-        cmds[k] = xfmt("%s -std=gnu11 -O2 -falign-functions=64 -fPIC -fwrapv -fno-strict-aliasing -fno-math-errno -w -fstack-usage -c '%s' -o '%s'", cc, unit_c[k], unit_o[k]);
+    const char *identity = bad ? NULL : cb_cc_identity(cc, flags, rt_path);
+    for (int k = 0; k < nobj; k++) {
+        CcJob *u = &cj[k];
+        if (!u->c) u->c = xfmt("%s/%s.%d.u%d.c", bin, res->code_hash, me, k);
+        u->o = xfmt("%s/%s.%d.u%d.o", bin, res->code_hash, me, k);
+        u->su = xfmt("%s/%s.%d.u%d.su", bin, res->code_hash, me, k);
+        u->err = xfmt("%s/%s.%d.u%d.err", bin, res->code_hash, me, k);
+        u->cmd = xfmt("%s%s -c '%s' -o '%s'", cc, flags, u->c, u->o);
+        if (!identity) continue;
+        CbSha sha;
+        cb_sha_begin(&sha);
+        cb_sha_add(&sha, identity, strlen(identity));
+        cb_sha_add(&sha, flags, strlen(flags));
+        cb_sha_add(&sha, cb_rt_h, cb_rt_h_len);
+        cb_sha_add(&sha, head.p ? head.p : "", head.n);
+        size_t first = head.n && u->text.n ? strcspn(u->text.p, "\n") : 0;     /* the line that names the head, by this process's number */
+        cb_sha_add(&sha, u->text.p ? u->text.p + first : "", u->text.n - first);
+        cb_sha_end(&sha, u->key);
     }
     if (bad) diag(none, "cannot write into %s", bin);
-    if (!bad) bad = run_cc_all(cmds, unit_err, nobj);
+    if (!bad) bad = run_cc_jobs(cj, nobj, jobs);
     if (!bad) {
         Buf objs = { 0 };
         buf_puts(&objs, "");
-        for (int k = 0; k < nobj; k++) buf_printf(&objs, " '%s'", unit_o[k]);
+        for (int k = 0; k < nobj; k++) buf_printf(&objs, " '%s'", cj[k].o);
         for (int k = 0; k < p->nlinks; k++) buf_printf(&objs, " -l%s", p->links[k]);
         if (cfiles) {
             const char *own = getenv("CBANG_LDFLAGS");      /* where this machine has its libraries */
@@ -512,7 +587,7 @@ again:
         int have_su = 1;
         buf_puts(&su, "");
         for (int k = 0; k < nobj && have_su; k++) {
-            char *one = read_file(unit_su[k], NULL);
+            char *one = read_file(cj[k].su, NULL);
             if (one) buf_puts(&su, one);
             else have_su = 0;
             free(one);
@@ -520,7 +595,7 @@ again:
         if (cfiles) buf_puts(&su, cfb_stack(cfiles));
         res->stack_bound = have_su ? cb_stack_bound(p, su.p) : -1;
         free(su.p);
-        if (nunits && (!have_su || !su.n)) {
+        if (nobj > 1 && (!have_su || !su.n)) {
             /* Clang can eliminate a whole split unit and omit its .su.
              * Retry as one unit and require a complete report there. */
             retry_whole = 1;
@@ -528,7 +603,7 @@ again:
         } else if (!have_su || !su.n) {
             diag(none, "the C compiler did not report stack usage; cannot check this build");
             bad = 1;
-        } else if (res->stack_bound > stack_limit(holder_level) && nunits) {
+        } else if (res->stack_bound > stack_limit(holder_level) && nobj > 1) {
             retry_whole = 1;
             bad = 1;
         } else if (res->stack_bound > stack_limit(holder_level)) {
@@ -541,14 +616,18 @@ again:
         }
     }
     for (int k = 0; k < nobj; k++) {
-        if (nunits && unit_c[k]) unlink(unit_c[k]);
-        if (unit_o[k]) { unlink(unit_o[k]); unlink(unit_su[k]); unlink(unit_err[k]); }
+        if (cj[k].text.n) unlink(cj[k].c);
+        free(cj[k].text.p);
+        unlink(cj[k].o);
+        unlink(cj[k].su);
+        unlink(cj[k].err);
     }
-    if (nunits) unlink(head_path);
+    unlink(head_path);
     unlink(err_path);
     unlink(tmp_lib);
-    if (retry_whole && jobs > 1) {
-        jobs = 1;
+    if (retry_whole && (light || jobs > 1)) {
+        if (!light) jobs = 1;
+        light = 0;
         goto again;
     }
     if (bad) return -1;

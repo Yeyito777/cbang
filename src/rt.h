@@ -472,6 +472,13 @@ static inline void cb_raise(CbCtx *c, int32_t code, const char *fn, int32_t line
     c->err_code = code; c->err_fn = fn; c->err_line = line;
 }
 
+/* The same in a light build: the function's name and first line are in the
+ * library's tables, and only the distance from that line in its code. */
+typedef struct { int32_t line; char fn[]; } CbAt;
+static inline void cb_raise_at(CbCtx *c, int32_t code, const CbAt *at, int32_t line) {
+    c->err_code = code; c->err_fn = at->fn; c->err_line = at->line + line;
+}
+
 /* what a function that can fail gives back: its Error (0: none) and its value, each in a register of its own */
 #define CB_PAIR(name, T) typedef struct { int32_t e __attribute__((aligned(8))); T v __attribute__((aligned(8))); } CbR_##name
 CB_PAIR(i, int32_t);
