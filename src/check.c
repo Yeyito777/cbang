@@ -1,4 +1,5 @@
 #include "cbang.h"
+#include "cinc.h"
 #include "rt.h"
 
 #define DEFAULT_DEPTH 1000
@@ -69,6 +70,13 @@ const char *type_str(Type *t) {
     case TY_ERR: return "Error";
     case TY_STR: return "string";
     case TY_NULL: return "null";
+    case TY_CFUNC: {
+        if (t->name) return t->name;
+        const char *s = xfmt("%s(*)(", type_str(t->elem));
+        for (int i = 0; i < t->nparams; i++) s = xfmt("%s%s%s", s, i ? ", " : "", type_str(t->params[i]));
+        return xfmt("%s%s)", s, t->variadic ? ", ..." : "");
+    }
+    case TY_COTHER: return "a type that C! does not have";
     case TY_ENUM: return t->ed->name;
     case TY_STRUCT: return t->sd->name;
     case TY_HANDLE: return xfmt("%s@", t->sd->name);
@@ -78,7 +86,7 @@ const char *type_str(Type *t) {
         return xfmt("%s%s", type_str(t), suffix);
     }
     case TY_BYTE: return "byte";
-    case TY_SLICE: return xfmt("%s%s[]", t->readonly ? "const " : "", type_str(t->elem));
+    case TY_SLICE: return xfmt(t->one ? "%s%s&" : "%s%s[]", t->readonly ? "const " : "", type_str(t->elem));
     case TY_NAMED: return t->name;
     default: return "<error>";
     }
@@ -595,6 +603,8 @@ static int const_ident(Expr *e, CV *out, int quiet) {
     if (find_enum_member(e->name, &ed, &v)) { out->kind = TY_ENUM; out->ed = ed; out->i = v; return 1; }
     if (find_error(e->name, &v)) { out->kind = TY_ERR; out->i = v; return 1; }
     if (find_builtin_const(e->name, &v)) { out->kind = TY_INT; out->i = v; return 1; }
+    CName *n = P->state && find_field(P->state, e->name) ? NULL : cinc_name(P, e->loc, e->name);
+    if (n && (n->kind == CN_INT || n->kind == CN_REAL)) { out->kind = n->type->kind; out->i = n->i; out->f = n->f; return 1; }
     return 0;
 }
 
@@ -722,7 +732,11 @@ static int type_eq(Type *a, Type *b) {
     case TY_STRUCT: case TY_HANDLE: return a->sd == b->sd;
     case TY_ENUM: return a->ed == b->ed;
     case TY_ARRAY: return a->count == b->count && type_eq(a->elem, b->elem);
-    case TY_SLICE: case TY_PTR: return a->readonly == b->readonly && type_eq(a->elem, b->elem);
+    case TY_SLICE: case TY_PTR: return a->readonly == b->readonly && a->one == b->one && type_eq(a->elem, b->elem);
+    case TY_CFUNC:
+        if (a->nparams != b->nparams || a->variadic != b->variadic || !type_eq(a->elem, b->elem)) return 0;
+        for (int i = 0; i < a->nparams; i++) if (!type_eq(a->params[i], b->params[i])) return 0;
+        return 1;
     default: return 1;
     }
 }
@@ -760,7 +774,12 @@ static Type *resolve_type(Program *p, Type *t, int allow_void) {
             if (t->is_handle) { diag(t->loc, "'%s' is an enum; only structs can be referenced with '@'", t->name); t->kind = TY_BAD; }
             else { t->kind = TY_ENUM; t->ed = ed; }
         } else if (!t->is_handle && cb_number_name(t->name)) t->kind = cb_number_name(t->name);
-        else { diag(t->loc, "unknown type '%s'", t->name); t->kind = TY_BAD; }
+        else {
+            int handle = t->is_handle;
+            const char *name = t->name;
+            if (!cinc_type(p, t)) { diag(t->loc, "unknown type '%s'", name); t->kind = TY_BAD; }
+            else if (handle) { diag(t->loc, "'%s' is C's: point to it with %s*", name, name); t->kind = TY_BAD; }
+        }
         return t;
     }
     case TY_VECTOR:
@@ -796,6 +815,14 @@ static Type *resolve_type(Program *p, Type *t, int allow_void) {
             views_ok = 0;
             resolve_type(p, t->elem, 1);
             views_ok = views;
+            if (t->elem->kind == TY_CFUNC && t->elem->bare) {
+                Loc loc = t->loc;
+                *t = *t->elem;
+                t->loc = loc;
+                t->bare = 0;
+                t->name = t->name ? xfmt("%s *", t->name) : NULL;
+                return t;
+            }
             points_to(t->elem);
         }
         return t;
@@ -804,7 +831,8 @@ static Type *resolve_type(Program *p, Type *t, int allow_void) {
         return t;
     case TY_SLICE:
         if (!views_ok) {
-            diag(t->loc, "a view like `%s[]` exists only as a function parameter; memory holds arrays of a fixed length", type_str(t->elem));
+            if (t->one) diag(t->loc, "`%s&` exists only as a function parameter; keep a %s, or where it is", type_str(t->elem), type_str(t->elem));
+            else diag(t->loc, "a view like `%s[]` exists only as a function parameter; memory holds arrays of a fixed length", type_str(t->elem));
             t->kind = TY_BAD;
             return t;
         }
@@ -818,8 +846,20 @@ static Type *resolve_type(Program *p, Type *t, int allow_void) {
     }
 }
 
+/* a value of a struct of C's, not only a pointer to it: what is in it has to be known here */
+static int whole(Type *t, Loc loc) {
+    while (t->kind == TY_ARRAY) t = t->elem;
+    if (t->kind == TY_CFUNC && t->bare) { diag(loc, "%s is a function: point to it with %s*", type_str(t), type_str(t)); return 0; }
+    return t->kind != TY_STRUCT || !t->sd->c_key || cinc_open(P, loc, t->sd);
+}
+
+static const char *short_path(const char *file) { const char *at = file ? strstr(file, "/changeable/") : NULL; return at ? at + strlen("/changeable/") : file; }
+
+static void context(int bit) { if (F) F->ctx |= bit; }
+
 /* ---------- expressions ---------- */
 static void need(int cov, Loc loc, const char *what) {
+    context(2);
     if (!cov)
         diag(loc, "%s can fail: add 'try' to pass the Error to the caller, or 'catch' to handle it", what);
 }
@@ -847,15 +887,63 @@ static Expr *wrap_cast(Expr *e, Type *to) {
     return c;
 }
 
+static Type *decay(Expr **pe);
 static int is_lvalue(Expr *e, int report);
 static int is_lvalue_path(Expr *e);
+static int written_here(Expr *e, Loc loc);
 static void kept(Expr *e, int view);
 static void kept_array(Expr *e, Type *pointer);
+
+static Expr *view_of(Expr *e, Type *want) {
+    kept(e, 1);
+    Expr *v = xalloc(sizeof *v);
+    v->kind = EX_VIEW;
+    v->loc = e->loc;
+    v->a = e;
+    v->type = want;
+    return v;
+}
+
+/* the name of a parameter `T& x` is what it refers to: the one element of a view */
+static Type *what_it_is(Expr *e) {
+    Expr *view = xalloc(sizeof *view), *first = xalloc(sizeof *first);
+    *view = *e;
+    view->type = e->var->type;
+    first->kind = EX_INT;
+    first->loc = e->loc;
+    first->type = &t_int;
+    e->kind = EX_INDEX;
+    e->a = view;
+    e->b = first;
+    e->unchecked = 1;
+    return view->type->elem;
+}
+
+/* something in memory, for a parameter `T& x` */
+static int coerce_one(Expr **pe, Type *want, int report) {
+    Expr *e = *pe;
+    if (!type_eq(e->type, want->elem)) return 0;
+    if (!is_lvalue_path(e)) {
+        if (report) diag(e->loc, "a %s refers to something in memory: a variable, a field or an element", type_str(want));
+        return report;
+    }
+    if (e->kind == EX_FIELD && e->field->how == CH_RAW) {
+        if (report) diag(e->loc, "%s.%s is a bit-field, volatile or atomic: nothing can refer to it", e->sd->name, e->name);
+        return report;
+    }
+    if (!want->readonly) {
+        if (!is_lvalue(e, report)) return report;
+        if (!written_here(e, e->loc)) return report;
+    }
+    *pe = view_of(e, want);
+    return 1;
+}
 
 /* turn an array, another view or a string literal into the view `want` */
 static int coerce_view(Expr **pe, Type *want, int report) {
     Expr *e = *pe;
     Type *have = e->type;
+    if (want->one) return coerce_one(pe, want, report);
     if (have->kind == TY_SLICE) {
         if (!type_eq(have->elem, want->elem)) return 0;
         if (have->readonly && !want->readonly) {
@@ -873,13 +961,7 @@ static int coerce_view(Expr **pe, Type *want, int report) {
             return report;
         }
     }
-    kept(e, 1);
-    Expr *v = xalloc(sizeof *v);
-    v->kind = EX_VIEW;
-    v->loc = e->loc;
-    v->a = e;
-    v->type = want;
-    *pe = v;
+    *pe = view_of(e, want);
     return 1;
 }
 
@@ -915,7 +997,7 @@ static int coerce(Expr **pe, Type *want) {
         return 0;
     }
     if (want->kind == TY_SLICE) return coerce_view(pe, want, 1);
-    if (want->kind == TY_HANDLE && have->kind == TY_NULL) { e->type = want; return 1; }
+    if ((want->kind == TY_HANDLE || want->kind == TY_CFUNC) && have->kind == TY_NULL) { e->type = want; return 1; }
     if (want->kind == TY_PTR) {
         if (have->kind == TY_NULL) { e->type = want; return 1; }
         if (have->kind == TY_PTR) {
@@ -972,8 +1054,9 @@ static Type *promote(Expr **pe) {
 /* names a place in memory, whether or not it may be written */
 static int is_lvalue_path(Expr *e) {
     switch (e->kind) {
-    case EX_IDENT: return e->ident_kind == ID_GLOBAL || e->ident_kind == ID_VAR || e->ident_kind == ID_TABLE;
-    case EX_FIELD: return e->via_handle || e->via_ptr || is_lvalue_path(e->a);
+    case EX_IDENT: return e->ident_kind == ID_GLOBAL || e->ident_kind == ID_VAR || e->ident_kind == ID_TABLE || (e->ident_kind == ID_C && e->cn->lvalue);
+    case EX_FIELD: if (e->field && e->field->how == CH_FIRST) return 0;
+        return e->via_handle || e->via_ptr || is_lvalue_path(e->a);
     case EX_INDEX: return (e->a->type && e->a->type->kind == TY_PTR) || is_lvalue_path(e->a);
     case EX_DEREF: return 1;
     default: return 0;
@@ -993,9 +1076,14 @@ static int is_lvalue(Expr *e, int report) {
             if (e->var->readonly) { if (report) diag(e->loc, "'%s' is read-only", e->name); return 0; }
             return 1;
         }
+        if (e->ident_kind == ID_C && e->cn->lvalue) {
+            if (e->cn->readonly && report) diag(e->loc, "'%s' is const", e->name);
+            return !e->cn->readonly;
+        }
         if (e->ident_kind == ID_TABLE) { if (report) diag(e->loc, "'%s' is constant", e->name); return 0; }
         break;
     case EX_FIELD:
+        if (e->field && (e->field->fixed || e->field->how == CH_FIRST)) { if (report) diag(e->loc, "%s.%s is %s", e->sd->name, e->name, e->field->fixed ? "const" : "an array"); return 0; }
         if (e->via_handle) {
             if (!e->sd->is_old) return 1;
             if (report) diag(e->loc, "objects in the running program are read-only");
@@ -1008,7 +1096,10 @@ static int is_lvalue(Expr *e, int report) {
     case EX_INDEX:
         if (e->a->type && e->a->type->kind == TY_PTR) return through_pointer(e, e->a->type, report);
         if (e->a->type && e->a->type->kind == TY_SLICE) {
-            if (e->a->type->readonly && report) diag(e->loc, "this view is const and cannot be written through");
+            if (e->a->type->readonly && report) {
+                if (e->a->type->one) diag(e->loc, "'%s' is const", e->a->name);
+                else diag(e->loc, "this view is const and cannot be written through");
+            }
             return !e->a->type->readonly;
         }
         return is_lvalue(e->a, report);
@@ -1096,6 +1187,7 @@ static void check_helper(Func *f) {
 }
 
 static Program *pool_schema(void) {
+    context(2);
     if (F && F->is_migrate) {
         P->migration_v2 = 1;
         return P->old;
@@ -1130,12 +1222,108 @@ static void check_island(Func *f) {
     for (int i = 0; i < f->ncallees; i++) check_island(f->callees[i]);
 }
 
+static void check_args(Expr *e, Func *fn, int cov) {
+    if (fn->variadic && e->nargs > fn->nparams) {
+        for (int k = fn->nparams; k < e->nargs; k++) {
+            cx(e->args[k], cov);
+            Type *t = promote(&e->args[k]);
+            if (e->args[k]->kind == EX_STR || t->kind == TY_ARRAY || t->kind == TY_SLICE) {
+                Type *pt = xalloc(sizeof *pt);
+                pt->kind = TY_PTR;
+                pt->elem = t->elem;
+                pt->readonly = 1;
+                coerce(&e->args[k], pt);
+            } else if (t->kind == TY_FLOAT) coerce(&e->args[k], &t_double);
+            else if (!is_numeric(t) && t->kind != TY_PTR && t->kind != TY_BOOL && t->kind != TY_ENUM && t->kind != TY_BAD && t->kind != TY_CFUNC)
+                diag(e->args[k]->loc, "%s cannot be passed through ...", type_str(t));
+        }
+    } else if (e->nargs != fn->nparams)
+        diag(e->loc, "%s takes %d argument%s, not %d", fn->name, fn->nparams, fn->nparams == 1 ? "" : "s", e->nargs);
+    for (int k = 0; k < e->nargs; k++) {
+        cx(e->args[k], cov);
+        if (k < fn->nparams && !coerce(&e->args[k], fn->params[k]->type))
+            diag(e->args[k]->loc, "argument %d of %s must be %s, not %s", k + 1, fn->name,
+                 type_str(fn->params[k]->type), type_str(e->args[k]->type));
+    }
+}
+
+/* a call through a pointer to a function of C's */
+static Type *check_through(Expr *e, Type *t, int cov) {
+    only_unsafe(e->loc, "calling a function of C's");
+    if (t->kind != TY_CFUNC) {
+        if (t->kind != TY_BAD) diag(e->loc, "%s is not a function", type_str(t));
+        for (int k = 0; k < e->nargs; k++) cx(e->args[k], 1);
+        return &t_bad;
+    }
+    Func *fn = xalloc(sizeof *fn);
+    fn->name = e->a->name ? e->a->name : "this function";
+    fn->index = -1;
+    fn->c = t->c;
+    fn->through = 1;
+    fn->is_extern = fn->is_unsafe = 1;
+    fn->ret = t->elem;
+    fn->variadic = t->variadic;
+    for (int i = 0; i < t->nparams; i++) {
+        Var *v = xalloc(sizeof *v);
+        v->type = t->params[i];
+        PUSH(fn->params, fn->nparams, v);
+    }
+    e->fn = fn;
+    check_args(e, fn, cov);
+    return t->elem;
+}
+
+/* The pointer that C gets for a function. */
+static Type *function_type(Func *fn) {
+    Type *t = xalloc(sizeof *t);
+    t->kind = TY_CFUNC;
+    t->elem = fn->ret;
+    t->variadic = fn->variadic;
+    for (int i = 0; i < fn->nparams; i++) {
+        Type *a = fn->params[i]->type;
+        if (a->kind == TY_SLICE) {          /* C passes a pointer and a length */
+            Type *p = xalloc(sizeof *p);
+            p->kind = TY_PTR;
+            p->elem = a->elem;
+            p->readonly = a->readonly;
+            PUSH(t->params, t->nparams, p);
+            a = ty_prim(TY_ULONG);
+        }
+        PUSH(t->params, t->nparams, a);
+    }
+    return t;
+}
+
 static Type *check_call(Expr *e, int cov) {
+    Var *through = P->nincs ? find_var(e->name) : NULL;
+    if (through && through->type && through->type->kind == TY_CFUNC) {
+        e->kind = EX_CALLP;
+        e->a = xalloc(sizeof *e->a);
+        e->a->kind = EX_IDENT;
+        e->a->loc = e->loc;
+        e->a->name = e->name;
+        return check_through(e, cx(e->a, cov), cov);
+    }
+    if (!strcmp(e->name, "view") && e->nargs == 2 && !find_func(e->name)) {
+        only_unsafe(e->loc, "view(p, n)");
+        cx(e->args[0], cov);
+        Type *t = decay(&e->args[0]), *tn = cx(e->args[1], cov);
+        if (t->kind == TY_BAD || tn->kind == TY_BAD) return &t_bad;
+        if (t->kind != TY_PTR || t->elem->kind == TY_VOID) { diag(e->loc, "view(p, n) takes a pointer to the first element and how many there are, not %s", type_str(t)); return &t_bad; }
+        if (!coerce(&e->args[1], &t_int)) diag(e->args[1]->loc, "a view has an int as its length, not %s: write (int)n", type_str(tn));
+        Type *v = xalloc(sizeof *v);
+        v->kind = TY_SLICE;
+        v->elem = t->elem;
+        v->readonly = t->readonly;
+        e->special = SP_VIEW;
+        return v;
+    }
     if (!strcmp(e->name, "print")) {
         if (F && F->is_migrate) diag(e->loc, "migrate cannot call print");
         impure("print");
         game_only(e->loc, "print");
         e->is_print = 1;
+        context(2);
         for (int i = 0; i < e->nargs; i++) {
             Expr *a = e->args[i];
             if (a->kind == EX_STR) { a->type = &t_str; continue; }
@@ -1183,6 +1371,7 @@ static Type *check_call(Expr *e, int cov) {
         if (t->kind == TY_VECTOR) {
             if (e->args[0]->kind != EX_IDENT) diag(e->loc, "len needs the name of a growable array");
             e->special = SP_LEN;
+            context(2);
         } else if (t->kind == TY_ARRAY && e->args[0]->kind != EX_IDENT) {
             e->special = SP_LEN;   /* check the outer index even when the row length is known */
         } else if (t->kind == TY_ARRAY) {
@@ -1195,6 +1384,7 @@ static Type *check_call(Expr *e, int cov) {
     }
     if ((!strcmp(e->name, "copy") && !find_func("copy")) || (!strcmp(e->name, "fill") && !find_func("fill"))) {
         int is_copy = e->name[0] == 'c';
+        context(2);
         int part = is_copy ? e->nargs == 5 : e->nargs == 4;     /* a part: copy(dst, at, src, from, n), fill(dst, v, at, n) */
         if (e->nargs != 2 && !part) {
             diag(e->loc, is_copy ? "copy takes a destination and a source, or for a part copy(dst, at, src, from, n)"
@@ -1250,6 +1440,7 @@ static Type *check_call(Expr *e, int cov) {
         int np = (int)strlen(b->sig) - 1;
         e->bi = b;
         if (find_func(e->name)) break;   /* a user function with the same name wins */
+        if (b->host || strstr(b->cfmt, "c->")) context(2);
         if (!b->pure) {
             impure(b->name);
             if (F && F->is_migrate) diag(e->loc, "migrate cannot call %s", b->name);
@@ -1296,6 +1487,26 @@ static Type *check_call(Expr *e, int cov) {
     }
     e->bi = NULL;
     Func *fn = find_func(e->name);
+    CName *n = fn ? NULL : cinc_name(P, e->loc, e->name);
+    if (n && n->kind == CN_FUNC) { fn = n->fn; e->cn = n; }
+    else if (n && n->kind == CN_MACRO) {
+        static Type t_macro = { .kind = TY_VOID, .name = "what a macro of C's gives: say its type in front of it, as in (int)" };
+        only_unsafe(e->loc, "a macro of C's");
+        e->special = SP_MACRO;
+        e->cn = n;
+        for (int k = 0; k < e->nargs; k++) {
+            Type *t = cx(e->args[k], 0);
+            if (e->args[k]->kind != EX_STR && (t->kind == TY_SLICE || t->kind == TY_VECTOR || t->kind == TY_HANDLE || t->kind == TY_ERR)) diag(e->args[k]->loc, "C has no %s", type_str(t));
+        }
+        return &t_macro;
+    } else if (n && (n->kind == CN_VAR || n->kind == CN_EXPR) && n->type->kind == TY_CFUNC) {
+        e->kind = EX_CALLP;
+        e->a = xalloc(sizeof *e->a);
+        e->a->kind = EX_IDENT;
+        e->a->loc = e->loc;
+        e->a->name = e->name;
+        return check_through(e, cx(e->a, cov), cov);
+    }
     if (!fn) {
         diag(e->loc, "unknown function '%s'", e->name);
         for (int k = 0; k < e->nargs; k++) cx(e->args[k], 1);
@@ -1307,29 +1518,8 @@ static Type *check_call(Expr *e, int cov) {
         impure("unsafe code");
         warm_forbid("unsafe code");
     } else need(cov, e->loc, xfmt("the call to %s", fn->name));
-    add_callee(fn);
-    if (fn->variadic && e->nargs > fn->nparams) {
-        for (int k = fn->nparams; k < e->nargs; k++) {
-            cx(e->args[k], cov);
-            Type *t = promote(&e->args[k]);
-            if (e->args[k]->kind == EX_STR || t->kind == TY_ARRAY || t->kind == TY_SLICE) {
-                Type *pt = xalloc(sizeof *pt);
-                pt->kind = TY_PTR;
-                pt->elem = t->elem;
-                pt->readonly = 1;
-                coerce(&e->args[k], pt);
-            } else if (t->kind == TY_FLOAT) coerce(&e->args[k], &t_double);
-            else if (!is_numeric(t) && t->kind != TY_PTR && t->kind != TY_BOOL && t->kind != TY_ENUM && t->kind != TY_BAD)
-                diag(e->args[k]->loc, "%s cannot be passed through ...", type_str(t));
-        }
-    } else if (e->nargs != fn->nparams)
-        diag(e->loc, "%s takes %d argument%s, not %d", fn->name, fn->nparams, fn->nparams == 1 ? "" : "s", e->nargs);
-    for (int k = 0; k < e->nargs; k++) {
-        cx(e->args[k], cov);
-        if (k < fn->nparams && !coerce(&e->args[k], fn->params[k]->type))
-            diag(e->args[k]->loc, "argument %d of %s must be %s, not %s", k + 1, fn->name,
-                 type_str(fn->params[k]->type), type_str(e->args[k]->type));
-    }
+    if (fn->index >= 0) add_callee(fn);
+    check_args(e, fn, cov);
     return fn->ret;
 }
 
@@ -1382,6 +1572,10 @@ static Type *check_binary(Expr *e, int cov) {
     if (unsafe_level && (tb->kind == TY_PTR || integral(tb->kind) || tb->kind == TY_ARRAY)) ta = decay(&e->a);
     if (unsafe_level && ta->kind == TY_PTR) tb = decay(&e->b);
     if (ta->kind == TY_PTR || tb->kind == TY_PTR) return pointer_binary(e, ta, tb);
+    if ((ta->kind == TY_CFUNC || tb->kind == TY_CFUNC) && (!strcmp(op, "==") || !strcmp(op, "!="))) {
+        if (!coerce(&e->a, tb->kind == TY_CFUNC ? tb : ta) || !coerce(&e->b, ta->kind == TY_CFUNC ? ta : tb)) diag(e->loc, "cannot compare %s with %s", type_str(ta), type_str(tb));
+        return &t_bool;
+    }
     if (!strcmp(op, "==") || !strcmp(op, "!=")) {
         if (is_numeric(ta) && is_numeric(tb)) {
             common_number(&e->a, &e->b);
@@ -1444,6 +1638,7 @@ static Type *cx(Expr *e, int cov) {
             e->var = v;
             t = v->type;
             if (v->par_level < par_level) capture(v, e->loc);
+            if (t->kind == TY_SLICE && t->one) t = what_it_is(e);
             break;
         }
         if ((cd = find_const(e->name)) && cd->table) {
@@ -1464,6 +1659,7 @@ static Type *cx(Expr *e, int cov) {
         if (P->state && (g = find_field(P->state, e->name))) {
             if (F && F->is_migrate) { diag(e->loc, "migrate cannot read globals directly; use migrate state(old, new)"); break; }
             impure("a global");
+            context(1);
             e->ident_kind = ID_GLOBAL;
             e->field = g;
             t = g->type;
@@ -1480,6 +1676,31 @@ static Type *cx(Expr *e, int cov) {
         }
         if (find_error(e->name, &val)) { e->ident_kind = ID_ERR; e->ival = val; t = &t_err; break; }
         if (find_builtin_const(e->name, &val)) { e->kind = EX_INT; e->ival = val; t = &t_int; break; }
+        CName *n;
+        if (P->nincs && (e->fn = find_func(e->name))) {
+            if (!e->fn->is_export) { diag(e->loc, "%s is a C! function: only one that says `export` has an address, for C to call", e->name); break; }
+            only_unsafe(e->loc, "a function's address");
+            if (!cinc_at(P, e->loc)) { diag(e->loc, "%s is a function for C: only a file that includes C headers can take its address", e->name); break; }
+            e->ident_kind = ID_FUNC;
+            t = function_type(e->fn);
+            break;
+        }
+        if ((n = cinc_name(P, e->loc, e->name))) {
+            e->cn = n;
+            e->ident_kind = ID_CONST;
+            t = n->type;
+            switch (n->kind) {
+            case CN_INT: e->kind = t->kind == TY_INT ? EX_INT : EX_LONG; e->ival = n->i; break;
+            case CN_REAL: e->kind = t->kind == TY_FLOAT ? EX_FLOAT : EX_DOUBLE; e->fval = n->f; break;
+            case CN_FUNC: only_unsafe(e->loc, "a function's address"); e->ident_kind = ID_FUNC; e->fn = n->fn; t = function_type(n->fn); break;
+            case CN_VAR: case CN_EXPR: only_unsafe(e->loc, "C's memory"); e->ident_kind = ID_C; break;
+            case CN_TYPE: diag(e->loc, "%s is a type", e->name); t = &t_bad; break;
+            case CN_BRACES: diag(e->loc, "%s is what a struct of C's begins with: `T name = %s;`", e->name, e->name); t = &t_bad; break;
+            case CN_MACRO: diag(e->loc, "%s is a macro that takes arguments", e->name); t = &t_bad; break;
+            default: diag(e->loc, "%s is %s in C, which C! cannot use", e->name, n->why); t = &t_bad; break;
+            }
+            break;
+        }
         diag(e->loc, "unknown name '%s'", e->name);
         break;
     }
@@ -1491,6 +1712,7 @@ static Type *cx(Expr *e, int cov) {
             diag(e->loc, "%s has no fields", type_str(ta));
             break;
         }
+        if (ta->sd->c_key && !cinc_open(P, e->loc, ta->sd)) break;
         Field *f = find_field(ta->sd, e->name);
         if (!f) { diag(e->loc, "%s has no field '%s'", ta->sd->name, e->name); break; }
         e->field = f;
@@ -1535,6 +1757,7 @@ static Type *cx(Expr *e, int cov) {
             only_unsafe(e->loc, "following a pointer");
             if (!integral(tb->kind) && tb->kind != TY_BAD) diag(e->b->loc, "an index must be int or long, not %s", type_str(tb));
             if (ta->elem->kind == TY_VOID) { diag(e->loc, "a void* has no elements; cast it first"); break; }
+            if (!whole(ta->elem, e->loc)) break;
             t = ta->elem;
             break;
         }
@@ -1543,6 +1766,7 @@ static Type *cx(Expr *e, int cov) {
         if (ta->kind == TY_BAD) break;
         if (ta->kind == TY_SLICE || ta->kind == TY_VECTOR) {
             if (ta->kind == TY_VECTOR && e->a->kind != EX_IDENT) diag(e->loc, "index a growable array by its global name");
+            if (ta->kind == TY_VECTOR) context(2);
             e->unchecked = need_check(cov, e->loc, "indexing");
             t = ta->elem;
             break;
@@ -1561,6 +1785,9 @@ static Type *cx(Expr *e, int cov) {
     }
     case EX_CALL:
         t = check_call(e, cov);
+        break;
+    case EX_CALLP:
+        t = check_through(e, cx(e->a, cov), cov);
         break;
     case EX_UNARY: {
         cx(e->a, cov);
@@ -1581,11 +1808,13 @@ static Type *cx(Expr *e, int cov) {
         t = to;
         if (ta->kind == TY_BAD) break;
         int ok = 0;
+        if (e->a->special == SP_MACRO) { resolve_type(P, to, 0); break; }
         if (to->kind == TY_PTR) {
             resolve_type(P, to, 0);
             if (to->kind == TY_BAD || to->elem->kind == TY_BAD) break;
             only_unsafe(e->loc, "a pointer");
             if (ta->kind == TY_NULL) { e->a->type = to; break; }
+            if (ta->kind == TY_CFUNC && to->elem->kind == TY_VOID) break;
             if (ta->kind == TY_HANDLE && to->elem->kind == TY_STRUCT && to->elem->sd == ta->sd) { pool_schema(); break; }
             if (ta->kind == TY_ARRAY || ta->kind == TY_SLICE) {
                 if (ta->kind == TY_SLICE ? ta->readonly && !to->readonly : !is_lvalue(e->a, 0) && !(to->readonly && is_lvalue_path(e->a)))
@@ -1626,6 +1855,7 @@ static Type *cx(Expr *e, int cov) {
         pt->kind = TY_PTR;
         pt->elem = elem;
         points_to(elem);
+        if (!whole(elem, e->loc)) break;
         if (!integral(tn->kind) && !small(tn->kind) && tn->kind != TY_BAD) diag(e->a->loc, "how many is a whole number, not %s", type_str(tn));
         if (elem->kind != TY_BAD) t = pt;
         break;
@@ -1635,6 +1865,7 @@ static Type *cx(Expr *e, int cov) {
         Type *ta = cx(e->a, cov);
         if (ta->kind == TY_BAD) break;
         if (!is_lvalue_path(e->a) || ta->kind == TY_SLICE || ta->kind == TY_VECTOR) { diag(e->loc, "only something in memory has an address"); break; }
+        if (e->a->kind == EX_FIELD && e->a->field->how == CH_RAW) { diag(e->loc, "%s.%s is a bit-field, volatile or atomic: C! has no pointer to it", e->a->sd->name, e->a->name); break; }
         if (ta->kind == TY_ARRAY) { diag(e->loc, "take the address of an element, as in &a[0]"); break; }
         Type *pt = xalloc(sizeof *pt);
         pt->kind = TY_PTR;
@@ -1650,11 +1881,13 @@ static Type *cx(Expr *e, int cov) {
         Type *ta = cx(e->a, cov);
         if (ta->kind == TY_BAD) break;
         if (ta->kind != TY_PTR || ta->elem->kind == TY_VOID) { diag(e->loc, "'*' follows a pointer to a value, not %s", type_str(ta)); break; }
+        if (!whole(ta->elem, e->loc)) break;
         t = ta->elem;
         break;
     }
     case EX_SIZEOF: {
         resolve_type(P, e->cast_to, 0);
+        whole(e->cast_to, e->loc);
         t = &t_int;
         break;
     }
@@ -1670,6 +1903,10 @@ static Type *cx(Expr *e, int cov) {
         if (ta->kind == TY_VECTOR || ta->kind == TY_ARRAY) { diag(e->loc, "a whole array cannot be used as a value"); break; }
         if (ta->kind == TY_VOID) { diag(e->loc, "this has no value, so 'catch' needs a { block } instead of a fallback value"); break; }
         if (ta->kind == TY_NULL && tb->kind == TY_HANDLE) { e->a->type = tb; t = tb; break; }
+        if (small(ta->kind) && !type_eq(ta, tb) && is_numeric(tb)) {
+            CV cv;
+            if (!const_eval(e->b, &cv, 1) || cv.kind != TY_INT || !in_range(ta->kind, cv.i)) t = ta = promote(&e->a);
+        }
         if (is_numeric(ta) && is_numeric(tb)) { t = common_number(&e->a, &e->b); break; }
         if (!coerce(&e->b, ta)) diag(e->b->loc, "the fallback must be %s, not %s", type_str(ta), type_str(tb));
         break;
@@ -1681,7 +1918,8 @@ static Type *cx(Expr *e, int cov) {
         t = ta;
         if (ta->kind == TY_BAD || tb->kind == TY_BAD) break;
         if (ta->kind == TY_VECTOR) { diag(e->loc, "a whole array cannot be used as a value"); break; }
-        if (ta->kind == TY_NULL && (tb->kind == TY_HANDLE || tb->kind == TY_PTR)) { e->b->type = tb; t = tb; break; }
+        if (ta->kind == TY_NULL && (tb->kind == TY_HANDLE || tb->kind == TY_PTR || tb->kind == TY_CFUNC)) { e->b->type = tb; t = tb; break; }
+        if (!type_eq(ta, tb) && (small(ta->kind) || small(tb->kind))) { ta = promote(&e->b); tb = promote(&e->c); t = ta; }     /* a byte beside an int is one */
         if (is_numeric(ta) && is_numeric(tb)) { t = common_number(&e->b, &e->c); break; }
         if (!coerce(&e->c, ta)) diag(e->loc, "both branches must have one type, not %s and %s", type_str(ta), type_str(tb));
         break;
@@ -1749,6 +1987,15 @@ static Var *root_local(Expr *e) {
         else if (e->kind == EX_INDEX && e->a->type && e->a->type->kind == TY_ARRAY) e = e->a;
         else return NULL;
     }
+}
+
+/* e is written, or may be by who is called with it: 0 if it is a local that every job of a parallel body has a copy of */
+static int written_here(Expr *e, Loc loc) {
+    Var *root = root_local(e);
+    if (root && e->kind == EX_IDENT) root->assigned = 1;
+    if (!root || root->par_level >= par_level) return 1;
+    diag(loc, "a parallel body cannot assign to '%s', which is declared outside it: every job would write the same variable", root->name);
+    return 0;
 }
 
 static void enter_parallel(Stmt *s) {
@@ -1833,8 +2080,7 @@ static void cs(Stmt *s) {
             else s->decl_type->count = s->ninits;
         }
         Type *ty = resolve_type(P, s->decl_type, 0);
-        for (Type *b = ty; b; b = b->kind == TY_ARRAY ? b->elem : NULL)
-            if (b->kind == TY_PTR) only_unsafe(s->loc, "a pointer");
+        whole(ty, s->loc);
         if (s->is_unsafe) {
             only_unsafe(s->loc, "memory that is not cleared");
             if (s->e || s->has_inits) diag(s->loc, "'unsafe' leaves a variable uncleared; this one is given a value");
@@ -1852,7 +2098,12 @@ static void cs(Stmt *s) {
                 }
             }
         }
-        if (s->e) {
+        CName *braces = s->e && s->e->kind == EX_IDENT && ty->kind == TY_STRUCT && ty->sd->c_key ? cinc_name(P, s->e->loc, s->e->name) : NULL;
+        if (braces && braces->kind == CN_BRACES) {
+            s->e->cn = braces;
+            s->e->ident_kind = ID_C;
+            s->e->type = ty;
+        } else if (s->e) {
             cx(s->e, cov);
             if (ty->kind == TY_ARRAY) diag(s->loc, "arrays start zeroed and cannot be given an initial value");
             else if (!coerce(&s->e, ty))
@@ -1868,14 +2119,7 @@ static void cs(Stmt *s) {
         if (tl->kind == TY_BAD || tr->kind == TY_BAD) break;
         if (tl->kind == TY_SLICE) { diag(s->loc, "a view cannot be reassigned; write to its elements"); break; }
         if (!is_lvalue(s->lhs, 1)) break;
-        {
-            Var *root = root_local(s->lhs);
-            if (root && s->lhs->kind == EX_IDENT) root->assigned = 1;
-            if (root && root->par_level < par_level) {
-                diag(s->loc, "a parallel body cannot assign to '%s', which is declared outside it: every job would write the same variable", root->name);
-                break;
-            }
-        }
+        if (!written_here(s->lhs, s->loc)) break;
         if (tl->kind == TY_ARRAY || tl->kind == TY_VECTOR) { diag(s->loc, "a whole array cannot be assigned; use copy(dst, src) or assign its elements"); break; }
         if (!strcmp(s->op, "=")) {
             if (!coerce(&s->e, tl)) diag(s->e->loc, "cannot assign %s to %s", type_str(tr), type_str(tl));
@@ -2218,6 +2462,14 @@ static void storage_types(Program *p, StructDecl *sd, Field *f) {
     }
 }
 
+/* C!'s memory has a layout that changes with the program, and C's has one that stays: they do not mix. */
+static void not_c(Field *f) {
+    Type *t = f->type;
+    while (t->kind == TY_ARRAY || t->kind == TY_VECTOR) t = t->elem;
+    if (t->kind == TY_STRUCT && t->sd->c_key) diag(f->loc, "%s is C's: C! keeps a pointer to one, `%s* %s`", t->sd->name, t->sd->name, f->name);
+    else if (t->kind == TY_CFUNC) diag(f->loc, "C! keeps no functions in memory, not even C's: '%s' can be local", f->name);
+}
+
 static void declare_types(Program *p) {
     P = p;
     for (int i = 0; i < p->nstructs; i++) {
@@ -2278,6 +2530,7 @@ static void declare_types(Program *p) {
                 if (!strcmp(sd->fields[j]->name, f->name)) diag(f->loc, "%s.%s is defined twice", sd->name, f->name);
             resolve_type(p, f->type, 0);
             p->pointers |= holds_pointer(f->type);
+            not_c(f);
         }
     }
     /* globals become the fields of one struct named 'state' */
@@ -2294,6 +2547,7 @@ static void declare_types(Program *p) {
             if (!strcmp(st->fields[j]->name, f->name)) diag(f->loc, "global '%s' is defined twice", f->name);
         resolve_type(p, f->type, 0);
         p->pointers |= holds_pointer(f->type);
+        not_c(f);
     }
     p->state = st;
     if (p->pointers) p->uses_unsafe = 1;
@@ -2512,6 +2766,14 @@ static void check_func(Func *f) {
         declare_local(f->params[i], f->params[i]->loc);
     }
     if (f->is_unsafe) { impure("unsafe code"); warm_forbid("unsafe code"); }
+    if (f->otherwise) {
+        CV cv;
+        cx(f->otherwise, 0);
+        if (!coerce(&f->otherwise, f->ret)) diag(f->otherwise->loc, "%s returns %s, not %s", f->name, type_str(f->ret), type_str(f->otherwise->type));
+        else if (f->otherwise->kind != EX_NULL && !const_eval(f->otherwise, &cv, 1)) diag(f->otherwise->loc, "what stands in for an Error is a constant");
+    }
+    for (int i = 0; i < f->nparams; i++) whole(f->params[i]->type, f->params[i]->loc);
+    whole(f->ret, f->loc);
     cs(f->body);
     if (f->ret->kind != TY_VOID && !always_returns(f->body))
         diag(f->loc, "%s must return %s on every path", f->name, type_str(f->ret));
@@ -2557,7 +2819,9 @@ void cb_check(Program *p, const char *entry_file) {
     for (int i = 0; i < p->nfuncs; i++) {
         Func *f = p->funcs[i];
         f->index = i;
-        if (find_func(f->name) != f) diag(f->loc, "function %s is defined twice", f->name);
+        const Func *other = find_func(f->name);
+        if (other != f && f->is_extern != other->is_extern && (f->is_export || other->is_export)) diag(f->is_extern ? f->loc : other->loc, "%s is written in C! now, in %s: take this extern away, it is called like any function", f->name, short_path(f->is_extern ? other->loc.file : f->loc.file));
+        else if (other != f) diag(f->loc, "function %s is defined twice", f->name);
         if (!strcmp(f->name, "print") || !strcmp(f->name, "alive") || !strcmp(f->name, "count") || !strcmp(f->name, "len"))
             diag(f->loc, "'%s' is built in", f->name);
         resolve_type(p, f->ret, 1);
@@ -2578,6 +2842,24 @@ void cb_check(Program *p, const char *entry_file) {
                 if (cv.kind != TY_INT || cv.i < 1 || cv.i > 100000000) diag(f->loc, "depth must be an int between 1 and 100000000");
                 else f->depth_limit = (int)cv.i;
             }
+        }
+    }
+    if (cb_nerrors) return;
+    for (int i = 0; i < p->nfuncs; i++) {
+        Func *f = p->funcs[i];
+        if (!f->is_export) continue;
+        cinc_export(p, f);
+        if (f->budget_expr) {
+            CV cv;
+            if (const_eval(f->budget_expr, &cv, 0) && ((cv.kind != TY_INT && cv.kind != TY_LONG) || cv.i < 1)) diag(f->loc, "budget takes a whole number of steps");
+            else f->budget = cv.i;
+        }
+        for (int k = 0; k < i; k++)
+            if (p->funcs[k]->is_export && !strcmp(cinc_short(p->funcs[k]->name), cinc_short(f->name)) && ((p->funcs[k]->c && f->c) || !strcmp(p->funcs[k]->loc.file, f->loc.file)))
+                diag(f->loc, "C knows one %s: %s is another", cinc_short(f->name), p->funcs[k]->name);
+        if (p->floor_needed < CB_EXPORT_LEVEL) {
+            p->floor_needed = CB_EXPORT_LEVEL;
+            p->floor_needed_by = "a function for C";
         }
     }
     if (cb_nerrors) return;
@@ -2689,6 +2971,14 @@ void cb_check(Program *p, const char *entry_file) {
 StructDecl *cb_find_struct(Program *p, const char *name) { return find_struct(p, name); }
 Field *cb_find_field(StructDecl *sd, const char *name) { return find_field(sd, name); }
 
+/* what a pointer to something of C's is, as memory */
+static const char *stored(Type *t) {
+    Type *b = t;
+    int stars = 0;
+    for (; b->kind == TY_PTR; b = b->elem) stars++;
+    return stars && ((b->kind == TY_STRUCT && b->sd->c_key) || b->kind == TY_CFUNC || b->kind == TY_COTHER) ? "void*" : type_str(t);
+}
+
 /* ---------- schema text: the layout of all memory, as C! declarations ---------- */
 char *cb_schema_text(Program *p) {
     Buf b = { 0 };
@@ -2710,9 +3000,9 @@ char *cb_schema_text(Program *p) {
             const char *sep = i < p->nstructs ? " " : "";
             if (t->kind == TY_ARRAY || t->kind == TY_VECTOR) {
                 const char *suffix = array_suffix(&t);
-                buf_printf(&b, "%s%s %s%s", sep, type_str(t), f->name, suffix);
+                buf_printf(&b, "%s%s %s%s", sep, stored(t), f->name, suffix);
             }
-            else buf_printf(&b, "%s%s %s", sep, type_str(t), f->name);
+            else buf_printf(&b, "%s%s %s", sep, stored(t), f->name);
             if (sd->laid) buf_printf(&b, " @%lld%s", (long long)f->at, f->pinned ? " !" : "");
             buf_puts(&b, ";");
             if (i == p->nstructs) buf_puts(&b, "\n");

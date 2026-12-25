@@ -38,7 +38,7 @@ accept() {
 }
 
 # pointers are followed and made in unsafe code only
-reject '' 'int a; int* p = null;' 'belongs in unsafe code'
+reject '' 'int a; int* p = &a;' 'belongs in unsafe code'
 reject '' 'int a = 1; print((long)&a);' 'belongs in unsafe code'
 reject 'int* p;' 'print(p[0]);' 'belongs in unsafe code'
 reject 'struct A { int n; A* next; } A* first;' 'print(first.next.n);' 'belongs in unsafe code'
@@ -47,6 +47,7 @@ reject 'int* p;' 'p = new int[4];' 'belongs in unsafe code'
 reject 'int* p;' 'unsafe { p = new long[4]; }' 'cannot assign'
 reject 'int* p;' 'unsafe { p = new int[1.5]; }' 'whole number'
 reject 'int* p;' 'unsafe { p = resize(p, 1); }' 'growable'
+accept 'struct A { int n; A* next; } A* first;' 'A* p = first; if (p != null) { p = first; } byte b; int k = 3; print(k > 2 ? b : k, k > 2 ? k : b, "a"[k] catch 300);'
 accept 'struct A { int n; A* next; } A* first; int f(A* p) { return p == null ? 0 : 1; }' 'A a; a.next = null; print(try f(first), first == null);'
 reject 'unsafe int f() { return 1; }' 'print(f());' 'calling f belongs in unsafe code'
 reject 'extern int getpid();' 'print(getpid());' 'calling getpid belongs in unsafe code'

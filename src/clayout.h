@@ -47,6 +47,7 @@ struct LVar {
     uint64_t init;          /* of the text of its initialiser */
     const char *table;      /* a constant table's structs: `index:hash,` each */
     int inited, unsure;     /* it has one; one whose value the text does not tell */
+    int given;              /* its address goes somewhere */
     int gone, define, again;    /* now: define it; its initialiser is wanted beside it */
     int64_t from;           /* again: copied from this byte on */
     int moved;              /* the running program's: under another name now */
@@ -55,7 +56,14 @@ typedef struct { const char *link, *sig, *at; int defined, taken, isstatic, stub
                  const char *lib; int slot; /* which library has the word its stub jumps through, and which one it is */ } LFunc;   /* stub: it has one; old_stub: from before */
 typedef struct { const char *name, *text; NameMap fns; } LUnit;     /* a file and its functions, `name:hash;` each */
 
+/* A global of a C! file, for what x.c kept in a static and x.cbang keeps in a global of that name (or the other way). */
+typedef struct { const char *unit, *name, *sig; int field; } LGlob;
+typedef struct { const LVar *v; int field; int out; } LCarry;      /* its value goes along: into the global `field` of the new program, or out of that of the running one */
+
 typedef struct {
+    LGlob *globs; int nglobs;
+    const char **cbang; int ncbang; /* the C! files, as units: `src.a.c` is src/a.cbang */
+    LCarry *carry; int ncarry;
     LType **types; int ntypes; NameMap tmap;
     LVar **vars; int nvars; NameMap vmap;
     LFunc **funcs; int nfuncs; NameMap fmap;
@@ -77,7 +85,9 @@ void cl_read(LProg *p, const char *summary);            /* one file's; all of th
 extern int cl_rows;
 void cl_settle(LProg *p, int spares);                   /* who is held, what is fixed, where everything lies */
 int cl_against(LProg *now, LProg *was, LRefusal **out);     /* now, laid out so that it can go on with was's memory */
+void cl_extra(LProg *p, char *const *summaries, int n);     /* files beside the program (--main), once it is settled and planned: they change nothing for it */
 void cl_plan(LProg *p);                                 /* writes the types' plans */
+const char *cl_left(const LProg *now, const LProg *was);    /* what x.c kept and x.cbang does not, for people; "" if nothing */
 char *cl_save(LProg *p);                                /* all of it, as a program that runs it has it */
 LProg *cl_load(const char *text);
 #endif

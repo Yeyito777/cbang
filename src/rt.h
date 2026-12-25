@@ -363,6 +363,8 @@ typedef struct CbHost {
     int32_t (*term_resumes)(CbCtx *);
     /* floor level 34 */
     void (*tick_wait_fd)(CbCtx *, int32_t fd);
+    /* floor level 35: a function that C called, on any thread, ended with an Error */
+    void (*export_error)(CbCtx *, int32_t code, const char *name);
 } CbHost;
 
 struct CbCtx {
@@ -376,6 +378,16 @@ struct CbCtx {
     const char *err_fn;
     int32_t in_parallel;    /* set in the private context each parallel job runs with */
 };
+
+/* In a library with functions that C calls, as `cb_export_env`: where they find the program. */
+typedef struct CbExportEnv {
+    CbCtx *c;
+    int64_t budget;         /* of a call that says none */
+    uintptr_t thread;       /* the program's own */
+} CbExportEnv;
+#ifdef __linux__
+static inline uintptr_t cb_self(void) { return (uintptr_t)__builtin_thread_pointer(); }
+#endif
 
 /* Schema tables: the layout of every type, readable by the holder. */
 enum { CB_K_INT = 1, CB_K_FLOAT, CB_K_BOOL, CB_K_ERR, CB_K_ENUM, CB_K_STRUCT, CB_K_HANDLE, CB_K_BYTE, CB_K_LONG, CB_K_DOUBLE,
