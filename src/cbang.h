@@ -509,6 +509,7 @@ int cb_upgrade(const char *dir, int report);
 int cb_restoring(void);
 int cb_run(const char *dir, RunOpts *o);
 void cb_notify(void);                   /* something happened that a sleeping program wants to know of; any thread */
+const char *cb_program_dir(void);     /* program root, to keep private caches outside it */
 char *cb_plain_dir(const char *dir, int *copy);     /* DIR of DIR@N, and N (0: no number given) */
 int cb_copies(const char *dir, int *numbers, int max);
 int cb_client(const char *dir, const char *cmd, int quiet, char **reply);

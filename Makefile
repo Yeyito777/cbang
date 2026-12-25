@@ -57,7 +57,9 @@ endif
 endif
 ifneq ($(filter 1 yes,$(ENABLED)),)
 FEATURES += -DCB_NATIVE_GPU
-HDR += src/gpu_shader.h src/gpu_draw.h src/movie_common.h
+HDR += src/gpu_shader.h src/gpu_draw.h src/movie_common.h src/stage_cache.h scripts/stage-id.sh
+SRC += src/stage_cache.c
+STAGE_ID = -DCB_STAGE_BUILD='"$(shell sh scripts/stage-id.sh $(SHADER_LIB) src/gpu_shader.h src/stage_cache.[ch] src/cbang.h src/gpu_vulkan.c src/gpu_metal.m)"'
 SHADER_LIB = build/translator/release/libcbshader.a
 LIBS := $(SHADER_LIB) $(LIBS)
 ifeq ($(UNAME_S),Darwin)
@@ -81,7 +83,7 @@ endif
 # one, and writing over a running program's file can kill it.
 BIN ?= cbang
 $(BIN): $(SRC) $(HDR) build/rt_h.c $(SHADER_LIB) Makefile build/gpu-config
-	$(CC) $(CFLAGS) $(FEATURES) -o $@.new $(SRC) build/rt_h.c $(LIBS)
+	$(CC) $(CFLAGS) $(FEATURES) $(STAGE_ID) -o $@.new $(SRC) build/rt_h.c $(LIBS)
 	mv $@.new $@
 
 # Re-link when a driver is enabled or disabled.

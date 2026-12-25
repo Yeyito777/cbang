@@ -6,7 +6,7 @@
 #include "cbang.h"
 #include "rt.h"
 #include "floor.h"
-#include "gpu_shader.h"
+#include "stage_cache.h"
 #if __has_include(<X11/Xlib.h>)
 #define VK_USE_PLATFORM_XLIB_KHR
 #endif
@@ -652,6 +652,13 @@ static int gpu_start(void) {
             for (int rank = 0; rank < 3; rank++)
                 for (uint32_t i = 0; i < n; i++) if (open_device(gpus[i], rank)) {
                     if (make_canvas(canvas_w, canvas_h)) return 0;
+                    /* No pointers or unspecified padding in the device key. */
+                    uint32_t id[4 + VK_UUID_SIZE / 4 + sizeof features / 4] = {
+                        props.vendorID, props.deviceID, props.driverVersion, props.apiVersion
+                    };
+                    memcpy(id + 4,props.pipelineCacheUUID,VK_UUID_SIZE);
+                    memcpy(id + 4 + VK_UUID_SIZE / 4,&features,sizeof features);
+                    cb_stage_open(cb_program_dir(),CB_SPV,id,sizeof id);
                     state = 1;
                     return 1;
                 }
@@ -720,7 +727,7 @@ static int g_shader(CbCtx *c, CbSlice text, int32_t *out) {
     if (e) return e;
     double t0 = ms_now();
     size_t n = cb_textlen(text);
-    if (!cb_shader_validate(text.p, n, gpu_msg, sizeof gpu_msg)) { drop(r); return CB_E_GPU; }
+    if (!cb_stage_validate(text.p, n, gpu_msg, sizeof gpu_msg)) { drop(r); return CB_E_GPU; }
     r->text = malloc(n + 1);
     if (!r->text) { drop(r); return fail(CB_E_NOMEM, "out of memory"); }
     memcpy(r->text, text.p, n);
@@ -1139,7 +1146,7 @@ static int compile_pipeline(Pipeline *p, const char *text, size_t size, int comp
         int kind = compute ? CB_COMPUTE : i ? CB_FRAGMENT : p->desc.topo == 2 ? CB_POINT_VERTEX : CB_VERTEX;
         VkShaderStageFlagBits stage = compute ? VK_SHADER_STAGE_COMPUTE_BIT : i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
         CbShader s = {0};
-        if (!cb_shader_translate(text, size, CB_SPV, kind, &s, err, 1024)) return 0;
+        if (!cb_stage_translate(text, size, CB_SPV, kind, &s, err, 1024)) return 0;
         const char *problem = stage_info(p, &s, stage, guess);
         VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = s.bytes, .pCode = s.data };
         if (!problem && vkCreateShaderModule(dev, &ci, NULL, &p->module[i])) {
@@ -2090,6 +2097,7 @@ static void g_restart(void) {
 static void g_shutdown(void) {
     state = -1;
     pthread_mutex_lock(&warm_mu);
+    cb_stage_close();
     if (dev) {
         vkDeviceWaitIdle(dev);
         vk_present_shutdown();

@@ -46,6 +46,7 @@ static int report_fd = -1;
 static CbCtx ctx;
 static CbHost host;
 static const char *prog_dir;
+const char *cb_program_dir(void) { return prog_dir; }
 static long tick_no;
 static int64_t tick_budget = 20000000;
 static size_t mem_used, mem_limit = (size_t)1 << 30;
