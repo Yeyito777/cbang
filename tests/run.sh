@@ -377,6 +377,22 @@ par_reject "parallel: writing through a view parameter" "writes an array passed 
 void each(int[] xs) { parallel for (int i = 0; i < len(xs); i++) { try xs[i] = i; } }
 void tick() { try each(grid); }
 X
+par_reject "parallel: a helper writes through a choice of views" "writes the global 'grid'" <<'X'
+void bump(int[] dst) { try dst[0] += 1; }
+void tick() { parallel for (int i = 0; i < 64; i++) { try bump(i < 32 ? grid[:] : back[:]); } }
+X
+par_reject "parallel: the fallback view is shared" "writes the global 'back'" <<'X'
+int rows[8][2];
+void tick() { parallel for (int i = 0; i < 64; i++) { try (rows[i][:] catch back)[0] = i; } }
+X
+par_reject "parallel: a read through a part may overlap the next job" "reads the global 'grid' outside" <<'X'
+void tick() { parallel for (int i = 0; i < 63; i++) { try grid[i] = (try grid[1:])[i]; } }
+X
+par_accept "parallel: both views belong to this job" <<'X'
+int rows[64][2];
+int other[64][2];
+void tick() { parallel for (int i = 0; i < 64; i++) { try fill(i < 32 ? rows[i][:] : other[i][:], i); } }
+X
 par_reject "parallel: a local array from outside" "cannot use the local array" <<'X'
 void tick() { int tmp[4]; parallel for (Body@ b in Body) { try b.n = tmp[0]; } }
 X

@@ -198,56 +198,69 @@ static Origin origin_of(Expr *b) {
     return ABS;
 }
 
-typedef struct { int region; Origin o; Expr *index; int indexed; } Path;
-
 static void fx_expr(Expr *e);
 static void fx_stmt(Stmt *s);
 
-/* Walks an expression that names a place. Evaluating it reads whatever its
- * indexes and handles read; the result says which region the place is in. */
-static Path fx_path(Expr *e) {
-    Path p = { -1, ABS, NULL, 0 };
+enum { FX_READ = 1, FX_WRITE = 2 };
+
+/* A view chosen by ?: or catch can name more than one place. Carry the
+ * access down to each root. The innermost index we pass on the way is
+ * the first index into the global. Indexes within a part are relative to
+ * its start, so only an index before the part can establish ownership. */
+static void fx_path(Expr *e, int access, Expr *index, Loc loc) {
+    int region = -1;
+    Origin o = ABS;
     switch (e->kind) {
     case EX_IDENT:
-        if (e->ident_kind == ID_GLOBAL) p.region = global_region(e->field);
+        if (e->ident_kind == ID_GLOBAL) region = global_region(e->field);
         else if (e->ident_kind == ID_VAR && e->type && e->type->kind == TY_SLICE) {
             Var *v = e->var;
-            p.region = reg_view;
-            if (v->is_param && v->is_param <= F->nparams && F->params[v->is_param - 1] == v) p.o = (Origin){ O_PARAM, v->is_param - 1, NULL };
+            region = reg_view;
+            index = NULL;
+            if (v->is_param && v->is_param <= F->nparams && F->params[v->is_param - 1] == v) o = (Origin){ O_PARAM, v->is_param - 1, NULL };
         }
-        return p;
+        break;
     case EX_FIELD:
-        if (e->via_ptr) { fx_expr(e->a); return p; }        /* where a pointer goes is the author's word */
-        if (!e->via_handle) return fx_path(e->a);
+        if (e->via_ptr) { fx_expr(e->a); return; }        /* where a pointer goes is the author's word */
+        if (!e->via_handle) { fx_path(e->a, access, index, loc); return; }
         fx_expr(e->a);
         record(pool_region(e->sd), 0, ABS, NULL, e->loc);      /* the liveness check */
-        p.region = field_region(e->sd, e->field);
-        p.o = origin_of(e->a);
-        return p;
+        region = field_region(e->sd, e->field);
+        index = NULL;
+        o = origin_of(e->a);
+        break;
     case EX_INDEX:
-        if (e->a->type && e->a->type->kind == TY_PTR) { fx_expr(e->a); fx_expr(e->b); return p; }
-        p = fx_path(e->a);
+        if (e->a->type && e->a->type->kind == TY_PTR) fx_expr(e->a);
+        else fx_path(e->a, access, e->b, loc);
         fx_expr(e->b);
-        if (!p.indexed && p.region >= 0 && p.region < P->state->nfields)
-            p.index = e->b;
-        p.indexed = 1;
-        return p;
+        return;
     case EX_PART:
-        p = fx_path(e->a);
-        if (e->b) fx_expr(e->b);
-        if (e->c) fx_expr(e->c);
-        return p;
+        fx_path(e->a, access, NULL, loc);
+        fx_expr(e->b);
+        fx_expr(e->c);
+        return;
     case EX_VIEW:
-        return fx_path(e->a);
+        fx_path(e->a, access, NULL, loc);
+        return;
+    case EX_TRY: case EX_CATCH: case EX_COND:
+        if (e->type->kind == TY_SLICE) {
+            if (e->kind == EX_COND) fx_expr(e->a);
+            else fx_path(e->a, access, NULL, loc);
+            if (e->b) fx_path(e->b, access, NULL, loc);
+            if (e->c) fx_path(e->c, access, NULL, loc);
+            return;
+        }
+        /* fall through */
     default:
         fx_expr(e);
-        return p;
+        return;
     }
+    if (access & FX_READ) record(region, 0, o, index, loc);
+    if (access & FX_WRITE) record(region, 1, o, index, loc);
 }
 
 static void touch(Expr *e, int write) {
-    Path p = fx_path(e);
-    record(p.region, write, p.o, p.index, e->loc);
+    fx_path(e, write ? FX_WRITE : FX_READ, NULL, e->loc);
 }
 
 static int device_of(const char *name, int *write) {
@@ -329,7 +342,7 @@ static void fx_call(Expr *e) {
     }
     if (e->special == SP_LEN) {
         if (e->args[0]->type->kind == TY_VECTOR) touch(e->args[0], 0);
-        else fx_path(e->args[0]);
+        else fx_path(e->args[0], 0, NULL, e->loc);
         return;
     }
     if (e->special == SP_COPY || e->special == SP_FILL) {
@@ -360,10 +373,9 @@ static void fx_call(Expr *e) {
         Type *pt = g->params[i]->type;
         Expr *a = e->args[i];
         if (pt->kind == TY_SLICE) {
-            Path p = fx_path(a);
-            int reads = set_any(g->fx->pr[i]), writes = set_any(g->fx->pw[i]);
-            if (reads) record(p.region, 0, p.o, p.index, a->loc);
-            if (writes) record(p.region, 1, p.o, p.index, a->loc);
+            int access = set_any(g->fx->pr[i]) ? FX_READ : 0;
+            if (set_any(g->fx->pw[i])) access |= FX_WRITE;
+            fx_path(a, access, NULL, a->loc);
         } else if (pt->kind == TY_HANDLE) {
             fx_expr(a);
             Origin o = origin_of(a);
@@ -381,8 +393,8 @@ static void fx_expr(Expr *e) {
     if (!e) return;
     switch (e->kind) {
     case EX_IDENT: case EX_FIELD: case EX_INDEX: touch(e, 0); break;
-    case EX_VIEW: case EX_ADDR: fx_path(e->a); break;
-    case EX_PART: fx_path(e); break;
+    case EX_VIEW: case EX_ADDR: fx_path(e->a, 0, NULL, e->loc); break;
+    case EX_PART: fx_path(e, 0, NULL, e->loc); break;
     case EX_DEREF: case EX_NEWMEM: fx_expr(e->a); break;
     case EX_RESIZE: for (int i = 0; i < 3; i++) fx_expr(e->args[i]); break;
     case EX_CALL: fx_call(e); break;
