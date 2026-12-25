@@ -48,6 +48,27 @@ grep -q 'OutOfBudget 1 51' "$d/result" || { cat "$d/result"; exit 1; }
 CBANG_MEM_MB=1 "$CB" "$d" --headless --ticks 1 >"$d/result" 2>&1
 grep -q 'OutOfMemory 1 51' "$d/result" || { cat "$d/result"; exit 1; }
 
+# After protection, 499 units buy 166 three-unit rows. Catching the
+# failed growth must still roll back count and leave only the reserve.
+cat >"$main" <<'CB'
+struct Row { int data[32]; }
+Row rows[*];
+int count;
+bool handled;
+void init() {}
+void grow() {
+    count = 4000;
+    resize(rows, count) catch (e) { handled = e == OutOfBudget; }
+}
+void tick() {
+    bool failed;
+    phase(50) grow() protect(count) catch (e) { failed = e == OutOfBudget; }
+    print("after", handled, failed, count, len(rows), budget_left());
+}
+CB
+CBANG_BUDGET=1002 "$CB" "$d" --headless --ticks 1 >"$d/result" 2>&1
+grep -Fxq 'after true true 0 0 501' "$d/result" || { cat "$d/result"; exit 1; }
+
 cat >"$main" <<'CB'
 enum Color { Red, Blue }
 struct Cell { int n = 5; Color color; int points[2][2]; }
