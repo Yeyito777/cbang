@@ -197,6 +197,12 @@ the system's too (`include "math.h";`). The file then has
   structs themselves;
 - **constants**: enum members, and macros that come to a number or a text;
 - **macros with arguments**, called like functions in unsafe code.
+- **vectors**: after `include "emmintrin.h";` unsafe code has `__m128i`, arrays of
+  them and pointers to them, and C's functions for them. `_mm_srli_si128(x, 8)`
+  gets its constant.
+
+`text(p)` in unsafe code is a view of C's text, up to its zero, and empty for
+`null`: `equal(text(u.host), "localhost")`.
 
 Each file has only the headers it includes. A name of the program's own comes
 before one of C's.
@@ -213,8 +219,10 @@ declares it, the two must agree:
 | C | C! |
 |---|---|
 | `const uint8_t *data, size_t n` | `const byte[] data`: one parameter, a view |
+| `const void *data, size_t n` | `const byte[] data` |
+| `const char *s`, with no length behind it | `const byte[] s`: up to its zero |
 | `T *out` | `T& out`, or `T* out` as it is |
-| `const char *s` | `const byte* s` |
+| `const char *s` as it is, also one that may be `NULL` | `const byte* s` |
 | `int`, `unsigned`, `long`, `size_t`, `bool`, `double` | `int`, `uint`, `long`, `ulong`, `bool`, `double` |
 
 C knows no Errors, so what returns something says what C gets instead: `else

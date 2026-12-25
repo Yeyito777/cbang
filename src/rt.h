@@ -472,6 +472,13 @@ static inline void cb_raise(CbCtx *c, int32_t code, const char *fn, int32_t line
     c->err_code = code; c->err_fn = fn; c->err_line = line;
 }
 
+/* The same in a light build: the function's name and first line are in the
+ * library's tables, and only the distance from that line in its code. */
+typedef struct { int32_t line; char fn[]; } CbAt;
+static inline void cb_raise_at(CbCtx *c, int32_t code, const CbAt *at, int32_t line) {
+    c->err_code = code; c->err_fn = at->fn; c->err_line = at->line + line;
+}
+
 /* what a function that can fail gives back: its Error (0: none) and its value, each in a register of its own */
 #define CB_PAIR(name, T) typedef struct { int32_t e __attribute__((aligned(8))); T v __attribute__((aligned(8))); } CbR_##name
 CB_PAIR(i, int32_t);
@@ -622,6 +629,11 @@ static inline int32_t cb_copy(CbCtx *c, CbSlice dst, CbSlice src, size_t elem) {
     memmove(dst.p, src.p, (size_t)n * elem);
     return (int32_t)n;
 }
+/* C's text as a view: up to its zero, empty for NULL */
+static inline CbSlice cb_cstr(const void *p) {
+    size_t n = p ? strlen((const char *)p) : 0;
+    return (CbSlice){ (void *)(uintptr_t)p, n > 0x40000000 ? 0x40000000 : (uint32_t)n };
+}
 /* length of the text in a byte view: up to the first zero byte */
 static inline int cb_textlen(CbSlice s) {
     const uint8_t *p = (const uint8_t *)s.p;
@@ -672,6 +684,151 @@ static inline int cb_get_float(CbCtx *c, CbSlice src, int32_t at, float *out) {
     int e = cb_get_int(c, src, at, &bits);
     *out = cb_bits_float(bits);
     return e;
+}
+
+/* ---------- searching and comparing bytes (find, count, equal, ...) ---------- */
+/* What a search reads counts towards the budget as copy does. */
+#define CB_READ(c, n) ((c)->budget -= (int64_t)((n) / 64) + 1)
+#ifdef __cplusplus
+extern "C"
+#endif
+void *memmem(const void *, size_t, const void *, size_t);
+/* 16 bytes at once, with nothing but what gcc and clang have on every machine */
+typedef uint8_t CbV16 __attribute__((vector_size(16)));
+typedef uint64_t CbV2 __attribute__((vector_size(16)));
+static inline CbV16 cb_v16(const uint8_t *p) { CbV16 v; memcpy(&v, p, 16); return v; }
+
+static inline int32_t cb_find(CbCtx *c, CbSlice v, int32_t x, int32_t from) {
+    if (from < 0 || (uint32_t)from >= v.n || x < 0 || x > 255) return -1;
+    const uint8_t *p = (const uint8_t *)v.p, *at = (const uint8_t *)memchr(p + from, x, v.n - (uint32_t)from);
+    CB_READ(c, (at ? (uint32_t)(at - p) : v.n) - (uint32_t)from);
+    return at ? (int32_t)(at - p) : -1;
+}
+static inline int32_t cb_find_text(CbCtx *c, CbSlice v, CbSlice t, int32_t from) {
+    if (from < 0 || (uint32_t)from > v.n || t.n > v.n - (uint32_t)from) return -1;
+    if (!t.n) return from;
+    const uint8_t *p = (const uint8_t *)v.p, *at = (const uint8_t *)memmem(p + from, v.n - (uint32_t)from, t.p, t.n);
+    CB_READ(c, (at ? (uint32_t)(at - p) : v.n) - (uint32_t)from + t.n);
+    return at ? (int32_t)(at - p) : -1;
+}
+/* Where the first byte from `from` on is that is in `set` (in: 1) or is not (in: 0); v.n if there is none. */
+static __attribute__((noinline, unused)) uint32_t cb_scan(CbCtx *c, CbSlice v, CbSlice set, uint32_t from, int in) {
+    const uint8_t *p = (const uint8_t *)v.p, *s = (const uint8_t *)set.p;
+    uint32_t i = from;
+    if (set.n <= 4) {
+        uint8_t a = s[0], b = s[set.n > 1], d = s[set.n > 2 ? 2 : 0], e = s[set.n > 3 ? 3 : 0];
+        CbV16 va = (CbV16){ 0 } + a, vb = (CbV16){ 0 } + b, vd = (CbV16){ 0 } + d, ve = (CbV16){ 0 } + e;
+        while (i < v.n) {
+            uint32_t at = v.n - i >= 16 || v.n < 16 ? i : v.n - 16, over = i - at;      /* the last ones with some before them */
+            if (v.n < 16) {
+                for (; i < v.n; i++) if ((p[i] == a || p[i] == b || p[i] == d || p[i] == e) == in) break;
+                break;
+            }
+            CbV16 x = cb_v16(p + at), hit = (CbV16)(x == va) | (CbV16)(x == vb) | (CbV16)(x == vd) | (CbV16)(x == ve);
+            CbV2 w = (CbV2)(in ? hit : ~hit);
+            uint64_t lo = over >= 8 ? 0 : w[0] >> over * 8 << over * 8, hi = over > 8 ? w[1] >> (over - 8) * 8 << (over - 8) * 8 : w[1];
+            if (lo | hi) { i = at + (uint32_t)(lo ? __builtin_ctzll(lo) : 64 + __builtin_ctzll(hi)) / 8; break; }
+            i = at + 16;
+        }
+    } else {
+        uint64_t has[4] = { 0 };
+        for (uint32_t k = 0; k < set.n; k++) has[s[k] >> 6] |= 1ull << (s[k] & 63);
+        for (; i < v.n; i++) if ((int)(has[p[i] >> 6] >> (p[i] & 63) & 1) == in) break;
+        CB_READ(c, (int64_t)set.n * 16);
+    }
+    CB_READ(c, (int64_t)(i - from) * 4);
+    return i;
+}
+/* A set that is written down is compared in place, byte by byte, for the first few: mostly there is one soon. */
+static inline __attribute__((always_inline)) uint32_t cb_scan_in(CbCtx *c, CbSlice v, CbSlice set, uint32_t from, int in) {
+    if (__builtin_constant_p(set.n) && set.n <= 4) {
+        const uint8_t *p = (const uint8_t *)v.p, *s = (const uint8_t *)set.p;
+        uint32_t to = v.n - from > 12 ? from + 12 : v.n;
+        for (; from < to; from++) {
+            uint8_t x = p[from];
+            if ((x == s[0] || (set.n > 1 && x == s[1]) || (set.n > 2 && x == s[2]) || (set.n > 3 && x == s[3])) == in) return from;
+        }
+        if (from == v.n) return from;
+    }
+    return cb_scan(c, v, set, from, in);
+}
+static inline int32_t cb_find_any(CbCtx *c, CbSlice v, CbSlice set, int32_t from) {
+    if (from < 0 || (uint32_t)from >= v.n || !set.n) return -1;
+    uint32_t i = cb_scan_in(c, v, set, (uint32_t)from, 1);
+    return i < v.n ? (int32_t)i : -1;
+}
+static inline int32_t cb_skip(CbCtx *c, CbSlice v, CbSlice set, int32_t from) {
+    uint32_t at = from < 0 ? 0 : (uint32_t)from;
+    if (at >= v.n) return (int32_t)v.n;
+    return (int32_t)(set.n ? cb_scan_in(c, v, set, at, 0) : at);
+}
+static inline int32_t cb_count(CbCtx *c, CbSlice v, int32_t x) {
+    if (x < 0 || x > 255) return 0;
+    const uint8_t *p = (const uint8_t *)v.p;
+    uint32_t i = 0;
+    uint64_t n = 0;
+    CB_READ(c, v.n);
+    if (v.n < 16) {
+        for (; i < v.n; i++) n += p[i] == x;
+        return (int32_t)n;
+    }
+    CbV16 want = (CbV16){ 0 } + (uint8_t)x;
+    while (v.n - i >= 16) {
+        CbV16 some = { 0 };
+        uint32_t to = v.n - i >= 255 * 16 ? i + 255 * 16 : i + (v.n - i) / 16 * 16;
+        for (; i < to; i += 16) some -= (CbV16)(cb_v16(p + i) == want);
+        CbV2 w = (CbV2)some, low = (CbV2){ 0 } + 0x00ff00ff00ff00ffull;
+        w = (w & low) + (w >> 8 & low);         /* eight sums of two, below 511 */
+        n += ((w[0] * 0x0001000100010001ull) >> 48) + ((w[1] * 0x0001000100010001ull) >> 48);
+    }
+    for (; i < v.n; i++) n += p[i] == x;
+    return (int32_t)n;
+}
+static inline int cb_equal(CbCtx *c, CbSlice a, CbSlice b) {
+    if (a.n != b.n) return 0;
+    CB_READ(c, b.n);
+    return !b.n || !memcmp(a.p, b.p, b.n);
+}
+static inline int32_t cb_compare(CbCtx *c, CbSlice a, CbSlice b) {
+    uint32_t n = a.n < b.n ? a.n : b.n;
+    CB_READ(c, n);
+    int d = n ? memcmp(a.p, b.p, n) : 0;
+    return d ? (d < 0 ? -1 : 1) : a.n == b.n ? 0 : a.n < b.n ? -1 : 1;
+}
+static inline int cb_starts(CbCtx *c, CbSlice v, CbSlice t) {
+    CB_READ(c, t.n);
+    return !t.n || (v.n >= t.n && !memcmp(v.p, t.p, t.n));
+}
+static inline int cb_ends(CbCtx *c, CbSlice v, CbSlice t) {
+    CB_READ(c, t.n);
+    return !t.n || (v.n >= t.n && !memcmp((const uint8_t *)v.p + (v.n - t.n), t.p, t.n));
+}
+/* A to Z are a to z here; every other byte is itself */
+static inline uint64_t cb_low8(uint64_t w) {
+    uint64_t low = w & 0x7f7f7f7f7f7f7f7full, up = (low + 0x3f3f3f3f3f3f3f3full) & ~(low + 0x2525252525252525ull) & ~w & 0x8080808080808080ull;
+    return w | up >> 2;
+}
+static inline int cb_equal_nocase(CbCtx *c, CbSlice a, CbSlice b) {
+    if (a.n != b.n) return 0;
+    const uint8_t *p = (const uint8_t *)a.p, *q = (const uint8_t *)b.p;
+    uint32_t i = 0;
+    CB_READ(c, a.n * 4);
+    for (; a.n - i >= 8; i += 8) {
+        uint64_t x, y;
+        memcpy(&x, p + i, 8);
+        memcpy(&y, q + i, 8);
+        if (x != y && cb_low8(x) != cb_low8(y)) return 0;
+    }
+    if (i == a.n) return 1;
+    if (a.n >= 8) {             /* the last eight, some of them again */
+        uint64_t x, y;
+        memcpy(&x, p + a.n - 8, 8);
+        memcpy(&y, q + a.n - 8, 8);
+        return cb_low8(x) == cb_low8(y);
+    }
+    uint64_t x = 0, y = 0;
+    for (; i < a.n; i++) { x = x << 8 | p[i]; y = y << 8 | q[i]; }
+    return cb_low8(x) == cb_low8(y);
 }
 
 #endif

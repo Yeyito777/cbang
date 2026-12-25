@@ -124,7 +124,7 @@ stty -g > $d/before
 $cb $d/inner --terminal
 stty -g > $d/stopped1; echo '<shell>'; fg >/dev/null
 stty -g > $d/stopped2; echo '<shell again>'; fg >/dev/null
-echo '<third>'; stty sane; fg >/dev/null
+echo '<third>'; stty sane; stty -g > $d/before; fg >/dev/null
 stty -g > $d/after; echo '<done>'; sleep 0.1
 J
 : > "$d/out"

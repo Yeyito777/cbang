@@ -5,6 +5,8 @@ CB="${CBANG:-$(pwd)/cbang}"
 # a change that moves the memory layout starts a background build for fresh starts; only the test of it wants one
 export CBANG_NO_BACKGROUND_BUILD=1
 T="$(mktemp -d /tmp/cbang-test.XXXXXX)"
+# what is compiled here is not kept for others, nor taken from them
+export CBANG_CACHE="$T/.cache"
 PASS=0
 FAIL=0
 trap 'for d in "$T"/*/; do "$CB" quit "$d" >/dev/null 2>&1; done; [ -n "$KEEP" ] || rm -rf "$T"' EXIT
@@ -596,7 +598,8 @@ start "$d" && {
     s1=$(date +%s)
     out=$("$CB" dump "$d")
     has "loops of expensive floor calls are stopped" "$out" "stopped = 40"
-    [ $((s1 - s0)) -le 20 ] && ok || bad "20 hostile ticks took $((s1 - s0))s"
+    case "${CBANG_CC:-}" in *sanitize*) most=90 ;; *) most=20 ;; esac
+    [ $((s1 - s0)) -le $most ] && ok || bad "20 hostile ticks took $((s1 - s0))s"
     "$CB" quit "$d" >/dev/null
 }
 
@@ -2984,10 +2987,10 @@ done
 echo
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ] || exit 1
-CBANG="$CB" sh tests/features.sh
-CBANG="$CB" sh tests/cfiles.sh
-CBANG="$CB" sh tests/headers.sh
-CBANG="$CB" sh tests/modules.sh
-CBANG="$CB" sh tests/tables.sh
-CBANG="$CB" sh tests/references.sh
-CBANG="$CB" sh tests/wakes.sh
+also() { "$@" || { FAIL=$((FAIL + 1)); echo "FAIL: $*"; }; }
+export CBANG="$CB"
+also sh tests/features.sh
+for each in cfiles headers modules bytes tables references wakes light; do also sh "tests/$each.sh"; done
+# all that a light build says in another way: memory that moves, pointers, workers, tables
+for each in migrations pointers islands generics modules recovery tables; do also env CBANG_LIGHT=1 sh "tests/$each.sh"; done
+[ "$FAIL" -eq 0 ]

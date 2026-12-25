@@ -122,6 +122,7 @@ struct StructDecl {
     int64_t size, used;     /* used: the end of all it ever held; from there to size are zeros */
     int align;
     Loc uncleared_at;
+    const char *vector;     /* a vector of C's (__m128i): its bytes and elements; those that agree in it are one type */
     const char *c_name;     /* C knows it by this name, and nothing else of it */
     Func *migrate;
     StructDecl *renamed_from;
@@ -153,8 +154,11 @@ struct Var {
     int is_ref;             /* migrate's old/new: emitted as (*name) */
     int readonly;
     int par_level;          /* how many parallel bodies enclose its declaration */
+    int is_text;            /* an export's view that C gives as `const char *` alone */
     int is_param;           /* index + 1 among the function's parameters */
     int assigned;           /* reassigned somewhere after its declaration */
+    Func *fn;               /* the function it was numbered in, and its number there (emit.c) */
+    int num;
     Loc loc;
 };
 
@@ -405,6 +409,9 @@ char *cb_emit(Program *p, const char *code_hash, const char *source_hash, const 
  * followed by one piece, is a translation unit of its own. */
 char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, const char *schema_hash, const char *from_hash,
                     int max_units, size_t unit_min);
+/* The same program as many small files of C of its own, the last of them with
+ * the library's tables: a light build's (compile.c). */
+char **cb_emit_light(Program *p, const char *code_hash, const char *source_hash, const char *schema_hash, const char *from_hash, int *npieces);
 #define CB_UNIT_MARK "\n/*@cbang-unit@*/\n"
 Type *ty_prim(int kind);
 int cb_number_name(const char *name);  /* the kind of a number type that is not a keyword (long, uint...), or 0 */

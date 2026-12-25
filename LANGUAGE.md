@@ -244,6 +244,25 @@ void shout(byte[] text) {
 print("name:", name);               // byte arrays print as text, up to a zero byte
 ```
 
+Searching and comparing have functions, on views and arrays of bytes. They are as
+fast as C's `memchr` and `memcmp`, much faster than a loop, and cannot fail:
+
+```c
+int at = find(line, ':');           // where the first one is, -1 if there is none
+at = find(line, "://", at);         // text too, here from `at` on
+at = find_any(html, "<&");          // the first of any of these
+at = skip(line, " \t", at);         // the first from `at` on that is none of these; len(line) if all are
+int n = count(text, '\n');          // how many there are
+if (equal(a, b)) { }                // the same bytes, and as many of them
+if (equal_nocase(tag, "script")) { }    // A to Z are a to z
+int order = compare(a, b);          // -1, 0 or 1, as in a dictionary
+if (starts_with(url, "http") || ends_with(url, ".png")) { }
+```
+
+They take all of what they are given: `byte name[16]` with "wizard" in it ends in ten
+zeros, so compare `name[0:n]`. All that look for something can begin at a place.
+A function of your own with one of these names is the one that is called.
+
 An `int` becomes a `byte` only through `(byte)x`, which keeps the low 8 bits,
 or when it is a constant from 0 to 255.
 
@@ -1409,6 +1428,23 @@ into every piece that calls it, and one called only from its own piece stays
 `binary/` as before. Pieces can leave a function out of line that one file
 inlines, which counts against the stack bound; a build in pieces over the
 limit is made again as one file, so what built before still builds.
+
+`CBANG_LIGHT=1` makes a light build: for a program that is changed and tried
+over and over, such as its tests. It does the same as any build of the source,
+more slowly (`-O1`), and has a version of its own beside the other. Its C is in
+many small pieces, each naming only what it uses, so that a change compiles
+the pieces it is in and nothing else. Give the variable to the commands that
+build and run it alike; without it a build is as before. A running program
+that has this source already stays as it is, whichever build it runs.
+
+What the C compiler makes is kept in `~/.cache/cbang/cc`, by the hash of the
+whole C text, the flags and the compiler, for every program and checkout on
+the computer: the same piece is compiled once. `CBANG_CACHE=DIR` puts it
+elsewhere, `CBANG_CACHE=off` keeps nothing, and `CBANG_CACHE_MB` is its limit
+(2048), beyond which what was unused longest is deleted. All of it can be
+deleted at any time. `CBANG_CC` names the C compiler, `cc` otherwise, and may
+be a program that runs it elsewhere: that has to run every other command than
+`-c` with the same compiler too, as this is how cbang learns which one it is.
 
 ## Scheduling frame work
 
