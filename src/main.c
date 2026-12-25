@@ -81,11 +81,12 @@ static int key_code(const char *s) {
 static int running_migration_v2, running_same, running_prewarm;
 static int running_floor = 5;       /* what the running game's holder offers; holders older than level 6 do not say */
 
-static int running_version(const char *dir, char source[17], char schema[17], char assets[17]) {
+static int running_version(const char *dir, char lib[17], char source[17], char schema[17], char assets[17]) {
     char *reply = NULL;
     if (cb_client(dir, "status", 1, &reply)) return 0;
-    char *c = strstr(reply, "source="), *s = strstr(reply, "schema="), *a = strstr(reply, "assets="), *f = strstr(reply, "floor=");
-    if (!c || !s || !a) return 0;
+    char *l = strstr(reply, "code="), *c = strstr(reply, "source="), *s = strstr(reply, "schema="), *a = strstr(reply, "assets="), *f = strstr(reply, "floor=");
+    if (!l || !c || !s || !a) return 0;
+    snprintf(lib, 17, "%.16s", l + 5);
     running_prewarm = strstr(reply, " prewarm=1") != NULL;
     running_migration_v2 = strstr(reply, " migration=2") != NULL;
     running_same = strstr(reply, " migrates-same=1") != NULL;
@@ -177,7 +178,7 @@ static int build_fresh(const char *dir, int say) {
     int rc = 0;
     if (!cb_compile_cached(dir, &res)) {
         if (say) printf("already built (version %s), by another build that finished %.1f s after this one began\n", res.code_hash, secs() - t0);
-    } else if (cb_compile(dir, NULL, NULL, NULL, 0, &res)) {
+    } else if (cb_compile(dir, NULL, NULL, NULL, NULL, 0, &res)) {
         if (say) {
             fputs(cb_diag.p ? cb_diag.p : "", stderr);
             fprintf(stderr, "cbang: does not compile\n");
@@ -213,7 +214,7 @@ static void build_fresh_later(const char *dir) {
 typedef struct {
     const char *dir;                    /* DIR, or DIR@N */
     const char *who;                    /* begins what is said about it, when there are several */
-    char code[17], schema[17], assets[17];
+    char lib[17], code[17], schema[17], assets[17];       /* its library, and its source */
     int floor, migration, migrates_same, prewarm, failed;
     char *layout, *reply;
     CompileResult res;
@@ -230,7 +231,7 @@ static int cmd_apply(const char *arg, int check_only, int quick) {
         Running *r = &run[n];
         r->dir = numbers[i] == 1 ? dir : xfmt("%s@%d", dir, numbers[i]);
         r->who = copies > 1 ? xfmt("%s@%d: ", dir, numbers[i]) : "";
-        if (!running_version(r->dir, r->code, r->schema, r->assets) || cb_client(r->dir, "schema", 1, &r->layout)) continue;
+        if (!running_version(r->dir, r->lib, r->code, r->schema, r->assets) || cb_client(r->dir, "schema", 1, &r->layout)) continue;
         r->floor = running_floor;
         r->migration = running_migration_v2;
         r->migrates_same = running_same;
@@ -240,7 +241,7 @@ static int cmd_apply(const char *arg, int check_only, int quick) {
     if (check_only || !n) {
         Running *r = n ? &run[0] : NULL;
         CompileResult res;
-        if (cb_compile(dir, r ? r->code : NULL, r ? r->schema : NULL, r ? r->layout : NULL, r ? r->floor : 0, &res)) {
+        if (cb_compile(dir, r ? r->lib : NULL, r ? r->code : NULL, r ? r->schema : NULL, r ? r->layout : NULL, r ? r->floor : 0, &res)) {
             fputs(cb_diag.p ? cb_diag.p : "", stderr);
             fprintf(stderr, "cbang: does not compile\n");
             return 1;
@@ -253,11 +254,11 @@ static int cmd_apply(const char *arg, int check_only, int quick) {
     for (int i = 0; i < n; i++) {
         Running *r = &run[i];
         for (int j = 0; j < i; j++)
-            if (run[j].built_as == j && !strcmp(run[j].code, r->code) && !strcmp(run[j].schema, r->schema) && run[j].floor == r->floor) r->built_as = j;
+            if (run[j].built_as == j && !strcmp(run[j].code, r->code) && !strcmp(run[j].schema, r->schema) && (!run[j].res.has_c || !strcmp(run[j].lib, r->lib)) && run[j].floor == r->floor) r->built_as = j;
         if (r->built_as != i) {
             r->res = run[r->built_as].res;
             r->failed = run[r->built_as].failed;
-        } else if (cb_compile(dir, r->code, r->schema, r->layout, r->floor, &r->res)) {
+        } else if (cb_compile(dir, r->lib, r->code, r->schema, r->layout, r->floor, &r->res)) {
             fputs(cb_diag.p ? cb_diag.p : "", stderr);
             cb_diag.n = 0;
             r->failed = 1;
@@ -295,10 +296,11 @@ static int cmd_apply(const char *arg, int check_only, int quick) {
             continue;
         }
         printf("%s%s", r->who, r->reply);
+        if (r->res.notes && !strncmp(r->reply, "ok", 2)) printf("%s", r->res.notes);
         if (strncmp(r->reply, "ok", 2)) { failed = 1; r->reply = NULL; continue; }
         swapped++;
         used_migrate |= r->res.used_migrate;
-        schema_changed |= r->res.schema_changed;
+        schema_changed |= r->res.schema_changed || r->res.has_c;
     }
     if (same == n) {
         printf("ok: nothing changed\n");
@@ -495,7 +497,7 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(cmd, "compile") && argc == 3) {         /* for a start (holder.c), which says what is wrong itself */
         CompileResult res;
-        return cb_compile(argv[2], NULL, NULL, NULL, 0, &res) != 0;
+        return cb_compile(argv[2], NULL, NULL, NULL, NULL, 0, &res) != 0;
     }
     if (!strcmp(cmd, "emit")) {
         if (argc != 3) { usage(); return 1; }

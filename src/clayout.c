@@ -93,6 +93,9 @@ void cl_read(LProg *p, const char *s) {
             v->size = atoll(next_tab(&q));
             v->align = atoi(next_tab(&q));
             v->init = strtoull(next_tab(&q), NULL, 16);
+            int how = atoi(next_tab(&q));
+            v->inited = how & 1;
+            v->unsure = how >> 1;
             v->sig = str(q, (size_t)(eol - q));
             if (!nmap_get(&p->vmap, v->link)) { PUSH(p->vars, p->nvars, v); nmap_put(&p->vmap, v->link, v); }
         } else if (kind == 'F') {
@@ -105,6 +108,8 @@ void cl_read(LProg *p, const char *s) {
             f->isstatic = atoi(next_tab(&q));
             if (!f->sig || def) f->sig = str(q, (size_t)(eol - q));
         } else if (kind == 'P') p->threads = 1;
+        else if (kind == 'I') { const char *name = next_tab(&q); PUSH(p->ctors, p->nctors, name); }
+        else if (kind == 'K') { const char *link = next_tab(&q); if (*q == '1') nmap_put(&p->known, link, p); }
         s = *eol ? eol + 1 : eol;
     }
 }
@@ -195,10 +200,19 @@ static void place(LProg *p, int kind, LField *f, int n, int packed_all, int pack
     *size = up(up(max, 8) / 8, *align);
 }
 
+/* Room for members to come. None in what is passed in registers, and none
+ * where a size is asserted: that is how a program says that a type is tight. */
 static int64_t spare_for(const LType *t) {
-    if (t->kind != 's' || t->flags & (LT_FIXED | LT_PACKED | LT_FLEX | LT_MULTI) || t->pack || t->size < CL_SPARE_MIN) return 0;
-    int64_t n = t->size / 8 < 16 ? 16 : t->size / 8;
-    return up(n, t->align > 8 ? t->align : 8);
+    if (t->kind != 's' || !(t->flags & LT_HELD) || t->flags & (LT_FIXED | LT_PACKED | LT_FLEX | LT_MULTI) || t->pack || t->size <= 16) return 0;
+    int64_t n = t->size < 32 ? 8 : t->size < 64 ? 16 : t->size < 128 ? 32 : t->size / 4;
+    return up(n > 4096 ? 4096 : n, t->align > 8 ? t->align : 8);
+}
+
+/* an array of the program can grow into what lies behind it */
+static int64_t room_for(const LVar *v) {
+    if (*v->sig != '[' || v->thread) return 0;
+    int64_t n = v->size / 4 < 16 ? 16 : v->size / 4;
+    return up(n > 16384 ? 16384 : n, 16);
 }
 
 static int with_spares;
@@ -247,6 +261,13 @@ void cl_settle(LProg *p, int spares) {
     for (int i = 0; i < p->nvars; i++) hold_sig(p, p->vars[i]->sig);
     for (int i = 0; i < p->ntypes; i++) if (p->types[i]->flags & LT_HELD) hold(p, p->types[i], 1);
     for (int i = 0; i < p->ntypes; i++) lay(p, p->types[i]);
+    for (int i = 0; i < p->nvars; i++) {
+        LVar *v = p->vars[i];
+        if (!v->cls && v->constant && nmap_get(&p->known, v->link)) v->cls = 2;
+        v->define = v->cls != 0;
+        v->room = v->define ? room_for(v) : 0;
+    }
+    for (int i = 0; i < p->nfuncs; i++) p->funcs[i]->stub = p->funcs[i]->taken && p->funcs[i]->defined;
 }
 
 /* ---------- a change against what is running ---------- */
@@ -376,7 +397,8 @@ static void compare_type(LProg *now, LProg *was, LType *t) {
     const char *name = base_name(t->key);
     if (w->kind != t->kind) { if ((w->flags | t->flags) & LT_HELD) refuse("kind", "%s is a different kind of type now", name); return; }
     if (!strcmp(t->body, w->body) && t->align_attr == w->align_attr && t->pack == w->pack && !((t->flags ^ w->flags) & (LT_PACKED | LT_MULTI))) {
-        for (int i = 0; i < t->nf; i++) t->f[i].bit = w->f[i].bit;
+        t->f = w->f;
+        t->nf = w->nf;
         t->size = w->size;
         t->align = w->align;
         t->spare = w->spare;
@@ -395,6 +417,7 @@ static void compare_type(LProg *now, LProg *was, LType *t) {
         if (*f->name) o = field_named(w->f, w->nf, f->name);
         else if (f->width < 0) { const char *inner = first_name(f->sig); for (int k = 0; k < w->nf && !o; k++) if (!*w->f[k].name && !strcmp(first_name(w->f[k].sig), inner)) o = &w->f[k]; }
         else continue;
+        if (o && o->gone && !(f->width == o->width && f->align == o->align && same_sig(now, was, f->sig, o->sig))) o = NULL;
         if (o) {
             if (f->width == o->width && f->align == o->align && same_sig(now, was, f->sig, o->sig)) { f->bit = o->bit; continue; }
             if (*f->sig == '[' && *o->sig == '[' && atoll(f->sig + 1) > atoll(o->sig + 1)) refuse("array member", "%s.%s grew from %s to %s", name, f->name, say(o->sig), say(f->sig));
@@ -414,11 +437,17 @@ static void compare_type(LProg *now, LProg *was, LType *t) {
         }
         int64_t to = up(at, al);
         if (al > w->align || to + size > end) {
-            refuse(w->size >= CL_SPARE_MIN ? "no room (large)" : "no room", "%s (%lld bytes) has no room for the new member %s (%lld bytes)", name, (long long)w->size, *f->name ? f->name : "{ }", (long long)size);
+            refuse(w->size >= 128 ? "no room (large)" : "no room", "%s (%lld bytes) has no room for the new member %s (%lld bytes)", name, (long long)w->size, *f->name ? f->name : "{ }", (long long)size);
             continue;
         }
         f->bit = 8 * to;
         at = to + size;
+    }
+    for (int i = 0; i < w->nf; i++) {
+        LField g = w->f[i];
+        if (!*g.name || field_named(t->f, t->nf, g.name)) continue;
+        g.gone = 1;
+        PUSH(t->f, t->nf, g);
     }
     t->size = w->size;
     t->align = w->align;
@@ -453,6 +482,9 @@ static void compare_enum(LType *t) {
     if (changed) refuse("enum", "enum %s: %s and %d other members have other values than before; add new ones at the end", base_name(t->key), which, changed - 1);
 }
 
+/* `cbv.src.a.c.table` for people: src/a.c's name is part of it, its last part is the variable */
+static const char *var_name(const char *link) { const char *dot = strrchr(link, '.'); return dot && dot[1] && !(dot[1] >= '0' && dot[1] <= '9') ? dot + 1 : link + 4; }
+
 int cl_against(LProg *now, LProg *was, LRefusal **out) {
     ref = NULL;
     nref = 0;
@@ -467,20 +499,179 @@ int cl_against(LProg *now, LProg *was, LRefusal **out) {
     for (int i = 0; i < now->ntypes; i++) lay(now, now->types[i]);
     for (int i = 0; i < now->nvars; i++) {
         LVar *v = now->vars[i], *w = nmap_get(&was->vmap, v->link);
-        if (!w) continue;
-        if (v->thread != w->thread) { refuse("variable", "%s moved into or out of thread-local storage", v->link); continue; }
-        if (same_sig(now, was, v->sig, w->sig)) continue;
-        if (*v->sig == '[' && *w->sig == '[' && same_sig(now, was, strchr(v->sig, ']') + 1, strchr(w->sig, ']') + 1)) {
-            if (atoll(v->sig + 1) > atoll(w->sig + 1)) refuse(v->constant ? "constant array" : "array", "%s grew from %s to %s", v->link, say(w->sig), say(v->sig));
-            continue;
-        }
-        refuse("variable type", "%s changed from %s to %s", v->link, say(w->sig), say(v->sig));
+        if (!w || (!w->cls && !v->cls)) continue;
+        if (!w->cls) continue;                      /* only now somebody keeps its address: from now on it has one place */
+        if (!v->cls) v->cls = w->cls;
+        if (v->thread != w->thread) { refuse("variable", "%s moved into or out of thread-local storage; give it a new name", var_name(v->link)); continue; }
+        int64_t cap = w->size + w->room;
+        if (!same_sig(now, was, v->sig, w->sig)) {
+            if (*v->sig != '[' || *w->sig != '[' || !same_sig(now, was, strchr(v->sig, ']') + 1, strchr(w->sig, ']') + 1)) {
+                refuse("variable type", "%s changed from %s to %s; give it a new name", var_name(v->link), say(w->sig), say(v->sig));
+                continue;
+            }
+            int64_t el, n = atoll(v->sig + 1);
+            int al;
+            sig_size(now, strchr(v->sig, ']') + 1, &el, &al);
+            v->size = el * n;
+            if (v->size > cap) {
+                refuse(v->constant ? "constant array" : "array", "%s grew from %s to %s, more than there is room for; give it a new name", var_name(v->link), say(w->sig), say(v->sig));
+                continue;
+            }
+            if (v->size > w->size && v->inited) { v->again = 1; v->from = w->size; }
+        } else v->size = w->size;
+        v->define = 0;
+        v->room = cap - v->size;
+        if (v->cls == 2 && (v->init != w->init || v->unsure)) { v->again = 1; v->from = 0; }
+    }
+    for (int i = 0; i < was->nvars; i++) {
+        LVar *w = was->vars[i];
+        if (!w->cls || nmap_get(&now->vmap, w->link)) continue;
+        w->gone = 1;
+        w->define = w->again = 0;
+        PUSH(now->vars, now->nvars, w);
+        nmap_put(&now->vmap, w->link, w);
     }
     for (int i = 0; i < now->nfuncs; i++) {
         LFunc *f = now->funcs[i], *w = nmap_get(&was->fmap, f->link);
-        if (!w || !w->taken || !f->taken || !w->defined || !f->defined) continue;
-        if (strcmp(f->sig, w->sig) && !same_sig(now, was, f->sig, w->sig)) refuse("function", "%s is called through a pointer and takes or returns something else now", f->link);
+        if (!w || !w->stub) continue;
+        f->stub = f->old_stub = 1;
+        if (!f->defined || !was->threads || !strcmp(f->sig, w->sig) || same_sig(now, was, f->sig, w->sig)) continue;
+        refuse("function", "%s is called through pointers and takes or returns something else now, and other threads may be about to call it; give it a new name", f->link);
     }
+    for (int i = 0; i < was->nfuncs; i++) {
+        LFunc *w = was->funcs[i];
+        if (!w->stub || nmap_get(&now->fmap, w->link)) continue;
+        w->defined = w->taken = 0;
+        w->old_stub = 1;
+        PUSH(now->funcs, now->nfuncs, w);
+        nmap_put(&now->fmap, w->link, w);
+    }
+    for (int i = 0; i < was->ntypes; i++) {
+        LType *w = was->types[i];
+        if (nmap_get(&now->tmap, w->key)) continue;
+        int taken = 0;
+        for (int k = 0; k < now->ntypes && !taken; k++) taken = now->types[k]->old == w;
+        if (taken) continue;
+        w->flags |= LT_GONE;
+        w->laid = 1;
+        PUSH(now->types, now->ntypes, w);
+        nmap_put(&now->tmap, w->key, w);
+    }
+    now->libs = was->libs;
+    now->nlibs = was->nlibs;
+    now->threads |= was->threads;
     *out = ref;
     return nref;
+}
+
+/* ---------- for the compiler ---------- */
+void cl_plan(LProg *p) {
+    for (int i = 0; i < p->ntypes; i++) {
+        LType *t = p->types[i];
+        t->plan = NULL;
+        if (t->kind == 'e' || t->flags & (LT_MULTI | LT_GONE)) continue;
+        if (t->moved) {
+            Buf b = { 0 };
+            buf_printf(&b, "L\t%s\t%lld %d ", t->key, (long long)t->size, t->align);
+            for (int k = 0; k < t->nf; k++) if (!t->f[k].gone) buf_printf(&b, "%lld,", (long long)t->f[k].bit);
+            buf_puts(&b, "\n");
+            t->plan = b.p;
+        } else if (t->spare > 0 && t->nf) t->plan = xfmt("S\t%s\t%lld\n", t->key, (long long)t->spare);
+    }
+}
+
+/* ---------- what a program runs with, in a file ---------- */
+static void put_body(Buf *b, const LField *f, int n, int gone) {
+    for (int i = 0; i < n; i++)
+        if (f[i].gone == gone) buf_printf(b, "%s\x1f%d\x1f%d\x1f%d\x1f%s\x1e", f[i].name, f[i].width, f[i].align, f[i].packed, f[i].sig);
+}
+
+char *cl_save(LProg *p) {
+    Buf b = { 0 };
+    buf_printf(&b, "H\t%d\n", p->threads);
+    for (int i = 0; i < p->nlibs; i++) buf_printf(&b, "L\t%s\n", p->libs[i]);
+    for (int i = 0; i < p->ntypes; i++) {
+        LType *t = p->types[i];
+        if (t->kind == 'e') { buf_printf(&b, "E\t%s\t%lld\t%s\n", t->key, (long long)t->size, t->body); continue; }
+        buf_printf(&b, "T\t%s\t%c\t%d\t%d\t%d\t%lld\t%d\t%lld\t%lld\t%d\t", t->key, t->kind, t->flags, t->pack, t->align_attr, (long long)t->size, t->align, (long long)t->spare_at, (long long)t->spare, t->moved);
+        for (int gone = 0; gone < 2; gone++) for (int k = 0; k < t->nf; k++) if (t->f[k].gone == gone) buf_printf(&b, "%lld,", (long long)t->f[k].bit);
+        buf_printf(&b, "\t%s\t", t->body);
+        put_body(&b, t->f, t->nf, 1);
+        buf_puts(&b, "\n");
+    }
+    for (int i = 0; i < p->nvars; i++) {
+        LVar *v = p->vars[i];
+        buf_printf(&b, "V\t%s\t%d\t%d\t%d\t%lld\t%d\t%016llx\t%d\t%lld\t%s\n", v->link, v->cls, v->constant, v->thread, (long long)v->size, v->align, (unsigned long long)v->init, v->inited, (long long)v->room, v->sig);
+    }
+    for (int i = 0; i < p->nfuncs; i++) if (p->funcs[i]->stub) buf_printf(&b, "F\t%s\t%d\t%s\n", p->funcs[i]->link, p->funcs[i]->isstatic, p->funcs[i]->sig);
+    for (int i = 0; i < p->nctors; i++) buf_printf(&b, "I\t%s\n", p->ctors[i]);
+    return b.p;
+}
+
+LProg *cl_load(const char *s) {
+    LProg *p = xalloc(sizeof *p);
+    while (*s) {
+        const char *eol = strchr(s, '\n'), *q = s + 2;
+        if (!eol) eol = s + strlen(s);
+        switch (*s) {
+        case 'H': p->threads = atoi(q); break;
+        case 'L': { const char *l = next_tab(&q); PUSH(p->libs, p->nlibs, l); break; }
+        case 'I': { const char *l = next_tab(&q); PUSH(p->ctors, p->nctors, l); break; }
+        case 'E': case 'T': {
+            LType *t = xalloc(sizeof *t);
+            t->key = next_tab(&q);
+            t->laid = 1;
+            if (*s == 'E') { t->kind = 'e'; t->size = t->align = atoi(next_tab(&q)); t->body = str(q, (size_t)(eol - q)); }
+            else {
+                t->kind = *next_tab(&q);
+                t->flags = atoi(next_tab(&q));
+                t->pack = atoi(next_tab(&q));
+                t->align_attr = atoi(next_tab(&q));
+                t->size = atoll(next_tab(&q));
+                t->align = atoi(next_tab(&q));
+                t->spare_at = atoll(next_tab(&q));
+                t->spare = atoll(next_tab(&q));
+                t->moved = atoi(next_tab(&q));
+                const char *bits = next_tab(&q);
+                t->body = next_tab(&q);
+                t->nf = read_body(t->body, &t->f);
+                LField *gone;
+                int n = read_body(str(q, (size_t)(eol - q)), &gone);
+                for (int i = 0; i < n; i++) { gone[i].gone = 1; PUSH(t->f, t->nf, gone[i]); }
+                for (int i = 0; i < t->nf; i++) { t->f[i].bit = strtoll(bits, (char **)&bits, 10); if (*bits == ',') bits++; }
+            }
+            PUSH(p->types, p->ntypes, t);
+            nmap_put(&p->tmap, t->key, t);
+            break;
+        }
+        case 'V': {
+            LVar *v = xalloc(sizeof *v);
+            v->link = next_tab(&q);
+            v->cls = atoi(next_tab(&q));
+            v->constant = atoi(next_tab(&q));
+            v->thread = atoi(next_tab(&q));
+            v->size = atoll(next_tab(&q));
+            v->align = atoi(next_tab(&q));
+            v->init = strtoull(next_tab(&q), NULL, 16);
+            v->inited = atoi(next_tab(&q));
+            v->room = atoll(next_tab(&q));
+            v->sig = str(q, (size_t)(eol - q));
+            PUSH(p->vars, p->nvars, v);
+            nmap_put(&p->vmap, v->link, v);
+            break;
+        }
+        case 'F': {
+            LFunc *f = xalloc(sizeof *f);
+            f->link = next_tab(&q);
+            f->isstatic = atoi(next_tab(&q));
+            f->sig = str(q, (size_t)(eol - q));
+            f->stub = f->defined = f->taken = 1;
+            PUSH(p->funcs, p->nfuncs, f);
+            nmap_put(&p->fmap, f->link, f);
+            break;
+        }
+        }
+        s = *eol ? eol + 1 : eol;
+    }
+    return p;
 }

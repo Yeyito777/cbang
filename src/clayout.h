@@ -11,13 +11,15 @@ typedef struct {
     int width, align, packed;
     const char *sig;        /* its type, see clayout.c */
     int64_t bit;            /* where it is, in bits */
+    int gone;               /* a member of an earlier version: its bytes stay its own */
 } LField;
 
 enum { LT_FIXED = 1,        /* something outside counts on its size */
        LT_PACKED = 2, LT_FLEX = 4, LT_LOCAL = 8,
        LT_MULTI = 16,       /* files disagree about what it is */
        LT_HELD = 32,        /* there may be one in memory between two ticks */
-       LT_DIRTY = 64 };     /* its spare bytes may not be zero */
+       LT_DIRTY = 64,       /* its spare bytes may not be zero */
+       LT_GONE = 128 };     /* an earlier version's: memory of it may be left */
 struct LType {
     const char *key;
     int kind;               /* 's', 'u' or 'e' */
@@ -29,6 +31,7 @@ struct LType {
     int laid;
     LType *old;             /* the running program's */
     int moved;              /* laid out by hand: members are not where the compiler would put them */
+    const char *plan;       /* what files that know it are told (cfront.h), or NULL */
 };
 typedef struct {
     const char *link, *sig;
@@ -36,26 +39,30 @@ typedef struct {
     int64_t size, room;     /* bytes; and how many it can grow to */
     int align;
     const char *unit;
-    uint64_t init;          /* of the text that defines it */
-    int gen;
+    uint64_t init;          /* of the text of its initialiser */
+    int inited, unsure;     /* it has one; one whose value the text does not tell */
+    int gone, define, again;    /* now: define it; its initialiser is wanted beside it */
+    int64_t from;           /* again: copied from this byte on */
 } LVar;
-typedef struct { const char *link, *sig; int defined, taken, isstatic; const char *unit; } LFunc;
+typedef struct { const char *link, *sig; int defined, taken, isstatic, stub, old_stub; } LFunc;      /* stub: it has one; old_stub: from before */
 
 typedef struct {
     LType **types; int ntypes; NameMap tmap;
     LVar **vars; int nvars; NameMap vmap;
     LFunc **funcs; int nfuncs; NameMap fmap;
+    NameMap known;          /* constants whose address is known by in some file */
+    const char **ctors; int nctors;
+    const char **libs; int nlibs;   /* what the running program has loaded, oldest first */
     int threads;            /* it starts threads */
 } LProg;
 
 /* why something cannot be done to a running program, in a word for counting and in a sentence for people */
 typedef struct { const char *kind, *text; } LRefusal;
 
-/* structs of this size and more get spare room when a program starts */
-#define CL_SPARE_MIN 128
-
-struct CUnit;
 void cl_read(LProg *p, const char *summary);            /* one file's; all of them first, then: */
 void cl_settle(LProg *p, int spares);                   /* who is held, what is fixed, where everything lies */
 int cl_against(LProg *now, LProg *was, LRefusal **out);     /* now, laid out so that it can go on with was's memory */
+void cl_plan(LProg *p);                                 /* writes the types' plans */
+char *cl_save(LProg *p);                                /* all of it, as a program that runs it has it */
+LProg *cl_load(const char *text);
 #endif

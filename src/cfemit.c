@@ -608,7 +608,11 @@ static void sig(Buf *b, CTy *t, int in) {
 }
 
 static uint64_t hash_tokens(int a, int b, uint64_t h) {
-    for (int i = a; i < b; i++) h = fnv1a(" ", 1, fnv1a(T[i].p, (size_t)T[i].n, h));
+    for (int i = a; i < b; i++) {
+        h = fnv1a(" ", 1, fnv1a(T[i].p, (size_t)T[i].n, h));
+        /* a named number is its value */
+        if (T[i].kind == CT_ID && T[i].id->sym && T[i].id->sym->kind == S_ENUMC) h = fnv1a(&T[i].id->sym->val, sizeof T[i].id->sym->val, h);
+    }
     return h;
 }
 
@@ -644,8 +648,15 @@ char *cf_summary(CUnit *unit, const CEmit *opt) {
         }
         if (s->var->cls == V_CODE && s->st == ST_STATIC) continue;
         uint64_t h = FNV_SEED;
-        for (int k = 0; k < s->ndefs; k++) if (s->defs[k].i0 >= 0) h = hash_tokens(s->defs[k].i0, s->defs[k].i1, h);
-        buf_printf(&b, "V\t%s\t%d\t%d\t%d\t%lld\t%d\t%016llx\t", s->var->link, s->var->cls, s->var->constant, s->thread, (long long)cf_sizeof(s->ty), cf_alignof(s->ty), (unsigned long long)h);
+        int how = 0;
+        for (int k = 0; k < s->ndefs; k++) {
+            const CDef *f = &s->defs[k];
+            if (f->i0 < 0) continue;
+            h = hash_tokens(f->i0, f->i1, h);
+            how |= 1;
+            for (int t = f->i0; t < f->i1; t++) if (T[t].kind == CT_ID && !strncmp(T[t].id->s, "sizeof", 6)) how |= 2;
+        }
+        buf_printf(&b, "V\t%s\t%d\t%d\t%d\t%lld\t%d\t%016llx\t%d\t", s->var->link, s->var->cls, s->var->constant, s->thread, (long long)cf_sizeof(s->ty), cf_alignof(s->ty), (unsigned long long)h, how);
         sig(&b, s->ty, 0);
         buf_puts(&b, "\n");
     }

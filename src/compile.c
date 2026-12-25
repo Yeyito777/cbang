@@ -1,5 +1,6 @@
 /* compile.c: source directory -> checked C -> shared library in binary/. */
 #include "cbang.h"
+#include "cfiles.h"
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
@@ -19,6 +20,7 @@ static long stack_limit(int holder_level) {
 
 static char **files;
 static int nfiles;
+static CfBuild *cfiles;         /* the program's C files, or NULL */
 
 static int cmp_str(const void *a, const void *b) { return strcmp(*(char **)a, *(char **)b); }
 
@@ -89,6 +91,30 @@ static int run_cc_all(char **cmds, char **errfiles, int n) {
 static int run_cc(const char *cmd, const char *errfile) {
     char *c = (char *)cmd, *e = (char *)errfile;
     return run_cc_all(&c, &e, 1);
+}
+
+static int run_cc_quiet(const char *cmd, const char *errfile) {
+    int st = system(xfmt("%s 2> '%s'", cmd, errfile));
+    return st == -1 || !WIFEXITED(st) || WEXITSTATUS(st) ? -1 : 0;
+}
+
+/* a program with C files may well name something that is nowhere: said once each, not as our bug */
+static void say_link_errors(const char *errfile) {
+    char *err = read_file(errfile, NULL);
+    Loc none = { 0 };
+    NameMap said = { 0 };
+    int n = 0;
+    static const char *marks[] = { "undefined reference to `", "undefined symbol: ", "multiple definition of `", "duplicate symbol: " };
+    for (size_t k = 0; err && k < sizeof marks / sizeof *marks; k++)
+        for (char *s = err; (s = strstr(s, marks[k])) && n < 12;) {
+            s += strlen(marks[k]);
+            char *name = xstrndup(s, strcspn(s, "'\n;"));
+            if (nmap_get(&said, name)) continue;
+            nmap_put(&said, name, name);
+            diag(none, k < 2 ? "%s is used but is nowhere: not in the program, nor in a library it names with `link`" : "%s is there twice", !strncmp(name, "cbv..", 5) ? name + 5 : name);
+            n++;
+        }
+    if (!n) diag(none, "the linker failed:\n%.2000s", err ? err : "");
 }
 
 /* How many pieces to compile at once: CBANG_JOBS, else one for each core,
@@ -182,6 +208,8 @@ static Program *load_program(const char *dir, const char *from_text, char **main
         cb_parse(p, name, src);
     }
     if (p->use_scheduler) cb_parse(p, "(scheduler)", (const char *)cb_scheduler);
+    cfiles = cfb_open(changeable);
+    if (cfiles) { h ^= cfb_hash(cfiles); p->uses_unsafe = 1; }
     *src_hash = h;
     if (p->nmigrates || p->nrenames)
         diag(none, "put one-shot migrations in changeable/migrate.cbang");
@@ -225,6 +253,8 @@ int cb_compile_cached(const char *dir, CompileResult *res) {
         h = fnv1a(src, len + 1, h);
         free(src);
     }
+    cfiles = cfb_open(changeable);
+    if (cfiles) h ^= cfb_hash(cfiles);
     char hash[17];
     hash_hex(h, hash);
     memcpy(res->source_hash, hash, 17);
@@ -241,11 +271,13 @@ int cb_compile_cached(const char *dir, CompileResult *res) {
     if (!meta_get(meta, "stack", stack, sizeof stack)) return -1;
     res->stack_bound = atol(stack);
     if (res->stack_bound < 0 || res->stack_bound > stack_limit(0)) return -1;
+    if (meta_get(meta, "tls", stack, sizeof stack)) res->tls = atol(stack);
+    res->has_c = cfiles != NULL;
     res->cached = res->ok = 1;
     return 0;
 }
 
-int cb_compile(const char *dir, const char *from_source, const char *from_schema, const char *from_text, int holder_level, CompileResult *res) {
+int cb_compile(const char *dir, const char *from_code, const char *from_source, const char *from_schema, const char *from_text, int holder_level, CompileResult *res) {
     memset(res, 0, sizeof *res);
     diag_reset();
     Loc none = { 0 };
@@ -303,12 +335,20 @@ int cb_compile(const char *dir, const char *from_source, const char *from_schema
         h = fnv1a(from_schema, strlen(from_schema), h);
         if (with_migrate) h = fnv1a(migrate_src, strlen(migrate_src) + 1, h);
     }
+    /* what C files are built to depends on what the running program has in memory */
+    if (cfiles && from_code) h = fnv1a(from_code, strlen(from_code), h);
+    res->has_c = cfiles != NULL;
     hash_hex(h, res->code_hash);
     strcpy(res->schema_hash, schema_hash);
     res->schema_changed = changed;
     res->used_migrate = with_migrate && (p->nmigrates || p->nrenames);
     res->same_layout = changed && !strcmp(schema_hash, from_schema);
     res->migration_v2 = p->migration_v2;
+
+    if (cfiles && from_code && from_source && !strcmp(from_source, res->source_hash)) {       /* it runs already */
+        res->cached = res->ok = 1;
+        return 0;
+    }
 
     char *bin = xfmt("%s/binary", dir);
     mkdir(bin, 0755);
@@ -317,7 +357,7 @@ int cb_compile(const char *dir, const char *from_source, const char *from_schema
     char *schema_path = xfmt("%s/schema-%s.cbang", bin, schema_hash);
     if (!file_exists(schema_path)) write_file(schema_path, schema, strlen(schema));
 
-    if (file_exists(res->lib_path) && file_exists(meta_path)) {
+    if (file_exists(res->lib_path) && file_exists(meta_path) && (!cfiles || file_exists(xfmt("%s/%s.cstate", bin, res->code_hash)))) {
         char *meta = read_file(meta_path, NULL);
         char tmp[64], built_for[160];
         /* a library built on another kind of machine is built again here */
@@ -325,6 +365,7 @@ int cb_compile(const char *dir, const char *from_source, const char *from_schema
             if (meta_get(meta, "stack", tmp, sizeof tmp)) {
                 res->stack_bound = atol(tmp);
                 if (res->stack_bound >= 0 && res->stack_bound <= stack_limit(holder_level)) {
+                    if (meta_get(meta, "tls", tmp, sizeof tmp)) res->tls = atol(tmp);
                     res->cached = res->ok = 1;
                     return 0;
                 }
@@ -334,6 +375,9 @@ int cb_compile(const char *dir, const char *from_source, const char *from_schema
 
     size_t unit_min;
     int jobs = cc_jobs(&unit_min), retry_whole;
+    char *c_link = "", *notes = NULL;
+    if (cfiles && cfb_build(cfiles, bin, res->code_hash, from_code, jobs, &c_link, &notes)) return -1;
+    if (notes && *notes) res->notes = notes;
     /* Compiled in pieces, a function inlined in one file can be left out of line
      * (it is called from another piece), and the stack bound counts its frame
      * again; in a recursion, times its depth limit (AnyCraft, Nov 2026, Apple
@@ -390,7 +434,10 @@ again:
         buf_puts(&objs, "");
         for (int k = 0; k < nobj; k++) buf_printf(&objs, " '%s'", unit_o[k]);
         for (int k = 0; k < p->nlinks; k++) buf_printf(&objs, " -l%s", p->links[k]);
-        bad = run_cc(xfmt("%s -shared -o '%s'%s -lm", cc, tmp_lib, objs.p), err_path);
+        if (cfiles) {
+            bad = run_cc_quiet(xfmt("%s -shared -o '%s'%s%s -lm -lpthread", cc, tmp_lib, c_link, objs.p), err_path);
+            if (bad) say_link_errors(err_path);
+        } else bad = run_cc(xfmt("%s -shared -o '%s'%s -lm", cc, tmp_lib, objs.p), err_path);
         free(objs.p);
     }
     if (!bad) {
@@ -437,7 +484,13 @@ again:
         goto again;
     }
     if (bad) return -1;
-    char *meta = xfmt("schema=%s\nfrom=%s\nstack=%ld\nplatform=%s\n%s", schema_hash, changed ? from_schema : "", res->stack_bound, platform(), p->uses_unsafe ? "unsafe=1\n" : "");
+    char *of_c = "";
+    if (cfiles) {
+        res->tls = cfb_tls(res->lib_path);
+        of_c = xfmt("cfiles=1\ntls=%ld\n", res->tls);
+        if (cfb_built(cfiles, bin, res->code_hash)) { diag(none, "cannot write into %s", bin); return -1; }
+    }
+    char *meta = xfmt("schema=%s\nfrom=%s\nstack=%ld\nplatform=%s\n%s%s", schema_hash, changed ? from_schema : "", res->stack_bound, platform(), p->uses_unsafe ? "unsafe=1\n" : "", of_c);
     write_file(meta_path, meta, strlen(meta));
     res->ok = 1;
     return 0;

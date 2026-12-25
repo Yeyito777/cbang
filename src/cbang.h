@@ -364,12 +364,16 @@ typedef struct {
     int same_layout;        /* it migrates, to the layout it comes from */
     int schema_changed;
     long stack_bound;
+    long tls;               /* thread-local storage of its C files */
+    int has_c;              /* it has C files */
+    char *notes;            /* what to say about the change, or NULL */
 } CompileResult;
 
-/* from_schema, from_text: schema hash and layout of the running program, or
+/* from_code, from_source: the version that is running, its library's hash and its source's;
+ * from_schema, from_text: schema hash and layout of the running program; or
  * NULL for a fresh build.
  * Diagnostics are left in cb_diag. */
-int cb_compile(const char *dir, const char *from_source, const char *from_schema, const char *from_text, int holder_level, CompileResult *out);
+int cb_compile(const char *dir, const char *from_code, const char *from_source, const char *from_schema, const char *from_text, int holder_level, CompileResult *out);
 int cb_compile_cached(const char *dir, CompileResult *out);   /* a fresh start's library if already built, without parsing; 0 if found */
 extern volatile pid_t cb_cc_pid;      /* the C compiler while cb_compile runs it, else 0 */
 extern int cb_cc_group;               /* run it in a process group of its own (whose id is cb_cc_pid) */

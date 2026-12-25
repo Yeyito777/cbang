@@ -1059,6 +1059,8 @@ static int lib_open(const char *path, Lib *l, Buf *why) {
     return 0;
 }
 
+#include "native.h"
+
 static void release_memory(const CbModule *m, CbCtx *c, size_t *used) {
     if (c->pools)
         for (int i = 0; i < m->ntypes; i++) pool_destroy(&c->pools[i], used);
@@ -1103,7 +1105,7 @@ static void retire_module(void *dl) {
         Dump *d = &dumps[i];
         if (d->module && !d->pin) { d->pin = pin; pin->refs++; }
     }
-    if (!pin->refs) dlclose(dl);
+    if (!pin->refs && !cfiles_stay) dlclose(dl);
 }
 
 static void run_entry(int (*fn)(CbCtx *), const char *where) {
@@ -1496,6 +1498,7 @@ static void *loader_main(void *arg) {
         }
     }
     if (!pend.failed && pend.has_lib) pend.failed = lib_open(pend.path, &pend.lib, &pend.why);
+    if (!pend.failed && pend.has_lib) cfiles_prepare(&pend.lib);
 #if defined(__APPLE__) && defined(CB_NATIVE_GPU)
     if (!pend.failed && pend.man && assets && pend.threaded)
         run_warm(pend.has_lib ? pend.lib : cur, prog_dir, assets, pend.man);
@@ -1543,6 +1546,12 @@ static void swap_finish(Lib nl, double load_ms, Buf *reply) {
     uint32_t *depth = calloc((size_t)(nl.m->ndepth ? nl.m->ndepth : 1), sizeof *depth);
     if (!depth) { dlclose(nl.dl); buf_puts(reply, "refused: out of memory\n"); return; }
 
+    if (!cfiles_fits(&nl)) {
+        dlclose(nl.dl);
+        free(depth);
+        buf_puts(reply, "refused: this build was made against a different running version; run cbang apply again\n");
+        return;
+    }
     const char *from = nl.m->from_schema_hash;
     if (migration_v2(nl.m)) from += sizeof CB_MIG_V2 - 1;
     int same = !strcmp(nl.m->schema_hash, cur.m->schema_hash);
@@ -1574,6 +1583,7 @@ static void swap_finish(Lib nl, double load_ms, Buf *reply) {
     }
     free(ctx.depth);
     ctx.depth = depth;
+    cfiles_swap(&nl);
     retire_module(cur.dl);
     cur = nl;
     nerrlog = 0;
@@ -2277,6 +2287,7 @@ static void *game_main(void *arg) {
             _exit(1);
         }
     } else {
+        cfiles_first();
         run_entry(cur.m->init, "init");
         floor_after_tick(0);
         spare_ready();
@@ -2423,6 +2434,7 @@ static void *game_main(void *arg) {
 static void do_restart(void) {
     later_settle();
     __atomic_store_n(&want_restart, 0, __ATOMIC_RELAXED);
+    if (cfiles_stay) { fprintf(stderr, "cbang: restart() does nothing in a program with C files: their memory cannot be made new\n"); return; }
     if (fresh_memory()) { fprintf(stderr, "cbang: no memory to restart %s in; it carries on as it was\n", prog_dir); return; }
     islands_reset(NULL);
     net_restart();
@@ -2450,7 +2462,7 @@ static int prepare(const char *dir) {
             cached = !cb_compile_cached(dir, &res);
         }
     }
-    if (!cached && cb_compile(dir, NULL, NULL, NULL, 0, &res)) {        /* here, where it says what is wrong */
+    if (!cached && cb_compile(dir, NULL, NULL, NULL, NULL, 0, &res)) {        /* here, where it says what is wrong */
         fputs(cb_diag.p ? cb_diag.p : "", stderr);
         fprintf(stderr, "cbang: %s does not compile\n", dir);
         return 1;
@@ -2583,6 +2595,7 @@ int cb_run(const char *dir, RunOpts *o) {
     desk_args(o->argc, o->argv);
     prog_dir = dir;
     run_opts = o;
+    if (report_fd < 0 && unsafe_allowed && cfb_any(xfmt("%s/changeable", dir))) cfiles_begin(dir);
     if (o->spare == 1 && !spare_shared()) o->spare = 0;
     if (report_fd < 0 && o->spare) {
         char *whole = realpath(dir, NULL);
