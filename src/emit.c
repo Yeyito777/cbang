@@ -28,7 +28,7 @@ static CInc *border;        /* the file of the function being written, if it kno
 
 static const char *sname(StructDecl *sd) {
     if (sd->c_key) { const char *n = cinc_spell(sd); return n ? n : "__auto_type"; }
-    return xfmt("struct %s_%s", sd->is_old ? "O" : "S", sd->name);
+    return xfmt("struct %s_%s", sd->is_old ? "O" : "S", cb_cname(sd->name));
 }
 
 static const char *cdecl(Type *t, const char *name);
@@ -587,7 +587,7 @@ static void ee(Expr *e) {
         O("({ size_t __n%d = (size_t)(", id);
         ee(e->a);
         O("); %s *__m%d = __builtin_calloc(__n%d, sizeof(%s)); if (__m%d) for (size_t __i%d = 0; __i%d < __n%d; __i%d++) init_S_%s(&__m%d[__i%d]); __m%d; })",
-          t, id, id, t, id, id, id, id, id, e->cast_to->sd->name, id, id, id);
+          t, id, id, t, id, id, id, id, id, cb_cname(e->cast_to->sd->name), id, id, id);
         break;
     }
     case EX_RESIZE: {
@@ -600,7 +600,7 @@ static void ee(Expr *e) {
         O("); %s *__m%d = cb_resize(", ctype(elem), id);
         ee(e->args[0]);
         O(", __o%d, __n%d, sizeof(%s)); ", id, id, ctype(elem));
-        if (cb_has_default(elem)) O("if (__m%d) for (size_t __i%d = __o%d; __i%d < __n%d; __i%d++) init_S_%s(&__m%d[__i%d]); ", id, id, id, id, id, id, elem->sd->name, id, id);
+        if (cb_has_default(elem)) O("if (__m%d) for (size_t __i%d = __o%d; __i%d < __n%d; __i%d++) init_S_%s(&__m%d[__i%d]); ", id, id, id, id, id, id, cb_cname(elem->sd->name), id, id);
         O("__m%d; })", id);
         break;
     }
@@ -745,7 +745,7 @@ static void emit_default_init(Type *t, const char *lv) {
         O("for (int __row%d = 0; __row%d < %d; __row%d++) ", id, id, t->count, id);
         emit_default_init(t->elem, xfmt("%s[__row%d]", lv, id));
     } else if (t->kind == TY_STRUCT) {
-        O("init_%s_%s(&%s); ", t->sd->is_old ? "O" : "S", t->sd->name, lv);
+        O("init_%s_%s(&%s); ", t->sd->is_old ? "O" : "S", cb_cname(t->sd->name), lv);
     }
 }
 
@@ -1109,7 +1109,7 @@ static void emit_struct(StructDecl *sd) {
     }
     O("_Static_assert(sizeof(%s) <= %lldu, \"%s is larger than the checker counted\");\n", sname(sd), (long long)CB_MAX_TYPE_BYTES, sd->name);
     const char *pre = sd->is_old ? "O" : "S";
-    O("static void init_%s_%s(%s *p) {\n    memset(p, 0, sizeof *p);\n", pre, sd->name, sname(sd));
+    O("static void init_%s_%s(%s *p) {\n    memset(p, 0, sizeof *p);\n", pre, cb_cname(sd->name), sname(sd));
     for (int i = 0; i < sd->nfields; i++) {
         Field *f = sd->fields[i];
         if (f->has_default) {
@@ -1293,7 +1293,7 @@ static void emit_tables(void) {
 /* a function's C signature, without linkage */
 static void emit_sig(Func *f) {
     if (f->is_migrate) {
-        O("int mig_%s(CbCtx *c, const void *__old, void *__new)", f->mig_type);
+        O("int mig_%s(CbCtx *c, const void *__old, void *__new)", cb_cname(f->mig_type));
         return;
     }
     int was = abroad;
@@ -1708,7 +1708,7 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     for (int i = 0; i < p->nerrors; i++) O("    { %d, \"%s\" },\n", p->errors[i]->code, p->errors[i]->name);
     O("};\n");
     O("static const CbMigrate cb_migrates[] = {\n");
-    for (int i = 0; i < p->nmigrates; i++) O("    { \"%s\", mig_%s },\n", p->migrates[i]->mig_type, p->migrates[i]->mig_type);
+    for (int i = 0; i < p->nmigrates; i++) O("    { \"%s\", mig_%s },\n", p->migrates[i]->mig_type, cb_cname(p->migrates[i]->mig_type));
     O("    { 0, 0 }\n};\n");
     O("static const CbOldSize cb_old_sizes[] = {\n");
     /* Traversal can read types without a migrate body, by old pool index. */

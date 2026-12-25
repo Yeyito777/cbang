@@ -57,6 +57,12 @@ static void remember_use(Expr *e) {
     }
 }
 
+static void remember_type(const char **name, Loc loc) {
+    if (!scope && !strchr(*name, ':')) return;
+    TypeRef ref = { scope, name, loc };
+    PUSH(prog->trefs, prog->ntrefs, ref);
+}
+
 static Expr *new_expr(int kind, Loc loc) {
     Expr *e = xalloc(sizeof *e);
     e->kind = kind;
@@ -137,9 +143,10 @@ static Type *parse_base_type(void) {
         return ty;
     }
     ty->kind = TY_NAMED;
-    ty->name = t->text;
+    ty->name = qualified(t->text);
     if (accept("@")) ty->is_handle = 1;
     bind_type(ty);
+    remember_type(&ty->name, t->loc);
     return ty;
 }
 
@@ -205,14 +212,15 @@ static int starts_decl(void) {
     Token *t = peek();
     if (is_type_kw(t) || is_tok(t, "const")) return 1;
     if (t->kind != T_IDENT) return 0;
-    Token *n = peekn(1);
-    if (is_tok(n, "*") || (is_tok(n, "@") && is_tok(peekn(2), "*"))) {     /* T* p: a product is not a statement */
-        int k = is_tok(n, "*") ? 1 : 2;
+    int in = is_tok(peekn(1), "::") && peekn(2)->kind == T_IDENT ? 2 : 0;      /* M::T */
+    Token *n = peekn(in + 1);
+    if (is_tok(n, "*") || (is_tok(n, "@") && is_tok(peekn(in + 2), "*"))) {     /* T* p: a product is not a statement */
+        int k = in + (is_tok(n, "*") ? 1 : 2);
         while (is_tok(peekn(k), "*")) k++;
         return peekn(k)->kind == T_IDENT && (is_tok(peekn(k + 1), "=") || is_tok(peekn(k + 1), ";") || is_tok(peekn(k + 1), "[") || is_tok(peekn(k + 1), "catch"));
     }
     if (n->kind == T_IDENT) return 1;
-    if (is_tok(n, "@") && peekn(2)->kind == T_IDENT) return 1;
+    if (is_tok(n, "@") && peekn(in + 2)->kind == T_IDENT) return 1;
     return 0;
 }
 
@@ -249,7 +257,7 @@ static Expr *parse_primary(void) {
         return e;
     case T_IDENT:
         advance();
-        if (!strcmp(t->text, "sizeof") && at("(") && (is_type_kw(peekn(1)) || (peekn(1)->kind == T_IDENT && (is_tok(peekn(2), ")") || is_tok(peekn(2), "@") || is_tok(peekn(2), "*"))))) {
+        if (!strcmp(t->text, "sizeof") && at("(") && (is_type_kw(peekn(1)) || (peekn(1)->kind == T_IDENT && (is_tok(peekn(2), ")") || is_tok(peekn(2), "::") || is_tok(peekn(2), "@") || is_tok(peekn(2), "*"))))) {
             advance();
             e = new_expr(EX_SIZEOF, t->loc);
             e->cast_to = parse_type();
@@ -268,6 +276,7 @@ static Expr *parse_primary(void) {
             }
             expect(")");
             bind_call(e);
+            if (!strcmp(e->name, "count") && e->nargs == 1 && e->args[0]->kind == EX_IDENT) remember_type(&e->args[0]->name, e->args[0]->loc);
         }
         remember_use(e);
         return e;
@@ -429,8 +438,9 @@ static Expr *parse_unary(void) {
             return e;
         }
         Expr *e = new_expr(EX_NEW, t->loc);
-        e->name = expect_ident("a struct name after 'new'");
+        e->name = qualified(expect_ident("a struct name after 'new'"));
         e->name = pool_type(e->name, t->loc);
+        remember_type(&e->name, t->loc);
         return e;
     }
     return parse_postfix();
@@ -717,8 +727,9 @@ static Stmt *parse_stmt(void) {
                 Stmt *s = new_stmt(ST_FOREACH, t->loc);
                 s->decl_type = ty;
                 s->var = new_var(nt->text, ty, nt->loc);
-                s->pool_name = expect_ident("a struct name after 'in'");
+                s->pool_name = qualified(expect_ident("a struct name after 'in'"));
                 s->pool_name = pool_type(s->pool_name, t->loc);
+                remember_type(&s->pool_name, t->loc);
                 expect(")");
                 s->then = parse_stmt();
                 return s;
@@ -768,10 +779,11 @@ static Stmt *parse_stmt(void) {
     return parse_handled(1);
 }
 
-static void parse_struct(void) {
+static const char *type_name(const char *name, Loc loc, int exported);
+static void parse_struct(int exported) {
     StructDecl *sd = xalloc(sizeof *sd);
     sd->loc = peek()->loc;
-    sd->name = expect_ident("a struct name");
+    sd->name = type_name(expect_ident("a struct name"), sd->loc, exported);
     sd->is_old = prog->is_old;
     if (sd->is_old && !at("{")) {       /* `struct Node fixed SIZE USED ALIGN {`: one that stays where it is */
         expect_ident("fixed");
@@ -800,20 +812,34 @@ static void parse_struct(void) {
     PUSH(prog->structs, prog->nstructs, sd);
 }
 
-static void parse_enum(void) {
+static const char *member_name(const char *name, Loc loc, int exported, Func *function);
+static void parse_enum(int exported) {
     EnumDecl *ed = xalloc(sizeof *ed);
     ed->loc = peek()->loc;
-    ed->name = expect_ident("an enum name");
+    ed->name = type_name(expect_ident("an enum name"), ed->loc, exported);
     ed->is_old = prog->is_old;
     expect("{");
     while (!panic_stop && !at("}") && peek()->kind != T_EOF) {
+        Loc at = peek()->loc;
         const char *m = expect_ident("an enum member");
+        if (scope) member_name(m, at, exported, NULL);      /* its own name stays short: it belongs to an enum that has the module's */
         PUSH(ed->members, ed->n, m);
         if (!accept(",")) break;
     }
     expect("}");
     accept(";");
     PUSH(prog->enums, prog->nenums, ed);
+}
+
+/* a struct's or an enum's: as a module's other members, but beside them, so that `Frame` can also be a function */
+static const char *type_name(const char *name, Loc loc, int exported) {
+    if (prog->is_old) return qualified(name);
+    if (!scope) return name;
+    const char *full = xfmt("%s::%s", scope->name, name);
+    if (nmap_get(&scope->types, name)) diag(loc, "type '%s' is defined twice", full);
+    nmap_put(&scope->types, name, (void *)full);
+    if (!exported) nmap_put(&prog->private_types, full, scope);
+    return full;
 }
 
 static void parse_toplevel(void);
@@ -902,14 +928,13 @@ static void parse_toplevel(void) {
         prog->uses_unsafe = 1;
         return;
     }
-    if (scope && (at("struct") || at("enum") || at("error") || at("migrate") ||
-                  (scope->is_registry && (at("const") || at("depth"))))) {
+    if (scope && (at("migrate") || (scope->is_registry && (at("struct") || at("enum") || at("error") || at("const") || at("depth"))))) {
         diag(t->loc, scope->is_registry ? "a registry contains function signatures" :
-             "a module contains globals, constants and functions");
+             "`migrate` stands outside of modules: `migrate %s::T(...)`", scope->name);
         panic_stop = 1;
         return;
     }
-    if (accept("struct")) { parse_struct(); return; }
+    if (accept("struct")) { parse_struct(exported); return; }
     if (prog->is_old && ident_is(t, "fixed") && peekn(1)->kind == T_INT) {      /* `fixed USED;`: globals that stay where they are */
         advance();
         prog->pointers = 1;
@@ -917,12 +942,12 @@ static void parse_toplevel(void) {
         expect(";");
         return;
     }
-    if (accept("enum")) { parse_enum(); return; }
+    if (accept("enum")) { parse_enum(exported); return; }
     if (accept("error")) {
         do {
             ErrorDecl *ed = xalloc(sizeof *ed);
             ed->loc = peek()->loc;
-            ed->name = expect_ident("an error name");
+            ed->name = member_name(expect_ident("an error name"), ed->loc, exported, NULL);
             PUSH(prog->errors, prog->nerrors, ed);
         } while (!panic_stop && accept(","));
         expect(";");
@@ -953,7 +978,7 @@ static void parse_toplevel(void) {
         f->loc = t->loc;
         f->is_migrate = 1;
         Token *nt = peek();
-        if (nt->kind == T_IDENT) { advance(); f->mig_type = nt->text; }
+        if (nt->kind == T_IDENT) { advance(); f->mig_type = qualified(nt->text); }
         else { diag(nt->loc, "expected a struct name (or 'state') after 'migrate'"); panic_stop = 1; return; }
         if (at(".") || (peek()->kind == T_IDENT && !strcmp(peek()->text, "to"))) {
             Rename *r = xalloc(sizeof *r);
@@ -963,8 +988,7 @@ static void parse_toplevel(void) {
                 r->from = qualified(expect_ident("the old field name"));
             } else r->from = f->mig_type;
             if (strcmp(expect_ident("'to'"), "to")) { diag(t->loc, "expected 'to' in rename"); panic_stop = 1; return; }
-            r->to = expect_ident("the new name");
-            if (r->owner) r->to = qualified(r->to);
+            r->to = qualified(expect_ident("the new name"));
             expect(";");
             PUSH(prog->renames, prog->nrenames, r);
             return;

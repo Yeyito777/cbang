@@ -30,6 +30,16 @@ static void resolve_use(Program *p, ModuleRef ref) {
     }
 }
 
+static void resolve_type_name(Program *p, TypeRef ref) {
+    if (strchr(*ref.name, ':')) {
+        Module *owner = nmap_get(&p->private_types, *ref.name);
+        if (owner && owner != ref.scope) diag(ref.loc, "'%s' is private to module %s", *ref.name, owner->name);
+    } else if (ref.scope) {
+        const char *full = nmap_get(&ref.scope->types, *ref.name);
+        if (full) *ref.name = full;
+    }
+}
+
 static int member_order(const void *a, const void *b) {
     const Module *x = *(Module *const *)a, *y = *(Module *const *)b;
     if (x->order != y->order) return x->order < y->order ? -1 : 1;
@@ -105,6 +115,7 @@ void cb_modules(Program *p) {
         nmap_put(&names, m->name, m);
     }
     for (int i = 0; i < p->nrefs; i++) resolve_use(p, p->refs[i]);
+    for (int i = 0; i < p->ntrefs; i++) resolve_type_name(p, p->trefs[i]);
     for (int i = 0; i < p->nmodules; i++) {
         Module *m = p->modules[i];
         if (!m->registry) continue;

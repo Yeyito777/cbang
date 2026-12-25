@@ -16,6 +16,7 @@
  * What does not fit is refused when it is compiled, before anything changes.
  * The running program's places are part of its schema text. */
 #include "cbang.h"
+#include "clayout.h"
 
 #define SPARE_MIN 128       /* structs of this size and more get spare room: smaller ones would be slower */
 
@@ -133,14 +134,30 @@ static void lay(Program *p, StructDecl *sd) {
     }
     if (!sd->pointed) return;
     int64_t align, end = natural(sd, &align);
-    if (end >= SPARE_MIN && align < 8) align = 8;
-    sd->size = cb_roomy_size(end, align, SPARE_MIN);
+    int min = sd->c_name ? 32 : SPARE_MIN;      /* what C knows has what C's have (clayout.c): the struct may have been C's */
+    if (end >= SPARE_MIN && align < 8 && !sd->c_name) align = 8;
+    sd->size = cb_roomy_size(end, align, min);
     sd->used = end;
     sd->align = (int)align;
     sd->laid = 1;
 
     StructDecl *od = p->running && p->running->pointers ? cb_find_struct(p->running, was_name(sd)) : NULL;
-    if (!od || !od->laid) return;
+    if ((!od || !od->laid) && sd->c_name && p->from_state) {        /* C's until now? Then as C had it (what its fields are is compared in clayout.c) */
+        const LType *c = cl_held(p->from_state, sd->c_name);
+        if (!c) return;
+        od = xalloc(sizeof *od);
+        od->size = c->size;
+        od->align = c->align;
+        od->used = c->spare_at;
+        od->uncleared = cl_dirty(c);
+        for (int i = 0; i < c->nf; i++) {
+            Field *f = xalloc(sizeof *f);
+            f->name = c->f[i].name;
+            f->at = c->f[i].bit / 8;
+            for (int k = 0; k < sd->nfields; k++) if (!strcmp(sd->fields[k]->name, f->name)) f->type = sd->fields[k]->type;
+            PUSH(od->fields, od->nfields, f);
+        }
+    } else if (!od || !od->laid) return;
     if (sd->migrate) REFUSE(p, sd->migrate->loc, "migrate %s: something may point to a %s, so those that exist stay as they are and cannot be visited", sd->name, sd->name);
     if (sd->size != od->size || sd->align != od->align || sd->used != od->used) p->own_layout = 1;
     sd->size = od->size;
@@ -150,7 +167,7 @@ static void lay(Program *p, StructDecl *sd) {
         Field *f = sd->fields[k], *of = old_field(p, od, sd, k);
         int64_t at = f->at;
         if (!of) { f->at = -1; continue; }
-        if (!same_bytes(of->type, f->type))
+        if (of->type != f->type && !same_bytes(of->type, f->type))
             REFUSE(p, f->loc, CB_SAY_FIELD_TYPE,
                    sd->name, f->name, type_str(of->type), type_str(f->type), sd->name);
         f->at = of->at;

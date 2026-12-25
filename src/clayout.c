@@ -406,6 +406,15 @@ static void match_types(LProg *now, LProg *was) {
     for (int i = 0; i < now->ntypes; i++) {
         LType *t = now->types[i];
         t->old = nmap_get(&was->tmap, t->key);
+        if (t->old && (t->old->nf || !was->nours)) continue;
+        for (int k = 0; k < was->nours && t->kind == 's' && t->nf; k++) {     /* C!'s until now */
+            const LOurs *o = &was->ours[k];
+            if (strcmp(o->name, base_name(t->key))) continue;
+            LType *w = xalloc(sizeof *w);
+            *w = (LType){ .key = o->name, .kind = 's', .flags = LT_HELD | (o->dirty ? LT_DIRTY : 0), .f = o->f, .nf = o->nf, .body = "C!'s", .size = o->size,
+                          .align = o->align, .spare_at = o->used, .spare = o->size - o->used, .laid = 1, .dirty_at = "C!" };
+            t->old = w;
+        }
         if (t->old) continue;
         LType **at = nmap_get(&gone, base_name(t->key));
         if (at && !twice[at - was->types] && (*at)->kind == t->kind) t->old = *at;
@@ -757,6 +766,21 @@ static void carry(LProg *now, LProg *was) {
         else { LCarry c = { v, g->field, 1 }; PUSH(now->carry, now->ncarry, c); }
     }
 }
+/* A struct that was C's and is C!'s now. Those in memory stay as they are, and layout.c saw to it. */
+static int is_held(const LType *t, const char *name) { return t->kind == 's' && t->nf && t->flags & LT_HELD && !strcmp(base_name(t->key), name); }
+static void handed(LProg *now, LProg *was, const LOurs *c, const LType *t) {
+    for (int i = 0; i < c->nf; i++) {
+        const LField *f = &c->f[i], *w = field_named(t->f, t->nf, f->name);
+        if (w && (w->bit != f->bit || w->width >= 0 || !same_sig(now, was, f->sig, w->sig)))
+            refuse("handed", "struct %s was C's, where its '%s' is %s and not what it is in C!. There may be some in memory: start the program again for it", c->name, f->name, w->width >= 0 ? "a bit-field" : say(w->sig));
+    }
+    if (c->size != t->size || (t->flags & (LT_PACKED | LT_MULTI))) refuse("handed", "struct %s was C's and lies in memory as C! cannot have it: start the program again for it", c->name);
+}
+static void hand_over(LProg *now, LProg *was) {
+    for (int i = 0; i < now->nours; i++)
+        for (int k = 0; k < was->ntypes; k++)
+            if (is_held(was->types[k], now->ours[i].name)) handed(now, was, &now->ours[i], was->types[k]);
+}
 const char *cl_left(const LProg *now, const LProg *was) {
     Buf b = { 0 };
     buf_puts(&b, "");
@@ -784,6 +808,7 @@ int cl_against(LProg *now, LProg *was, LRefusal **out) {
     for (int i = 0; i < now->ntypes; i++) lay(now, now->types[i]);
     match_moved(now, was);
     carry(now, was);
+    hand_over(now, was);
     for (int i = 0; i < now->nvars; i++) {
         LVar *v = now->vars[i], *w = v->old;
         if (!w || !w->cls) {                        /* new; or only now somebody keeps its address: from now on it has one place */
@@ -879,6 +904,12 @@ char *cl_save(LProg *p) {
     for (int i = 0; i < p->nlibs; i++) buf_printf(&b, "L\t%s\n", p->libs[i]);
     for (int i = 0; i < p->ncbang; i++) buf_printf(&b, "C\t%s\n", p->cbang[i]);
     for (int i = 0; i < p->nglobs; i++) if (*p->globs[i].sig != '?') buf_printf(&b, "B\t%s\t%s\t%d\t%s\n", p->globs[i].unit, p->globs[i].name, p->globs[i].field, p->globs[i].sig);
+    for (int i = 0; i < p->nours; i++) {
+        const LOurs *o = &p->ours[i];
+        buf_printf(&b, "O\t%s\t%lld\t%d\t%lld\t%d", o->name, (long long)o->size, o->align, (long long)o->used, o->dirty);
+        for (int k = 0; k < o->nf; k++) buf_printf(&b, "\t%s\t%lld\t%s", o->f[k].name, (long long)o->f[k].bit, o->f[k].sig);
+        buf_puts(&b, "\n");
+    }
     for (int i = 0; i < p->ntypes; i++) {
         LType *t = p->types[i];
         if (t->kind == 'e') { buf_printf(&b, "E\t%s\t%lld\t%s\n", t->key, (long long)t->size, t->body); continue; }
@@ -897,6 +928,19 @@ char *cl_save(LProg *p) {
     return b.p;
 }
 
+int cl_dirty(const LType *t) { return (t->flags & LT_DIRTY) != 0; }
+const LType *cl_held(const char *state, const char *name) {
+    static char *path;
+    static LProg *p;
+    if (!path || strcmp(path, state)) {
+        char *text = read_file(state, NULL);
+        path = xstrdup(state);
+        p = text ? cl_load(text) : NULL;
+    }
+    for (int i = 0; p && i < p->ntypes; i++) if (is_held(p->types[i], name)) return p->types[i];
+    return NULL;
+}
+
 LProg *cl_load(const char *s) {
     LProg *p = xalloc(sizeof *p);
     while (*s) {
@@ -912,6 +956,21 @@ LProg *cl_load(const char *s) {
             g.field = atoi(next_tab(&q));
             g.sig = str(q, (size_t)(eol - q));
             PUSH(p->globs, p->nglobs, g);
+            break;
+        }
+        case 'O': {
+            LOurs o = { .name = next_tab(&q) };
+            o.size = atoll(next_tab(&q));
+            o.align = atoi(next_tab(&q));
+            o.used = atoll(next_tab(&q));
+            o.dirty = atoi(next_tab(&q));
+            while (q < eol) {
+                LField f = { .name = next_tab(&q), .width = -1 };
+                f.bit = atoll(next_tab(&q));
+                f.sig = next_tab(&q);
+                PUSH(o.f, o.nf, f);
+            }
+            PUSH(p->ours, p->nours, o);
             break;
         }
         case 'I': { const char *l = next_tab(&q); PUSH(p->ctors, p->nctors, l); break; }

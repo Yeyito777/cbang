@@ -186,4 +186,137 @@ mv "$D/new" "$main"
 echo 'migrate state(old, new) { new.A::x = (float)old.A::x * 2.0; }' > "$D/changeable/migrate.cbang"
 "$CB" apply "$D" --quick
 step 37
+"$CB" quit "$D" >/dev/null; wait "$pid" || true; pid=
+
+# types, enums and errors of a module
+reject "'A::T' is private to module A" <<'EOF'
+module A { struct T { int x; } pub int f() { T t; return t.x; } }
+module B { int f() { A::T t; return t.x; } }
+void init() {}
+void tick() {}
+EOF
+reject "'A::T' is private to module A" <<'EOF'
+module A { struct T { int x; } }
+A::T@ one;
+void init() {}
+void tick() {}
+EOF
+reject "'A::ON' is private to module A" <<'EOF'
+module A { enum Lamp { OFF, ON } }
+void init() { int x = (int)A::ON; }
+void tick() {}
+EOF
+reject "'A::Lost' is private to module A" <<'EOF'
+module A { error Lost; }
+void init() {}
+void tick() { fail A::Lost; }
+EOF
+reject "type 'A::T' is defined twice" <<'EOF'
+module A { struct T { int x; } enum T { ONE } }
+void init() {}
+void tick() {}
+EOF
+reject "unknown type 'T'" <<'EOF'
+module A { pub struct T { int x; } }
+void init() { T t; }
+void tick() {}
+EOF
+reject "\`migrate\` stands outside of modules" <<'EOF'
+module A { struct T { int x; } migrate T(o, n) { n.x = 1; } }
+void init() {}
+void tick() {}
+EOF
+rm -f "$D/changeable/migrate.cbang"
+cat > "$main" <<'EOF'
+struct T { int here; }
+enum Lamp { DIM, BRIGHT }
+module A {
+    pub const int SIDE = 3;
+    pub enum Lamp { OFF, ON, ODD }
+    enum Own { FIRST, SECOND }
+    pub error Lost, Broken;
+    error Hidden;
+    pub struct T { int x; Lamp lamp; T@ next; Cell cells[SIDE]; }
+    struct Cell { byte v; Own own; }
+    const Cell START[1] = {{7, SECOND}};
+    T@ list;
+    pub T last;
+    pub T@ make(int x) {
+        T@ t = try new T;
+        try t.x = x;
+        try t.lamp = x % 2 == 0 ? OFF : ON;
+        try t.next = list;
+        try t.cells[1] = START[0];
+        list = t;
+        return t;
+    }
+    pub int sum() {
+        int n = count(T) * 1000 + sizeof(Cell);
+        for (T@ t in T) { n += try t.x + (int)try t.cells[1].v; if (try t.cells[1].own == SECOND) { n += 100; } }
+        return n;
+    }
+    pub int find(int x) {
+        if (x == 1) { fail Lost; }
+        if (x == 2) { fail Hidden; }
+        T@ t = list;
+        for (;;) { if (try t.x == x) { return (int)try t.lamp; } t = try t.next; } return -1;
+    }
+    pub void bump(T& t) { t.x++; }
+}
+module B {
+    struct T { float x; }
+    pub float half() { T t; t.x = 0.5; A::T a; a.x = 4; try A::bump(a); return t.x + (float)a.x; }
+}
+int k;
+void init() {}
+void tick() {
+    A::T@ a = try A::make(k); k++;
+    if (try a.lamp == A::ON) { print("on", try a.lamp); }
+    for (A::T@ t in A::T) { try t.x += 1; }
+    T t;
+    t.here = count(A::T);
+    A::T kept;
+    kept.x = sizeof(A::T);
+    A::last = kept;
+    Lamp l = BRIGHT;
+    print(t.here, try A::sum(), try B::half(), l);
+    A::find(1) catch (e) { print(e, e == A::Lost); }
+    A::find(2) catch (e) { print(e); }
+}
+EOF
+"$CB" "$D" --headless --ticks 2 >"$D/log" 2>"$D/err" || { cat "$D/err"; exit 1; }
+cat > "$D/expected" <<'EOF'
+1 1116 5.5 BRIGHT
+A::Lost true
+A::Hidden
+on ON
+2 2226 5.5 BRIGHT
+A::Lost true
+A::Hidden
+EOF
+diff -u "$D/expected" "$D/log"
+
+# a module's struct with one more field, while objects of it live; then renamed; then the enum
+"$CB" "$D" --headless --paused >"$D/live" 2>&1 &
+pid=$!
+i=0
+until "$CB" status "$D" >/dev/null 2>&1; do
+    i=$((i + 1))
+    if [ "$i" -gt 200 ] || ! kill -0 "$pid" 2>/dev/null; then cat "$D/live"; exit 1; fi
+    sleep 0.05
+done
+"$CB" step "$D" 3 >/dev/null
+sed 's/struct Cell { byte v; /struct Cell { byte v; int more; /; s/{7, SECOND}/{7, 9, SECOND}/; s/OFF, ON, ODD/NEW, OFF, ON/; s/pub struct T { int x;/pub struct T { float extra; int x;/' "$main" > "$D/new"
+mv "$D/new" "$main"
+echo 'migrate A::T(old, new) { new.extra = (float)old.x; }' > "$D/changeable/migrate.cbang"
+"$CB" apply "$D" --quick
+"$CB" dump "$D" >"$D/after"
+sed 's/A::T/A::Thing/g; s/\bT\b\(.*here\)/T\1/; /^module A/,/^}/s/\bT\b/Thing/g' "$main" > "$D/new"
+mv "$D/new" "$main"
+echo 'migrate A::T to A::Thing;' > "$D/changeable/migrate.cbang"
+"$CB" apply "$D" --quick
+"$CB" dump "$D" >"$D/renamed"
+grep -F 'A::T: 3 alive' "$D/after" >/dev/null && grep -F '#1: extra = 3.0, x = 3, lamp = ON, next = A::T#0, cells = [{ v = 0, more = 0, own = FIRST }, { v = 7, more = 0, own = SECOND }, ' "$D/after" >/dev/null || { cat "$D/after"; exit 1; }
+sed 's/A::T/A::Thing/g' "$D/after" | tail -n +2 >"$D/expected"
+tail -n +2 "$D/renamed" | diff -u "$D/expected" -
 echo 'modules and registries passed'

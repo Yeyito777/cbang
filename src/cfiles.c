@@ -49,6 +49,7 @@ typedef struct {
 } Unit;
 typedef struct { const char *what, *flags; int skip; } FlagLine;
 struct CfBuild {
+    LOurs *ours; int nours;                     /* structs of C! that the headers name */
     const char *dir;        /* changeable/ */
     Src *src; int nsrc;
     NameMap by_path;
@@ -243,9 +244,22 @@ static void sig_of(Buf *b, const Type *t) {     /* cfemit.c, sig */
     case TY_PTR: buf_puts(b, "*"); sig_of(b, t->elem); return;
     case TY_CFUNC: buf_puts(b, "*("); buf_puts(b, "v)"); return;
     case TY_ARRAY: buf_printf(b, "[%d]", t->count); sig_of(b, t->elem); return;
-    case TY_STRUCT: if (t->sd->c_key) { const char *sp = strchr(t->sd->c_key, ' '); buf_printf(b, "{%s}", sp ? sp + 1 : t->sd->c_key); return; }
+    case TY_ENUM: buf_puts(b, "i4"); return;
+    case TY_STRUCT:
+        if (t->sd->c_name) { buf_printf(b, "{%s}", t->sd->c_name); return; }
+        if (t->sd->c_key) { const char *sp = strchr(t->sd->c_key, ' '); buf_printf(b, "{%s}", sp ? sp + 1 : t->sd->c_key); return; }
     }
     buf_puts(b, "?");
+}
+void cfb_ours(CfBuild *b, const StructDecl *sd) {
+    LOurs o = { sd->c_name, sd->size, sd->used, sd->align, sd->uncleared, NULL, 0, sd->loc };
+    for (int i = 0; i < sd->nfields; i++) {
+        Buf s = { 0 };
+        sig_of(&s, sd->fields[i]->type);
+        LField f = { .name = sd->fields[i]->name, .width = -1, .sig = strchr(s.p, '?') ? "?" : s.p, .bit = sd->fields[i]->at * 8 };
+        PUSH(o.f, o.nf, f);
+    }
+    PUSH(b->ours, b->nours, o);
 }
 void cfb_cbang(CfBuild *b, const char *path) { const char *u = unit_name(path); PUSH(b->cbang, b->ncbang, u); }
 void cfb_global(CfBuild *b, const char *path, const char *name, const Type *t, int field) {
@@ -808,6 +822,8 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
     b->prog->ncbang = b->ncbang;
     b->prog->globs = b->globs;
     b->prog->nglobs = b->nglobs;
+    b->prog->ours = b->ours;
+    b->prog->nours = b->nours;
     for (int i = 0; i < b->nclearing; i++) nmap_put(&b->prog->clears, b->clearing[i], "!");
     for (int i = 0; i < b->nu; i++) {
         Unit *u = &b->u[i];
@@ -818,6 +834,11 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
         used(sum_of(b, u, u->pp));
         if (i < own) cl_read(b->prog, u->sum);
     }
+    for (int i = 0; i < b->nours; i++) {
+        LType *t = nmap_get(&b->prog->tmap, b->ours[i].name);
+        if (t && t->nf) diag(b->ours[i].loc, "a C file still knows what is in struct %s, which C! has now: they would not agree on it", b->ours[i].name);
+    }
+    if (cb_nerrors) goto out;
 
     /* and hold it against what is running */
     cl_settle(b->prog, !getenv("CBANG_NO_SPARES"));
