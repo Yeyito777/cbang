@@ -186,7 +186,7 @@ CfBuild *cfb_open(const char *changeable, int also) {
     CfBuild *b = xalloc(sizeof *b);
     b->dir = xstrdup(changeable);
     scan(b, "");
-    qsort(b->src, (size_t)b->nsrc, sizeof *b->src, cmp_src);
+    if (b->nsrc > 1) qsort(b->src, (size_t)b->nsrc, sizeof *b->src, cmp_src);
     b->names = b->hnames = b->cnames = FNV_SEED;
     for (int i = 0; i < b->nsrc; i++) {
         size_t n;
