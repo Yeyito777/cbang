@@ -445,7 +445,7 @@ refused work/obj.h 's/K_ONE, K_TWO/K_TWO, K_ONE/' 'have other values than before
 refused work/main.c 's/static int op_dec(int x)/static int op_dec(long x)/' 'op_dec is called through pointers'
 refused work/main.c 's/static long ticks_seen/static int ticks_seen/' "global 'ticks_seen' cannot change from long to int"
 refused work/main.c 's/static int grid\[/static int grid[9000 + /' "global 'grid' cannot change"
-refused work/main.c 's/int work_errors(void) { return bad; }/int work_errors(void) { return bad + nowhere(); }/' 'nowhere is used but is nowhere'
+refused work/main.c 's/int work_errors(void) { return bad; }/int nowhere(void); int work_errors(void) { return bad + nowhere(); }/' 'nowhere is used but is nowhere'
 refused work/main.c 's/int work_errors(void) { return bad; }/int work_errors(void) { return bad + ; }/' 'main.c'
 refused work/where.c 's/{ "a", V }, { "b", V + 1 }/{ "b", V + 1 }, { "a", V }/' 'defs: its element 0 is in another place now'
 [ "$(global errors)" = 0 ] || { cat "$d/err"; exit 1; }
