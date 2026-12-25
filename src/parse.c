@@ -1014,7 +1014,7 @@ static void parse_toplevel(void) {
     }
     /* what a function can be, in any order */
     Func *fn_attr = NULL;
-    int is_unsafe = 0, is_extern = 0, is_export = 0, is_main = 0;
+    int is_unsafe = 0, is_extern = 0, is_export = 0, is_main = 0, is_inline = 0;
     for (;;) {
         Token *w = peek(), *n = peekn(1);
         int budget = ident_is(w, "budget") && is_tok(n, "(");
@@ -1033,6 +1033,7 @@ static void parse_toplevel(void) {
         if (ident_is(w, "unsafe")) is_unsafe = prog->uses_unsafe = 1;
         else if (ident_is(w, "extern")) is_extern = is_unsafe = prog->uses_unsafe = 1;
         else if (ident_is(w, "export")) is_export = prog->uses_unsafe = 1;
+        else if (ident_is(w, "inline")) is_inline = 1;
         else if (ident_is(w, "main") && (ident_is(n, "export") || ident_is(n, "unsafe") || ident_is(n, "budget") || is_tok(n, "depth"))) is_main = 1;
         else break;
         advance();
@@ -1060,6 +1061,8 @@ static void parse_toplevel(void) {
         f->is_extern = is_extern;
         f->is_export = is_export;
         f->is_main = is_main;
+        f->is_inline = is_inline;
+        if (is_inline && (is_extern || is_export)) diag(nt->loc, "`inline` copies a function into the C! functions that call it: %s", is_extern ? "there is no body of an `extern` to copy" : "write one of them for the `export` to call");
         if (is_export) cinc_add(prog, t->loc.file);
         if (f->budget_expr && !is_export) diag(nt->loc, "`budget(N)` is for functions that C calls (`export`); the others spend their caller's");
         if (is_unsafe && scope && scope->is_registry) diag(nt->loc, "a registry's functions are ordinary ones; they can hold unsafe blocks");
@@ -1121,7 +1124,7 @@ static void parse_toplevel(void) {
         PUSH(prog->funcs, prog->nfuncs, f);
         return;
     }
-    if (is_unsafe || is_export) { diag(nt->loc, "'%s' is for functions; memory is declared as ever", is_extern ? "extern" : is_export ? "export" : "unsafe"); panic_stop = 1; return; }
+    if (is_unsafe || is_export || is_inline) { diag(nt->loc, "'%s' is for functions; memory is declared as ever", is_extern ? "extern" : is_export ? "export" : is_unsafe ? "unsafe" : "inline"); panic_stop = 1; return; }
     if (fn_attr) diag(nt->loc, "'depth' applies to functions only");
     /* a global: part of the program's state */
     Field *g = xalloc(sizeof *g);

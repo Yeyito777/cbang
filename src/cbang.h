@@ -303,6 +303,7 @@ struct Func {
     const char *c_name;     /* is_extern, `= "free"`: what C calls it */
     int in_loop;            /* emit.c: some call of it is in a loop */
     int spends;             /* facts.c: a call of it uses the budget (0 unknown, 1 no, 2 yes) */
+    int is_inline;          /* written `inline`: copied wherever it is called */
     int is_export;          /* C calls it, by its name without the module or through its address */
     int is_main;            /* is_export: only the program's own thread does, so it may use globals */
     Expr *otherwise;        /* is_export: what C gets where it fails */

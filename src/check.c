@@ -3071,6 +3071,12 @@ void cb_check(Program *p, const char *entry_file) {
     p->ndepth = 0;
     for (int i = 0; i < p->nfuncs; i++)
         if (p->funcs[i]->recursive) p->funcs[i]->depth_slot = p->ndepth++;
+    for (int i = 0; i < p->nfuncs; i++) {
+        Func *f = p->funcs[i];
+        if (!f->is_inline) continue;
+        if (f->recursive) diag(f->loc, "%s calls itself: `inline` cannot put a copy of it into every call", f->name);
+        else if (f->island_entry || f == init || f == tick || !strcmp(f->name, "cbang_prewarm") || !strcmp(f->name, "cbang_restore")) diag(f->loc, "%s is not called by the program but by cbang: `inline` does nothing for it", f->name);
+    }
 
     for (int i = 0; i < p->nmigrates; i++) check_helper(p->migrates[i]);
     if (p->old) check_against_old(p);

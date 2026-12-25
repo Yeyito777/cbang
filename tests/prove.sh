@@ -321,6 +321,43 @@ grep -v ', 0 left' "$d/said" && bad "a check stays that cannot fail"
 grep ': 0 proven' "$d/said" && bad "nothing is proven"
 grep -q '^ok_shift' "$d/said" || bad "nothing is said"
 
+# ---------- a function that is copied into every call ----------
+mkdir -p "$d/i/changeable"
+cat > "$d/i/changeable/main.cbang" <<'X'
+inline int put(byte[] row, int x, int size, int c) {
+    for (int k = 0; k < size; k++) { try row[x * size + k] = (byte)(c >> (k * 8)); }
+    if (size == 4) { return size; }
+    return -size;
+}
+inline int twice(byte[] row, int x, int c) { return try put(row, x, 3, c) + try put(row, x + 1, 4, c); }
+int first(byte[] row, int x) { return try put(row, x, 4, 0x01020304); }
+void init() { }
+void tick() {
+    byte row[12];
+    print("four", try first(row, 0), row[0], row[3]);
+    print("three", try put(row, 3, 3, 0x050607), row[9], row[11]);
+    print("both", try twice(row, 0, 0x0a0b0c0d), row[0], row[2], row[7]);
+    int r = put(row, 3, 4, 0) catch 5;
+    print("past", r);
+    r = first(row, -1) catch 6;
+    print("before", r);
+    quit();
+}
+X
+"$CB" "$d/i" --headless --ticks 1 > "$d/out" 2> "$d/err" || bad "inline does not run"
+says "four 4 4 1"; says "three -3 7 5"; says "both 1 13 11 10"; says "past 5"; says "before 6"
+"$CB" emit "$d/i" | grep -q 'static inline __attribute__((always_inline)) .*fn_put(' || bad "put is not always inline"
+refused() {     # TEXT SAID
+    printf '%s\nvoid init() { }\n' "$1" > "$d/i/changeable/main.cbang"
+    if "$CB" build "$d/i" > "$d/out" 2> "$d/err"; then bad "not refused: $1"; fi
+    cat "$d/err" >> "$d/out"
+    says "$2"
+}
+refused 'inline int down(int n) { if (n < 1) { return 0; } return try down(n - 1); } void tick() { print(try down(3)); }' "calls itself"
+refused 'inline void tick() { }' "does nothing for it"
+refused 'inline int n; void tick() { n = 1; }' "is for functions"
+refused 'extern inline int abs(int x); void tick() { }' "no body"
+
 # ---------- random programs, with and without ----------
 if command -v python3 > /dev/null; then python3 tests/prove_fuzz.py "$CB" 1 "${FUZZ:-6}" || bad "a random program differs"; fi
 echo "proofs passed"

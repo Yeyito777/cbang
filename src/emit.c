@@ -2077,7 +2077,7 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
      * piece, and are CB_FN if a function in another piece calls them. */
     char *small = xalloc((size_t)(n + 1));
     for (int i = 0; i < p->nfuncs && units > 1 && !call_unknown; i++)
-        small[i] = (unit_of[i] < own || plain[i].n) && !p->funcs[i]->island_entry && (plain[i].n ? plain[i].n : texts[i].n) <= DUP_MAX && !is_root(p, i);
+        small[i] = (unit_of[i] < own || plain[i].n) && !p->funcs[i]->island_entry && (plain[i].n ? plain[i].n : texts[i].n) <= (p->funcs[i]->is_inline ? (size_t)-1 : DUP_MAX) && !is_root(p, i);
     char *in = xalloc((size_t)units * (size_t)(n + 1));     /* in[k * n + i]: function i is in piece k */
     for (int k = 0; k < units; k++) {
         char *ink = in + (size_t)k * (size_t)n;
@@ -2127,7 +2127,7 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
             const Buf *t = k != unit_of[i] && plain[i].n ? &plain[i] : &texts[i];
             size_t at = t == &texts[i] ? sig_at[i] : plain_at[i];
             buf_putn(out, t->p, at);
-            O("%s", external[i] ? "CB_FN " : p->funcs[i]->in_loop && (plain[i].n ? plain[i].n : texts[i].n) <= INLINE_MAX ? "static inline " : "static ");
+            O("%s", external[i] ? "CB_FN " : i < p->nfuncs && p->funcs[i]->is_inline ? "static inline __attribute__((always_inline)) " : p->funcs[i]->in_loop && (plain[i].n ? plain[i].n : texts[i].n) <= INLINE_MAX ? "static inline " : "static ");
             buf_putn(out, t->p + at, t->n - at);
         }
         out = &b;
