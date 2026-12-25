@@ -267,6 +267,17 @@ int work_tick(int n) {
 int work_errors(void) { return bad; }
 int work_version(void) { return V; }
 C
+# two files that mean different things by the same names, read by one process
+cat > "$src/work/same_a.c" <<'C'
+struct Same { int a; struct { int deep; } in; };
+typedef struct Same Named;
+enum { SAME = 3 };
+int same_a(void) { Named s = { SAME, { 2 } }; return s.a + s.in.deep; }
+C
+cat > "$src/work/same_b.c" <<'C'
+struct Same { long other[2]; const char *text; };
+int same_b(void) { int Named = 4, SAME = 1; struct Same s = { { Named, SAME }, "x" }; return (int)(s.other[0] + s.other[1]) + (s.text[0] == 'x'); }
+C
 cat > "$src/c.flags" <<C
 # every file
 -O2 -Wall ${CFILES_FLAGS:-}
@@ -275,7 +286,7 @@ skip work/not_ours.c
 C
 echo 'this is no C' > "$src/work/not_ours.c"
 
-"$CB" check "$d" >/dev/null
+CBANG_JOBS=1 "$CB" check "$d" >/dev/null
 if out=$("$CB" "$d" --headless --ticks 1 2>&1); then echo "ran without the permission"; exit 1; fi
 has "$out" 'start it with --allow unsafe'
 start --allow unsafe

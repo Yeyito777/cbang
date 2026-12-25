@@ -436,7 +436,8 @@ again:
         for (int k = 0; k < nobj; k++) buf_printf(&objs, " '%s'", unit_o[k]);
         for (int k = 0; k < p->nlinks; k++) buf_printf(&objs, " -l%s", p->links[k]);
         if (cfiles) {
-            bad = run_cc_quiet(xfmt("%s -shared -o '%s'%s%s -lm -lpthread", cc, tmp_lib, c_link, objs.p), err_path);
+            const char *own = getenv("CBANG_LDFLAGS");      /* where this machine has its libraries */
+            bad = run_cc_quiet(xfmt("%s -shared -o '%s'%s %s%s -lm -lpthread", cc, tmp_lib, c_link, own ? own : "", objs.p), err_path);
             if (bad) say_link_errors(err_path);
         } else bad = run_cc(xfmt("%s -shared -o '%s'%s -lm", cc, tmp_lib, objs.p), err_path);
         free(objs.p);

@@ -366,6 +366,7 @@ static const Builtin builtins[] = {
     { "audio_name", "vss", NULL, "audio_name", 1, 31 },
     { "term_suspend", "v", NULL, "term_suspend", 0, 33 },
     { "term_resumes", "i", NULL, "term_resumes", 0, 33 },
+    { "tick_wait_fd", "vi", NULL, "tick_wait_fd", 0, 34 },
     { NULL, NULL, NULL }
 };
 

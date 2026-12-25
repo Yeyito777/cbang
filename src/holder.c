@@ -118,6 +118,9 @@ static int32_t h_copy_number(CbCtx *c) { (void)c; return copy_no; }
 static void h_tick_wait(CbCtx *c, int32_t ms) { (void)c; wait_asked = 1; wait_frame = 0; wait_len = ms; }
 static void h_tick_wait_us(CbCtx *c, int32_t us) { (void)c; wait_asked = 1; wait_frame = 0; wait_len = us / 1000.0; }
 static void h_tick_wait_frame(CbCtx *c) { (void)c; wait_asked = wait_frame = 1; }
+/* a descriptor of the program's own C code, an epoll's perhaps: it wakes the program while it has something to read */
+static int watched = -1;
+static void h_tick_wait_fd(CbCtx *c, int32_t fd) { (void)c; watched = fd < 0 ? -1 : fd; }
 static int32_t h_tick_early(CbCtx *c) { (void)c; return came_early; }
 
 /* the time between two of the display's refreshes, or what stands in for it where no display says */
@@ -2346,13 +2349,15 @@ static int doze(void) {
         p[1] = (struct pollfd){ .fd = wake_pipe[0], .events = POLLIN };
         /* A socket that has something counts when the next tick would have been: a program that
          * does not take what is there must not be woken for it without end. */
-        int n = 2, listen_now = now >= soonest;
-        if (listen_now) n += net_poll(p + 2, MAX_WAITS - 2);
-        else if (net_poll(p + 2, 1)) left = fmin(left, soonest - now);
+        p[2] = (struct pollfd){ .fd = watched, .events = POLLIN };
+        int n = 3, listen_now = now >= soonest;
+        if (listen_now) n += net_poll(p + 3, MAX_WAITS - 3);
+        else if (net_poll(p + 3, 1)) left = fmin(left, soonest - now);
         /* only where somebody may be watching: the window can be seen, and something happened just now */
         int got = poll_ms(p, n, left, !by_frame && now - stirred < STIRRED && floor_window_seen());
         if (got > 0) {
             int ready = 0;
+            if (p[2].revents & POLLNVAL) { watched = -1; p[2].revents = 0; }     /* it was closed */
             for (int i = 2; i < n; i++) ready |= p[i].revents;
             if (p[0].revents) server_poll();
             if (ready) { came_early = 1; stirred = now_ms(); break; }
@@ -2612,6 +2617,7 @@ static int prepare(const char *dir) {
     host.tick_wait_us = h_tick_wait_us;
     host.tick_wait_frame = h_tick_wait_frame;
     host.tick_early = h_tick_early;
+    host.tick_wait_fd = h_tick_wait_fd;
     host.refresh_us = h_refresh_us;
     host.closing = h_closing;
     host.exit_status = h_exit_status;

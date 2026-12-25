@@ -24,7 +24,7 @@
 #include <unistd.h>
 
 /* raised with every change of what cfront.c, cfemit.c or clayout.c write */
-#define CF_VERSION "cf2"
+#define CF_VERSION "cf3"
 
 typedef struct { const char *path; uint64_t hash; } Src;        /* path: within changeable/ */
 typedef struct {
@@ -81,7 +81,7 @@ static int cmp_src(const void *a, const void *b) { return strcmp(((const Src *)a
 static int flag_ok(const char *f) {
     if (f[0] != '-' || strpbrk(f, "'\\`$;&|<>()") || strstr(f, "plugin")) return 0;
     return strchr("DUIOfmW", f[1]) ? strncmp(f, "-Wl,", 4) && strncmp(f, "-Wa,", 4) && strncmp(f, "-Wp,", 4) && (f[1] == 'O' || f[1] == 'W' || f[2])
-                                   : !strncmp(f, "-std=", 5) || !strcmp(f, "-pthread");
+                                   : !strncmp(f, "-std=", 5) || !strcmp(f, "-pthread") || !strcmp(f, "-g") || !strcmp(f, "-g1");
 }
 static int under(const char *path, const char *dir) { size_t n = strlen(dir); while (n && dir[n - 1] == '/') n--; return !strncmp(path, dir, n) && (!path[n] || path[n] == '/'); }
 
@@ -106,7 +106,7 @@ static int read_flags(CfBuild *b) {
         buf_puts(&f, "");
         if (skips) { char *e = s + strlen(s); while (e > s && e[-1] == ' ') *--e = 0; }
         else for (char *w = strtok_r(s, " \t\r", &save); w; w = strtok_r(NULL, " \t\r", &save)) {
-            if (!flag_ok(w)) { diag(nowhere, "changeable/c.flags line %d: %s is not a flag that can be given here (-D -U -I -O -f -m -W -std= -pthread)", line, w); bad = 1; break; }
+            if (!flag_ok(w)) { diag(nowhere, "changeable/c.flags line %d: %s is not a flag that can be given here (-D -U -I -O -f -m -W -g -std= -pthread)", line, w); bad = 1; break; }
             buf_printf(&f, " '%s'", w);
         }
         for (int i = 0; i < b->nu; i++) {
@@ -236,7 +236,8 @@ static uint64_t cc_id(void) {
 static const char *hex(uint64_t h) { char *s = xalloc(17); hash_hex(h, s); return s; }
 
 /* the text the compiler sees, without where it comes from: moving a line up or down is no change */
-static uint64_t hash_pp(const char *s, size_t n) {
+static uint64_t hash_pp(const Unit *u, const char *s, size_t n) {
+    if (strstr(u->flags, "'-g")) return fnv1a(s, n, FNV_SEED);      /* it is, for debug information */
     uint64_t h = FNV_SEED;
     const char *end = s + n;
     while (s < end) {
@@ -341,7 +342,7 @@ static int job_read(CfBuild *b, int i) {
     size_t n;
     char *text = read_file(pp_path(b, u), &n);
     if (!text) { fail(b, i, xfmt("%s: cannot be read", u->path)); return 1; }
-    u->pp = hash_pp(text, n);
+    u->pp = hash_pp(u, text, n);
     const char *sum = sum_of(b, u, u->pp);
     if (!file_exists(sum)) {
         CEmit o = { .unit = u->path };
@@ -385,7 +386,7 @@ static int job_write(CfBuild *b, int k) {
     if (!file_exists(pp_path(b, u)) && preprocess(b, u, i)) return 1;
     size_t n;
     char *text = read_file(pp_path(b, u), &n);
-    if (!text || hash_pp(text, n) != u->pp) { fail(b, i, xfmt("%s changed while it was compiled; run this again", u->path)); return 1; }
+    if (!text || hash_pp(u, text, n) != u->pp) { fail(b, i, xfmt("%s changed while it was compiled; run this again", u->path)); return 1; }
     CEmit o = { .unit = u->path, .plan = u->mem_plan ? xfmt("%s%s", u->plan, u->mem_plan) : u->plan };
     CUnit *c = cf_open(u->path, text, n, &o);
     if (c->nerr) { fail(b, i, c->err); return 1; }

@@ -361,6 +361,8 @@ typedef struct CbHost {
     /* floor level 33 */
     void (*term_suspend)(CbCtx *);
     int32_t (*term_resumes)(CbCtx *);
+    /* floor level 34 */
+    void (*tick_wait_fd)(CbCtx *, int32_t fd);
 } CbHost;
 
 struct CbCtx {

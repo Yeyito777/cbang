@@ -2464,6 +2464,15 @@ CTy *cf_bytes(int64_t n) { CTy *t = mk(K_ARRAY, B(K_UCHAR)); t->len = n; return 
 
 CUnit *cf_parse(const char *path, const char *src, size_t n, void (*done)(CUnit *u, CTag *g)) {
     tag_done = done;
+    /* one process reads many files: nothing of the last one may be known here, not even half a function an error ended it in */
+    memset(ids, 0, sizeof ids);
+    nundo = P = stmt_level = walk_arg = 0;
+    cur_fn = NULL;
+    cur_decl = NULL;
+    cur_outer = NULL;
+    cur_member = NULL;
+    walk_call = last_value = NULL;
+    fn_ret = NULL;
     for (size_t i = 0; i < sizeof kws / sizeof *kws; i++) intern(kws[i].s, (int)strlen(kws[i].s))->kw = kws[i].kw;
     for (int i = 0; i <= K_VALIST; i++) ty_basic[i].kind = (uint8_t)i;
     u = NEW(CUnit);
