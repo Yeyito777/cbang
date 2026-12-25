@@ -3,6 +3,7 @@
 #include "cfiles.h"
 #include "cccache.h"
 #include "cinc.h"
+#include <ctype.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
@@ -262,8 +263,20 @@ static char *const *mains;      /* cb_compile_main */
 static int nmains;
 static const char *main_flags;
 
-/* Might it include C headers, or define functions for C? What C files there are is then part of what it is. */
-static int knows_c(const char *src) { return strstr(src, "include \"") != NULL || strstr(src, "export ") != NULL; }
+/* The cached start and the compiler must both count C headers even without
+ * a .c file. A comment can separate tokens just as whitespace can. */
+static int knows_c(const char *src) {
+    for (const char *p = src; (p = strstr(p, "include")); ) {
+        p += 7;
+        while (isspace((unsigned char)*p)) p++;
+        if (*p == '"' || *p == '/') return 1;
+    }
+    for (const char *p = src; (p = strstr(p, "export")); ) {
+        p += 6;
+        if (isspace((unsigned char)*p) || *p == '/') return 1;
+    }
+    return 0;
+}
 
 static Program *load_program(const char *dir, const char *from_text, char **main_path, char **migrate_src, uint64_t *src_hash) {
     char *changeable = xfmt("%s/changeable", dir);
