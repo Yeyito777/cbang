@@ -26,6 +26,8 @@ void buf_puts(Buf *b, const char *s);
 void buf_putn(Buf *b, const char *s, size_t n);
 char *read_file(const char *path, size_t *len);
 int write_file(const char *path, const char *data, size_t len);
+extern int cb_leaks_wanted;
+char *process_name(void);     /* in the name of a file that only this process writes */
 uint64_t fnv1a(const void *data, size_t n, uint64_t h);
 #define FNV_SEED 1469598103934665603ULL
 void hash_hex(uint64_t h, char out[17]);

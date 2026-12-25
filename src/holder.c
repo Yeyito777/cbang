@@ -773,14 +773,15 @@ static int h_disk_read(CbCtx *c, CbSlice name, int64_t at, CbSlice dst, int32_t 
 
 /* Writes the file whole, or not at all. Makes the directories on the way: `root` characters of the path are there already. */
 static int put_file(char *path, size_t root, const void *data, size_t n) {
-    char tmp[2100];
+    char tmp[2100], *me = process_name();
     for (char *p = path + root + 1; *p; p++) {
         if (*p != '/') continue;
         *p = 0;
         mkdir(path, 0755);
         *p = '/';
     }
-    snprintf(tmp, sizeof tmp, "%s.%ld.tmp", path, (long)getpid());      /* other copies of the program may be writing it too */
+    snprintf(tmp, sizeof tmp, "%s.%s.tmp", path, me);      /* other copies of the program may be writing it too */
+    free(me);
     FILE *f = fopen(tmp, "wb");
     if (!f) return CB_E_IO;
     size_t put = fwrite(data, 1, n, f);
@@ -2651,6 +2652,7 @@ static void fill_host(void) {
 /* `cbang --main FILE.c DIR`: the program's code with the main() of a file beside it, and that is what runs,
  * on this thread. The program's globals are as before init. No window, no socket, no ticks. */
 int cb_run_main(const char *lib, const char *dir, int argc, char **argv) {
+    cb_leaks_wanted = 1;
     Buf why = { 0 };
     buf_puts(&why, "");
     static RunOpts none;
@@ -2665,6 +2667,7 @@ int cb_run_main(const char *lib, const char *dir, int argc, char **argv) {
     ctx.depth = calloc((size_t)(cur.m->ndepth ? cur.m->ndepth : 1), sizeof *ctx.depth);
     if (!ctx.depth || fresh_memory()) { fprintf(stderr, "cbang: no memory for %s\n", dir); return 126; }
     cfiles_first();
+    free(why.p);
     return (*entry)(argc, argv, environ);
 }
 

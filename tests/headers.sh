@@ -640,12 +640,15 @@ void wipe(void *p, int n);
 void add16(unsigned char *a, const unsigned char *b, int n);
 int misc(int x);
 int said(char *out);
+const unsigned char *rest(const char *s);
 C
 cat > "$src/s.cbang" <<'C'
 include "s.h";
 include "stdio.h";
 struct Pair { int a; float b; }
 unsafe int says(const Pair& p, int& n, byte* out) { return snprintf(out, 20uL, "%d %g %d %s", p.a, p.b, n, "x"); }
+const byte BLANK[] = " \t\n\f\r";
+export const byte* rest(const byte[] s) else null { int at = skip(s, BLANK); const byte* p = null; if (at < len(s)) { unsafe { p = &s[at]; } } return p; }
 unsafe export int said(byte* out) { Pair p; p.a = 7; p.b = 1.5; int n = -3; return says(p, n, out); }
 export int letters(const byte[] s) else -1 { return len(s); }
 export int joined(const byte[] a, const byte[] b, int more) else -1 { return len(a) * 100 + len(b) * 10 + more; }
@@ -653,7 +656,11 @@ unsafe export int two(const byte[] a, const byte[] b) { return len(a) * 10 + len
 export int port(const Url& u, const byte* of) else -1 { bool same; unsafe { same = equal(text(u.host), text(of)); } return same ? u.port : 0; }
 export int hash(const byte[] p, byte* out) else -1 { unsafe { out[3] = (byte)len(p); } return count(p, 'a'); }
 export void wipe(byte[] p) { fill(p, 'w'); }
-export int raw(const byte* s, ulong n) else -1 { int k; unsafe { k = count(text(s), 'a'); } return k + (int)n; }
+export int raw(const byte* s, ulong n) else -1 { int k; unsafe { k = count(text(s), 'a'); k += try Own::zero(2); } return k + (int)n; }
+C
+cat > "$src/own.cbang" <<'C'
+extern void* calloc(ulong n, ulong size);      // a file without a header; its small functions are copied to where they are called
+module Own { pub int zero(int n) { unsafe { byte* p = (byte*)calloc(1uL, (ulong)n); int x = p[1]; free(p); return x; } } }
 C
 refuse_s() { cp "$src/s.cbang" "$d/keep"; printf '%s\n' "$2" >>"$src/s.cbang"; if out=$("$CB" check "$d" 2>&1); then echo "accepted: $2"; exit 1; fi; has "$out" "$1"; cp "$d/keep" "$src/s.cbang"; }
 refuse_s "text(p) belongs in unsafe code" 'int t(byte* p) { return len(text(p)); }'
@@ -689,6 +696,7 @@ int main(void) {
     char line[20];
     int n = said(line);
     printf("%d %s\n", n, line);
+    if (*rest("\f\r\n two") != 't' || rest(" \f")) printf("rest\n");
     return 0;
 }
 C

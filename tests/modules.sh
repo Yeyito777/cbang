@@ -322,4 +322,28 @@ echo 'migrate A::T to A::Thing;' > "$D/changeable/migrate.cbang"
 grep -F 'A::T: 3 alive' "$D/after" >/dev/null && grep -F '#1: extra = 3.0, x = 3, lamp = ON, next = A::T#0, cells = [{ v = 0, more = 0, own = FIRST }, { v = 7, more = 0, own = SECOND }, ' "$D/after" >/dev/null || { cat "$D/after"; exit 1; }
 sed 's/A::T/A::Thing/g' "$D/after" | tail -n +2 >"$D/expected"
 tail -n +2 "$D/renamed" | diff -u "$D/expected" -
+
+# pointers to another module's struct
+mkdir -p "$D/p/changeable"
+cat > "$D/p/changeable/main.cbang" <<'EOF'
+module A { pub struct T { int x; } pub T one; }
+const A::T* seen;
+void init() {}
+unsafe void look() {
+    void* p = &A::one;
+    ((A::T*)p).x = 5;
+    seen = (const A::T*)p;
+    A::T* many = new A::T[2];
+    A::T** each = new A::T*[2];
+    each[1] = &many[1];
+    each[1].x = 7;
+    A::T@ h = new A::T catch { return; };
+    A::T@* at = (A::T@*)(void*)&h;
+    print(seen.x, many[1].x, (*(A::T**)(void*)&each[1]).x, alive(*at));
+    free(many);
+    free(each);
+}
+void tick() { unsafe { look(); } }
+EOF
+[ "$("$CB" "$D/p" --headless --ticks 1 --allow unsafe 2>"$D/err")" = "5 7 7 true" ] || { cat "$D/err"; echo "pointers to a module's struct"; exit 1; }
 echo 'modules and registries passed'

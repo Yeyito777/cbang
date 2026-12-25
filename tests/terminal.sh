@@ -120,7 +120,7 @@ same_modes "quit"
 # stopped and continued: by itself, from outside, and with a signal that nothing can catch
 cat > "$d/jobs.sh" <<J
 set -m
-stty -g > $d/before
+stty -g > $d/before; cp $d/before $d/first
 $cb $d/inner --terminal
 stty -g > $d/stopped1; echo '<shell>'; fg >/dev/null
 stty -g > $d/stopped2; echo '<shell again>'; fg >/dev/null
@@ -132,12 +132,12 @@ J
 outer=$!
 wait_for "<ok size 80 24 0 0 >"
 "$cb" type "$d/outer" "z" >/dev/null; wait_for "<going><END>"; wait_for "<shell>"; wait_for "<back 1 >"
-[ "$(modes "$d/before")" = "$(modes "$d/stopped1")" ] || fail "the shell did not get its terminal back"
+[ "$(modes "$d/first")" = "$(modes "$d/stopped1")" ] || fail "the shell did not get its terminal back"
 "$cb" type "$d/outer" "$(printf '\003')" >/dev/null; wait_for "<byte 3 >"
 inner=$("$cb" status "$d/inner" | sed -n 's/.*pid \([0-9]*\).*/\1/p' | head -n 1)
 [ -n "$inner" ] || inner=$(pgrep -f "$d/inner --terminal" | head -n 1)
 kill -TSTP "$inner"; wait_for "<shell again>"; wait_for "<back 2 >"
-[ "$(modes "$d/before")" = "$(modes "$d/stopped2")" ] || fail "the shell did not get its terminal back (kill -TSTP)"
+[ "$(modes "$d/first")" = "$(modes "$d/stopped2")" ] || fail "the shell did not get its terminal back (kill -TSTP)"
 kill -STOP "$inner"; wait_for "<third>"; wait_for "<back 3 >"
 "$cb" type "$d/outer" "$(printf '\003')" >/dev/null; wait_for "<back 3 ><byte 3 >"
 # the program puts back what it began with; some shells (bash) then what they had themselves when they went on with it

@@ -752,6 +752,29 @@ static inline __attribute__((always_inline)) uint32_t cb_scan_in(CbCtx *c, CbSli
     }
     return cb_scan(c, v, set, from, in);
 }
+/* The same with a set known to the compiler, as a bit for each byte; made where the program is written (emit.c). */
+static __attribute__((noinline, unused)) uint32_t cb_scan_map(CbCtx *c, CbSlice v, const uint64_t *has, uint32_t from, int in) {
+    const uint8_t *p = (const uint8_t *)v.p;
+    uint32_t i = from;
+    for (; i < v.n; i++) if ((int)(has[p[i] >> 6] >> (p[i] & 63) & 1) == in) break;
+    CB_READ(c, (int64_t)(i - from) * 4);
+    return i;
+}
+static inline __attribute__((always_inline)) uint32_t cb_scan_map_in(CbCtx *c, CbSlice v, const uint64_t *has, uint32_t from, int in) {
+    const uint8_t *p = (const uint8_t *)v.p;
+    uint32_t to = v.n - from > 12 ? from + 12 : v.n;
+    for (; from < to; from++) if ((int)(has[p[from] >> 6] >> (p[from] & 63) & 1) == in) return from;
+    return from == v.n ? from : cb_scan_map(c, v, has, from, in);
+}
+static inline int32_t cb_find_any_map(CbCtx *c, CbSlice v, const uint64_t *has, int32_t from) {
+    if (from < 0 || (uint32_t)from >= v.n) return -1;
+    uint32_t i = cb_scan_map_in(c, v, has, (uint32_t)from, 1);
+    return i < v.n ? (int32_t)i : -1;
+}
+static inline int32_t cb_skip_map(CbCtx *c, CbSlice v, const uint64_t *has, int32_t from) {
+    uint32_t at = from < 0 ? 0 : (uint32_t)from;
+    return at >= v.n ? (int32_t)v.n : (int32_t)cb_scan_map_in(c, v, has, at, 0);
+}
 static inline int32_t cb_find_any(CbCtx *c, CbSlice v, CbSlice set, int32_t from) {
     if (from < 0 || (uint32_t)from >= v.n || !set.n) return -1;
     uint32_t i = cb_scan_in(c, v, set, (uint32_t)from, 1);
