@@ -220,6 +220,7 @@ declares it, the two must agree:
 |---|---|
 | `const uint8_t *data, size_t n` | `const byte[] data`: one parameter, a view |
 | `const void *data, size_t n` | `const byte[] data` |
+| `const char *const *list, size_t n` | `const byte* const[] list`, or `const byte* const* list, ulong n` |
 | `const char *s`, with no length behind it | `const byte[] s`: up to its zero |
 | `T *out` | `T& out`, or `T* out` as it is |
 | `const char *s` as it is, also one that may be `NULL` | `const byte* s` |

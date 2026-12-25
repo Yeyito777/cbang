@@ -80,13 +80,15 @@ const char *type_str(Type *t) {
     case TY_ENUM: return t->ed->name;
     case TY_STRUCT: return t->sd->name;
     case TY_HANDLE: return xfmt("%s@", t->sd->name);
-    case TY_PTR: return xfmt("%s%s*", t->readonly ? "const " : "", type_str(t->elem));
+    case TY_PTR: return t->readonly && t->elem->kind == TY_PTR ? xfmt("%s const*", type_str(t->elem)) : xfmt("%s%s*", t->readonly ? "const " : "", type_str(t->elem));
     case TY_ARRAY: case TY_VECTOR: {
         const char *suffix = array_suffix(&t);
         return xfmt("%s%s", type_str(t), suffix);
     }
     case TY_BYTE: return "byte";
-    case TY_SLICE: return xfmt(t->one ? "%s%s&" : "%s%s[]", t->readonly ? "const " : "", type_str(t->elem));
+    case TY_SLICE:
+        if (t->readonly && !t->one && t->elem->kind == TY_PTR && t->elem->readonly) return xfmt("%s const[]", type_str(t->elem));
+        return xfmt(t->one ? "%s%s&" : "%s%s[]", t->readonly ? "const " : "", type_str(t->elem));
     case TY_NAMED: return t->name;
     default: return "<error>";
     }

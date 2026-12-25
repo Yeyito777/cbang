@@ -641,6 +641,8 @@ void add16(unsigned char *a, const unsigned char *b, int n);
 int misc(int x);
 int said(char *out);
 int near(const Url *u, const char *s);
+size_t longest(const char *const *names, size_t n);
+size_t second(const char *const *names, size_t n);
 const unsigned char *rest(const char *s);
 C
 cat > "$src/s.cbang" <<'C'
@@ -649,6 +651,15 @@ include "stdio.h";
 struct Pair { int a; float b; }
 unsafe int says(const Pair& p, int& n, byte* out) { return snprintf(out, 20uL, "%d %g %d %s", p.a, p.b, n, "x"); }
 const byte BLANK[] = " \t\n\f\r";
+const byte* const* kept;
+unsafe main export ulong longest(const byte* const[] names) {
+    int most;
+    for (int i = 0; i < len(names); i++) { most = max(most, len(text(names[i]))); }
+    const byte* const* p = names;
+    kept = (const byte* const*)p;
+    return (ulong)most;
+}
+unsafe main export ulong second(const byte* const* names, ulong n) { const byte** mine = new const byte*[2] catch { return 0uL; }; mine[1] = names[1]; kept = mine; int k = len(text(kept[1])); free(mine); return (ulong)k + n; }
 int nothing(const byte* p, int n) { if (n > 99) { fail NotFound; } return n; }
 unsafe int nothing_at(const byte[] d) { return nothing(&d[0], len(d)) catch -1; }
 unsafe int read_at(const byte[] d) { return nothing(null, d[0]) catch -1; }
@@ -692,6 +703,8 @@ C
 refuse_s() { cp "$src/s.cbang" "$d/keep"; printf '%s\n' "$2" >>"$src/s.cbang"; if out=$("$CB" check "$d" 2>&1); then echo "accepted: $2"; exit 1; fi; has "$out" "$1"; cp "$d/keep" "$src/s.cbang"; }
 refuse_s "text(p) belongs in unsafe code" 'int t(byte* p) { return len(text(p)); }'
 refuse_s "text(p) takes a pointer to bytes that end with a zero, not int*" 'unsafe int t(int* p) { return len(text(p)); }'
+refuse_s "this pointer is const and cannot be written through" 'unsafe void t(const byte* const* p) { p[0] = null; }'
+refuse_s "argument 1 of t must be const byte* const[]" 'void t(const byte* const[] p) { } unsafe void t2(byte** p) { t(p) catch { } }'
 refuse_s "is not what C has been told" 'export int misc(const byte[] s) else 1 { return 1; }'
 cat > "$d/s.c" <<'C'
 #include "s.h"
@@ -724,6 +737,8 @@ int main(void) {
     int n = said(line);
     printf("%d %s\n", n, line);
     printf("%d\n", near(&u, "abcd"));
+    const char *const list[] = { "ab", "abcde", "abc" };
+    printf("%d %d\n", (int)longest(list, 3), (int)second(list, 3));
     if (*rest("\f\r\n two") != 't' || rest(" \f")) printf("rest\n");
     return 0;
 }
@@ -756,6 +771,7 @@ same "5 0 -1 237
 40 80 0 -1 8
 2 -1 wwc
 10 7 1.5 -3 x
--896199" "$("$CB" --main "$d/s.c" "$d" 2>"$d/err" || cat "$d/err")"
+-896199
+5 8" "$("$CB" --main "$d/s.c" "$d" 2>"$d/err" || cat "$d/err")"
 
 echo 'C headers passed'

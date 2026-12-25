@@ -107,12 +107,25 @@ static int make_readonly(Type *ty) {
 
 static Type *parse_base_type(void);
 
-/* type := 'const'? base '*'* */
+/* how many tokens from k on are stars, with `const` between them: T* const* */
+static int stars_at(int k) {
+    int n = 0;
+    while (is_tok(peekn(k + n), "*") || (n && is_tok(peekn(k + n), "const") && is_tok(peekn(k + n + 1), "*"))) n++;
+    return n;
+}
+
+/* type := 'const'? base ('*' ('const'? '*')*)?: `const T* const* p` points to pointers that are only read, to T that are only read */
 static Type *parse_type(void) {
     Token *t = peek();
     int is_const = accept("const");
     Type *ty = parse_base_type();
-    while (!panic_stop && at("*")) ty = pointer_to(ty, advance()->loc);
+    for (int n = panic_stop ? 0 : stars_at(0), fixed = 0; n; n--) {
+        Token *s = advance();
+        if (is_tok(s, "const")) { fixed = 1; continue; }
+        ty = pointer_to(ty, s->loc);
+        ty->readonly = fixed;
+        fixed = 0;
+    }
     if (is_const && !make_readonly(ty) && !panic_stop) {
         diag(t->loc, "'const' in front of a type is for what a pointer points to: `const %s*`", ty->kind == TY_NAMED ? ty->name : "T");
         panic_stop = 1;
@@ -212,7 +225,7 @@ static int new_memory(void) {
     Token *t = peek();
     int k = member_name_at(0);
     Token *n = peekn(k);
-    return is_type_kw(t) || (t->kind == T_IDENT && (is_tok(n, "[") || is_tok(n, "*") || (is_tok(n, "@") && (is_tok(peekn(k + 1), "[") || is_tok(peekn(k + 1), "*")))));
+    return is_type_kw(t) || is_tok(t, "const") || (t->kind == T_IDENT && (is_tok(n, "[") || is_tok(n, "*") || (is_tok(n, "@") && (is_tok(peekn(k + 1), "[") || is_tok(peekn(k + 1), "*")))));
 }
 
 static int starts_decl(void) {
@@ -223,7 +236,7 @@ static int starts_decl(void) {
     Token *n = peekn(in + 1);
     if (is_tok(n, "*") || (is_tok(n, "@") && is_tok(peekn(in + 2), "*"))) {     /* T* p: a product is not a statement */
         int k = in + (is_tok(n, "*") ? 1 : 2);
-        while (is_tok(peekn(k), "*")) k++;
+        k += stars_at(k);
         return peekn(k)->kind == T_IDENT && (is_tok(peekn(k + 1), "=") || is_tok(peekn(k + 1), ";") || is_tok(peekn(k + 1), "[") || is_tok(peekn(k + 1), "catch"));
     }
     if (n->kind == T_IDENT) return 1;
@@ -363,7 +376,7 @@ static int pointer_cast(void) {
     k += member_name_at(k);
     if (is_tok(peekn(k), "@")) k++;
     if (!is_tok(peekn(k), "*")) return 0;
-    while (is_tok(peekn(k), "*")) k++;
+    k += stars_at(k);
     return is_tok(peekn(k), ")");
 }
 
@@ -1073,6 +1086,12 @@ static void parse_toplevel(void) {
                 /* `const T[] name` and `T[] name` are views of an array */
                 int is_const = accept("const");
                 Type *pt = parse_type();
+                /* `const T* const[] name`: a view that is only read, of pointers to what is only read */
+                if (at("const") && is_tok(peekn(1), "[") && pt->kind == TY_PTR) {
+                    advance();
+                    if (is_const) make_readonly(pt);
+                    is_const = 1;
+                }
                 if (at("[") && is_tok(peekn(1), "]")) {
                     Type *view = xalloc(sizeof *view);
                     view->kind = TY_SLICE;
