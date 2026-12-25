@@ -20,6 +20,7 @@
 #include <sys/mman.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -28,7 +29,7 @@ extern const unsigned char cb_rt_h[];
 extern const unsigned int cb_rt_h_len;
 
 /* raised with every change of what cfront.c, cfemit.c or clayout.c write */
-#define CF_VERSION "cf12"
+#define CF_VERSION "cf13"
 #define STATE "# " CF_VERSION "\n"
 
 typedef struct { const char *path; uint64_t hash; } Src;        /* path: within changeable/ */
@@ -64,6 +65,7 @@ struct CfBuild {
     const char **clearing; int nclearing;       /* functions c.flags says return cleared memory */
     FlagLine *fl; int nfl, flags_read;
     const char *cache, *tmp;
+    Buf files;              /* of a build for one run: `s STAMP PATH` for each file outside the program that is in it */
 };
 
 static Loc nowhere;
@@ -329,6 +331,34 @@ static int say_failures(CfBuild *b, int n) {
 }
 
 static const char *cc_name(void) { const char *cc = getenv("CBANG_CC"); return cc ? cc : "cc"; }
+/* where a program is that is called by its name, or NULL */
+static char *in_path(const char *name) {
+    if (strchr(name, '/')) return xstrdup(name);
+    char *path = xstrdup(getenv("PATH") ? getenv("PATH") : "/usr/bin:/bin"), *save;
+    for (char *d = strtok_r(path, ":", &save); d; d = strtok_r(NULL, ":", &save)) { char *p = xfmt("%s/%s", d, name); if (!access(p, X_OK)) return p; }
+    return NULL;
+}
+static const char *linker(void) {
+    /* with lld the code's place in the file is its address then, without which perf cannot walk its stacks */
+    return in_path("ld.lld") ? " -fuse-ld=lld -Wl,-z,separate-loadable-segments" : in_path("mold") ? " -fuse-ld=mold" : "";
+}
+/* a directory of files, and it */
+static void drop_dir(const char *dir) {
+    DIR *d = opendir(dir);
+    struct dirent *de;
+    while (d && (de = readdir(d))) if (strcmp(de->d_name, ".") && strcmp(de->d_name, "..")) unlink(xfmt("%s/%s", dir, de->d_name));
+    if (d) closedir(d);
+    rmdir(dir);
+}
+/* a file that is as it was has the same one */
+static uint64_t stamp(const struct stat *st) {
+#ifdef __APPLE__
+    int64_t what[3] = { (int64_t)st->st_mtimespec.tv_sec, (int64_t)st->st_mtimespec.tv_nsec, (int64_t)st->st_size };
+#else
+    int64_t what[3] = { (int64_t)st->st_mtim.tv_sec, (int64_t)st->st_mtim.tv_nsec, (int64_t)st->st_size };
+#endif
+    return fnv1a(what, sizeof what, FNV_SEED);
+}
 static int sh(const char *cmd) { int st = system(cmd); return st == -1 || !WIFEXITED(st) || WEXITSTATUS(st); }
 
 /* the compiler's file: another one compiles everything again */
@@ -339,9 +369,8 @@ static uint64_t cc_id(void) {
     char *first = xstrdup(cc);              /* without options, in CBANG_CC="gcc -fsanitize=address" */
     first[strcspn(first, " ")] = 0;
     struct stat st = { 0 };
-    char *path = xstrdup(getenv("PATH") ? getenv("PATH") : "/usr/bin:/bin"), *save;
-    if (strchr(first, '/')) { if (stat(first, &st)) st.st_size = 0; }
-    else for (char *d = strtok_r(path, ":", &save); d; d = strtok_r(NULL, ":", &save)) if (!stat(xfmt("%s/%s", d, first), &st)) break;
+    char *path = in_path(first);
+    if (!path || stat(path, &st)) st.st_size = 0;
     int64_t what[2] = { (int64_t)st.st_size, (int64_t)st.st_mtime };
     return id = fnv1a(what, sizeof what, fnv1a(cc, strlen(cc), FNV_SEED));
 }
@@ -372,6 +401,18 @@ static uint64_t unit_key(const CfBuild *b, const Unit *u) {
     return fnv1a(&b->hnames, sizeof b->hnames, h);
 }
 
+/* Hundreds of files include the same headers: each is looked at once, unless that says no. */
+static int is_still(const char *path, uint64_t want) {
+    static NameMap seen;
+    uint64_t *was = nmap_get(&seen, path);
+    if (was && *was == want) return 1;
+    struct stat st;
+    if (stat(path, &st) || stamp(&st) != want) return 0;
+    if (!was) { was = xalloc(sizeof *was); nmap_put(&seen, xstrdup(path), was); }
+    *was = want;
+    return 1;
+}
+
 /* is what the file was made of unchanged? Its hash, or 0 */
 static uint64_t read_dep(const CfBuild *b, const Unit *u) {
     char *text = read_file(u->dep, NULL);
@@ -392,8 +433,7 @@ static uint64_t read_dep(const CfBuild *b, const Unit *u) {
             Src *f = nmap_get(&b->by_path, s);
             if (!f || f->hash != want) { pp = 0; break; }
         } else {
-            struct stat st;
-            if (stat(s, &st) || ((uint64_t)st.st_mtime ^ (uint64_t)st.st_size << 32) != want) { pp = 0; break; }
+            if (!is_still(s, want)) { pp = 0; break; }
         }
         s = eol + 1;
     }
@@ -415,7 +455,26 @@ static int preprocess(CfBuild *b, Unit *u, int i) {
     return -1;
 }
 
-static int write_dep(CfBuild *b, Unit *u, const char *text, size_t n, int i) {
+static struct timespec clock_of_files(void) {
+    struct timespec t;
+#ifdef CLOCK_REALTIME_COARSE
+    clock_gettime(CLOCK_REALTIME_COARSE, &t);
+#else
+    clock_gettime(CLOCK_REALTIME, &t);
+#endif
+    return t;
+}
+static int newer_than(const struct stat *st, const struct timespec *t) {
+#ifdef __APPLE__
+    struct timespec m = st->st_mtimespec;
+#else
+    struct timespec m = st->st_mtim;
+#endif
+    return m.tv_sec > t->tv_sec || (m.tv_sec == t->tv_sec && m.tv_nsec >= t->tv_nsec);
+}
+
+/* 1: a file outside the program is newer than `after`, so the text may be of what it was before */
+static int write_dep(CfBuild *b, Unit *u, const char *text, size_t n, const struct timespec *after, int i) {
     Buf d = { 0 };
     buf_printf(&d, "%s\n", hex(u->pp));
     NameMap seen = { 0 };
@@ -443,7 +502,9 @@ static int write_dep(CfBuild *b, Unit *u, const char *text, size_t n, int i) {
             if (has_end(f->path, ".c") && strcmp(f->path, u->path)) buf_printf(&d, "c %016llx .\n", (unsigned long long)b->cnames);
         } else {
             struct stat st;
-            if (!stat(p, &st)) buf_printf(&d, "s %016llx %s\n", (unsigned long long)((uint64_t)st.st_mtime ^ (uint64_t)st.st_size << 32), p);
+            if (stat(p, &st)) continue;
+            if (after && newer_than(&st, after)) return 1;
+            buf_printf(&d, "s %016llx %s\n", (unsigned long long)stamp(&st), p);
         }
     }
     return write_file(u->dep, d.p, d.n);
@@ -457,6 +518,9 @@ static const char *sum_of(const CfBuild *b, const Unit *u, uint64_t pp) {
 static int job_read(CfBuild *b, int i) {
     Unit *u = &b->u[i];
     if ((u->pp = read_dep(b, u)) && file_exists(sum_of(b, u, u->pp))) return 0;
+    int tries = 0;
+again:;
+    struct timespec began = clock_of_files();
     if (preprocess(b, u, i)) return 1;
     size_t n;
     char *text = read_file(pp_path(b, u), &n);
@@ -470,7 +534,9 @@ static int job_read(CfBuild *b, int i) {
         char *s = cf_summary(c, &o);
         if (write_file(sum, s, strlen(s))) { fail(b, i, xfmt("cannot write %s", sum)); return 1; }
     }
-    return write_dep(b, u, text, n, i) != 0;
+    int rc = write_dep(b, u, text, n, tries < 3 ? &began : NULL, i);        /* a clock that is wrong is not waited for */
+    if (rc == 1) { free(text); tries++; goto again; }
+    return rc != 0;
 }
 
 /* ---------- writing ---------- */
@@ -672,6 +738,7 @@ static char *stubs(CfBuild *b, const char *code, const char *from, LProg *was) {
 }
 
 /* ---------- all of it ---------- */
+#define KEEP_SECONDS 86400      /* a library of `cbang --main` that nothing runs any more */
 static void old_files(const char *dir) {        /* what no build has used for a while */
     DIR *d = opendir(dir);
     if (!d) return;
@@ -681,11 +748,12 @@ static void old_files(const char *dir) {        /* what no build has used for a 
         char *path = xfmt("%s/%s", dir, de->d_name);
         struct stat st;
         if (de->d_name[0] == '.') {         /* of a build that was stopped */
-            if (!strncmp(de->d_name, ".tmp", 4) && !stat(path, &st) && now - st.st_mtime > 86400) sh(xfmt("rm -rf '%s'", path));
+            if (!strncmp(de->d_name, ".tmp", 4) && !stat(path, &st) && now - st.st_mtime > 86400) drop_dir(path);
             free(path);
             continue;
         }
-        if (!stat(path, &st) && S_ISREG(st.st_mode) && now - st.st_mtime > 7 * 86400) unlink(path);
+        int large = has_end(de->d_name, ".so") || strstr(de->d_name, ".so.tmp") != NULL;
+        if (!stat(path, &st) && S_ISREG(st.st_mode) && now - st.st_mtime > (large ? KEEP_SECONDS : 7 * 86400)) unlink(path);
         free(path);
     }
     closedir(d);
@@ -726,6 +794,85 @@ static void used(const char *path) {
     if (!stat(path, &st) && time(NULL) - st.st_mtime > 86400) utimensat(AT_FDCWD, path, NULL, 0);
 }
 
+/* ---------- libraries of `cbang --main` ---------- */
+/* One is kept for each main(), in binary/c: SLOT.main says what it was made of, and that is all that has to be
+ * looked at to use it again: the program's files by what is in them (key), every other file by its time and size.
+ * SLOT is the files, the flags and the compiler. Another library takes the place of the slot's last one. */
+
+/* every file outside the program that a part of it includes */
+static void add_files(CfBuild *b) {
+    NameMap seen = { 0 };
+    buf_puts(&b->files, "");
+    for (int i = 0; i < b->nu; i++) {
+        char *text = read_file(b->u[i].dep, NULL);
+        for (char *s = text; s && *s;) {
+            char *eol = strchr(s, '\n');
+            if (!eol) break;
+            *eol = 0;
+            if (*s == 's' && s[1] == ' ' && !nmap_get(&seen, s)) { nmap_put(&seen, xstrdup(s), s); buf_printf(&b->files, "%s\n", s); }
+            s = eol + 1;
+        }
+        free(text);
+    }
+}
+
+static const char *slot_path(const char *bin, const char *slot, const char *end) { return xfmt("%s/c/%s.%s", bin, slot, end); }
+static uint64_t kept_key(uint64_t key) {
+    static const char *of[] = { "CBANG_LDFLAGS", "CBANG_NO_SPARES", "CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX", NULL };
+    uint64_t h = fnv1a(CF_VERSION, strlen(CF_VERSION), key), id = cc_id();
+    struct stat st;
+    h = fnv1a(&id, sizeof id, h);
+    h = fnv1a(linker(), strlen(linker()), h);
+    for (int i = 0; of[i]; i++) { const char *v = getenv(of[i]); if (v) h = fnv1a(v, strlen(v) + 1, h); h = fnv1a(&i, sizeof i, h); }
+    if (!stat(self_path(), &st)) { id = stamp(&st); h = fnv1a(&id, sizeof id, h); }
+    return h;
+}
+int cfb_kept(const char *bin, const char *slot, uint64_t key, char *lib, size_t n, long *tls) {
+    char *text = read_file(slot_path(bin, slot, "main"), NULL), name[64];
+    unsigned long long k;
+    int at = 0, fd = -1;
+    if (text && sscanf(text, "%llx %63s %ld\n%n", &k, name, tls, &at) == 3 && at && k == kept_key(key)) {
+        int same = 1;
+        for (char *s = text + at; same && *s;) {
+            char *eol = strchr(s, '\n'), *path;
+            struct stat st;
+            if (!eol) { same = 0; break; }
+            *eol = 0;
+            uint64_t want = strtoull(s + 2, &path, 16);
+            same = !stat(path + 1, &st) && stamp(&st) == want;
+            s = eol + 1;
+        }
+        snprintf(lib, n, "%s/c/%s", bin, name);
+        if (same && (fd = open(lib, O_RDONLY)) >= 0) {
+            struct stat st;
+            if (!fstat(fd, &st) && time(NULL) - st.st_mtime > 3600) { utimensat(AT_FDCWD, lib, NULL, 0); utimensat(AT_FDCWD, slot_path(bin, slot, "main"), NULL, 0); }
+        }
+    }
+    free(text);
+    return fd;
+}
+int cfb_keep(CfBuild *b, const char *bin, const char *slot, uint64_t key, char *lib, size_t n, long tls) {
+    struct statvfs disk;
+    const char *list = slot_path(bin, slot, "main");
+    if (!statvfs(bin, &disk) && disk.f_bavail < disk.f_blocks / 20) return -1;         /* it has room for other things only */
+    key = kept_key(key);
+    char *name = xfmt("%s-%s.so", slot, hex(fnv1a(b->files.p, b->files.n, key))), *was = read_file(list, NULL), old[64], *to = xfmt("%s/c/%s", bin, name);
+    if (rename(lib, to)) return -1;
+    snprintf(lib, n, "%s", to);
+    char *text = xfmt("%016llx %s %ld\n%s", (unsigned long long)key, name, tls, b->files.p);
+    if (write_file(list, text, strlen(text))) return -1;
+    if (was && sscanf(was, "%*x %63s", old) == 1 && strcmp(old, name) && !strchr(old, '/')) unlink(xfmt("%s/c/%s", bin, old));
+    return 0;
+}
+/* Runs of one main() that begin at once: the first makes the library, the others take it. */
+int cfb_turn(const char *bin, const char *slot) {
+    mkdir(bin, 0755);
+    mkdir(xfmt("%s/c", bin), 0755);
+    int fd = open(slot_path(bin, slot, "lock"), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd >= 0) flock(fd, LOCK_EX);
+    return fd;
+}
+
 /* What the C! files see of C: each text as the C preprocessor leaves it, kept as long as nothing it was made of changes. */
 static const char *kept_text(const CfBuild *b, const Unit *u) { return xfmt("%s/%s.names", b->cache, hex(unit_key(b, u))); }
 static int job_names(CfBuild *b, int i) {
@@ -736,7 +883,7 @@ static int job_names(CfBuild *b, int i) {
     char *text = read_file(pp_path(b, u), &n);
     if (!text) { fail(b, i, xfmt("%s: cannot be read", u->path)); return 1; }
     u->pp = 1;
-    return write_dep(b, u, text, n, i) || write_file(kept_text(b, u), text, n);
+    return write_dep(b, u, text, n, NULL, i) || write_file(kept_text(b, u), text, n);
 }
 static int make_cache(CfBuild *b, const char *bin) {
     char root[4096];
@@ -772,7 +919,7 @@ int cfb_names(CfBuild *b, const char *bin, int n, const char *const *paths, char
         used(kept);
         used(x.u[i].dep);
     }
-    sh(xfmt("rm -rf '%s'", b->tmp));
+    drop_dir(b->tmp);
     return bad ? -1 : 0;
 }
 char *cfb_stack(const CfBuild *b) {
@@ -911,7 +1058,11 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
 
     /* and what the linker is given */
     char *s_path = xfmt("%s/stubs.s", b->tmp), *stubs_o = xfmt("%s/%s.stubs.o", b->cache, code), *s = stubs(b, code, from, was);
-    if (write_file(s_path, s, strlen(s)) || sh(xfmt("%s -c '%s' -o '%s' 2> '%s/0.err'", cc_name(), s_path, stubs_o, b->tmp))) { say_failures(b, 1); goto out; }
+    if (b->nextra) stubs_o = xfmt("%s/%s.o", b->cache, hex(fnv1a(s, strlen(s), cc_id())));      /* most often it is there already */
+    if (!b->nextra || !file_exists(stubs_o)) {
+        const char *tmp_o = xfmt("%s/stubs.o", b->tmp);
+        if (write_file(s_path, s, strlen(s)) || sh(xfmt("%s -c '%s' -o '%s' 2> '%s/0.err'", cc_name(), s_path, tmp_o, b->tmp)) || rename(tmp_o, stubs_o)) { say_failures(b, 1); goto out; }
+    } else used(stubs_o);
     if (getenv("CBANG_KEEP_C")) rename(s_path, xfmt("%s/%s.stubs.s", b->cache, code));
     Buf l = { 0 };
     buf_puts(&l, "");
@@ -924,22 +1075,21 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
     }
     buf_printf(&l, "'%s'\n", stubs_o);
     if (was) for (int i = was->nlibs - 1; i >= 0; i--) buf_printf(&l, "'%s/%s.so'\n", root, was->libs[i]);
-    const char *rsp = xfmt("%s/%s.link", b->cache, code), *map = xfmt("%s/exports", b->cache);
+    const char *rsp = b->nextra ? xfmt("%s/%s.link", b->cache, process_name()) : xfmt("%s/%s.link", b->cache, code), *map = xfmt("%s/exports", b->cache);
     static const char exports[] = "{ global: cbang_module; cbang_*; cb_cfiles; cbs.*; cbv.*; local: *; };\n";
     static const char fewer[] = "{ global: cbang_module; cbang_*; cb_cfiles; local: *; };\n";
     if (b->nextra) map = xfmt("%s/exports.main", b->cache);
     const char *names = b->nextra ? fewer : exports;
     if (write_file(rsp, l.p, l.n) || write_file(map, names, strlen(names))) { diag(nowhere, "cannot write into %s", b->cache); goto out; }
-    /* with lld the code's place in the file is its address then, without which perf cannot walk its stacks */
-    const char *ld = !sh("command -v ld.lld > /dev/null 2>&1") ? " -fuse-ld=lld -Wl,-z,separate-loadable-segments" : !sh("command -v mold > /dev/null 2>&1") ? " -fuse-ld=mold" : "";
-    *link = xfmt(" '@%s'%s -Wl,-Bsymbolic,-z,defs,--version-script='%s',-soname,%s.so,-rpath,'$ORIGIN'%s", rsp, ld, map, code, b->nextra ? ",-z,muldefs" : "");
+    if (b->nextra) add_files(b);
+    *link = xfmt(" '@%s'%s -Wl,-Bsymbolic,-z,defs,--version-script='%s',-soname,%s.so,-rpath,'$ORIGIN'%s", rsp, linker(), map, code, b->nextra ? ",-z,muldefs" : "");
     *notes = note.p;
     took("stubs");
     old_files(b->cache);
     bad = 0;
 out:
     if (lock >= 0) close(lock);
-    sh(xfmt("rm -rf '%s'", b->tmp));
+    drop_dir(b->tmp);
     return bad;
 }
 

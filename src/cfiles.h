@@ -51,5 +51,10 @@ uint64_t cfb_hash(const CfBuild *b);                    /* of all their names an
  * person should know. Returns -1 with diagnostics. */
 int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, int jobs, char **link, char **notes);
 int cfb_built(CfBuild *b, const char *bin, const char *code);   /* the library is in place: remember what it runs with */
+/* The library of an earlier `cbang --main`, opened, if nothing it was made of has changed; else -1. slot: which main(),
+ * key: the program's files. Its path is lib. */
+int cfb_kept(const char *bin, const char *slot, uint64_t key, char *lib, size_t n, long *tls);
+int cfb_keep(CfBuild *b, const char *bin, const char *slot, uint64_t key, char *lib, size_t n, long tls);      /* lib, just built, moves there; -1: it does not */
+int cfb_turn(const char *bin, const char *slot);        /* waits until no other process makes it; what to close then */
 long cfb_tls(const char *lib);                          /* bytes of thread-local storage in a library */
 #endif

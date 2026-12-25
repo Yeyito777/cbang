@@ -268,6 +268,7 @@ static Expr *parse_primary(void) {
         advance();
         e = new_expr(t->kind == T_FLOAT ? EX_FLOAT : EX_DOUBLE, t->loc);
         e->fval = t->fval;
+        e->hex = t->kind == T_FLOAT && t->ival;
         return e;
     case T_STR:
         advance();

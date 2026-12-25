@@ -207,6 +207,10 @@ the system's too (`include "math.h";`). The file then has
 Each file has only the headers it includes. A name of the program's own comes
 before one of C's.
 
+`0.1` is a `float` in C! and a `double` in C. In such a file it cannot become a
+`double` unseen, as in `x * 0.1` with `double x`: write `0.1d`, or `0.1f` if the
+float is meant. `0.5` and `1000.0` are the same in both, and need neither.
+
 A struct that the header only names (`typedef struct Reader Reader;`) and that
 a C! file including it defines is one type, in a module too: C has pointers to
 it, C! knows what is in it. Two structs cannot claim one name.
@@ -214,7 +218,9 @@ it, C! knows what is in it. Two structs cannot claim one name.
 ### Functions that C calls
 
 `export` in front of a function gives it to C under its own name. If a header
-declares it, the two must agree:
+that the file includes declares it, any file can call it, and the two must
+agree. Without one it is the file's own, as a `static` is: something to give to C
+as a function pointer.
 
 | C | C! |
 |---|---|
@@ -271,7 +277,13 @@ function in another file. The flags are those of `c.flags`; `CBANG_MAIN_FLAGS`
 adds some, for these files only.
 
 cbang ends as `main` does. 126 means that something did not compile, and 128+N
-that signal N ended it. Any number can run at once. The first compiles
-what has changed, and each links a library of its own, which it takes away.
+that signal N ended it. Any number can run at once.
+
+The library that this makes is kept in `binary/c`. As long as nothing changes
+that it was made of, the next run needs neither compiler nor linker. That is
+known from the program's own files, and from the time and size of every other
+one: the files on the command line, all headers they and the program include, the
+compiler and cbang. One library is kept for each `main` and its flags. It goes
+when there is a newer one, or when nothing has run it for a day.
 With `CBANG_CC="cc -fsanitize=address,undefined"` and a cbang built that way they
 run under the sanitizers.

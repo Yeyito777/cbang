@@ -8,6 +8,7 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
 
@@ -147,7 +148,7 @@ static int run_cc_quiet(const char *cmd, const char *errfile, const char *outfil
 }
 
 /* a program with C files may well name something that is nowhere: said once each, not as our bug */
-static void say_link_errors(const char *errfile) {
+static void say_link_errors(const Program *p, const char *errfile) {
     char *err = read_file(errfile, NULL);
     Loc none = { 0 };
     NameMap said = { 0 };
@@ -159,7 +160,10 @@ static void say_link_errors(const char *errfile) {
             char *name = xstrndup(s, strcspn(s, "'\n;"));
             if (nmap_get(&said, name)) continue;
             nmap_put(&said, name, name);
-            diag(none, k < 2 ? "%s is used but is nowhere: not in the program, nor in a library it names with `link`" : "%s is there twice", !strncmp(name, "cbv..", 5) ? name + 5 : name);
+            const Func *here = NULL;
+            for (int i = 0; i < p->nfuncs; i++) if (p->funcs[i]->is_export && !p->funcs[i]->c && !strcmp(cinc_short(p->funcs[i]->name), name)) here = p->funcs[i];
+            if (k < 2 && here) diag(here->loc, "%s is used in another file, which needs a declaration of it in a header that this file includes: without one it is this file's own, as a static is in C", name);
+            else diag(none, k < 2 ? "%s is used but is nowhere: not in the program, nor in a library it names with `link`" : "%s is there twice", !strncmp(name, "cbv..", 5) ? name + 5 : name);
             n++;
         }
     if (!n) diag(none, "the linker failed:\n%.2000s", err ? err : "");
@@ -317,18 +321,11 @@ static Program *load_program(const char *dir, const char *from_text, char **main
     return p;
 }
 
-/* A fresh start's library, if it is already built, found without parsing or
- * checking anything. On a fresh start the code hash is the source hash (of a
- * light build, made from it): this cbang's version, rt.h, and the name and bytes of every source file except
- * migrate.cbang, hashed exactly as load_program does. A library under that
- * hash is what cb_compile would return after checking the same bytes, so this
- * cannot give older code than the source. Returns 0 if found; the source's
- * hash is there either way. */
-int cb_compile_cached(const char *dir, CompileResult *res) {
-    memset(res, 0, sizeof *res);
+/* of a fresh start; 0: there is no such program */
+static uint64_t source_hash(const char *dir, int also) {
     char *changeable = xfmt("%s/changeable", dir);
     char *main_path = xfmt("%s/main.cbang", changeable), *migrate_path = xfmt("%s/migrate.cbang", changeable);
-    if (!file_exists(main_path)) return -1;
+    if (!file_exists(main_path)) return 0;
     files = NULL;
     nfiles = 0;
     scan_dir(changeable, 0);
@@ -341,14 +338,28 @@ int cb_compile_cached(const char *dir, CompileResult *res) {
         if (!strcmp(files[i], migrate_path)) continue;
         size_t len;
         char *src = read_file(files[i], &len);
-        if (!src) return -1;
+        if (!src) return 0;
         h = fnv1a(files[i] + strlen(changeable), strlen(files[i]) - strlen(changeable), h);
         h = fnv1a(src, len + 1, h);
         may |= knows_c(src);
         free(src);
     }
-    cfiles = cfb_open(changeable, may);
+    cfiles = cfb_open(changeable, may || also);
     if (cfiles) h ^= cfb_hash(cfiles);
+    return h;
+}
+
+/* A fresh start's library, if it is already built, found without parsing or
+ * checking anything. On a fresh start the code hash is the source hash (of a
+ * light build, made from it): this cbang's version, rt.h, and the name and bytes of every source file except
+ * migrate.cbang, hashed exactly as load_program does. A library under that
+ * hash is what cb_compile would return after checking the same bytes, so this
+ * cannot give older code than the source. Returns 0 if found; the source's
+ * hash is there either way. */
+int cb_compile_cached(const char *dir, CompileResult *res) {
+    memset(res, 0, sizeof *res);
+    uint64_t h = source_hash(dir, 0);
+    if (!h) return -1;
     char hash[17];
     hash_hex(h, res->source_hash);
     hash_hex(build_kind(h), hash);
@@ -371,15 +382,33 @@ int cb_compile_cached(const char *dir, CompileResult *res) {
     return 0;
 }
 
+/* what the files of this build are called; a build for one run has names of its own */
+static const char *file_name(const CompileResult *res) { return nmains ? xfmt("%s-%s", res->code_hash, process_name()) : res->code_hash; }
+
 int cb_compile_main(const char *dir, int n, char *const *of, const char *flags, CompileResult *res) {
+    const char *bin = xfmt("%s/binary", dir), *cc = getenv("CBANG_CC");
+    char slot[17];
+    int keeps = !getenv("CBANG_KEEP_C");
     mains = of;
     nmains = n;
     main_flags = flags;
+    memset(res, 0, sizeof *res);
+    uint64_t s = fnv1a(dir, strlen(dir) + 1, FNV_SEED), now = source_hash(dir, 1);
+    for (int i = 0; i < n; i++) s = fnv1a(of[i], strlen(of[i]) + 1, s);
+    s = fnv1a(flags, strlen(flags) + 1, s);
+    s = fnv1a(cc ? cc : "", cc ? strlen(cc) : 0, s);
+    hash_hex(s, slot);
+    res->lib_fd = keeps && now ? cfb_kept(bin, slot, now, res->lib_path, sizeof res->lib_path, &res->tls) : -1;
+    if (res->lib_fd >= 0) return 0;
+    int turn = keeps && now ? cfb_turn(bin, slot) : -1;
+    if (turn >= 0 && (res->lib_fd = cfb_kept(bin, slot, now, res->lib_path, sizeof res->lib_path, &res->tls)) >= 0) { close(turn); return 0; }
     int rc = cb_compile(dir, NULL, NULL, NULL, NULL, 0, res);
-    const char *bin = xfmt("%s/binary", dir);
-    unlink(xfmt("%s/%s.c", bin, res->code_hash));
-    unlink(xfmt("%s/c/%s.stubs.o", bin, res->code_hash));
-    unlink(xfmt("%s/c/%s.link", bin, res->code_hash));
+    unlink(xfmt("%s/%s.c", bin, file_name(res)));
+    unlink(xfmt("%s/c/%s.link", bin, process_name()));
+    res->lib_fd = rc ? -1 : open(res->lib_path, O_RDONLY);
+    CfBuild *b = cfiles;
+    if (!rc) res->once = !keeps || source_hash(dir, 1) != now || cfb_keep(b, bin, slot, now, res->lib_path, sizeof res->lib_path, res->tls);
+    if (turn >= 0) close(turn);
     return rc;
 }
 
@@ -448,7 +477,7 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
     /* what C files are built to depends on what the running program has in memory */
     if (cfiles && from_code) h = fnv1a(from_code, strlen(from_code), h);
     res->has_c = cfiles != NULL;
-    if (nmains) { const char *me = process_name(); h = fnv1a(me, strlen(me), fnv1a(mains[0], strlen(mains[0]), h)); }      /* this run's alone */
+    if (nmains) h = fnv1a("main", 4, h);
     hash_hex(h, res->code_hash);
     strcpy(res->schema_hash, schema_hash);
     res->schema_changed = changed;
@@ -463,7 +492,7 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
 
     char *bin = xfmt("%s/binary", dir);
     mkdir(bin, 0755);
-    snprintf(res->lib_path, sizeof res->lib_path, "%s/%s.so", bin, res->code_hash);
+    snprintf(res->lib_path, sizeof res->lib_path, nmains ? "%s/c/%s.so.tmp" : "%s/%s.so", bin, file_name(res));
     char *meta_path = xfmt("%s/%s.meta", bin, res->code_hash);
     char *schema_path = xfmt("%s/schema-%s.cbang", bin, schema_hash);
     if (!file_exists(schema_path)) write_file(schema_path, schema, strlen(schema));
@@ -517,7 +546,7 @@ again:
          * cut into one piece for each core, compiled at once (a large game is
          * hundreds of thousands of lines, a minute for one compiler). */
         char *c_src = cb_emit_units(p, res->code_hash, res->source_hash, schema_hash, changed ? from_schema : "", jobs, unit_min);
-        char *c_path = xfmt("%s/%s.c", bin, res->code_hash);
+        char *c_path = xfmt("%s/%s.c", bin, file_name(res));
         bad |= write_file(c_path, c_src, strlen(c_src));
         Span *pcs = NULL;
         nobj = split_units(c_src, &head, &pcs);
@@ -576,7 +605,7 @@ again:
             const char *own = getenv("CBANG_LDFLAGS");      /* where this machine has its libraries */
             const char *trace = xfmt("%s.trace", err_path);
             bad = run_cc_quiet(xfmt("%s -shared -Wl,-t -o '%s'%s %s%s -lm -lpthread", cc, tmp_lib, c_link, own ? own : "", objs.p), err_path, trace);
-            if (bad) say_link_errors(err_path);
+            if (bad) say_link_errors(p, err_path);
             else bad = say_static_libs(trace);
             unlink(trace);
         } else bad = run_cc(xfmt("%s -shared -o '%s'%s -lm", cc, tmp_lib, objs.p), err_path);

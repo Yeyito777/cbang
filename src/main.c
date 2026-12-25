@@ -434,8 +434,7 @@ static void be_an_app(int argc, char **argv) {
 #include <signal.h>
 #include <errno.h>
 /* cbang --main FILE.c... DIR [-- ARGS]: DIR's code with the main() of a C file that is no part of it, for tests
- * and tools. Other files stand in for what the program defines. A process of its own runs it, which the library
- * is made for and goes with. */
+ * and tools. Other files stand in for what the program defines. A process of its own runs it. */
 static int cmd_main(int argc, char **argv) {
     char **files = NULL;
     int n = 0, i = 2;
@@ -480,6 +479,7 @@ static int cmd_main(int argc, char **argv) {
         PUSH(to, k, "--cbang");
         PUSH(to, k, "--run-main");
         PUSH(to, k, res.lib_path);
+        PUSH(to, k, xfmt("%d", res.lib_fd));
         PUSH(to, k, (char *)dir);
         PUSH(to, k, argv[2]);
         for (int a = i + 2; a < argc; a++) PUSH(to, k, argv[a]);
@@ -491,7 +491,7 @@ static int cmd_main(int argc, char **argv) {
     signal(SIGQUIT, SIG_IGN);
     int st = 126 << 8;
     if (pid > 0) while (waitpid(pid, &st, 0) < 0 && errno == EINTR) { }
-    unlink(res.lib_path);
+    if (res.once) unlink(res.lib_path);
     if (WIFSIGNALED(st)) {
         fprintf(stderr, "cbang: %s: %s\n", argv[2], strsignal(WTERMSIG(st)));
         return 128 + WTERMSIG(st);
@@ -556,7 +556,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (!strcmp(cmd, "--main")) return cmd_main(argc, argv);
-    if (!strcmp(cmd, "--run-main") && argc >= 5) return cb_run_main(argv[2], argv[3], argc - 4, argv + 4);
+    if (!strcmp(cmd, "--run-main") && argc >= 6) return cb_run_main(argv[2], atoi(argv[3]), argv[4], argc - 5, argv + 5);
     if (!strcmp(cmd, "apply") || !strcmp(cmd, "check")) {
         int quick = argc == 4 && !strcmp(argv[3], "--quick");
         if (argc != 3 && !quick) { usage(); return 1; }
