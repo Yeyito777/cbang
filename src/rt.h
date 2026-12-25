@@ -841,11 +841,23 @@ static inline uint64_t cb_low8(uint64_t w) {
     uint64_t low = w & 0x7f7f7f7f7f7f7f7full, up = (low + 0x3f3f3f3f3f3f3f3full) & ~(low + 0x2525252525252525ull) & ~w & 0x8080808080808080ull;
     return w | up >> 2;
 }
+/* not zero where they differ: by more than 0x20, or by that and it is no letter */
+static inline CbV16 cb_differ_nocase(const uint8_t *p, const uint8_t *q) {
+    CbV16 x = cb_v16(p), d = x ^ cb_v16(q), same = (CbV16)(d == 0x20) & (CbV16)((CbV16)((x | 0x20) - 'a') < 26);
+    return d & ~same;
+}
+static inline int cb_none16(CbV16 v) { CbV2 w = (CbV2)v; return !(w[0] | w[1]); }
 static inline int cb_equal_nocase(CbCtx *c, CbSlice a, CbSlice b) {
     if (a.n != b.n) return 0;
     const uint8_t *p = (const uint8_t *)a.p, *q = (const uint8_t *)b.p;
     uint32_t i = 0;
-    CB_READ(c, a.n * 4);
+    CB_READ(c, a.n);
+    if (a.n >= 16) {
+        for (; a.n - i >= 64; i += 64)
+            if (!cb_none16(cb_differ_nocase(p + i, q + i) | cb_differ_nocase(p + i + 16, q + i + 16) | cb_differ_nocase(p + i + 32, q + i + 32) | cb_differ_nocase(p + i + 48, q + i + 48))) return 0;
+        for (; a.n - i >= 16; i += 16) if (!cb_none16(cb_differ_nocase(p + i, q + i))) return 0;
+        return i == a.n || cb_none16(cb_differ_nocase(p + a.n - 16, q + a.n - 16));        /* the last ones, some of them again */
+    }
     for (; a.n - i >= 8; i += 8) {
         uint64_t x, y;
         memcpy(&x, p + i, 8);
@@ -859,8 +871,19 @@ static inline int cb_equal_nocase(CbCtx *c, CbSlice a, CbSlice b) {
         memcpy(&y, q + a.n - 8, 8);
         return cb_low8(x) == cb_low8(y);
     }
-    uint64_t x = 0, y = 0;
-    for (; i < a.n; i++) { x = x << 8 | p[i]; y = y << 8 | q[i]; }
+    uint64_t x, y;
+    if (a.n >= 4) {
+        uint32_t w[4];
+        memcpy(w, p, 4);
+        memcpy(w + 1, p + a.n - 4, 4);
+        memcpy(w + 2, q, 4);
+        memcpy(w + 3, q + a.n - 4, 4);
+        x = (uint64_t)w[0] << 32 | w[1];
+        y = (uint64_t)w[2] << 32 | w[3];
+    } else {
+        x = (uint64_t)p[0] << 16 | (uint64_t)p[a.n / 2] << 8 | p[a.n - 1];
+        y = (uint64_t)q[0] << 16 | (uint64_t)q[a.n / 2] << 8 | q[a.n - 1];
+    }
     return cb_low8(x) == cb_low8(y);
 }
 
