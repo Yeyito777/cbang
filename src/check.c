@@ -1631,9 +1631,14 @@ static Type *check_call(Expr *e, int cov) {
         Type *wide = NULL;
         for (int k = 0; k < e->nargs; k++) {
             if (k < np && b->sig[k + 1] == 'W') {
-                /* A bare function name, never a value or a call on this stack. */
+                /* The bare name denotes a function here, not a value.
+                 * Look it up like a call, starting in the current module. */
                 Expr *a = e->args[k];
-                Func *worker = a->kind == EX_IDENT ? find_func(a->name) : NULL;
+                Func *worker = NULL;
+                if (a->kind == EX_IDENT) {
+                    if (F && F->module) worker = nmap_get(&F->module->functions, a->name);
+                    if (!worker) worker = find_func(a->name);
+                }
                 if (!worker || worker->ret->kind != TY_VOID || worker->nparams)
                     diag(a->loc, "island_start needs the name of a void function taking no arguments");
                 else { a->fn = worker; worker->island_entry = 1; }

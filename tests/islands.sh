@@ -75,7 +75,10 @@ int got;
 int starts;
 int last;
 int huge[32769];
-void silent() {}
+module Jobs {
+    void worker() {}
+    pub void start() { try island_start(2, worker, 1); }
+}
 void worker() {
     if (time_ms() < 5) { return; }
     if (sent == 0) {
@@ -93,13 +96,15 @@ void worker() {
 void init() {
     v = 100;
     int msg[] = { 7 };
-    try island_start(2, silent, 1);
+    try Jobs::start();
+    // The module started its own worker, so the global one cannot claim this slot.
+    island_start(2, worker, 1) catch (e) { if (e == BadHandle) { print("distinct"); } }
     for (int i=0; i<8; i++) { try island_send(2, msg); }
     island_send(2, msg) catch (e) { if (e == Busy) { print("full"); } }
     island_send(2, huge) catch (e) { if (e == TooBig) { print("large"); } }
     island_send(0, msg) catch (e) { if (e == BadHandle) { print("invalid"); } }
     try island_stop(2);
-    island_start(3, silent, 0) catch (e) { if (e == OutOfBounds) { print("rate"); } }
+    island_start(3, worker, 0) catch (e) { if (e == OutOfBounds) { print("rate"); } }
 }
 void tick() {
     int fresh = island_start(1, worker, 500) catch (e) { if (e == Busy) { return; } fail e; }
@@ -124,7 +129,7 @@ void tick() {
 CB
 start
 until_printed 'roundtrip 1'
-for marker in full large invalid rate; do grep -qx "$marker" "$d/out" || fail "$marker"; done
+for marker in distinct full large invalid rate; do grep -qx "$marker" "$d/out" || fail "$marker"; done
 # Rejected migration cannot disturb a running worker.
 echo 'int added;' >> "$main"
 echo 'migrate state(old, new) { fail BadHandle; }' > "$d/changeable/migrate.cbang"
