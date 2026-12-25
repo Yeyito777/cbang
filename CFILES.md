@@ -136,3 +136,133 @@ that returns it clears it.
   constant in place gives the old value or the new one for each word of it.
 - `offsetof` and `sizeof` give what is so in the running program, which can
   differ from what a fresh start would have.
+
+## C and C! in one program
+
+A `.cbang` file that includes a C header knows what is in it, and what it
+exports C can call. So C can be rewritten a file at a time: `png.c` goes,
+`png.cbang` comes, and `png.h` and everybody who uses it stay as they are.
+
+```c
+// image/ppm.h
+typedef struct Image { int w, h; unsigned char *rgb; } Image;
+typedef struct Reader Reader;
+bool ppm_size(const uint8_t *data, size_t n, Image *out);
+Reader *reader_new(void);
+int reader_feed(Reader *r, const uint8_t *data, size_t n);
+void reader_free(Reader *r);
+```
+```c
+// image/ppm.cbang
+include "ppm.h";
+
+module Ppm {
+    error Short;
+    struct Reader { int seen; int lines; }
+
+    int number(const byte[] d, int at) {
+        int n = 0;
+        for (int i = at; i < len(d) && try d[i] >= '0' && try d[i] <= '9'; i++) n = n * 10 + try d[i] - '0';
+        return n;
+    }
+
+    export bool ppm_size(const byte[] d, Image& out) else false {
+        if (len(d) < 7) fail Short;
+        int w = try number(d, 3);
+        unsafe { out.w = w; }
+        return true;
+    }
+
+    export Reader* reader_new() else null { Reader* r; unsafe { r = new Reader[1]; } return r; }
+    export int reader_feed(Reader& r, const byte[] d) else -1 {
+        for (int i = 0; i < len(d); i++) if (try d[i] == '\n') r.lines++;
+        r.seen += len(d);
+        return r.lines;
+    }
+    export void reader_free(Reader* r) { unsafe { free r; } }
+}
+```
+
+### What a header gives
+
+`include "x.h";` finds the file as `#include "x.h"` in a C file beside it would,
+the system's too (`include "math.h";`). The file then has
+
+- C's **functions** and **variables**: used in `unsafe` code;
+- its **structs**, unions and typedefs by their names. In unsafe code everything
+  can be done with them. In ordinary code a struct of C's behind a `T&` or in a
+  view can be read, `b.kind` or `try b.rows[i]`, and copied. Writing to one is
+  for unsafe code, because C trusts what is in there. A local of such a type is
+  the function's own to write. C!'s memory holds pointers to them, not the
+  structs themselves;
+- **constants**: enum members, and macros that come to a number or a text;
+- **macros with arguments**, called like functions in unsafe code.
+
+Each file has only the headers it includes. A name of the program's own comes
+before one of C's.
+
+A struct that the header only names (`typedef struct Reader Reader;`) and that
+a C! file including it defines is one type, in a module too: C has pointers to
+it, C! knows what is in it. Two structs cannot claim one name.
+
+### Functions that C calls
+
+`export` in front of a function gives it to C under its own name. If a header
+declares it, the two must agree:
+
+| C | C! |
+|---|---|
+| `const uint8_t *data, size_t n` | `const byte[] data`: one parameter, a view |
+| `T *out` | `T& out`, or `T* out` as it is |
+| `const char *s` | `const byte* s` |
+| `int`, `unsigned`, `long`, `size_t`, `bool`, `double` | `int`, `uint`, `long`, `ulong`, `bool`, `double` |
+
+C knows no Errors, so what returns something says what C gets instead: `else
+false`. It is a constant. An Error that ends there is counted, and `cbang
+errors` shows it. That is also what C gets for a `NULL` where there is a `T&`,
+and for one with a length where there is a view.
+
+- An export can be called **on any thread**. So it uses no globals of the
+  program; the compiler refuses them. `main export` says that only the
+  program's own thread calls it. Then it may use them, and a call from another
+  thread gets the `else`.
+- Every call has a [budget](LANGUAGE.md#budget) of its own, a tick's, and
+  a depth of its own. `budget(N) export` gives another one.
+- `unsafe export` has neither, and cannot fail: it needs no `else`.
+- Its name without a call is a function pointer: `item.changed = item_grow;`.
+
+`extern` declares what no header does. For a function that another C! file
+exports none is needed.
+
+### From x.c to x.cbang while the program runs
+
+Take the one away, put the other there, `cbang apply`. Everybody who has a
+pointer to one of its functions calls the new one. A global of `x.cbang`, also
+one in a module, begins with the value of the `static` of that name in `x.c`.
+A struct that was C's and is C!'s now stays as it is in memory. All this works in
+the other direction, too. Refused is
+
+- a static and a global of one name and different types;
+- a static whose address the C has given away;
+- a struct that is not the same in both. New fields go into the spare room, as
+  ever.
+
+A static that has no global of its name is left behind, and `apply` says so.
+
+## Tests: `cbang --main`
+
+```
+cbang --main FILE.c [MORE.c ...] DIR [-- ARGS]
+```
+
+runs `main` of a C file that is no part of the program, with the code of the
+program in DIR, its C and what its C! exports. `init` and `tick` are not called.
+What the files bring themselves is used in place of the program's: a stub for a
+function in another file. The flags are those of `c.flags`; `CBANG_MAIN_FLAGS`
+adds some, for these files only.
+
+cbang ends as `main` does. 126 means that something did not compile, and 128+N
+that signal N ended it. Any number can run at once. The first compiles
+what has changed, and each links a library of its own, which it takes away.
+With `CBANG_CC="cc -fsanitize=address,undefined"` and a cbang built that way they
+run under the sanitizers.
