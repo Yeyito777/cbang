@@ -28,6 +28,7 @@ struct LType {
     int64_t size; int align;
     int64_t spare_at, spare;    /* unused bytes at its end, zero in every object */
     int laid;
+    const char *dirty_at;   /* where memory of it comes from that may hold anything */
     LType *old;             /* the running program's */
     int moved;              /* laid out by hand: members are not where the compiler would put them */
     const char *plan;       /* what files that know it are told (cfront.h), or NULL */
@@ -53,6 +54,8 @@ typedef struct {
     const char **ctors; int nctors;
     const char **libs; int nlibs;   /* what the running program has loaded, oldest first */
     int threads;            /* it starts threads */
+    NameMap clears;         /* functions that return cleared memory, by what they get it from: text, tabs between */
+    const char **raw; int nraw;     /* the summaries' lines about memory that may not be clear */
 } LProg;
 
 /* why something cannot be done to a running program, in a word for counting and in a sentence for people */

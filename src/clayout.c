@@ -108,6 +108,8 @@ void cl_read(LProg *p, const char *s) {
             f->isstatic = atoi(next_tab(&q));
             if (!f->sig || def) f->sig = str(q, (size_t)(eol - q));
         } else if (kind == 'P') p->threads = 1;
+        else if (kind == 'N') { const char *l = str(q, (size_t)(eol - q)); PUSH(p->raw, p->nraw, l); }
+        else if (kind == 'W') { const char *name = next_tab(&q); nmap_put(&p->clears, name, (void *)str(q, (size_t)(eol - q))); }
         else if (kind == 'I') { const char *name = next_tab(&q); PUSH(p->ctors, p->nctors, name); }
         else if (kind == 'K') { const char *link = next_tab(&q); if (*q == '1') nmap_put(&p->known, link, p); }
         s = *eol ? eol + 1 : eol;
@@ -251,11 +253,54 @@ static void hold_sig(LProg *p, const char *s) {
     }
 }
 
+/* does this function return cleared memory? */
+static int clears(LProg *p, const char *f, int level) {
+    if (!strcmp(f, "calloc")) return 1;
+    const char *deps = nmap_get(&p->clears, f);
+    if (!deps || level > 8) return 0;
+    while (*deps) {
+        const char *g = next_tab(&deps);
+        if (*g != '!' && !clears(p, g, level + 1)) return 0;        /* "!": the program says so */
+    }
+    return 1;
+}
+
+static int spare_inside(LProg *p, const char *sig, int in_array) {     /* an array of structs with room of their own? */
+    while (*sig == '[') { in_array = 1; sig = strchr(sig, ']') + 1; }
+    if (*sig != '{') return 0;
+    LType *t = nmap_get(&p->tmap, key_in(sig));
+    if (!t) return 0;
+    if (in_array) return 1;
+    for (int i = 0; i < t->nf; i++) if (spare_inside(p, t->f[i].sig, 0)) return 1;
+    return 0;
+}
+
+/* everything of a type that lies in memory that may hold anything */
+static void dirty(LProg *p, LType *t, const char *where, int only_arrays) {
+    if (!t || t->flags & LT_DIRTY) return;
+    if (!only_arrays) { t->flags |= LT_DIRTY; t->dirty_at = where; }
+    for (int i = 0; i < t->nf; i++) {
+        const char *s = t->f[i].sig;
+        int arr = *s == '[';
+        while (*s == '[') s = strchr(s, ']') + 1;
+        if (*s == '{') dirty(p, nmap_get(&p->tmap, key_in(s)), where, only_arrays && !arr);
+    }
+}
+
 void cl_settle(LProg *p, int spares) {
     with_spares = spares;
     for (int i = 0; i < p->nvars; i++) hold_sig(p, p->vars[i]->sig);
     for (int i = 0; i < p->ntypes; i++) if (p->types[i]->flags & LT_HELD) hold(p, p->types[i], 1);
     for (int i = 0; i < p->ntypes; i++) lay(p, p->types[i]);
+    for (int i = 0; i < p->nraw; i++) {
+        const char *q = p->raw[i], *key = next_tab(&q), *one = next_tab(&q), *f = next_tab(&q);
+        LType *t = nmap_get(&p->tmap, key);
+        if (!t || (*f && clears(p, f, 0))) continue;
+        /* one object: its spare bytes are cleared where it is made (cfemit.c), but not those of arrays in it */
+        int whole = *one != '1';
+        if (!whole) { int in = 0; for (int k = 0; k < t->nf; k++) in |= spare_inside(p, t->f[k].sig, 0); whole = in; }
+        if (whole) dirty(p, t, q, *one == '1' ? 2 : 0);
+    }
     for (int i = 0; i < p->nvars; i++) {
         LVar *v = p->vars[i];
         if (!v->cls && v->constant && nmap_get(&p->known, v->link)) v->cls = 2;
@@ -400,6 +445,7 @@ static void compare_type(LProg *now, LProg *was, LType *t) {
         t->spare_at = w->spare_at;
         t->moved = w->moved;
         t->laid = 1;
+        if (w->flags & LT_DIRTY) { t->flags |= LT_DIRTY; t->dirty_at = w->dirty_at; }
         return;
     }
     if (!(w->flags & LT_HELD)) return;          /* none in memory: laid out afresh */
@@ -434,9 +480,12 @@ static void compare_type(LProg *now, LProg *was, LType *t) {
             refuse(w->size >= 128 ? "no room (large)" : "no room", CB_SAY_FIELD_ROOM, name, *f->name ? f->name : "{ }", name, (long long)(end - at), (long long)size);
             continue;
         }
+        if ((t->flags | w->flags) & LT_DIRTY)
+            refuse("uncleared", "%s.%s cannot be added while the program runs: memory that is not cleared is used as %s structs (%s), and there the new field could start as anything", name, *f->name ? f->name : "{ }", name, w->flags & LT_DIRTY ? w->dirty_at : t->dirty_at);
         f->bit = 8 * to;
         at = to + size;
     }
+    if (w->flags & LT_DIRTY) { t->flags |= LT_DIRTY; t->dirty_at = w->dirty_at; }
     t->size = w->size;
     t->align = w->align;
     t->spare_at = at;
@@ -578,7 +627,7 @@ char *cl_save(LProg *p) {
         if (t->kind == 'e') { buf_printf(&b, "E\t%s\t%lld\t%s\n", t->key, (long long)t->size, t->body); continue; }
         buf_printf(&b, "T\t%s\t%c\t%d\t%d\t%d\t%lld\t%d\t%lld\t%lld\t%d\t", t->key, t->kind, t->flags, t->pack, t->align_attr, (long long)t->size, t->align, (long long)t->spare_at, (long long)t->spare, t->moved);
         for (int k = 0; k < t->nf; k++) buf_printf(&b, "%lld,", (long long)t->f[k].bit);
-        buf_printf(&b, "\t%s\n", t->body);
+        buf_printf(&b, "\t%s\t%s\n", t->dirty_at ? t->dirty_at : "", t->body);
     }
     for (int i = 0; i < p->nvars; i++) {
         LVar *v = p->vars[i];
@@ -614,6 +663,7 @@ LProg *cl_load(const char *s) {
                 t->spare = atoll(next_tab(&q));
                 t->moved = atoi(next_tab(&q));
                 const char *bits = next_tab(&q);
+                t->dirty_at = next_tab(&q);
                 t->body = str(q, (size_t)(eol - q));
                 t->nf = read_body(t->body, &t->f);
                 for (int i = 0; i < t->nf; i++) { t->f[i].bit = strtoll(bits, (char **)&bits, 10); if (*bits == ',') bits++; }

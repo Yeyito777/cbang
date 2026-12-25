@@ -1941,7 +1941,12 @@ static void convert(CTy *to, CEx *e, int is_cast) {
     while (x->kind == X_CAST) x = x->a;
     if (x->kind == X_CALL) {
         if (x->a->kind == X_ID && x->a->sym->kind == S_FUNC) c.callee = x->a->sym;
-        for (int i = 0; i < x->nargs && !c.szof; i++) c.szof = sizeof_in(x->args[i]);
+        for (int i = 0; i < x->nargs && !c.szof; i++) {
+            c.szof = sizeof_in(x->args[i]);
+            CEx *a = x->args[i];
+            while (a->kind == X_CAST) a = a->a;
+            c.one = a->kind == X_SIZEOF && a->in == tb->tag;
+        }
     }
     PUSH(u->convs, u->nconvs, c);
 }
@@ -1959,6 +1964,11 @@ static void walk(CEx *e, int how, CTy *dest) {
     walk_call = NULL;
     if (dest && (how & U_READ) && e->kind != X_CAST) convert(dest, e, 0);
     int isarr = e->ty->kind == K_ARRAY;
+    if (how & (U_READ | U_ADDR) && (isarr || how & U_ADDR || is_rec(e->ty))) {
+        CEx *r = e;
+        while (r->kind == X_DOT || (r->kind == X_INDEX && r->a->ty->kind == K_ARRAY)) r = r->a;
+        if (r->kind == X_ID) r->sym->copied = 1;
+    }
     switch (e->kind) {
     case X_NUM: case X_FLT: case X_STR: case X_VAARG: case X_LABEL: case X_GENERIC: case X_BUILTIN: return;
     case X_SIZEOF: if (how && e->in) e->in->sized |= SZ_USED; return;
@@ -2420,6 +2430,15 @@ static void declaration(int local) {
                 }
                 i1 = P;
                 if (cur_fn) lab->label_addr = has_label(i0, i1);
+            }
+            if (!file_level && i0 < 0 && s->st != ST_STATIC && s->st != ST_EXTERN) {
+                const CTy *b = ty;
+                while (b->kind == K_ARRAY) b = b->base;
+                if (is_rec(b) && !b->tag->sys) {
+                    u->autos = u->nautos & (u->nautos - 1) ? u->autos : realloc(u->autos, sizeof *u->autos * (u->nautos ? (size_t)u->nautos * 2 : 1));
+                    u->autos[u->nautos].s = s;
+                    u->autos[u->nautos++].d = d;
+                }
             }
             if (file_level || sp.st == ST_STATIC || sp.st == ST_EXTERN) {
                 if (sp.st != ST_EXTERN || i0 >= 0) s->defined = 1;

@@ -37,11 +37,13 @@ extern void work_start();
 extern int work_tick(int n);
 extern int work_errors();
 extern int work_version();
+extern int work_id();
 int n;
 int errors;
 int version;
+int id;
 void init() { unsafe { work_start(); } }
-void tick() { n++; unsafe { work_tick(n); errors = work_errors(); version = work_version(); } }
+void tick() { n++; unsafe { work_tick(n); errors = work_errors(); version = work_version(); id = work_id(); } }
 C
 cat > "$src/version.h" <<'C'
 #define V 1
@@ -264,6 +266,8 @@ int work_tick(int n) {
     if (n % 7 == 0) obj_new(V >= 50 ? K_COUNT - 1 : K_THREE, step_main);
     return 0;
 }
+extern const char cb_code_id[];
+int work_id(void) { return (int)strtol((char[5]){ cb_code_id[0], cb_code_id[1], cb_code_id[2], cb_code_id[3], 0 }, NULL, 16); }
 int work_errors(void) { return bad; }
 int work_version(void) { return V; }
 C
@@ -301,6 +305,8 @@ done
 sleep .1
 errors=$(global errors) version=$(global version)
 [ "$errors" = 0 ] && [ "$version" = $((v-1)) ] || { echo "$errors errors at version $version"; cat "$d/err"; exit 1; }
+now=$("$CB" status "$d" | sed "s/.*code=\(....\).*/\1/")
+[ "$(global id)" = "$((0x$now))" ] || { echo "cb_code_id is not $now"; exit 1; }
 out=$("$CB" perf "$d")
 has "$out" swap
 

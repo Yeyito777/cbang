@@ -179,12 +179,71 @@ static void edit_types(void) {
     for (int i = 0; i < u->nplaces; i++) before(u->places[i].tok, u->places[i].path);
 }
 
+/* ---------- memory that starts as anything ---------- */
+/* The spare bytes of every object are zero, so that a member added later
+ * starts as zero in the objects that exist. Where memory comes without that,
+ * they are cleared: writes what does it for the object that `at` names. 1 if
+ * there is nothing to do, else 2. */
+static int clear_spare(Buf *b, const CTag *g, const char *at, int depth) {
+    int did = 1;
+    if (g->sys) return 1;
+    for (int i = 0; i < g->nf; i++) {
+        const CField *f = &g->f[i];
+        if (f->s0 < 0) {
+            if (strcmp(f->name->s, "cb_spare")) continue;
+            if (b) buf_printf(b, " __builtin_memset(%s.cb_spare, 0, sizeof %s.cb_spare);", at, at);
+            did = 2;
+            continue;
+        }
+        const CTy *t = f->ty;
+        int n = 1;
+        while (t->kind == K_ARRAY) { n = t->len == 1 ? n : 2; t = t->base; }
+        if (t->kind != K_STRUCT && t->kind != K_UNION) continue;
+        if (n > 1 || depth > 16) continue;      /* clayout.c knows of these: nothing can be added to them */
+        const char *in = f->ty->kind == K_ARRAY ? cf_fmt("%s.%s[0]", at, f->name ? f->name->s : "") : f->name ? cf_fmt("%s.%s", at, f->name->s) : at;
+        int k = clear_spare(b, t->tag, in, depth + 1);
+        if (k > did) did = k;
+    }
+    return did;
+}
+
+static const char *type_name(const CTag *g) {
+    return g->name ? cf_fmt("%s %s", g->kind == K_STRUCT ? "struct" : "union", g->name->s) : g->tydef ? g->tydef->id->s : NULL;
+}
+
+/* does a function of this name make objects? One that finds them must not have them written to. */
+static int makes(const CSym *f) {
+    static const char *parts[] = { "alloc", "new", "dup", "create", "make" };
+    if (!strcmp(f->id->s, "calloc") || strstr(f->id->s, "realloc")) return 0;
+    for (size_t i = 0; i < sizeof parts / sizeof *parts; i++) if (strstr(f->id->s, parts[i])) return 1;
+    return 0;
+}
+
+static void edit_uncleared(void) {
+    if (o->own_stubs && !o->plan) return;
+    for (int i = 0; i < u->nconvs; i++) {
+        const CConv *k = &u->convs[i];
+        Buf b = { 0 };
+        const char *n = type_name(k->to);
+        if (k->to->sys || !n || !k->callee || !k->one || !makes(k->callee) || clear_spare(&b, k->to, "(*cb_new)", 0) != 2) continue;
+        before(k->t0, cf_fmt("({ %s *cb_new = (%s *)(", n, n));
+        after(k->t1 - 1, cf_fmt("); if (cb_new) {%s } (void *)cb_new; })", b.p));
+    }
+    for (int i = 0; i < u->nautos; i++) {
+        const CSym *s = u->autos[i].s;
+        const CDecl *d = u->autos[i].d;
+        Buf b = { 0 };
+        if (!s->copied || T[d->t0 - 1].op == '(' || (s->ty->kind != K_STRUCT && s->ty->kind != K_UNION)) continue;
+        if (clear_spare(&b, s->ty->tag, s->id->s, 0) == 2) after(d->t1 - 1, b.p);
+    }
+}
+
 /* what the plan says a type's size and members are, for the C compiler to agree with */
 static void check_types(Buf *b, const CDecl *d) {
     for (int i = 0; i < d->ntags; i++) {
         CTag *g = d->tags[i];
         if (g->depth || g->kind == K_ENUM || !g->nf || !(g->moved || g->f[g->nf - 1].s0 < 0)) continue;
-        const char *n = g->name ? cf_fmt("%s %s", g->kind == K_STRUCT ? "struct" : "union", g->name->s) : g->tydef ? g->tydef->id->s : NULL;
+        const char *n = type_name(g);
         if (!n) continue;
         cf_layout(g);
         buf_printf(b, " _Static_assert(sizeof(%s) == %lld", n, (long long)g->size);
@@ -296,6 +355,7 @@ static void edit_common(void) {
         }
     }
     edit_types();
+    edit_uncleared();
     for (int i = 0; i < u->nfuncs && !o->own_stubs; i++) if (u->funcs[i]->ctor) forget_attr(u->funcs[i]->ctor);
     for (int i = 0; i < u->ndtors && !o->own_stubs; i++) forget_attr(u->dtors[i]);
 }
@@ -616,6 +676,44 @@ static uint64_t hash_tokens(int a, int b, uint64_t h) {
     return h;
 }
 
+/* Is what a function returns memory that another one returned, and nothing else? Names those it depends on. */
+static int is_p(int t, int op) { return T[t].kind == CT_P && T[t].op == op; }
+static int past(int t) { int d = 0; do { if (is_p(t, '(') || is_p(t, '{') || is_p(t, '[')) d++; if (is_p(t, ')') || is_p(t, '}') || is_p(t, ']')) d--; t++; } while (d); return t; }
+static int a_call(int t, int end, Buf *deps) {       /* `(T *)g(...)` */
+    if (is_p(t, '(')) t = past(t);
+    if (T[t].kind != CT_ID || !is_p(t + 1, '(') || past(t + 1) != end) return 0;
+    const CSym *g = T[t].id->sym;
+    buf_printf(deps, "\t%s", g && g->kind == S_FUNC ? fn_link(g) : T[t].id->s);
+    return 1;
+}
+static int gives_cleared(const CSym *f, Buf *deps) {
+    if (!f->body || f->ty->base->kind != K_PTR) return 0;
+    int end = past(f->body), any = 0;
+    for (int i = f->body; i < end; i++) {
+        if (T[i].kind != CT_ID || strcmp(T[i].id->s, "return")) continue;
+        int a = i + 1, z = a;
+        while (!is_p(z, ';')) z = is_p(z, '(') || is_p(z, '{') || is_p(z, '[') ? past(z) : z + 1;
+        any = 1;
+        if (is_p(a, '(') && past(a) == z && T[z - 2].kind == CT_NUM && T[z - 2].n == 1 && *T[z - 2].p == '0') continue;     /* NULL */
+        if (a_call(a, z, deps)) continue;
+        if (z != a + 1 || T[a].kind != CT_ID) return 0;
+        const CId *v = T[a].id;
+        for (int k = 0; k < f->nparams; k++) if (f->params && f->params[k] && f->params[k]->id == v) return 0;
+        int set = 0;
+        for (int k = f->body; k < end; k++) {
+            if (T[k].kind != CT_ID || T[k].id != v || is_p(k - 1, '.') || (T[k - 1].kind == CT_P && T[k - 1].n == 2 && !memcmp(T[k - 1].p, "->", 2))) continue;
+            if (is_p(k - 1, '&')) return 0;
+            if (!is_p(k + 1, '=')) continue;
+            int s = k + 2, e = s;
+            while (!is_p(e, ';') && !is_p(e, ',') && !is_p(e, ')')) e = is_p(e, '(') || is_p(e, '{') || is_p(e, '[') ? past(e) : e + 1;
+            if (!a_call(s, e, deps)) return 0;
+            set = 1;
+        }
+        if (!set) return 0;
+    }
+    return any;
+}
+
 char *cf_summary(CUnit *unit, const CEmit *opt) {
     u = unit;
     o = opt;
@@ -660,12 +758,29 @@ char *cf_summary(CUnit *unit, const CEmit *opt) {
         sig(&b, s->ty, 0);
         buf_puts(&b, "\n");
     }
+    /* where memory of the program's types comes from that may hold anything */
+    for (int i = 0; i < u->nconvs; i++) {
+        const CConv *k = &u->convs[i];
+        const char *key = k->to->sys ? NULL : key_of(k->to);
+        if (!key || !k->callee || k->szof != k->to || !strcmp(k->callee->id->s, "bsearch")) continue;
+        int one = k->one && makes(k->callee) && type_name(k->to);
+        buf_printf(&b, "N\t%s\t%d\t%s\t%s:%d\n", key, one, fn_link(k->callee), u->files[T[k->t0].file], T[k->t0].line);
+    }
+    for (int i = 0; i < u->nautos; i++) {
+        const CSym *s = u->autos[i].s;
+        const CTy *t = s->ty;
+        while (t->kind == K_ARRAY) t = t->base;
+        const char *key = key_of(t->tag);
+        if (s->copied && key) buf_printf(&b, "N\t%s\t%d\t\t%s:%d\n", key, s->ty->kind != K_ARRAY && T[u->autos[i].d->t0 - 1].op != '(', u->files[T[s->tok].file], T[s->tok].line);
+    }
     int threads = 0;
     for (int i = 0; i < u->nfuncs; i++) {
         CSym *f = u->funcs[i];
         if (f->refd && (!strcmp(f->id->s, "pthread_create") || !strcmp(f->id->s, "thrd_create") || !strcmp(f->id->s, "clone"))) threads = 1;
         if (f->sys || f->asmname) continue;
         if (!f->defined && f->refd && !f->weak) buf_printf(&b, "U\t%s\n", f->id->s);
+        Buf deps = { 0 };
+        if (gives_cleared(f, &deps) && deps.n) buf_printf(&b, "W\t%s%s\n", fn_link(f), deps.p);
         if (f->ctor && f->defined) buf_printf(&b, "I\t%s\n", f->st == ST_STATIC ? cf_fmt("cbf.%s", fn_link(f)) : f->id->s);
         if (f->alias) buf_printf(&b, "A\t%s\t%s\n", fn_link(f), f->alias->s);
         if (!(f->taken || (f->defined && f->st != ST_STATIC))) continue;

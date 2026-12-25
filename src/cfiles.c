@@ -24,7 +24,7 @@
 #include <unistd.h>
 
 /* raised with every change of what cfront.c, cfemit.c or clayout.c write */
-#define CF_VERSION "cf3"
+#define CF_VERSION "cf4"
 
 typedef struct { const char *path; uint64_t hash; } Src;        /* path: within changeable/ */
 typedef struct {
@@ -45,6 +45,7 @@ struct CfBuild {
     Unit *u; int nu;
     uint64_t names;         /* of the list of files */
     LProg *prog;
+    const char **clearing; int nclearing;       /* functions c.flags says return cleared memory */
     const char *cache, *tmp;
 };
 
@@ -77,7 +78,8 @@ static int cmp_src(const void *a, const void *b) { return strcmp(((const Src *)a
 /* ---------- c.flags ---------- */
 /* What the C compiler is given: a line for all files, `path: flags` for one
  * file or those in one directory, `skip path` for files that are not the
- * program's. Only flags that say how to compile, none that name programs to run. */
+ * program's, `cleared f g` for functions of the program that return memory
+ * whose bytes are all zero. Only flags that say how to compile, none that name programs to run. */
 static int flag_ok(const char *f) {
     if (f[0] != '-' || strpbrk(f, "'\\`$;&|<>()") || strstr(f, "plugin")) return 0;
     return strchr("DUIOfmW", f[1]) ? strncmp(f, "-Wl,", 4) && strncmp(f, "-Wa,", 4) && strncmp(f, "-Wp,", 4) && (f[1] == 'O' || f[1] == 'W' || f[2])
@@ -99,6 +101,11 @@ static int read_flags(CfBuild *b) {
         if (hash) *hash = 0;
         const char *what = "";
         char *colon = strstr(s, ": "), *save;
+        if (!strncmp(s, "cleared ", 8)) {
+            for (char *w = strtok_r(s + 8, " \t\r", &save); w; w = strtok_r(NULL, " \t\r", &save)) { const char *k = xstrdup(w); PUSH(b->clearing, b->nclearing, k); }
+            s = eol ? eol + 1 : NULL;
+            continue;
+        }
         int skips = !strncmp(s, "skip ", 5);
         if (skips) what = s + 5;
         else if (colon && *s != '-') { *colon = 0; what = s; s = colon + 2; }
@@ -490,7 +497,7 @@ static char *stubs(CfBuild *b, const char *code, const char *from, LProg *was) {
     }
     buf_printf(&s, "\t.globl cb_cfiles\n\t.type cb_cfiles, %%object\n\t.size cb_cfiles, %d\ncb_cfiles:\n\t.quad %d, .Lcode, .Lfrom, %d, .Lslots, %d, .Limages, %d, .Lctors\n",
                (int)sizeof(CbCFiles), CB_CFILES, slots, images, ctors);
-    buf_printf(&s, ".Lcode:\t.asciz \"%s\"\n.Lfrom:\t.asciz \"%s\"\n\t.section .note.GNU-stack, \"\", %%progbits\n", code, from ? from : "");
+    buf_printf(&s, "\t.globl cb_code_id\n\t.type cb_code_id, %%object\n\t.size cb_code_id, 17\ncb_code_id:\n.Lcode:\t.asciz \"%s\"\n.Lfrom:\t.asciz \"%s\"\n\t.section .note.GNU-stack, \"\", %%progbits\n", code, from ? from : "");
     return s.p;
 }
 
@@ -543,6 +550,7 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
     if (in_parallel(b, b->nu, jobs, job_read)) { say_failures(b, b->nu); goto out; }
     took("reading");
     b->prog = xalloc(sizeof *b->prog);
+    for (int i = 0; i < b->nclearing; i++) nmap_put(&b->prog->clears, b->clearing[i], "!");
     for (int i = 0; i < b->nu; i++) {
         Unit *u = &b->u[i];
         u->pp = read_dep(b, u);

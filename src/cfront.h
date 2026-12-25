@@ -113,6 +113,7 @@ struct CSym {
     int weak;
     int ctor;               /* the token of `constructor`, or 0 */
     int refd;               /* named somewhere */
+    int copied;             /* a local: its value or its address goes somewhere */
     CId *alias;
     int body;               /* function: the token of its `{` */
     int nparams; CSym **params;
@@ -168,7 +169,7 @@ typedef struct { int tok; const char *path; } CPlace;
 typedef struct { CSym *fn; int tok; CSym *callee; int arg; } CPass;
 
 /* a value of one type turned into a pointer to a struct */
-typedef struct { CTag *to; CTy *from; CSym *callee; int t0, t1, arg_sizeof; int is_cast; CTag *szof; } CConv;
+typedef struct { CTag *to; CTy *from; CSym *callee; int t0, t1; int is_cast; CTag *szof; int one; /* its size is asked for, once */ } CConv;
 
 /* what is known about the size of a type: it was asked for, other than to clear one or to count an array */
 enum { SZ_USED = 1, SZ_OUTSIDE = 2 /* handed to something that reads or writes files or sockets */ };
@@ -185,6 +186,7 @@ typedef struct {
     CPass *passes; int npasses;
     CConv *convs; int nconvs;
     struct { CTag *a, *b; int tok; } *puns; int npuns;      /* casts between pointers to two structs */
+    struct { CSym *s; CDecl *d; } *autos; int nautos;       /* locals of a struct type that start as anything */
     int *dtors; int ndtors;         /* tokens of `destructor` */
     CPlace *places; int nplaces;    /* in lists for structs that were laid out by hand */
     CSym **syms; int nsyms;         /* all of the file's scope */
@@ -214,6 +216,7 @@ typedef struct CVar {
 } CVar;
 
 /* What the rest of the program means for one file, a line each:
+ *   W function                    what it returns is cleared memory
  *   X name                 a library's, though the program declares it
  *   C name                 a constant of the program whose address is known by somewhere
  *   S key bytes            the type gets a last member of so many unused bytes

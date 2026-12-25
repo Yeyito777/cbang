@@ -20,6 +20,7 @@ typedef struct {
     void (**ctors)(void);
 } CbCFiles;
 #define CB_CFILES 1
+/* The program's own C can name the version it is: `extern const char cb_code_id[];`, as `cbang status` says it after code=. */
 
 typedef struct CfBuild CfBuild;
 int cfb_any(const char *changeable);                    /* has it C files? */
