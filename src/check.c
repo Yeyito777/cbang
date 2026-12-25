@@ -2583,6 +2583,9 @@ static void declare_types(Program *p) {
     idx_reset();
     for (int i = 0; i < p->nstructs; i++) p->structs[i]->index = i;
     for (int i = 0; i < p->nenums; i++) p->enums[i]->index = i;
+    /* A stable code derived from the name, so stored Errors survive swaps; constant tables and defaults hold them. */
+    for (int i = 0; i < p->nerrors; i++)
+        p->errors[i]->code = CB_E_USER + (int)(fnv1a(p->errors[i]->name, strlen(p->errors[i]->name), FNV_SEED) % 2000000000u);
 
     /* Source constants in order, then task bounds: like a loop body, a
      * task may refer to constants declared in a later file. */
@@ -2893,8 +2896,6 @@ void cb_check(Program *p, const char *entry_file) {
             if (!strcmp(builtin_errors[j].name, cinc_short(ed->name))) diag(ed->loc, "'%s' is a built-in Error", ed->name);
         for (int j = 0; j < i; j++)
             if (!strcmp(p->errors[j]->name, ed->name)) diag(ed->loc, "error %s is defined twice", ed->name);
-        /* a stable code derived from the name, so stored Errors survive swaps */
-        ed->code = CB_E_USER + (int)(fnv1a(ed->name, strlen(ed->name), FNV_SEED) % 2000000000u);
         for (int j = 0; j < i; j++)
             if (p->errors[j]->code == ed->code && strcmp(p->errors[j]->name, ed->name))
                 diag(ed->loc, "errors %s and %s collide; rename one", ed->name, p->errors[j]->name);

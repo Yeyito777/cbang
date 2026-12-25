@@ -1977,7 +1977,11 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
 
     emit_consts(0);
     for (int i = 0; i < p->nfuncs; i++)
-        if (p->funcs[i]->is_extern) emit_extern(p->funcs[i]);
+        if (p->funcs[i]->is_extern) {
+            size_t at = b.n;
+            emit_extern(p->funcs[i]);
+            if (p->nincs && b.n > at) tell(extern_name(p->funcs[i]), at);
+        }
     for (int i = 0; i < n; i++)
         if (external[i] && !(i < p->nfuncs && p->funcs[i]->is_extern)) { O("CB_FN "); emit_sig(i < p->nfuncs ? p->funcs[i] : p->migrates[i - p->nfuncs]); O(";\n"); }
     for (int k = 0; k < units; k++) {

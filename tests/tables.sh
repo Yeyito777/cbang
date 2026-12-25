@@ -87,8 +87,15 @@ Holder h;
 int calls;
 int next() { calls++; return calls; }
 
+error Lost;
+module other2 { pub error Gone; }
+struct Word { Error e = Lost; byte text[8]; }
+const Word WORDS[] = { { Lost, "lost" }, { other2::Gone, "gone" }, { NotFound, "none" }, { .text = "unsaid" } };
+
 void init() { }
 void tick() {
+    Word word;
+    for (int i = 0; i < len(WORDS); i++) { print("error", try WORDS[i].e, try WORDS[i].e == Lost, WORDS[1].e == other2::Gone, word.e); }
     print("ladder", len(LADDER), try LADDER[1], LADDER[4]);
     int total = 0;
     for (int y = 0; y < len(GRID); y++) { for (int x = 0; x < len(GRID[0]); x++) { total = total * 10 + try GRID[y][x]; } }
@@ -115,6 +122,10 @@ void tick() {
 }
 CB
 cat >"$d/wanted" <<'X2'
+error Lost true true Lost
+error other2::Gone false true Lost
+error NotFound false true Lost
+error Lost true true Lost
 ladder 5 0.333333 4
 grid 12339950
 name gif

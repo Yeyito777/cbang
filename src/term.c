@@ -124,7 +124,10 @@ static void drain(void) {
 
 /* It is the program's again. What it wrote for the screen it no longer has is dropped: it draws anew. */
 static void take(void) {
+    struct termios now;
     continued = 0;
+    /* what the shell has made of it meanwhile (`stty sane`) is what it gets back, not what it was at the start */
+    if (!tcgetattr(in_fd, &now) && now.c_lflag & ICANON) before = now;
     tcsetattr(in_fd, TCSANOW, &raw);
     pthread_mutex_lock(&mu);
     shown.n = shown.at = 0;
