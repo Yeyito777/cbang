@@ -135,6 +135,8 @@ refuse "0.10000000000000001 is a float here, which cuts it to 0.1000000014901161
 refuse "is a float here" 'double w(double x) { return x > 1.0 ? -0.1 : x; }'
 refuse "is a float here" 'double w(double x) { return x * 0.1; }'
 refuse "is a float here" 'const double W[2] = { 0.5, 0.3 };'
+printf '%s\n' '#define HALF(x) ((short)((x) / 2))' '#define SUM(a, b) ((a) + (b))' >> "$src/c.h"
+refuse "argument 1 of h must be int, not void" 'void h(int n) { } unsafe void w(double x) { h(SUM(1, 2)); }'
 refuse "belongs in unsafe code" 'int w(Counter* c) { return c.n; }'
 refuse "'Cnt::Counter' is private to module Cnt" 'void w() { Cnt::Counter c; }'
 refuse "Counter" 'struct Counter { int m; }'
@@ -374,7 +376,7 @@ refuse "cannot initialise ItemFn" 'unsafe void f11() { ItemFn f = item_sum; }'
 refuse "following a pointer belongs in unsafe code" 'int u5() { Item* i = null; return i.level; }'
 refuse "budget takes a whole number" 'budget(0) export int zero(int n) else 1 { return 1; }'
 refuse "nonsense returns int, not bool" 'export int nonsense(int n) else true { return 1; }'
-refuse "nothere.h: No such file" 'include "nothere.h";'
+refuse "$(case $(${CBANG_CC:-cc} --version) in *clang*) echo "'nothere.h' file not found";; *) echo 'nothere.h: No such file';; esac)" 'include "nothere.h";'
 refuse "memory belongs in unsafe code" 'void f17() { float half17 = LIB_HALF; string s = LIB_NAME; }'
 refuse "changed takes 2 arguments, not 1" 'unsafe void f21() { lib_items.changed(lib_items); }'
 refuse "is a bit-field, volatile or atomic" 'unsafe void f22() { int a = &lib_items.level; }'
@@ -760,13 +762,14 @@ unsafe export void add16(byte* a, const byte* b, int n) {
 }
 unsafe __m128i twice(__m128i v, const __m128i* w) { return _mm_add_epi32(_mm_add_epi32(v, v), *w); }
 unsafe export int misc(int x) {
-    __m128i r[4]; __m128i zero = _mm_setzero_si128();
+    __m128i r[5]; __m128i zero = _mm_setzero_si128();
     r[0] = _mm_set1_epi32(x);
     r[1] = _mm_slli_epi16(r[0], 3);
     r[2] = _mm_srli_si128(r[1], 8);
     r[3] = _mm_shuffle_epi32(r[2], 0x4e);
     r[3] = twice(r[3], &r[0]);
     __m128 f = _mm_cvtepi32_ps(*(const __m128i_u*)&r[3]);
+    r[4] = _mm_or_si128(_mm_srli_si128(r[1], 8), zero);
     return _mm_cvtsi128_si32(r[3]) + _mm_movemask_epi8(_mm_cmpgt_epi32(r[3], zero)) + (int)_mm_cvtss_f32(f) + _mm_cvtsi128_si32(_mm_srli_epi32(r[0], TWO)) + sizeof(__m128i);
 }
 C

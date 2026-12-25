@@ -566,7 +566,8 @@ char *cf_memory(CUnit *unit, const CEmit *opt) {
         if (f) mark(&defs, f->i0 >= 0 ? f->i0 : f->d0);
         else buf_puts(&defs, "\n");
         if (what == 2) buf_printf(&defs, "__typeof__(%s) cbi_%d __asm__(\"cbi.%s\") __attribute__((visibility(\"hidden\"), used, aligned(__alignof__(%s))))", n, i, s->var->link + 4, n);
-        else if (room) buf_printf(&defs, "struct { __typeof__(%s) v; char room[%ld]; } cbd_%d __asm__(\"%s\") __attribute__((visibility(\"default\"), used, aligned(__alignof__(%s))))", n, room, i, place_of(s->var->link), n);
+        /* an array of 16 bytes and more lies at a multiple of 16: that is the ABI, and compilers count on it */
+        else if (room) buf_printf(&defs, "struct { __typeof__(%s) v; char room[%ld]; } cbd_%d __asm__(\"%s\") __attribute__((visibility(\"default\"), used, aligned(__alignof__(%s) > 16 ? __alignof__(%s) : 16)))", n, room, i, place_of(s->var->link), n, n);
         else buf_printf(&defs, "%s__typeof__(%s) %s", s->thread ? "__thread " : "", n, n);
         if (f && f->i0 >= 0) {
             buf_puts(&defs, what == 1 && room ? " = { .v = " : " = ");
@@ -644,6 +645,7 @@ static void sig(Buf *b, CTy *t, int in) {
     case K_INT128: buf_puts(b, "i16"); return;
     case K_UINT128: buf_puts(b, "u16"); return;
     case K_F16: buf_puts(b, "f2"); return;
+    case K_BF16: buf_puts(b, "b2"); return;
     case K_FLOAT: buf_puts(b, "f4"); return;
     case K_DOUBLE: buf_puts(b, "f8"); return;
     case K_LDOUBLE: buf_puts(b, sizeof(long double) == 8 ? "f8" : "f16"); return;

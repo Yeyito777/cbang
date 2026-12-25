@@ -29,7 +29,7 @@ extern const unsigned char cb_rt_h[];
 extern const unsigned int cb_rt_h_len;
 
 /* raised with every change of what cfront.c, cfemit.c or clayout.c write */
-#define CF_VERSION "cf13"
+#define CF_VERSION "cf14"
 #define STATE "# " CF_VERSION "\n"
 
 typedef struct { const char *path; uint64_t hash; } Src;        /* path: within changeable/ */
@@ -553,7 +553,7 @@ static const char *cg_flags(const char *flags) {        /* without what the prep
 }
 
 /* -falign-functions: which cache line a hot loop shares with what is chance otherwise, and chance is worth 3 % either way */
-#define CG "-w -fPIC -fno-semantic-interposition -ftls-model=initial-exec -falign-functions=64 -fpreprocessed"
+#define CG "-w -fPIC -fno-semantic-interposition -ftls-model=initial-exec -falign-functions=64 -x cpp-output"
 
 /* what C!'s arithmetic and memory need besides (compile.c) */
 #define CG_GEN " -fwrapv -fno-strict-aliasing -fno-math-errno -fstack-usage"
@@ -592,6 +592,7 @@ static void not_weak(const char *o, const char *plan) { (void)o; (void)plan; }
 
 static int compile(CfBuild *b, const Unit *u, int i, const char *text, const char *o) {
     char *c = xfmt("%s/%d.c", b->tmp, i), *tmp = xfmt("%s/%d.o", b->tmp, i);
+    if (u->gen) text = xfmt("%s\nstatic __attribute__((used)) void cbang_unit(void) { }\n", text);     /* clang says nothing of the stack in a file without functions */
     if (write_file(c, text, strlen(text))) { fail(b, i, xfmt("cannot write %s", c)); return 1; }
     if (sh(xfmt("%s %s " CG "%s -c '%s' -o '%s' 2> '%s/%d.err'", cc_name(), cg_flags(u->flags), u->gen ? CG_GEN : "", c, tmp, b->tmp, i))) return 1;
     if (!getenv("CBANG_KEEP_C")) unlink(c);
