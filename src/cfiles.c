@@ -27,7 +27,7 @@ extern const unsigned char cb_rt_h[];
 extern const unsigned int cb_rt_h_len;
 
 /* raised with every change of what cfront.c, cfemit.c or clayout.c write */
-#define CF_VERSION "cf9"
+#define CF_VERSION "cf10"
 #define STATE "# " CF_VERSION "\n"
 
 typedef struct { const char *path; uint64_t hash; } Src;        /* path: within changeable/ */
@@ -54,6 +54,8 @@ struct CfBuild {
     uint64_t names;         /* of the list of files */
     const char *from;       /* the version that is running, or NULL */
     LProg *prog;
+    const char **cbang; int ncbang;             /* the C! files, as clayout.h has them */
+    LGlob *globs; int nglobs;                   /* and their globals */
     const char **clearing; int nclearing;       /* functions c.flags says return cleared memory */
     FlagLine *fl; int nfl, flags_read;
     const char *cache, *tmp;
@@ -204,6 +206,41 @@ int cfb_add(CfBuild *b, const char *path, const char *text, Loc loc) {
     Unit u = { .path = xstrdup(path), .unit = c, .gen = text };
     PUSH(b->u, b->nu, u);
     return 0;
+}
+
+/* A C! file that takes the place of a C one, statics and all (clayout.c, carry). */
+static const char *unit_name(const char *path) {
+    char *c = xstrdup(path);
+    c[strlen(c) - strlen("bang")] = 0;
+    return cf_link_part(c);
+}
+static void sig_of(Buf *b, const Type *t) {     /* cfemit.c, sig */
+    switch (t->kind) {
+    case TY_INT: buf_puts(b, "i4"); return;
+    case TY_UINT: buf_puts(b, "u4"); return;
+    case TY_BYTE: buf_puts(b, "u1"); return;
+    case TY_SBYTE: buf_puts(b, "i1"); return;
+    case TY_SHORT: buf_puts(b, "i2"); return;
+    case TY_USHORT: buf_puts(b, "u2"); return;
+    case TY_LONG: buf_puts(b, "i8"); return;
+    case TY_ULONG: buf_puts(b, "u8"); return;
+    case TY_FLOAT: buf_puts(b, "f4"); return;
+    case TY_DOUBLE: buf_puts(b, "f8"); return;
+    case TY_BOOL: buf_puts(b, "b"); return;
+    case TY_VOID: buf_puts(b, "v"); return;
+    case TY_PTR: buf_puts(b, "*"); sig_of(b, t->elem); return;
+    case TY_CFUNC: buf_puts(b, "*("); buf_puts(b, "v)"); return;
+    case TY_ARRAY: buf_printf(b, "[%d]", t->count); sig_of(b, t->elem); return;
+    case TY_STRUCT: if (t->sd->c_key) { const char *sp = strchr(t->sd->c_key, ' '); buf_printf(b, "{%s}", sp ? sp + 1 : t->sd->c_key); return; }
+    }
+    buf_puts(b, "?");
+}
+void cfb_cbang(CfBuild *b, const char *path) { const char *u = unit_name(path); PUSH(b->cbang, b->ncbang, u); }
+void cfb_global(CfBuild *b, const char *path, const char *name, const Type *t, int field) {
+    Buf s = { 0 };
+    sig_of(&s, t);
+    LGlob g = { unit_name(path), xstrdup(name), strchr(s.p, '?') ? "?" : s.p, field };
+    PUSH(b->globs, b->nglobs, g);
 }
 
 uint64_t cfb_hash(const CfBuild *b) {
@@ -557,6 +594,8 @@ static char *stubs(CfBuild *b, const char *code, const char *from, LProg *was) {
         buf_printf(&s, "\t.quad %s, cbi.%s, %lld, %lld\n", v->at, v->link + 4, (long long)v->from, (long long)v->size);
         images++;
     }
+    buf_puts(&s, ".Lcarry:\n");
+    for (int i = 0; i < p->ncarry; i++) buf_printf(&s, "\t.quad %s\n\t.long %d, %d\n\t.quad %lld\n", p->carry[i].v->at, p->carry[i].field, p->carry[i].out, (long long)p->carry[i].v->size);
     buf_puts(&s, ".Lctors:\n");
     for (int i = 0; i < p->nctors; i++) {
         int old = 0;
@@ -566,8 +605,8 @@ static char *stubs(CfBuild *b, const char *code, const char *from, LProg *was) {
         buf_printf(&s, "\t.quad %s\n", p->ctors[i]);
         ctors++;
     }
-    buf_printf(&s, "\t.globl cb_cfiles\n\t.type cb_cfiles, %%object\n\t.size cb_cfiles, %d\ncb_cfiles:\n\t.quad %d, .Lcode, .Lfrom, %d, .Lslots, %d, .Limages, %d, .Lctors, %d, .Llibs, %d, .Lown, cb_export_env\n",
-               (int)sizeof(CbCFiles), CB_CFILES, slots, images, ctors, p->nlibs, own);
+    buf_printf(&s, "\t.globl cb_cfiles\n\t.type cb_cfiles, %%object\n\t.size cb_cfiles, %d\ncb_cfiles:\n\t.quad %d, .Lcode, .Lfrom, %d, .Lslots, %d, .Limages, %d, .Lctors, %d, .Llibs, %d, .Lown, cb_export_env, %d, .Lcarry\n",
+               (int)sizeof(CbCFiles), CB_CFILES, slots, images, ctors, p->nlibs, own, p->ncarry);
     buf_printf(&s, "\t.globl cb_code_id\n\t.type cb_code_id, %%object\n\t.size cb_code_id, 17\ncb_code_id:\n.Lcode:\t.asciz \"%s\"\n.Lfrom:\t.asciz \"%s\"\n\t.section .note.GNU-stack, \"\", %%progbits\n", code, from ? from : "");
     return s.p;
 }
@@ -710,6 +749,10 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
     if (in_parallel(b, b->nu, jobs, job_read)) { say_failures(b, b->nu); goto out; }
     took("reading");
     b->prog = xalloc(sizeof *b->prog);
+    b->prog->cbang = b->cbang;
+    b->prog->ncbang = b->ncbang;
+    b->prog->globs = b->globs;
+    b->prog->nglobs = b->nglobs;
     for (int i = 0; i < b->nclearing; i++) nmap_put(&b->prog->clears, b->clearing[i], "!");
     for (int i = 0; i < b->nu; i++) {
         Unit *u = &b->u[i];
@@ -741,8 +784,12 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
         if (n) { diag(nowhere, "C files cannot be changed like this while the program runs; restart it for these changes"); goto out; }
         for (int i = 0; i < b->prog->nvars; i++) {
             LVar *v = b->prog->vars[i], *w = v->old;
-            if (w && w != v && v->cls == 1 && v->init != w->init) buf_printf(&note, "note: %s starts out differently now; the running program keeps the value it has\n", short_name(v->link));
+            if (w && w != v && !w->gone && v->cls == 1 && v->init != w->init) buf_printf(&note, "note: %s starts out differently now; the running program keeps the value it has\n", short_name(v->link));
         }
+    }
+    if (was) {
+        const char *left = cl_left(b->prog, was);
+        if (*left) buf_printf(&note, "note: no global of the C! has the name of %s, which the C kept: what is in it is left behind\n", left);
     }
     cl_plan(b->prog);
     LFunc *m = nmap_get(&b->prog->fmap, "main");
@@ -775,7 +822,7 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
     buf_printf(&l, "'%s'\n", stubs_o);
     if (was) for (int i = was->nlibs - 1; i >= 0; i--) buf_printf(&l, "'%s/%s.so'\n", root, was->libs[i]);
     const char *rsp = xfmt("%s/%s.link", b->cache, code), *map = xfmt("%s/exports", b->cache);
-    static const char exports[] = "{ global: cbang_module; cb_cfiles; cbs.*; cbv.*; local: *; };\n";
+    static const char exports[] = "{ global: cbang_module; cbang_*; cb_cfiles; cbs.*; cbv.*; local: *; };\n";
     if (write_file(rsp, l.p, l.n) || put_file(map, exports, sizeof exports - 1)) { diag(nowhere, "cannot write into %s", b->cache); goto out; }
     const char *ld = !sh("command -v ld.lld > /dev/null 2>&1") ? " -fuse-ld=lld" : !sh("command -v mold > /dev/null 2>&1") ? " -fuse-ld=mold" : "";
     *link = xfmt(" '@%s'%s -Wl,-Bsymbolic,-z,defs,--version-script='%s',-soname,%s.so,-rpath,'$ORIGIN'", rsp, ld, map, code);

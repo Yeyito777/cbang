@@ -1680,6 +1680,7 @@ static void swap_finish(Lib nl, double load_ms, Buf *reply) {
         buf_puts(reply, "refused: this build was made against a different running version; run cbang apply again\n");
         return;
     }
+    cfiles_carry(&nl, cur.m, ctx.state, 1);
     const char *from = nl.m->from_schema_hash;
     if (migration_v2(nl.m)) from += sizeof CB_MIG_V2 - 1;
     int same = !strcmp(nl.m->schema_hash, cur.m->schema_hash);
@@ -1711,6 +1712,7 @@ static void swap_finish(Lib nl, double load_ms, Buf *reply) {
     }
     free(ctx.depth);
     ctx.depth = depth;
+    cfiles_carry(&nl, nl.m, ctx.state, 0);
     cfiles_swap(&nl);
     retire_module(cur.dl);
     pthread_mutex_lock(&errlog_lock);

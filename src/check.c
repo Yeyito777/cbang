@@ -851,6 +851,8 @@ static int whole(Type *t, Loc loc) {
     return t->kind != TY_STRUCT || !t->sd->c_key || cinc_open(P, loc, t->sd);
 }
 
+static const char *short_path(const char *file) { const char *at = file ? strstr(file, "/changeable/") : NULL; return at ? at + strlen("/changeable/") : file; }
+
 static void context(int bit) { if (F) F->ctx |= bit; }
 
 /* ---------- expressions ---------- */
@@ -2658,7 +2660,9 @@ void cb_check(Program *p, const char *entry_file) {
     for (int i = 0; i < p->nfuncs; i++) {
         Func *f = p->funcs[i];
         f->index = i;
-        if (find_func(f->name) != f) diag(f->loc, "function %s is defined twice", f->name);
+        const Func *other = find_func(f->name);
+        if (other != f && f->is_extern != other->is_extern && (f->is_export || other->is_export)) diag(f->is_extern ? f->loc : other->loc, "%s is written in C! now, in %s: take this extern away, it is called like any function", f->name, short_path(f->is_extern ? other->loc.file : f->loc.file));
+        else if (other != f) diag(f->loc, "function %s is defined twice", f->name);
         if (!strcmp(f->name, "print") || !strcmp(f->name, "alive") || !strcmp(f->name, "count") || !strcmp(f->name, "len"))
             diag(f->loc, "'%s' is built in", f->name);
         resolve_type(p, f->ret, 1);

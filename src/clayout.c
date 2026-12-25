@@ -109,7 +109,8 @@ void cl_read(LProg *p, const char *s) {
             v->init = strtoull(next_tab(&q), NULL, 16);
             int how = atoi(next_tab(&q));
             v->inited = how & 1;
-            v->unsure = how >> 1;
+            v->unsure = how >> 1 & 1;
+            v->given = how >> 2;
             v->table = next_tab(&q);
             v->sig = str(q, (size_t)(eol - q));
             if (!nmap_get(&p->vmap, v->link)) { PUSH(p->vars, p->nvars, v); nmap_put(&p->vmap, v->link, v); }
@@ -714,6 +715,46 @@ static int64_t shifted(const char *o, const char *n) {
     return first;
 }
 
+/* x.c is x.cbang now, or was it: what a static of the one held is what the global of the other begins with. */
+static int is_cbang(const LProg *p, const char *unit) { for (int i = 0; i < p->ncbang; i++) if (!strcmp(p->cbang[i], unit)) return 1; return 0; }
+static const LGlob *glob(const LProg *p, const char *unit, const char *name) {
+    for (int i = 0; i < p->nglobs; i++) if (!strcmp(p->globs[i].name, name) && !strcmp(p->globs[i].unit, unit)) return &p->globs[i];
+    return NULL;
+}
+static void carry(LProg *now, LProg *was) {
+    const char *tail;
+    for (int i = 0; i < was->nvars; i++) {
+        const LVar *w = was->vars[i];
+        const LUnit *a;
+        const LGlob *g;
+        if (w->cls != 1 || w->gone || w->moved || nmap_get(&now->vmap, w->link) || !(a = split(was, w->link, &tail)) || !(g = glob(now, a->name, tail))) continue;
+        if (w->thread) refuse("carry", "%s was a variable of each thread in C, and is one global in C!: give the global another name", tail);
+        else if (!same_sig(now, was, g->sig, w->sig)) refuse("carry", "%s is %s in C and something else in C!, so its value cannot go along: give the global another name if it is to begin anew", tail, say(w->sig));
+        else if (w->given && *w->sig != '[') refuse("carry", "the C had given the address of %s to something, which would not see the C! global: leave the variable in a C file, or give the global another name", tail);
+        else { LCarry c = { w, g->field, 0 }; PUSH(now->carry, now->ncarry, c); }
+    }
+    for (int i = 0; i < now->nvars; i++) {
+        LVar *v = now->vars[i];
+        const LUnit *b;
+        const LGlob *g;
+        if (v->cls != 1 || v->thread || (v->old && !v->old->gone) || !(b = split(now, v->link, &tail)) || !(g = glob(was, b->name, tail))) continue;
+        if (!same_sig(now, was, v->sig, g->sig)) refuse("carry", "%s is %s in C and was something else in C!, so its value cannot go along: give the variable another name if it is to begin anew", tail, say(v->sig));
+        else { LCarry c = { v, g->field, 1 }; PUSH(now->carry, now->ncarry, c); }
+    }
+}
+const char *cl_left(const LProg *now, const LProg *was) {
+    Buf b = { 0 };
+    buf_puts(&b, "");
+    const char *tail;
+    for (int i = 0; i < was->nvars; i++) {
+        const LVar *w = was->vars[i];
+        const LUnit *a;
+        if (w->cls != 1 || w->moved || !(a = split((LProg *)was, w->link, &tail)) || is_cbang(was, a->name) || !is_cbang(now, a->name) || glob(now, a->name, tail)) continue;
+        buf_printf(&b, "%s%s", b.n ? ", " : "", tail);
+    }
+    return b.p;
+}
+
 int cl_against(LProg *now, LProg *was, LRefusal **out) {
     ref = NULL;
     nref = 0;
@@ -727,6 +768,7 @@ int cl_against(LProg *now, LProg *was, LRefusal **out) {
     }
     for (int i = 0; i < now->ntypes; i++) lay(now, now->types[i]);
     match_moved(now, was);
+    carry(now, was);
     for (int i = 0; i < now->nvars; i++) {
         LVar *v = now->vars[i], *w = v->old;
         if (!w || !w->cls) {                        /* new; or only now somebody keeps its address: from now on it has one place */
@@ -820,6 +862,8 @@ char *cl_save(LProg *p) {
     Buf b = { 0 };
     buf_printf(&b, "H\t%d\n", p->threads);
     for (int i = 0; i < p->nlibs; i++) buf_printf(&b, "L\t%s\n", p->libs[i]);
+    for (int i = 0; i < p->ncbang; i++) buf_printf(&b, "C\t%s\n", p->cbang[i]);
+    for (int i = 0; i < p->nglobs; i++) if (*p->globs[i].sig != '?') buf_printf(&b, "B\t%s\t%s\t%d\t%s\n", p->globs[i].unit, p->globs[i].name, p->globs[i].field, p->globs[i].sig);
     for (int i = 0; i < p->ntypes; i++) {
         LType *t = p->types[i];
         if (t->kind == 'e') { buf_printf(&b, "E\t%s\t%lld\t%s\n", t->key, (long long)t->size, t->body); continue; }
@@ -829,7 +873,7 @@ char *cl_save(LProg *p) {
     }
     for (int i = 0; i < p->nvars; i++) {
         LVar *v = p->vars[i];
-        buf_printf(&b, "V\t%s\t%s\t%d\t%d\t%d\t%d\t%lld\t%d\t%016llx\t%d\t%lld\t%s\t%s\n", v->link, v->at == v->link ? "" : v->at, v->gone, v->cls, v->constant, v->thread, (long long)v->size, v->align, (unsigned long long)v->init, v->inited, (long long)v->room, v->table, v->sig);
+        buf_printf(&b, "V\t%s\t%s\t%d\t%d\t%d\t%d\t%lld\t%d\t%016llx\t%d\t%lld\t%s\t%s\n", v->link, v->at == v->link ? "" : v->at, v->gone, v->cls, v->constant, v->thread, (long long)v->size, v->align, (unsigned long long)v->init, v->inited | v->given << 1, (long long)v->room, v->table, v->sig);
     }
     for (int i = 0; i < p->nfuncs; i++) if (p->funcs[i]->stub) buf_printf(&b, "F\t%s\t%s\t%s\t%d\t%d\t%d\t%s\n", p->funcs[i]->link, p->funcs[i]->at, p->funcs[i]->lib, p->funcs[i]->slot, p->funcs[i]->gone, p->funcs[i]->isstatic, p->funcs[i]->sig);
     for (int i = 0; i < p->nctors; i++) buf_printf(&b, "I\t%s\n", p->ctors[i]);
@@ -846,6 +890,15 @@ LProg *cl_load(const char *s) {
         switch (*s) {
         case 'H': p->threads = atoi(q); break;
         case 'L': { const char *l = next_tab(&q); PUSH(p->libs, p->nlibs, l); break; }
+        case 'C': { const char *l = next_tab(&q); PUSH(p->cbang, p->ncbang, l); break; }
+        case 'B': {
+            LGlob g = { .unit = next_tab(&q) };
+            g.name = next_tab(&q);
+            g.field = atoi(next_tab(&q));
+            g.sig = str(q, (size_t)(eol - q));
+            PUSH(p->globs, p->nglobs, g);
+            break;
+        }
         case 'I': { const char *l = next_tab(&q); PUSH(p->ctors, p->nctors, l); break; }
         case 'J': { const char *l = next_tab(&q); PUSH(p->ran, p->nran, l); break; }
         case 'G': read_unit(p, q, eol); break;
@@ -887,6 +940,8 @@ LProg *cl_load(const char *s) {
             v->align = atoi(next_tab(&q));
             v->init = strtoull(next_tab(&q), NULL, 16);
             v->inited = atoi(next_tab(&q));
+            v->given = v->inited >> 1;
+            v->inited &= 1;
             v->room = atoll(next_tab(&q));
             v->table = next_tab(&q);
             v->sig = str(q, (size_t)(eol - q));

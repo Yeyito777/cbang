@@ -137,6 +137,19 @@ static int cfiles_fits(const Lib *l) {
     }
     return !strcmp(c->from, cur.m->code_hash);
 }
+/* What x.c had in a static is in a global of x.cbang from now on, or the other way (clayout.c). out: before the
+ * running program's globals go; and in: once the new ones are there. Nobody else is at either: C's are of the
+ * program's own thread if C! has them. */
+static void cfiles_carry(const Lib *l, const CbModule *m, void *state, int out) {
+    const CbCFiles *c = l->cfiles;
+    for (uint64_t i = 0; c && i < c->ncarry; i++) {
+        const CbCarry *x = &c->carry[i];
+        if (!x->out != !out || x->field >= m->types[m->state_type].nfields) continue;
+        void *g = (char *)state + m->types[m->state_type].fields[x->field].offset;
+        if (out) memcpy(x->c, g, x->size);
+        else memcpy(g, x->c, x->size);
+    }
+}
 static void cfiles_swap(const Lib *l) {
     const CbCFiles *c = l->cfiles;
     if (!c) return;
