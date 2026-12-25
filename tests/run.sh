@@ -2988,4 +2988,5 @@ echo "$PASS passed, $FAIL failed"
 CBANG="$CB" sh tests/features.sh
 CBANG="$CB" sh tests/cfiles.sh
 CBANG="$CB" sh tests/tables.sh
+CBANG="$CB" sh tests/references.sh
 CBANG="$CB" sh tests/wakes.sh

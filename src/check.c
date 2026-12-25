@@ -86,7 +86,7 @@ const char *type_str(Type *t) {
         return xfmt("%s%s", type_str(t), suffix);
     }
     case TY_BYTE: return "byte";
-    case TY_SLICE: return xfmt("%s%s[]", t->readonly ? "const " : "", type_str(t->elem));
+    case TY_SLICE: return xfmt(t->one ? "%s%s&" : "%s%s[]", t->readonly ? "const " : "", type_str(t->elem));
     case TY_NAMED: return t->name;
     default: return "<error>";
     }
@@ -732,7 +732,7 @@ static int type_eq(Type *a, Type *b) {
     case TY_STRUCT: case TY_HANDLE: return a->sd == b->sd;
     case TY_ENUM: return a->ed == b->ed;
     case TY_ARRAY: return a->count == b->count && type_eq(a->elem, b->elem);
-    case TY_SLICE: case TY_PTR: return a->readonly == b->readonly && type_eq(a->elem, b->elem);
+    case TY_SLICE: case TY_PTR: return a->readonly == b->readonly && a->one == b->one && type_eq(a->elem, b->elem);
     case TY_CFUNC:
         if (a->nparams != b->nparams || a->variadic != b->variadic || !type_eq(a->elem, b->elem)) return 0;
         for (int i = 0; i < a->nparams; i++) if (!type_eq(a->params[i], b->params[i])) return 0;
@@ -831,7 +831,8 @@ static Type *resolve_type(Program *p, Type *t, int allow_void) {
         return t;
     case TY_SLICE:
         if (!views_ok) {
-            diag(t->loc, "a view like `%s[]` exists only as a function parameter; memory holds arrays of a fixed length", type_str(t->elem));
+            if (t->one) diag(t->loc, "`%s&` exists only as a function parameter; keep a %s, or where it is", type_str(t->elem), type_str(t->elem));
+            else diag(t->loc, "a view like `%s[]` exists only as a function parameter; memory holds arrays of a fixed length", type_str(t->elem));
             t->kind = TY_BAD;
             return t;
         }
@@ -889,13 +890,60 @@ static Expr *wrap_cast(Expr *e, Type *to) {
 static Type *decay(Expr **pe);
 static int is_lvalue(Expr *e, int report);
 static int is_lvalue_path(Expr *e);
+static int written_here(Expr *e, Loc loc);
 static void kept(Expr *e, int view);
 static void kept_array(Expr *e, Type *pointer);
+
+static Expr *view_of(Expr *e, Type *want) {
+    kept(e, 1);
+    Expr *v = xalloc(sizeof *v);
+    v->kind = EX_VIEW;
+    v->loc = e->loc;
+    v->a = e;
+    v->type = want;
+    return v;
+}
+
+/* the name of a parameter `T& x` is what it refers to: the one element of a view */
+static Type *what_it_is(Expr *e) {
+    Expr *view = xalloc(sizeof *view), *first = xalloc(sizeof *first);
+    *view = *e;
+    view->type = e->var->type;
+    first->kind = EX_INT;
+    first->loc = e->loc;
+    first->type = &t_int;
+    e->kind = EX_INDEX;
+    e->a = view;
+    e->b = first;
+    e->unchecked = 1;
+    return view->type->elem;
+}
+
+/* something in memory, for a parameter `T& x` */
+static int coerce_one(Expr **pe, Type *want, int report) {
+    Expr *e = *pe;
+    if (!type_eq(e->type, want->elem)) return 0;
+    if (!is_lvalue_path(e)) {
+        if (report) diag(e->loc, "a %s refers to something in memory: a variable, a field or an element", type_str(want));
+        return report;
+    }
+    if (e->kind == EX_FIELD && e->field->how == CH_RAW) {
+        if (report) diag(e->loc, "%s.%s is a bit-field, volatile or atomic: nothing can refer to it", e->sd->name, e->name);
+        return report;
+    }
+    if (!want->readonly) {
+        if (!is_lvalue(e, report)) return report;
+        if (!written_here(e, e->loc)) return report;
+    }
+    *pe = view_of(e, want);
+    return 1;
+}
 
 /* turn an array, another view or a string literal into the view `want` */
 static int coerce_view(Expr **pe, Type *want, int report) {
     Expr *e = *pe;
     Type *have = e->type;
+    if (want->one) return coerce_one(pe, want, report);
     if (have->kind == TY_SLICE) {
         if (!type_eq(have->elem, want->elem)) return 0;
         if (have->readonly && !want->readonly) {
@@ -913,13 +961,7 @@ static int coerce_view(Expr **pe, Type *want, int report) {
             return report;
         }
     }
-    kept(e, 1);
-    Expr *v = xalloc(sizeof *v);
-    v->kind = EX_VIEW;
-    v->loc = e->loc;
-    v->a = e;
-    v->type = want;
-    *pe = v;
+    *pe = view_of(e, want);
     return 1;
 }
 
@@ -1054,7 +1096,10 @@ static int is_lvalue(Expr *e, int report) {
     case EX_INDEX:
         if (e->a->type && e->a->type->kind == TY_PTR) return through_pointer(e, e->a->type, report);
         if (e->a->type && e->a->type->kind == TY_SLICE) {
-            if (e->a->type->readonly && report) diag(e->loc, "this view is const and cannot be written through");
+            if (e->a->type->readonly && report) {
+                if (e->a->type->one) diag(e->loc, "'%s' is const", e->a->name);
+                else diag(e->loc, "this view is const and cannot be written through");
+            }
             return !e->a->type->readonly;
         }
         return is_lvalue(e->a, report);
@@ -1593,6 +1638,7 @@ static Type *cx(Expr *e, int cov) {
             e->var = v;
             t = v->type;
             if (v->par_level < par_level) capture(v, e->loc);
+            if (t->kind == TY_SLICE && t->one) t = what_it_is(e);
             break;
         }
         if ((cd = find_const(e->name)) && cd->table) {
@@ -1938,6 +1984,15 @@ static Var *root_local(Expr *e) {
     }
 }
 
+/* e is written, or may be by who is called with it: 0 if it is a local that every job of a parallel body has a copy of */
+static int written_here(Expr *e, Loc loc) {
+    Var *root = root_local(e);
+    if (root && e->kind == EX_IDENT) root->assigned = 1;
+    if (!root || root->par_level >= par_level) return 1;
+    diag(loc, "a parallel body cannot assign to '%s', which is declared outside it: every job would write the same variable", root->name);
+    return 0;
+}
+
 static void enter_parallel(Stmt *s) {
     impure("parallel");
     game_only(s->loc, "parallel");
@@ -2061,14 +2116,7 @@ static void cs(Stmt *s) {
         if (tl->kind == TY_BAD || tr->kind == TY_BAD) break;
         if (tl->kind == TY_SLICE) { diag(s->loc, "a view cannot be reassigned; write to its elements"); break; }
         if (!is_lvalue(s->lhs, 1)) break;
-        {
-            Var *root = root_local(s->lhs);
-            if (root && s->lhs->kind == EX_IDENT) root->assigned = 1;
-            if (root && root->par_level < par_level) {
-                diag(s->loc, "a parallel body cannot assign to '%s', which is declared outside it: every job would write the same variable", root->name);
-                break;
-            }
-        }
+        if (!written_here(s->lhs, s->loc)) break;
         if (tl->kind == TY_ARRAY || tl->kind == TY_VECTOR) { diag(s->loc, "a whole array cannot be assigned; use copy(dst, src) or assign its elements"); break; }
         if (!strcmp(s->op, "=")) {
             if (!coerce(&s->e, tl)) diag(s->e->loc, "cannot assign %s to %s", type_str(tr), type_str(tl));

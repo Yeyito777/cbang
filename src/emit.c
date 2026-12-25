@@ -498,6 +498,12 @@ static void ee(Expr *e) {
     }
     case EX_VIEW:
         O("((CbSlice){ (void *)(");
+        if (e->type->one) {
+            O("&");
+            ee(e->a);
+            O("), 1u })");
+            break;
+        }
         ee(e->a);
         O("), %uu })", (unsigned)e->a->type->count);
         break;
@@ -1324,7 +1330,7 @@ static void emit_export_sig(Func *f, int *nc) {
     if (!names[0]) for (int i = 0; i < 256; i++) names[i] = xfmt("a%d", i);
     const char *ret, *params;
     int n = 0;
-    for (int i = 0; i < f->nparams; i++) n += f->params[i]->type->kind == TY_SLICE ? 2 : 1;
+    for (int i = 0; i < f->nparams; i++) n += f->params[i]->type->kind == TY_SLICE && !f->params[i]->type->one ? 2 : 1;
     *nc = n;
     if (f->c) params = cinc_params(P, f, names, &ret);
     else {
@@ -1332,7 +1338,8 @@ static void emit_export_sig(Func *f, int *nc) {
         buf_puts(&b, "");
         for (int i = 0, k = 0; i < f->nparams; i++) {
             Type *t = f->params[i]->type;
-            if (t->kind == TY_SLICE) { buf_printf(&b, "%s%s%s *a%d, size_t a%d", k ? ", " : "", t->readonly ? "const " : "", ctype(t->elem), k, k + 1); k += 2; }
+            if (t->kind == TY_SLICE && t->one) { buf_printf(&b, "%s%s%s *a%d", k ? ", " : "", t->readonly ? "const " : "", ctype(t->elem), k); k++; }
+            else if (t->kind == TY_SLICE) { buf_printf(&b, "%s%s%s *a%d, size_t a%d", k ? ", " : "", t->readonly ? "const " : "", ctype(t->elem), k, k + 1); k += 2; }
             else { buf_printf(&b, "%s%s", k ? ", " : "", cdecl(t, names[k])); k++; }
         }
         params = n ? b.p : "void";
@@ -1368,7 +1375,10 @@ static void emit_export(Func *f) {
     }
     for (int i = 0, k = 0; i < f->nparams; i++) {
         Type *t = f->params[i]->type;
-        if (t->kind == TY_SLICE) {
+        if (t->kind == TY_SLICE && t->one) {
+            if (!f->is_unsafe) O("    if (!a%d) { cb_raise(&__x, CB_E_BOUNDS, \"%s\", %d); __e = CB_E_BOUNDS; }\n", k, name, f->loc.line);
+            buf_printf(&args, ", (CbSlice){ (void *)a%d, 1u }", k++);
+        } else if (t->kind == TY_SLICE) {
             if (!f->is_unsafe) {
                 O("    if ((uint64_t)a%d > INT32_MAX) { cb_raise(&__x, CB_E_TOOBIG, \"%s\", %d); __e = CB_E_TOOBIG; }\n", k + 1, name, f->loc.line);
                 O("    else if (!a%d && a%d) { cb_raise(&__x, CB_E_BOUNDS, \"%s\", %d); __e = CB_E_BOUNDS; }\n", k, k + 1, name, f->loc.line);

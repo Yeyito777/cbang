@@ -423,7 +423,10 @@ void cinc_export(Program *p, Func *f) {
     int k = 0, ok = !c->variadic && fits(f->ret, c->elem);
     for (int i = 0; ok && i < f->nparams; i++) {
         Type *t = f->params[i]->type;
-        if (t->kind == TY_SLICE) {
+        if (t->kind == TY_SLICE && t->one) {
+            ok = k < c->nparams && c->params[k]->kind == TY_PTR && fits(t->elem, c->params[k]->elem) && (t->readonly || !c->params[k]->readonly);
+            k++;
+        } else if (t->kind == TY_SLICE) {
             ok = k + 1 < c->nparams && c->params[k]->kind == TY_PTR && fits(t->elem, c->params[k]->elem) && (t->readonly || !c->params[k]->readonly) &&
                  (c->params[k + 1]->kind == TY_INT || c->params[k + 1]->kind == TY_UINT || c->params[k + 1]->kind == TY_LONG || c->params[k + 1]->kind == TY_ULONG);
             k += 2;
