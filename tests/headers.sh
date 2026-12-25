@@ -544,4 +544,63 @@ cp "$d/count.cbang" "$src/"
 has "$("$CB" apply "$d")" "ok:"; sum
 stop
 
+# ---- --main: the program's code with the main() of a file beside it, which can bring its own of what the program has
+clear
+rm -rf "$d/binary"
+mkdir "$src/lib" "$d/t"
+cat > "$src/lib/a.h" <<'C'
+#pragma weak a_hook
+int a_twice(int n);
+int a_read(void);
+int a_hook(void);
+int a_calls(void);
+int half(int n);
+C
+cat > "$src/lib/a.c" <<'C'
+#include "a.h"
+static int calls;
+int a_twice(int n) { calls++; return 2 * n + a_read() + (a_hook ? a_hook() : 0) + half(4); }
+int a_calls(void) { return calls; }
+C
+printf '#include "a.h"\nint a_read(void) { return 1; }\n' >"$src/lib/read.c"
+printf 'include "a.h";\nexport int half(int n) else -1 { if (n < 0) { fail OutOfBounds; } return n / 2; }\n' >"$src/lib/half.cbang"
+cat > "$d/t/plain.c" <<'C'
+#include "../changeable/lib/a.h"
+#include "extra.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    int r = a_twice(10);
+    printf("%d %d %d", r, a_calls(), EXTRA);
+    for (int i = 1; i < argc; i++) printf(" %s", argv[i]);
+    printf("\n");
+    fflush(stdout);
+    if (argc > 1 && !strcmp(argv[1], "abort")) abort();
+    return argc;
+}
+C
+printf '#define EXTRA 7\n' >"$d/t/extra.h"
+sed 's/^int main/int a_read(void) { return 100; }\nint a_hook(void) { return 1000; }\nint main/' "$d/t/plain.c" >"$d/t/stub.c"
+printf 'int a_read(void) { return 200; }\n' >"$d/t/more.c"
+run() { rc=0; "$CB" --main "$@" 2>"$d/err" || rc=$?; echo "exit $rc"; }
+export CBANG_MAIN_FLAGS="-I$d/t"
+same "23 1 7 x y z
+exit 3" "$(run "$d/t/plain.c" "$d" -- x "y z")"
+same "1122 1 7
+exit 1" "$(run "$d/t/stub.c" "$d")"
+same "222 1 7
+exit 1" "$(run "$d/t/plain.c" "$d/t/more.c" "$d")"
+same "23 1 7 abort
+exit 134" "$(run "$d/t/plain.c" "$d" -- abort)"
+printf 'int main(void) { return nothing; }\n' >"$d/t/bad.c"
+same "exit 126" "$(run "$d/t/bad.c" "$d")"
+has "$(cat "$d/err")" "bad.c"
+rm -rf "$d/binary"
+for i in 1 2 3 4 5 6; do if [ $((i % 2)) = 0 ]; then f=plain; else f=stub; fi; CBANG_JOBS=2 "$CB" --main "$d/t/$f.c" "$d" >"$d/out.$i" 2>"$d/err.$i" & done
+wait
+same "$(printf '1122 1 7\n1122 1 7\n1122 1 7\n23 1 7\n23 1 7\n23 1 7')" "$(sort "$d"/out.?)"
+unset CBANG_MAIN_FLAGS
+[ -z "$(ls "$d/binary" | grep '\.so$' || :)" ] || { ls "$d/binary"; echo "--main left a library behind"; exit 1; }
+
 echo 'C headers passed'
