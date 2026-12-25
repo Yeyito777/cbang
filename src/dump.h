@@ -197,6 +197,7 @@ static void dump_value(Dump *d, Buf *b, const CbField *f) {
         else dump_int(b, v);
         break;
     }
+    case CB_K_PTR: { uint64_t v; memcpy(&v, q, 8); if (v) buf_printf(b, "0x%llx", (unsigned long long)v); else buf_puts(b, "null"); break; }
     case CB_K_HANDLE: {
         CbHandle h;
         memcpy(&h, q, sizeof h);

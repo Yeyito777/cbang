@@ -27,7 +27,7 @@ void reset_board() {
 Here `len(board)` is 20 and `len(board[0])` is 10. The last dimension
 works as an ordinary array, including as a view for calls, `copy` and
 `fill`. Give each fixed dimension a positive constant length, up to 16
-dimensions and 16,777,216 elements in total. Initializer lists are for
+dimensions and 134,217,728 elements in total. Initializer lists are for
 one-dimensional local arrays.
 
 ## Growable globals

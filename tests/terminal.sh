@@ -43,7 +43,7 @@ void tick() {
 CB
 sed -i.bak 's/byte in\[256\]/byte typed[256]/; s/text_input(in)/text_input(typed)/; s/pty_write(p, in, n)/pty_write(p, typed, n)/' "$d/outer/changeable/main.cbang"
 cat > "$d/inner/changeable/main.cbang" <<'CB'
-int cols; int slept; byte big[300000];
+int cols; int back; int slept; byte big[300000];
 void say(const byte[] s) { try term_write(s, len(s)); }
 void number(int v) {
     byte t[12]; int n = 12;
@@ -63,6 +63,7 @@ void tick() {
         cols = term_cols();
         try say("size "); try number(cols); try number(term_rows()); try number(term_width()); try number(term_height()); try say(">");
     }
+    if (back != term_resumes()) { back = term_resumes(); try say("<back "); try number(back); try say(">"); }
     byte got[256];
     while (true) {
         int n = try term_read(got);
@@ -71,6 +72,7 @@ void tick() {
             int c = try got[i];
             if (c == 'q') { quit(); try say("<last words>"); return; }
             if (c == 'b') { fill(big, '.'); try term_write(big, 300000); try say("<big>"); }
+            else if (c == 'z') { try say("<going>"); term_suspend(); }
             else if (c == 'w') { try say("<slept "); try number(slept); try say("ticks>"); }
             else { try say("<byte "); try number(c); try say(">"); }
         }
@@ -114,6 +116,31 @@ grep -qF "this goes" "$d/out" && fail "print() reached the terminal"
 if "$cb" upgrade "$d/inner" >/dev/null 2>&1; then fail "upgraded a program that has a terminal"; fi
 "$cb" type "$d/outer" "q" >/dev/null; wait_for "<last words><END><rc 0>"
 same_modes "quit"
+
+# stopped and continued: by itself, from outside, and with a signal that nothing can catch
+cat > "$d/jobs.sh" <<J
+set -m
+stty -g > $d/before
+$cb $d/inner --terminal
+stty -g > $d/stopped1; echo '<shell>'; fg >/dev/null
+stty -g > $d/stopped2; echo '<shell again>'; fg >/dev/null
+echo '<third>'; stty sane; fg >/dev/null
+stty -g > $d/after; echo '<done>'; sleep 0.1
+J
+: > "$d/out"
+"$cb" "$d/outer" --headless --fps 100 --allow pty -- "sh $d/jobs.sh" > "$d/out" 2> "$d/err" &
+outer=$!
+wait_for "<ok size 80 24 0 0 >"
+"$cb" type "$d/outer" "z" >/dev/null; wait_for "<going><END>"; wait_for "<shell>"; wait_for "<back 1 >"
+[ "$(modes "$d/before")" = "$(modes "$d/stopped1")" ] || fail "the shell did not get its terminal back"
+"$cb" type "$d/outer" "$(printf '\003')" >/dev/null; wait_for "<byte 3 >"
+inner=$("$cb" status "$d/inner" | sed -n 's/.*pid \([0-9]*\).*/\1/p' | head -n 1)
+[ -n "$inner" ] || inner=$(pgrep -f "$d/inner --terminal" | head -n 1)
+kill -TSTP "$inner"; wait_for "<shell again>"; wait_for "<back 2 >"
+[ "$(modes "$d/before")" = "$(modes "$d/stopped2")" ] || fail "the shell did not get its terminal back (kill -TSTP)"
+kill -STOP "$inner"; wait_for "<third>"; wait_for "<back 3 >"
+"$cb" type "$d/outer" "$(printf '\003')" >/dev/null; wait_for "<back 3 ><byte 3 >"
+"$cb" type "$d/outer" "q" >/dev/null; wait_for "<done>"; same_modes "stopped and continued"
 
 # told to stop, and crashing
 run; "$cb" quit "$d/inner" >/dev/null; wait_for "<END><rc 0>"; same_modes "cbang quit"

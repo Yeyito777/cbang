@@ -27,13 +27,14 @@
 #include <mach-o/dyld.h>
 #endif
 #include <sys/socket.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
-typedef struct { void *dl; const CbModule *m; } Lib;
+typedef struct { void *dl; const CbModule *m; const CbPlaces *places; } Lib;     /* places: only with CB_ABI_POINTERS */
 
 static Lib cur;
 static int report_fd = -1;
@@ -1049,21 +1050,41 @@ static int lib_open(const char *path, Lib *l, Buf *why) {
     const CbModule *(*get)(void) = (const CbModule *(*)(void))dlsym(l->dl, "cbang_module");
     if (!get) { buf_printf(why, "%s is not a cbang binary", path); dlclose(l->dl); return -1; }
     l->m = get();
-    int abi = l->m->abi & ~(CB_ABI_UNSAFE | CB_ABI_KINDS);
+    int abi = l->m->abi & ~(CB_ABI_UNSAFE | CB_ABI_KINDS | CB_ABI_POINTERS);
     if (l->m->abi & CB_ABI_UNSAFE && !unsafe_allowed) {
         buf_puts(why, refused);
         dlclose(l->dl);
         return -1;
     }
     if (abi != CB_ABI && !(abi == CB_ABI_WIDE && floor_level() >= CB_WIDE_LEVEL)) { buf_printf(why, "%s was built for a different cbang", path); dlclose(l->dl); return -1; }
+    l->places = NULL;
+    if (l->m->abi & CB_ABI_POINTERS) {
+        l->places = dlsym(l->dl, "cbang_places_v1");
+        /* what it says in memory may be text in the library: that stays, too */
+        if (!l->places || !dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE)) { buf_printf(why, "cannot keep %s loaded", path); dlclose(l->dl); return -1; }
+    }
     return 0;
+}
+
+/* The globals. Where memory holds pointers they never move and take room as
+ * they grow, so all the address space they may need is theirs from the start. */
+static void *globals_new(const CbModule *m) {
+    size_t size = m->types[m->state_type].size;
+    if (!(m->abi & CB_ABI_POINTERS)) return calloc(1, size ? size : 1);
+    void *p = mmap(NULL, CB_MAX_TYPE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+
+static void globals_free(const CbModule *m, void *p) {
+    if (p && m->abi & CB_ABI_POINTERS) munmap(p, CB_MAX_TYPE_BYTES);
+    else free(p);
 }
 
 static void release_memory(const CbModule *m, CbCtx *c, size_t *used) {
     if (c->pools)
         for (int i = 0; i < m->ntypes; i++) pool_destroy(&c->pools[i], used);
     free(c->pools);
-    free(c->state);
+    globals_free(m, c->state);
     free(c->depth);
 }
 
@@ -1071,10 +1092,10 @@ static void release_memory(const CbModule *m, CbCtx *c, size_t *used) {
  * The old memory, if any, is let go only once the new is in place. */
 static int reset_memory(const CbModule *m, CbCtx *c, size_t *used) {
     /* zeroed pages from the system: globals the program never writes take no memory */
-    uint8_t *state = calloc(1, m->types[m->state_type].size ? m->types[m->state_type].size : 1);
+    uint8_t *state = globals_new(m);
     CbPool *pools = calloc((size_t)m->ntypes, sizeof *pools);
     uint32_t *depth = calloc((size_t)(m->ndepth ? m->ndepth : 1), sizeof *depth);
-    if (!state || !pools || !depth) { free(state); free(pools); free(depth); return -1; }
+    if (!state || !pools || !depth) { globals_free(m, state); free(pools); free(depth); return -1; }
     release_memory(m, c, used);
     c->state = state;
     c->pools = pools;
@@ -1124,6 +1145,8 @@ static void run_entry(int (*fn)(CbCtx *), const char *where) {
  * of a large program migrates in the time it takes to copy, not to walk. */
 typedef struct {
     const CbModule *om, *nm;
+    const CbPlaces *op, *np;    /* both, where the program's memory held pointers and does so now: see layout.c */
+    char *in_place;             /* new global -> 1 where it stays as it is, bytes and all */
     CbCtx mctx;
     Buf *why;
     int *old_of;                /* new type -> the old type of that name, or -1 */
@@ -1166,15 +1189,23 @@ static int field_compat(Mig *g, const CbField *of, const CbField *nf) {
     return 1;
 }
 
+/* every old value means the same; there may be new ones after them */
 static int enum_same(Mig *g, int ne) {
     const int32_t *map = g->emap[ne];
     if (!map) return 0;
-    const CbEnum *e = &g->nm->enums[ne];
-    for (int32_t v = 0; v < e->n; v++)
-        if (map[v] != v) return 0;
-    for (int i = 0; i < g->om->nenums; i++)
-        if (!strcmp(g->om->enums[i].name, e->name)) return g->om->enums[i].n == e->n;
+    for (int i = 0; i < g->om->nenums; i++) {
+        const CbEnum *oe = &g->om->enums[i];
+        if (strcmp(oe->name, g->nm->enums[ne].name)) continue;
+        for (int32_t v = 0; v < oe->n; v++)
+            if (map[v] != v) return 0;
+        return 1;
+    }
     return 0;
+}
+
+/* a struct that stays where it is, whatever was added to it: the compiler put that into its spare room */
+static int type_stays(Mig *g, int ni) {
+    return g->np && ni < g->nm->state_type && g->np->stays[ni] && g->old_of[ni] >= 0 && g->old_of[ni] < g->om->state_type && g->op->stays[g->old_of[ni]];
 }
 
 /* a value of new type ni has exactly the bytes of the old one: same size, the
@@ -1184,6 +1215,7 @@ static int type_same(Mig *g, int ni) {
     g->same[ni] = 0;    /* a struct never contains itself by value; this only guards */
     int oi = g->old_of[ni];
     const CbType *nt = &g->nm->types[ni];
+    if (type_stays(g, ni)) return g->same[ni] = 1;     /* mig_validate compares the two */
     if (oi < 0 || g->fn[ni]) return 0;
     const CbType *ot = &g->om->types[oi];
     if (ot->size != nt->size || ot->nfields != nt->nfields) return 0;
@@ -1212,6 +1244,7 @@ static void mig_free(Mig *g) {
     free(g->fn);
     free(g->same);
     free(g->emap);
+    free(g->in_place);
 }
 
 static int mig_plan(Mig *g) {
@@ -1269,6 +1302,14 @@ static int mig_plan(Mig *g) {
     return 0;
 }
 
+/* writes only what differs, so that memory never used stays unused */
+static void copy_into(uint8_t *dst, const uint8_t *src, size_t n) {
+    for (size_t at = 0; at < n; at += 4096) {
+        size_t k = n - at < 4096 ? n - at : 4096;
+        if (memcmp(dst + at, src + at, k)) memcpy(dst + at, src + at, k);
+    }
+}
+
 /* copies into memory that is already zero, leaving out the blocks that are
  * zero in the old: a page of the new memory that only ever held zeros stays
  * unwritten, so it takes no memory and costs no time */
@@ -1283,9 +1324,16 @@ static void copy_into_zeros(uint8_t *dst, const uint8_t *src, size_t n) {
     }
 }
 
-/* a number, whose bytes are its value */
+/* a number or a pointer, whose bytes are its value */
 static int plain_kind(int kind) {
-    return kind == CB_K_INT || kind == CB_K_FLOAT || kind == CB_K_BYTE || kind == CB_K_LONG || kind == CB_K_DOUBLE || (kind >= CB_K_SHORT && kind <= CB_K_ULONG);
+    return kind == CB_K_INT || kind == CB_K_FLOAT || kind == CB_K_BYTE || kind == CB_K_LONG || kind == CB_K_DOUBLE || (kind >= CB_K_SHORT && kind <= CB_K_PTR);
+}
+
+/* element by element, a new field has the bytes of the old one it comes from */
+static int same_elements(Mig *g, const CbField *of, const CbField *nf) {
+    return of->elem_size == nf->elem_size &&
+        (plain_kind(nf->kind) || nf->kind == CB_K_BOOL || nf->kind == CB_K_ERR || nf->kind == CB_K_HANDLE ||
+         (nf->kind == CB_K_STRUCT && g->same[nf->ref]) || (nf->kind == CB_K_ENUM && enum_same(g, nf->ref)));
 }
 
 /* fills a value of new type ni from the old one's bytes; np is new: zeros,
@@ -1296,14 +1344,12 @@ static int conv_struct(Mig *g, int ni, const uint8_t *op, uint8_t *np) {
     for (int i = 0; i < nt->nfields; i++) {
         const CbField *nf = &nt->fields[i];
         const CbField *of = g->from[ni][i];
-        if (!of) continue;     /* keeps its default; a migrate function may set it */
+        if (!of || (ni == g->nm->state_type && g->in_place && g->in_place[i])) continue;     /* keeps its default; a migrate function may set it */
         uint32_t on = of->count ? of->count : 1, nn = nf->count ? nf->count : 1;
         uint32_t n = on < nn ? on : nn;
         const uint8_t *oq0 = op + of->offset;
         uint8_t *nq0 = np + nf->offset;
-        if (of->elem_size == nf->elem_size &&
-            (plain_kind(nf->kind) || nf->kind == CB_K_ERR || nf->kind == CB_K_HANDLE ||
-             (nf->kind == CB_K_STRUCT && g->same[nf->ref]) || (nf->kind == CB_K_ENUM && enum_same(g, nf->ref)))) {
+        if (same_elements(g, of, nf)) {
             size_t bytes = (size_t)n * nf->elem_size;
             /* a plain field with no default is still all zeros in the new value */
             if (bytes >= 65536 && (nf->kind == CB_K_STRUCT ? !needs_init(g->nm, &g->nm->types[nf->ref]) : !nf->has_default)) copy_into_zeros(nq0, oq0, bytes);
@@ -1346,6 +1392,19 @@ static int conv_struct(Mig *g, int ni, const uint8_t *op, uint8_t *np) {
     return 0;
 }
 
+/* Something may point to a value of this type, so the compiler has to have left every field where it was. */
+static int stays_validate(Mig *g, int ni) {
+    const CbType *nt = &g->nm->types[ni], *ot = &g->om->types[g->old_of[ni]];
+    int ok = nt->size == ot->size;
+    for (int k = 0; ok && k < nt->nfields; k++) {
+        const CbField *nf = &nt->fields[k], *of = g->named[ni][k];
+        if (!of) continue;
+        ok = g->from[ni][k] && of->offset == nf->offset && of->count == nf->count && same_elements(g, of, nf);
+    }
+    if (!ok) buf_printf(g->why, "%s structs cannot stay where they are", nt->name);
+    return ok ? 0 : -1;
+}
+
 static int mig_validate(Mig *g) {
     for (int i = 0; i < g->nm->nold; i++) {
         const CbType *ot = type_named(g->om, g->nm->old_sizes[i].type);
@@ -1357,6 +1416,7 @@ static int mig_validate(Mig *g) {
     }
     for (int i = 0; i < g->nm->ntypes; i++) {
         const CbType *nt = &g->nm->types[i];
+        if (type_stays(g, i) && stays_validate(g, i)) return -1;
         if (g->old_of[i] < 0 || g->fn[i]) continue;
         for (int k = 0; k < nt->nfields; k++) {
             if (g->named[i][k] && !g->from[i][k]) {
@@ -1389,11 +1449,46 @@ static int mig_validate(Mig *g) {
  * everything has succeeded, so a failed migration changes nothing. A pool
  * whose type is laid out as before is not copied: it moves to the new memory
  * once nothing can fail any more. */
-static int migrate_memory(const CbModule *nm, uint32_t *depth, void **out_state, CbPool **out_pools, Buf *why) {
+static void mark_in_place(Mig *g) {
+    int st = g->nm->state_type;
+    const CbType *t = &g->nm->types[st];
+    if (g->fn[st]) return;      /* migrate state sees and may write everything */
+    for (int k = 0; k < t->nfields; k++) {
+        const CbField *nf = &t->fields[k], *of = g->from[st][k];
+        g->in_place[k] = of && of->offset == nf->offset && of->count == nf->count && same_elements(g, of, nf);
+    }
+}
+
+/* The globals stay in their block: what is not in place is written into it
+ * from `made`. Nothing that stays is there, as the compiler gives a global
+ * that is new or has moved a place that never was another's. */
+static void globals_settle(Mig *g, const uint8_t *made) {
+    const CbType *nt = &g->nm->types[g->nm->state_type], *ot = &g->om->types[g->om->state_type];
+    uint8_t *at = ctx.state;
+    char *stays = calloc((size_t)(ot->nfields ? ot->nfields : 1), 1);
+    for (int k = 0; stays && k < nt->nfields; k++)
+        if (g->in_place[k]) stays[g->from[g->nm->state_type][k] - ot->fields] = 1;
+    for (int k = 0; stays && k < ot->nfields; k++) {
+        const CbField *of = &ot->fields[k];
+        if (!stays[k] && !g->op->pinned[k]) memset(at + of->offset, 0, (size_t)(of->count ? of->count : 1) * of->elem_size);
+    }
+    free(stays);
+    for (int k = 0; k < nt->nfields; k++) {
+        const CbField *nf = &nt->fields[k];
+        if (!g->in_place[k]) copy_into(at + nf->offset, made + nf->offset, (size_t)(nf->count ? nf->count : 1) * nf->elem_size);
+    }
+}
+
+static int migrate_memory(const Lib *nl, uint32_t *depth, void **out_state, CbPool **out_pools, Buf *why) {
+    const CbModule *nm = nl->m;
     Mig g;
     memset(&g, 0, sizeof g);
     g.om = cur.m;
     g.nm = nm;
+    if (cur.places && nl->places) {
+        g.op = cur.places;
+        g.np = nl->places;
+    }
     g.why = why;
     g.mctx.budget = tick_budget > INT64_MAX / 50 ? INT64_MAX : tick_budget * 50;
     g.mctx.depth = depth;
@@ -1401,10 +1496,14 @@ static int migrate_memory(const CbModule *nm, uint32_t *depth, void **out_state,
     g.mctx.host = &host;
     if (mig_plan(&g)) { mig_free(&g); buf_puts(why, "out of memory while migrating"); return -1; }
     if (mig_validate(&g)) { mig_free(&g); return -1; }
+    if (g.np) {
+        if (!(g.in_place = calloc((size_t)nm->types[nm->state_type].nfields + 1, 1))) { mig_free(&g); buf_puts(why, "out of memory while migrating"); return -1; }
+        mark_in_place(&g);
+    }
 
     const CbType *nst = &nm->types[nm->state_type];
     /* zeroed pages from the system: only what the program has written is copied into them */
-    uint8_t *state = calloc(1, nst->size ? nst->size : 1);
+    uint8_t *state = g.np ? calloc(1, nst->size) : globals_new(nm);
     CbPool *pools = calloc((size_t)nm->ntypes, sizeof *pools);
     int ok = state && pools;
     if (!ok) buf_puts(why, "out of memory while migrating");
@@ -1437,9 +1536,15 @@ static int migrate_memory(const CbModule *nm, uint32_t *depth, void **out_state,
     if (!ok) {
         if (pools) for (int i = 0; i < nm->ntypes; i++) pool_destroy(&pools[i], &mem_used);
         free(pools);
-        free(state);
+        if (g.np) free(state);
+        else globals_free(nm, state);
         mig_free(&g);
         return -1;
+    }
+    if (g.np) {
+        globals_settle(&g, state);
+        free(state);
+        state = ctx.state;
     }
     for (int i = 0; i < nm->ntypes; i++) {
         if (i == nm->state_type || g.old_of[i] < 0 || g.old_of[i] == cur.m->state_type || !g.same[i]) continue;
@@ -1557,7 +1662,7 @@ static void swap_finish(Lib nl, double load_ms, Buf *reply) {
         }
         void *state;
         CbPool *pools;
-        if (migrate_memory(nl.m, depth, &state, &pools, &why)) {
+        if (migrate_memory(&nl, depth, &state, &pools, &why)) {
             dlclose(nl.dl);
             free(depth);
             buf_printf(reply, "refused: %s; nothing was changed\n", why.p);
@@ -1565,7 +1670,7 @@ static void swap_finish(Lib nl, double load_ms, Buf *reply) {
         }
         for (int i = 0; i < cur.m->ntypes; i++) pool_destroy(&ctx.pools[i], &mem_used);
         free(ctx.pools);
-        free(ctx.state);
+        if (state != ctx.state) globals_free(cur.m, ctx.state);
         ctx.state = state;
         ctx.pools = pools;
         migrated = 1;
@@ -1650,6 +1755,7 @@ static const char *kind_name(const CbModule *m, const CbField *f) {
 /* the running layout as C! declarations, in the form the compiler writes */
 static void do_schema(Buf *b) {
     const CbModule *m = cur.m;
+    if (cur.places) { buf_puts(b, cur.places->text); return; }
     for (int i = 0; i < m->nenums; i++) {
         buf_printf(b, "enum %s {", m->enums[i].name);
         for (int k = 0; k < m->enums[i].n; k++) buf_printf(b, "%s %s", k ? "," : "", m->enums[i].members[k]);

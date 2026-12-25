@@ -264,7 +264,8 @@ static void offer_upgrade(int fd, char *arg, Buf *reply) {
     DeviceState *d = calloc(1, sizeof *d);
     if (!d) { buf_puts(reply, "refused: out of memory\n"); return; }
     int live = gpu_resume_devices(d, 0);
-    if (term_in_use()) buf_puts(reply, "refused: it has a terminal, which only the process started there can keep\n");
+    if (cur.places) buf_puts(reply, "refused: its memory holds pointers, which mean nothing to another process\n");
+    else if (term_in_use()) buf_puts(reply, "refused: it has a terminal, which only the process started there can keep\n");
     else if (pty_live()) buf_puts(reply, "refused: programs are running in its ptys\n");
     else if (decode_live() || opus_live()) buf_puts(reply, "refused: it has decoders open\n");
     else if (mic_live()) buf_puts(reply, "refused: it has the microphone open\n");
@@ -412,6 +413,7 @@ int cb_upgrade(const char *dir, int report) {
      * belong to the same driver that restores the handle generations. */
     unsafe_allowed = o.allow & CB_ALLOW_UNSAFE;
     if (gpu_configure() || prepare(dir)) return 1;
+    if (cur.places) { fprintf(stderr, "cbang: its memory holds pointers, which mean nothing to another process: it has to be started again\n"); return 1; }
     if (strcmp(schema, cur.m->schema_hash) || layout_id() != layout || strcmp(aid, assets->id)) {
         fprintf(stderr, "cbang: upgrade requires matching schema, layout and assets (apply edits separately)\n");
         return 1;

@@ -254,7 +254,7 @@ static int device_of(const char *name, int *write) {
         !strcmp(name, "window_class") || !strcmp(name, "window_text_area") || !strcmp(name, "option_is_alt") || !strcmp(name, "exit_status") ||
         !strncmp(name, "prop_", 5) || !strncmp(name, "tick_wait", 9)) return DEV_WINDOW;
     if (!strncmp(name, "pty_", 4)) return DEV_PTY;
-    if (!strcmp(name, "term_read") || !strcmp(name, "term_write") || !strcmp(name, "term_queued") || !strcmp(name, "term_at_end")) return DEV_TERM;
+    if (!strcmp(name, "term_read") || !strcmp(name, "term_write") || !strcmp(name, "term_queued") || !strcmp(name, "term_at_end") || !strcmp(name, "term_suspend")) return DEV_TERM;
     if (!strncmp(name, "decoder_", 8)) return DEV_DECODER;
     if (!strncmp(name, "opus_", 5)) return DEV_OPUS;
     if (!strncmp(name, "mic_", 4)) return DEV_MIC;
@@ -377,7 +377,8 @@ static void fx_expr(Expr *e) {
     switch (e->kind) {
     case EX_IDENT: case EX_FIELD: case EX_INDEX: touch(e, 0); break;
     case EX_VIEW: case EX_ADDR: fx_path(e->a); break;
-    case EX_DEREF: fx_expr(e->a); break;
+    case EX_DEREF: case EX_NEWMEM: fx_expr(e->a); break;
+    case EX_RESIZE: for (int i = 0; i < 3; i++) fx_expr(e->args[i]); break;
     case EX_CALL: fx_call(e); break;
     case EX_UNARY: case EX_CAST: case EX_TRY: fx_expr(e->a); break;
     case EX_BINARY: case EX_CATCH: fx_expr(e->a); fx_expr(e->b); break;

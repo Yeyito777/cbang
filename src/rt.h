@@ -17,6 +17,8 @@
 #define CB_ABI_UNSAFE 0x20000
 /* Its memory has numbers of the kinds after CB_K_DOUBLE. */
 #define CB_ABI_KINDS 0x40000
+/* Its memory holds pointers: what they may point to stays where it is (layout.c). */
+#define CB_ABI_POINTERS 0x80000
 
 /* Built-in Error codes. User errors are >= CB_E_USER (stable hash of the name). */
 enum {
@@ -356,6 +358,9 @@ typedef struct CbHost {
     /* floor level 31 */
     int32_t (*audio_delay_us)(CbCtx *);
     int (*audio_name)(CbCtx *, CbSlice name, CbSlice role);
+    /* floor level 33 */
+    void (*term_suspend)(CbCtx *);
+    int32_t (*term_resumes)(CbCtx *);
 } CbHost;
 
 struct CbCtx {
@@ -372,7 +377,7 @@ struct CbCtx {
 
 /* Schema tables: the layout of every type, readable by the holder. */
 enum { CB_K_INT = 1, CB_K_FLOAT, CB_K_BOOL, CB_K_ERR, CB_K_ENUM, CB_K_STRUCT, CB_K_HANDLE, CB_K_BYTE, CB_K_LONG, CB_K_DOUBLE,
-       CB_K_SHORT, CB_K_USHORT, CB_K_SBYTE, CB_K_UINT, CB_K_ULONG };
+       CB_K_SHORT, CB_K_USHORT, CB_K_SBYTE, CB_K_UINT, CB_K_ULONG, CB_K_PTR };
 
 typedef struct CbField {
     const char *name;
@@ -435,6 +440,10 @@ typedef struct CbModule {
     const CbRename *renames;      /* CB_MIG_V2 only, terminated by NULL from */
     const CbWideDefault *wide_defaults; /* read only with CB_ABI_WIDE */
 } CbModule;
+
+/* cbang_places_v1 of a library with CB_ABI_POINTERS: its layout as the compiler
+ * reads it, and for each struct and each global whether something may point to it. */
+typedef struct CbPlaces { const char *text; const uint8_t *stays, *pinned; } CbPlaces;
 
 /* ---- helpers used by generated code; all have defined behaviour ---- */
 
@@ -500,6 +509,13 @@ static inline int cb_vec_resize(CbCtx *c, int pool, int64_t n) {
     }
     p->hi = p->live = (uint32_t)n;
     return 0;
+}
+
+/* unsafe code: memory from `new T[n]` with another length, the added part zeros; NULL leaves it as it was */
+static inline void *cb_resize(void *p, size_t from, size_t to, size_t size) {
+    void *q = size && to > (size_t)-1 / 2 / size ? 0 : __builtin_realloc(p, to ? to * size : 1);
+    if (q && to > from) memset((char *)q + from * size, 0, (to - from) * size);
+    return q;
 }
 
 static inline int32_t cb_add(int32_t a, int32_t b) { return (int32_t)((uint32_t)a + (uint32_t)b); }

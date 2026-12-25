@@ -1,0 +1,225 @@
+/* layout.c: where everything lies in memory.
+ *
+ * Most programs leave that to the C compiler. The holder knows every value
+ * they have, so a change to the running program can move all of it. Memory
+ * that holds pointers cannot be moved: nobody knows where all the pointers
+ * are (C libraries keep some, others are half of a number). There the rule is
+ * that nothing a pointer may point to ever moves or changes its size:
+ *
+ * - A struct that is pointed to anywhere in the program keeps its fields
+ *   where they are, whatever their order in the source. One of 128 bytes and
+ *   more starts with spare room at its end, zeros, for fields still to come.
+ *   A field that is gone leaves a hole that is not used again.
+ * - The globals lie in one block that stays where it is, too. New ones, and
+ *   those that change their size and are not pointed to, go to its end.
+ *
+ * What does not fit is refused when it is compiled, before anything changes.
+ * The running program's places are part of its schema text. */
+#include "cbang.h"
+
+#define SPARE_MIN 128       /* structs of this size and more get spare room, an eighth: smaller ones would be slower */
+
+static int64_t up(int64_t v, int64_t a) { return (v + a - 1) / a * a; }
+
+/* A type's size and alignment as the generated C has it (emit.c); -1 once it
+ * passes CB_MAX_TYPE_BYTES. */
+int64_t cb_type_layout(Type *t, int64_t *align) {
+    int64_t n, a, fa;
+    switch (t->kind) {
+    case TY_BOOL: case TY_BYTE: case TY_SBYTE: *align = 1; return 1;
+    case TY_SHORT: case TY_USHORT: *align = 2; return 2;
+    case TY_LONG: case TY_DOUBLE: case TY_ULONG: case TY_PTR: *align = 8; return 8;
+    case TY_HANDLE: *align = 4; return 8;
+    case TY_STRUCT:
+        if (t->sd->laid) { *align = t->sd->align; return t->sd->size; }
+        n = 0;
+        a = 1;
+        for (int i = 0; i < t->sd->nfields; i++) {
+            int64_t f = cb_type_layout(t->sd->fields[i]->type, &fa);
+            if (f < 0) return -1;
+            if (fa > a) a = fa;
+            n = up(n, fa) + f;
+            if (n > CB_MAX_TYPE_BYTES) return -1;
+        }
+        if (!t->sd->nfields) n = 1;
+        n = up(n, a);
+        *align = a;
+        return n > CB_MAX_TYPE_BYTES ? -1 : n;
+    case TY_ARRAY:
+        n = cb_type_layout(t->elem, align);
+        if (n < 0 || n * t->count > CB_MAX_TYPE_BYTES) return -1;
+        return n * t->count;
+    default: *align = 4; return 4;
+    }
+}
+
+int cb_has_default(Type *t) {
+    while (t->kind == TY_ARRAY) t = t->elem;
+    if (t->kind != TY_STRUCT) return 0;
+    for (int i = 0; i < t->sd->nfields; i++)
+        if (t->sd->fields[i]->has_default || cb_has_default(t->sd->fields[i]->type)) return 1;
+    return 0;
+}
+
+static Type *base(Type *t) {
+    while (t->kind == TY_ARRAY || t->kind == TY_VECTOR) t = t->elem;
+    return t;
+}
+
+static const char *was_name(StructDecl *sd) { return sd->renamed_from ? sd->renamed_from->name : sd->name; }
+
+static Field *old_field(Program *p, StructDecl *od, StructDecl *sd, int k) {
+    const char *name = sd->fields[k]->name;
+    for (int i = 0; i < p->nrenames; i++)
+        if (p->renames[i]->owner && p->renames[i]->type_index == sd->index && p->renames[i]->field_index == k) name = p->renames[i]->from;
+    return cb_find_field(od, name);
+}
+
+/* The bytes of an old value mean the same in the new type, element by element. */
+static int same_bytes(Type *o, Type *n) {
+    if (o->kind != n->kind) return 0;
+    switch (o->kind) {
+    case TY_ARRAY: return o->count == n->count && same_bytes(o->elem, n->elem);
+    case TY_VECTOR: return same_bytes(o->elem, n->elem);
+    case TY_PTR:
+        if (o->elem->kind == TY_VOID || n->elem->kind == TY_VOID || o->elem->kind == TY_BYTE || n->elem->kind == TY_BYTE) return 1;
+        return o->elem->kind == n->elem->kind && (o->elem->kind == TY_STRUCT ? !strcmp(o->elem->sd->name, was_name(n->elem->sd)) : same_bytes(o->elem, n->elem));
+    case TY_HANDLE: return !strcmp(o->sd->name, was_name(n->sd));
+    case TY_ENUM:
+        if (strcmp(o->ed->name, n->ed->name) || o->ed->n > n->ed->n) return 0;
+        for (int i = 0; i < o->ed->n; i++)
+            if (strcmp(o->ed->members[i], n->ed->members[i])) return 0;
+        return 1;
+    case TY_STRUCT: {
+        if (strcmp(o->sd->name, was_name(n->sd))) return 0;
+        if (o->sd->laid && n->sd->laid) return 1;       /* lay() has seen to it */
+        if (o->sd->nfields != n->sd->nfields || o->sd->laid || n->sd->laid || n->sd->migrate) return 0;
+        for (int i = 0; i < o->sd->nfields; i++)
+            if (strcmp(o->sd->fields[i]->name, n->sd->fields[i]->name) || !same_bytes(o->sd->fields[i]->type, n->sd->fields[i]->type)) return 0;
+        return 1;
+    }
+    default: return 1;
+    }
+}
+
+/* Without p->old this is the look at a change before its migration is read (compile.c): what does not fit is said the second time. */
+#define REFUSE(p, ...) do { if ((p)->old) diag(__VA_ARGS__); (p)->own_layout = 1; } while (0)
+
+/* the places the C compiler would give the fields; returns where the last ends */
+static int64_t natural(StructDecl *sd, int64_t *align) {
+    int64_t end = 0, a;
+    *align = 1;
+    for (int k = 0; k < sd->nfields; k++) {
+        int64_t n = cb_type_layout(sd->fields[k]->type, &a);
+        if (a > *align) *align = a;
+        sd->fields[k]->at = up(end, a);
+        end = sd->fields[k]->at + n;
+    }
+    return end;
+}
+
+static void lay(Program *p, StructDecl *sd) {
+    if (sd->laid) return;
+    for (int k = 0; k < sd->nfields; k++) {
+        Type *b = base(sd->fields[k]->type);
+        if (b->kind == TY_STRUCT) lay(p, b->sd);
+    }
+    if (!sd->pointed) return;
+    int64_t align, end = natural(sd, &align);
+    if (end >= SPARE_MIN) {
+        if (align < 8) align = 8;
+        sd->size = up(end + (end / 8 > 16 ? end / 8 : 16), align);
+    } else sd->size = end ? up(end, align) : 1;
+    sd->used = end;
+    sd->align = (int)align;
+    sd->laid = 1;
+
+    StructDecl *od = p->running && p->running->pointers ? cb_find_struct(p->running, was_name(sd)) : NULL;
+    if (!od || !od->laid) return;
+    if (sd->migrate) REFUSE(p, sd->migrate->loc, "migrate %s: something may point to a %s, so those that exist stay as they are and cannot be visited", sd->name, sd->name);
+    if (sd->size != od->size || sd->align != od->align || sd->used != od->used) p->own_layout = 1;
+    sd->size = od->size;
+    sd->align = od->align;
+    sd->used = od->used;
+    for (int k = 0; k < sd->nfields; k++) {
+        Field *f = sd->fields[k], *of = old_field(p, od, sd, k);
+        int64_t at = f->at;
+        if (!of) { f->at = -1; continue; }
+        if (!same_bytes(of->type, f->type))
+            REFUSE(p, f->loc, "%s.%s cannot change from %s to %s while the program runs: something may point to a %s, so those that exist stay as they are. Give the field another name, or start the program again",
+                   sd->name, f->name, type_str(of->type), type_str(f->type), sd->name);
+        f->at = of->at;
+        if (f->at != at) p->own_layout = 1;
+    }
+    for (int k = 0; k < sd->nfields; k++) {
+        Field *f = sd->fields[k];
+        if (f->at >= 0) continue;
+        int64_t a, n = cb_type_layout(f->type, &a), at = up(sd->used, a);
+        p->own_layout = 1;
+        if (a > sd->align || at + n > sd->size) {
+            REFUSE(p, f->loc, "%s.%s does not fit into the %s structs that exist: something may point to them, so they stay as they are, with %lld bytes to spare, and this takes %lld. Start the program again for it",
+                   sd->name, f->name, sd->name, (long long)(sd->size - sd->used), (long long)n);
+            at = 0;
+        } else if (sd->uncleared || od->uncleared)
+            REFUSE(p, f->loc, "%s.%s cannot be added while the program runs: memory that did not come from `new` is used as %s structs (%s:%d), and there the new field could start as anything",
+                   sd->name, f->name, sd->name, sd->uncleared_at.file ? sd->uncleared_at.file : "in the running program", sd->uncleared_at.line);
+        else if (f->has_default || cb_has_default(f->type))
+            REFUSE(p, f->loc, "%s.%s starts as zero in the %s structs that exist: it cannot have a default when it is added while the program runs", sd->name, f->name, sd->name);
+        f->at = at;
+        if (at + n > sd->used) sd->used = at + n;
+    }
+    sd->uncleared |= od->uncleared;
+}
+
+static void lay_globals(Program *p) {
+    StructDecl *st = p->state, *os = p->running && p->running->pointers ? p->running->state : NULL;
+    int64_t align, end = natural(st, &align);
+    st->laid = 1;
+    st->align = 16;
+    if (os) {
+        if (p->running->state_used != end) p->own_layout = 1;
+        end = p->running->state_used;
+        for (int k = 0; k < st->nfields; k++) {
+            Field *f = st->fields[k], *of = old_field(p, os, st, k);
+            int64_t a, n = cb_type_layout(f->type, &a), at = f->at;
+            int64_t on = of ? cb_type_layout(of->type, &a) : 0;
+            cb_type_layout(f->type, &a);
+            if (of && on == n && of->at % a == 0 && same_bytes(of->type, f->type)) f->at = of->at;
+            else {
+                if (of && of->pinned)
+                    REFUSE(p, f->loc, "global '%s' cannot change from %s to %s while the program runs: something may point to it, so it stays as it is. Use another name, or start the program again",
+                           f->name, type_str(of->type), type_str(f->type));
+                f->at = up(end, a);
+                end = f->at + n;
+            }
+            if (f->at != at) p->own_layout = 1;
+        }
+    }
+    st->used = p->state_used = end;
+    st->size = up(end ? end : 1, 16);
+    if (st->size > CB_MAX_TYPE_BYTES) REFUSE(p, st->nfields ? st->fields[0]->loc : st->loc, "the globals this program had since it started take more than %lld MB: start it again", (long long)(CB_MAX_TYPE_BYTES >> 20));
+}
+
+void cb_layout(Program *p) {
+    Program *was = p->running && p->running->pointers ? p->running : NULL;
+    for (int i = 0; i < p->nstructs; i++) {
+        StructDecl *sd = p->structs[i], *od = was ? cb_find_struct(was, was_name(sd)) : NULL;
+        if ((sd->viewed && p->view_pointers) || (od && od->laid)) sd->pointed = 1;
+    }
+    for (int k = 0; k < p->state->nfields; k++) {
+        Field *f = p->state->fields[k], *of = was ? old_field(p, was->state, p->state, k) : NULL;
+        if ((f->viewed && p->view_pointers) || (of && of->pinned)) f->pinned = 1;
+        Type *b = base(f->type);
+        if (f->pinned && b->kind == TY_STRUCT) b->sd->pointed = 1;
+    }
+    for (int more = 1; more; ) {        /* what lies in a struct that stays, stays */
+        more = 0;
+        for (int i = 0; i < p->nstructs; i++)
+            for (int k = 0; p->structs[i]->pointed && k < p->structs[i]->nfields; k++) {
+                Type *b = base(p->structs[i]->fields[k]->type);
+                if (b->kind == TY_STRUCT && !b->sd->pointed) more = b->sd->pointed = 1;
+            }
+    }
+    for (int i = 0; i < p->nstructs; i++) lay(p, p->structs[i]);
+    lay_globals(p);
+}
