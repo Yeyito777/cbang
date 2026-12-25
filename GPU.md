@@ -46,9 +46,14 @@ queue and compatible surface. SDL can display a copied frame otherwise.
 
 ## Reusing WGSL stages
 
-Native graphics builds keep successful validation results and translated
-stages between launches. The driver still creates the device's libraries
-and pipelines. CUDA kernels use their own compiler.
+Vulkan builds keep successful validation results and translated stages
+between launches. The driver still creates the device's libraries and
+pipelines. CUDA kernels use their own compiler.
+
+Metal builds use the original translator path by default. The adapter
+is untested on macOS. To include it for testing, build with
+`make METAL_STAGE_CACHE=1`. Runtime cache settings only affect backends
+built with stage reuse.
 
 The default directory is `$XDG_CACHE_HOME/cbang/stages`, or
 `$HOME/.cache/cbang/stages`. Setting `CBANG_CACHE=DIR` puts the stages
@@ -69,11 +74,13 @@ The key includes a SHA-256 digest covering all the WGSL passed to the
 translator, including assembled sources, selected entry points and patched
 constants. Validation and each target stage have distinct keys. The keys
 also cover the C! version, linked translator archive, host interface and
-graphics code, backend, device, driver and device features. On Metal they
-include the OS build and math policy. Reuse is disabled if neither
+graphics code, backend, device, driver and device features. Vulkan keys
+include the vendor and device IDs, API and driver versions, and the device,
+driver and pipeline cache UUIDs. Metal keys include the OS build and math
+policy. Reuse is disabled if neither
 `sha256sum` nor `shasum` could identify the build at link time.
 
-On macOS the holder uses CommonCrypto for SHA-256. A Linux build with
+The optional Metal adapter uses CommonCrypto for SHA-256. A Linux build with
 OpenSSL 3 headers can load `libcrypto.so.3` when it opens the cache.
 The built-in SHA-256 works without either and uses the same records.
 

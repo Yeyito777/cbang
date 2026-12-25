@@ -1,6 +1,7 @@
 #!/bin/sh
 # CPU only. Run from the source root.
 set -eu
+if [ "$(uname -s)" = Darwin ] && [ "${METAL_STAGE_CACHE:-0}" != 1 ]; then exit 0; fi
 d=$(mktemp -d /tmp/cbang-stages.XXXXXX)
 trap 'rm -rf "$d"' EXIT
 mkdir -m 700 "$d/program" "$d/cache"

@@ -629,6 +629,22 @@ static int open_device(VkPhysicalDevice candidate, int rank) {
     return 1;
 }
 
+/* Use only fixed-width properties. In particular, the pNext chains
+ * and their padding are never part of the on-disk identity. */
+static void open_stage_cache(void) {
+    VkPhysicalDeviceIDProperties uuid = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+    VkPhysicalDeviceProperties2 p = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &uuid };
+    vkGetPhysicalDeviceProperties2(phys, &p);
+    uint32_t ids[] = { props.vendorID, props.deviceID, props.driverVersion, props.apiVersion };
+    unsigned char key[sizeof ids + 3 * VK_UUID_SIZE + sizeof features];
+    memcpy(key, ids, sizeof ids);
+    memcpy(key + sizeof ids, uuid.deviceUUID, VK_UUID_SIZE);
+    memcpy(key + sizeof ids + VK_UUID_SIZE, uuid.driverUUID, VK_UUID_SIZE);
+    memcpy(key + sizeof ids + 2 * VK_UUID_SIZE, props.pipelineCacheUUID, VK_UUID_SIZE);
+    memcpy(key + sizeof ids + 3 * VK_UUID_SIZE, &features, sizeof features);
+    cb_stage_open(cb_program_dir(), CB_SPV, key, sizeof key);
+}
+
 static int gpu_start(void) {
     if (state) return state == 1 && !lost;
     state = -1;
@@ -652,13 +668,7 @@ static int gpu_start(void) {
             for (int rank = 0; rank < 3; rank++)
                 for (uint32_t i = 0; i < n; i++) if (open_device(gpus[i], rank)) {
                     if (make_canvas(canvas_w, canvas_h)) return 0;
-                    /* No pointers or unspecified padding in the device key. */
-                    uint32_t id[4 + VK_UUID_SIZE / 4 + sizeof features / 4] = {
-                        props.vendorID, props.deviceID, props.driverVersion, props.apiVersion
-                    };
-                    memcpy(id + 4,props.pipelineCacheUUID,VK_UUID_SIZE);
-                    memcpy(id + 4 + VK_UUID_SIZE / 4,&features,sizeof features);
-                    cb_stage_open(cb_program_dir(),CB_SPV,id,sizeof id);
+                    open_stage_cache();
                     state = 1;
                     return 1;
                 }

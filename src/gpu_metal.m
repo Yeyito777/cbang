@@ -5,7 +5,13 @@
 #include "rt.h"
 #include "floor.h"
 #include "queue.h"
+#ifdef CB_METAL_STAGE_CACHE
 #include "stage_cache.h"
+#else
+#include "gpu_shader.h"
+#define cb_stage_validate cb_shader_validate
+#define cb_stage_translate cb_shader_translate
+#endif
 #import <Metal/Metal.h>
 #import <dispatch/dispatch.h>
 #import <QuartzCore/CABase.h>
@@ -233,6 +239,7 @@ static int make_canvas(int w, int h) {
     return 0;
 }
 
+#ifdef CB_METAL_STAGE_CACHE
 /* Device drivers ship with macOS. Include its build, the device and
  * its thread limits, and the same math policy as compile_stage. */
 static void open_stage_cache(void) {
@@ -247,6 +254,7 @@ static void open_stage_cache(void) {
         if (n > 0 && (size_t)n < sizeof key) cb_stage_open(cb_program_dir(),CB_MSL,key,(size_t)n);
     }
 }
+#endif
 
 static int gpu_start(void) {
     if (state) return state == 1 && !lost;
@@ -268,7 +276,9 @@ static int gpu_start(void) {
         }
         [d release];
         if (make_canvas(canvas_w,canvas_h)) return 0;
+#ifdef CB_METAL_STAGE_CACHE
         open_stage_cache();
+#endif
         state = 1;
         return 1;
     }
@@ -2529,7 +2539,9 @@ static void g_restart(void) {
 static void g_shutdown(void) {
     if (state == -2) return;
     state = -2;
+#ifdef CB_METAL_STAGE_CACHE
     cb_stage_close();
+#endif
     gpu_prepare_begin();
     reset();
     surface_ok = 0;

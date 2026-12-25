@@ -47,6 +47,7 @@ HDR = src/cccache.h src/cinc.h src/cfront.h src/clayout.h src/cfiles.h src/nativ
 # The direct graphics drivers share Naga for validated WGSL translation.
 # CUDA compute uses the dynamically loaded driver API and needs no SDK.
 NATIVE ?= auto
+METAL_STAGE_CACHE ?= 0
 ENABLED := $(NATIVE)
 ifeq ($(NATIVE),auto)
 ifeq ($(UNAME_S),Darwin)
@@ -57,16 +58,27 @@ endif
 endif
 ifneq ($(filter 1 yes,$(ENABLED)),)
 FEATURES += -DCB_NATIVE_GPU
-HDR += src/gpu_shader.h src/gpu_draw.h src/movie_common.h src/stage_cache.h scripts/stage-id.sh
+HDR += src/gpu_shader.h src/gpu_draw.h src/movie_common.h
+ifeq ($(UNAME_S),Darwin)
+STAGE_CACHE := $(METAL_STAGE_CACHE)
+else
+STAGE_CACHE := 1
+endif
+ifeq ($(STAGE_CACHE),1)
+HDR += src/stage_cache.h scripts/stage-id.sh
 SRC += src/stage_cache.c
 STAGE_ID = -DCB_STAGE_BUILD='"$(shell sh scripts/stage-id.sh $(SHADER_LIB) src/gpu_shader.h src/stage_cache.[ch] src/cbang.h src/gpu_vulkan.c src/gpu_metal.m)"'
+endif
 SHADER_LIB = build/translator/release/libcbshader.a
 LIBS := $(SHADER_LIB) $(LIBS)
 ifeq ($(UNAME_S),Darwin)
 SRC += src/gpu_metal.m
 HDR += src/movie.h
 LIBS += -framework AVFoundation -framework CoreMedia -framework CoreVideo
-FEATURES += -fblocks -DCB_STAGE_COMMONCRYPTO
+FEATURES += -fblocks
+ifeq ($(METAL_STAGE_CACHE),1)
+FEATURES += -DCB_METAL_STAGE_CACHE -DCB_STAGE_COMMONCRYPTO
+endif
 LIBS += -framework Metal -framework QuartzCore -framework CoreGraphics
 else
 SRC += src/gpu_vulkan.c
