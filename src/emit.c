@@ -1321,8 +1321,9 @@ typedef struct { int from, to; size_t size; } Run;
 /* Functions up to this many bytes of C are copied into each piece that calls
  * them. On AnyCraft (Nov 2026, 18k functions, 12 pieces, gcc, instructions a
  * tick against one piece): no copies +8-10%, 2 KB +1-3%, 6 KB -0.5..+0.6%,
- * 12 KB +0.6..+1.5% and a third more compile work. */
-#define DUP_MAX 6144
+ * 12 KB +0.6..+1.5% and a third more compile work. That C had longer names
+ * for its variables: the same functions are 0.87 of the size since. */
+#define DUP_MAX 5400
 static int cmp_run_size(const void *a, const void *b) {
     const Run *x = a, *y = b;
     if (x->size != y->size) return x->size < y->size ? 1 : -1;

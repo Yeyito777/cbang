@@ -2987,7 +2987,10 @@ done
 echo
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ] || exit 1
-CBANG="$CB" sh tests/features.sh
-CBANG="$CB" sh tests/cfiles.sh
-CBANG="$CB" sh tests/tables.sh
-CBANG="$CB" sh tests/wakes.sh
+also() { "$@" || { FAIL=$((FAIL + 1)); echo "FAIL: $*"; }; }
+export CBANG="$CB"
+also sh tests/features.sh
+for each in cfiles tables wakes light; do also sh "tests/$each.sh"; done
+# all that a light build says in another way: memory that moves, pointers, workers, tables
+for each in migrations pointers islands generics modules recovery tables; do also env CBANG_LIGHT=1 sh "tests/$each.sh"; done
+[ "$FAIL" -eq 0 ]

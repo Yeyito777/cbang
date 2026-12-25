@@ -321,5 +321,14 @@ holder. The compiler rejects what the rules forbid and writes every check into
 the C it emits. The emitted C must never rely on C undefined behaviour, or the
 C compiler's optimiser could silently break the guarantee.
 
+Compiling that C is nearly all the work of a build. What a function's C says
+about the rest of the program is a name wherever that costs nothing, and its
+own numbers begin at 1, so that a change elsewhere leaves its text alone. In
+[light builds](LANGUAGE.md#changing-a-running-program) places in memory,
+pools and lines are names too, which the library's tables define and the code
+reads: a load more here and there, and a piece of C is the same text in every
+program that has it. What was compiled is kept by the hash of everything it
+was made from, never by time or file name (`src/cccache.c`).
+
 See [LANGUAGE.md](LANGUAGE.md) for the language as implemented and
 [README.md](README.md) for what exists today.
