@@ -753,7 +753,7 @@ static int type_eq(Type *a, Type *b);
 static int type_eq(Type *a, Type *b) {
     if (a->kind != b->kind) return 0;
     switch (a->kind) {
-    case TY_STRUCT: case TY_HANDLE: return a->sd == b->sd;
+    case TY_STRUCT: case TY_HANDLE: return a->sd == b->sd || (a->sd->vector && b->sd->vector && !strcmp(a->sd->vector, b->sd->vector));
     case TY_ENUM: return a->ed == b->ed;
     case TY_ARRAY: return a->count == b->count && type_eq(a->elem, b->elem);
     case TY_SLICE: case TY_PTR: return a->readonly == b->readonly && a->one == b->one && type_eq(a->elem, b->elem);
@@ -1367,6 +1367,16 @@ static Type *check_call(Expr *e, int cov) {
         v->readonly = t->readonly;
         e->special = SP_VIEW;
         return v;
+    }
+    if (!strcmp(e->name, "text") && e->nargs == 1 && !find_func(e->name) && !cinc_name(P, e->loc, e->name)) {
+        static const Builtin b = { "text", "sp", "cb_text(%s)", .pure = 1 };
+        only_unsafe(e->loc, "text(p)");
+        cx(e->args[0], cov);
+        Type *t = decay(&e->args[0]);
+        if (t->kind == TY_BAD) return &t_bad;
+        if (t->kind != TY_PTR || (t->elem->kind != TY_BYTE && t->elem->kind != TY_SBYTE)) { diag(e->loc, "text(p) takes a pointer to bytes that end with a zero, not %s", type_str(t)); return &t_bad; }
+        e->bi = &b;
+        return &v_text;
     }
     if (!strcmp(e->name, "print")) {
         if (F && F->is_migrate) diag(e->loc, "migrate cannot call print");

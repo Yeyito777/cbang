@@ -62,6 +62,24 @@ static StructDecl *struct_of(Program *p, const CTag *g) {
     return sd;
 }
 
+/* A vector is a struct without members: it can be held, copied and passed, and what to do with it C's functions say.
+ * `name`: the typedef's; without one it is spelled out. */
+static StructDecl *vector_of(Program *p, const CTy *t, const char *name) {
+    const char *is = xfmt("%lld %d", (long long)cf_sizeof((CTy *)t), t->base->kind == K_LLONG ? K_LONG : t->base->kind == K_ULLONG ? K_ULONG : t->base->kind);
+    const char *key = name ? name : cf_spell((CTy *)t, "");
+    StructDecl *sd = key ? nmap_get(&p->ctypes, xfmt("vector %s", key)) : NULL;
+    if (sd || !key) return sd;
+    sd = xalloc(sizeof *sd);
+    sd->name = sd->c_key = xstrdup(key);
+    sd->vector = is;
+    sd->index = -1;
+    sd->laid = 1;
+    sd->size = sd->used = cf_sizeof((CTy *)t);
+    sd->align = cf_alignof((CTy *)t);
+    nmap_put(&p->ctypes, xfmt("vector %s", key), sd);
+    return sd;
+}
+
 static int kind_of(const CTy *t) {
     switch (t->kind) {
     case K_VOID: return TY_VOID;
@@ -113,6 +131,10 @@ static Type *type_of(Program *p, const CTy *t) {
         r->kind = TY_STRUCT;
         r->sd = struct_of(p, t->tag);
         return r;
+    case K_VECTOR:
+        r->sd = vector_of(p, t, NULL);
+        r->kind = r->sd ? TY_STRUCT : TY_COTHER;
+        return r;
     default:
         r->kind = kind_of(t);
         return r;
@@ -129,7 +151,8 @@ int cinc_same(Type *t, const void *cty) {
     case K_ARRAY: return t->kind == TY_ARRAY && t->count == c->len && cinc_same(t->elem, c->base);
     case K_STRUCT: case K_UNION: return t->kind == TY_STRUCT && t->sd->c_key;       /* or C! has given the name its struct */
     case K_CHAR: case K_LLONG: case K_ULLONG: case K_ENUM: case K_BOOL: return 0;
-    case K_VECTOR: case K_LDOUBLE: case K_COMPLEX: case K_INT128: case K_UINT128: case K_F16: case K_F128: case K_VALIST: return t->kind == TY_COTHER;
+    case K_VECTOR: return t->kind == TY_STRUCT && t->sd->vector;
+    case K_LDOUBLE: case K_COMPLEX: case K_INT128: case K_UINT128: case K_F16: case K_F128: case K_VALIST: return t->kind == TY_COTHER;
     default: return t->kind == kind_of(c);
     }
 }
@@ -168,6 +191,7 @@ static void members(Program *p, StructDecl *sd, const CTag *g, int64_t base) {
 }
 
 int cinc_open(Program *p, Loc at, StructDecl *sd) {
+    if (sd->vector) return 1;
     CInc *inc = cinc_at(p, at);
     const CTag *g = inc ? nmap_get(&inc->types, sd->c_key) : NULL;
     if (!g) {
@@ -223,6 +247,7 @@ static CName *symbol(Program *p, CInc *inc, CName *n, CSym *s) {
         n->kind = CN_TYPE;
         n->type = type_of(p, s->ty);
         n->type->name = n->name;
+        if (s->ty->kind == K_VECTOR) n->type->sd = vector_of(p, s->ty, n->name);
         return n;
     case S_ENUMC:
         n->kind = CN_INT;
@@ -425,6 +450,23 @@ static int fits(Type *t, Type *c) {         /* one bit pattern, one meaning */
     }
 }
 
+/* Do f's parameters from i on fit C's from k on? A view is a pointer and a length, or C's text, `const char *`, by itself. */
+static int params_fit(Func *f, int i, const Type *c, const CTy *ct, int k) {
+    if (i == f->nparams) return k == c->nparams;
+    Var *v = f->params[i];
+    Type *t = v->type, *to = k < c->nparams ? c->params[k] : NULL;
+    if (!to) return 0;
+    v->is_text = 0;
+    if (t->kind != TY_SLICE) return fits(t, to) && params_fit(f, i + 1, c, ct, k + 1);
+    if (to->kind != TY_PTR || !fits(t->elem, to->elem) || (!t->readonly && to->readonly)) return 0;
+    if (t->one) return params_fit(f, i + 1, c, ct, k + 1);
+    Type *n = k + 1 < c->nparams ? c->params[k + 1] : NULL;
+    if (n && (n->kind == TY_INT || n->kind == TY_UINT || n->kind == TY_LONG || n->kind == TY_ULONG) && params_fit(f, i + 1, c, ct, k + 2)) return 1;
+    const CTy *text = ct->params[k];
+    if (text->kind != K_PTR || text->base->kind != K_CHAR || !(text->base->qual & Q_CONST) || !params_fit(f, i + 1, c, ct, k + 1)) return 0;
+    return v->is_text = 1;
+}
+
 void cinc_export(Program *p, Func *f) {
     const CSym *s = proto_of(p, f);
     int ordinary = !f->is_unsafe;
@@ -442,20 +484,9 @@ void cinc_export(Program *p, Func *f) {
     unit = cinc_at(p, f->loc)->unit;
     if (s->body || s->inl) { diag(f->loc, "%s is written in the header already", s->id->s); return; }
     Type *c = type_of(p, s->ty);
-    int k = 0, ok = !c->variadic && fits(f->ret, c->elem);
-    for (int i = 0; ok && i < f->nparams; i++) {
-        Type *t = f->params[i]->type;
-        if (t->kind == TY_SLICE && t->one) {
-            ok = k < c->nparams && c->params[k]->kind == TY_PTR && fits(t->elem, c->params[k]->elem) && (t->readonly || !c->params[k]->readonly);
-            k++;
-        } else if (t->kind == TY_SLICE) {
-            ok = k + 1 < c->nparams && c->params[k]->kind == TY_PTR && fits(t->elem, c->params[k]->elem) && (t->readonly || !c->params[k]->readonly) &&
-                 (c->params[k + 1]->kind == TY_INT || c->params[k + 1]->kind == TY_UINT || c->params[k + 1]->kind == TY_LONG || c->params[k + 1]->kind == TY_ULONG);
-            k += 2;
-        } else ok = k < c->nparams && fits(t, c->params[k++]);
-    }
+    int ok = !c->variadic && fits(f->ret, c->elem) && params_fit(f, 0, c, s->ty, 0);
     if (c->variadic && s->ty->vararg) diag(f->loc, "%s takes `...`, which a C! function cannot", s->id->s);
-    else if (!ok || k != c->nparams) diag(f->loc, "%s is not what C has been told: `%s`", f->name, shown(s));
+    else if (!ok) diag(f->loc, "%s is not what C has been told: `%s`", f->name, shown(s));
 }
 
 /* `const char *a0, size_t a1`: for one that a header declares its own types, so that both say the same */

@@ -622,6 +622,11 @@ static inline int32_t cb_copy(CbCtx *c, CbSlice dst, CbSlice src, size_t elem) {
     memmove(dst.p, src.p, (size_t)n * elem);
     return (int32_t)n;
 }
+/* C's text as a view: up to its zero, empty for NULL */
+static inline CbSlice cb_text(const void *p) {
+    size_t n = p ? strlen((const char *)p) : 0;
+    return (CbSlice){ (void *)(uintptr_t)p, n > 0x40000000 ? 0x40000000 : (uint32_t)n };
+}
 /* length of the text in a byte view: up to the first zero byte */
 static inline int cb_textlen(CbSlice s) {
     const uint8_t *p = (const uint8_t *)s.p;

@@ -122,6 +122,7 @@ struct StructDecl {
     int64_t size, used;     /* used: the end of all it ever held; from there to size are zeros */
     int align;
     Loc uncleared_at;
+    const char *vector;     /* a vector of C's (__m128i): its bytes and elements; those that agree in it are one type */
     const char *c_name;     /* C knows it by this name, and nothing else of it */
     Func *migrate;
     StructDecl *renamed_from;
@@ -153,6 +154,7 @@ struct Var {
     int is_ref;             /* migrate's old/new: emitted as (*name) */
     int readonly;
     int par_level;          /* how many parallel bodies enclose its declaration */
+    int is_text;            /* an export's view that C gives as `const char *` alone */
     int is_param;           /* index + 1 among the function's parameters */
     int assigned;           /* reassigned somewhere after its declaration */
     Loc loc;
