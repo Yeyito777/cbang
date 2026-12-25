@@ -42,3 +42,44 @@ static int spends(Func *f) {
 }
 
 int cb_spends_only_rounds(Stmt *loop) { return !in_expr(loop->e) && !in_stmt(loop->step) && !in_stmt(loop->then); }
+
+/* ---------- what a call may free, and whether anything may happen in it ---------- */
+static Func *G;
+static uint64_t *own;
+static void see_expr(Expr *e) {
+    if (!e) return;
+    see_expr(e->a); see_expr(e->b); see_expr(e->c);
+    for (int i = 0; i < e->nargs; i++) see_expr(e->args[i]);
+    if (e->kind == EX_CALLP || e->kind == EX_DEREF || e->via_ptr || (e->kind == EX_CALL && (e->special == SP_MACRO || (e->fn && e->fn->is_extern)))) G->wild = 1;
+}
+static void see_stmt(Stmt *s) {
+    if (!s) return;
+    if (s->kind == ST_BLOCK && s->is_unsafe) G->wild = 1;
+    if (s->kind == ST_FREE && s->e->type && s->e->type->kind == TY_HANDLE) own[s->e->type->sd->index >> 6] |= 1ull << (s->e->type->sd->index & 63);
+    see_expr(s->e); see_expr(s->lhs); see_expr(s->range_end);
+    see_stmt(s->init); see_stmt(s->step); see_stmt(s->then); see_stmt(s->els); see_stmt(s->catch_block);
+    for (int i = 0; i < s->nbody; i++) see_stmt(s->body[i]);
+    for (int i = 0; i < s->ninits; i++) see_expr(s->inits[i]);
+    for (int i = 0; i < s->ncases; i++) for (int k = 0; k < s->cases[i]->nbody; k++) see_stmt(s->cases[i]->body[k]);
+}
+void cb_facts(Program *p) {
+    int words = p->nstructs / 64 + 1;
+    for (int i = 0; i < p->nfuncs; i++) {
+        G = p->funcs[i];
+        G->frees = own = xalloc(sizeof *own * (size_t)words);
+        if (G->is_extern || G->is_unsafe) G->wild = 1;
+        see_stmt(G->body);
+    }
+    for (int changed = 1; changed;) {
+        changed = 0;
+        for (int i = 0; i < p->nfuncs; i++) {
+            Func *f = p->funcs[i];
+            for (int k = 0; k < f->ncallees; k++) {
+                Func *g = f->callees[k];
+                if (g->wild && !f->wild) f->wild = changed = 1;
+                for (int w = 0; w < words && g->frees; w++)
+                    if (g->frees[w] & ~f->frees[w]) { f->frees[w] |= g->frees[w]; changed = 1; }
+            }
+        }
+    }
+}

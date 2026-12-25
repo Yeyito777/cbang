@@ -435,6 +435,7 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
      * always built, so what built before still builds. */
 again:
     retry_whole = 0;
+    cb_prove(p);
     char *c_src = cb_emit_units(p, res->code_hash, res->source_hash, schema_hash, changed ? from_schema : "", jobs, unit_min);
     if (cfiles && !*c_link) {
         for (int i = 0; i < p->nincs; i++) if (p->incs[i]->text.n && cfb_add(cfiles, p->incs[i]->path, p->incs[i]->text.p, (Loc){ p->incs[i]->file, 1, 1 })) return -1;
@@ -570,5 +571,6 @@ char *cb_emit_only(const char *dir) {
     if (!p) return NULL;
     cb_check(p, main_path);
     if (cb_nerrors) return NULL;
+    cb_prove(p);
     return cb_emit(p, "debug", "debug", "debug", "");
 }

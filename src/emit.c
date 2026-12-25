@@ -85,6 +85,7 @@ static const char *fname(void) { return F->name; }
 
 /* A loop in which only rounds spend the budget (its own and those of loops in it) holds it in a local, __left:
  * counting a round is then not a load and a store. It is given back wherever the loop is left. */
+static int in_parallel;         /* in the body of a parallel statement, a function of its own */
 static int held;                /* 1 + how many failure targets there were where that loop began, or 0 */
 static const char *give_back(void) { return held ? "c->budget = __left; " : ""; }
 
@@ -389,6 +390,13 @@ static void emit_call(Expr *e) {
     if (e->bi) {
         /* a floor call; the fallible ones return an Error code */
         const Builtin *b = e->bi;
+        if (e->safe) {          /* get_int and its like, from a place inside */
+            int put = b->name[0] == 'p', real = !strcmp(b->name + 4, "float");
+            O("%scb_%s_%s(__a%d_0, __a%d_1", real && !put ? "cb_bits_float(" : "", strcmp(b->name + 4, "short") ? "int" : "short", put ? "to" : "at", id, id);
+            if (put) O(real ? ", cb_float_bits(__a%d_2)" : ", __a%d_2", id);
+            O("%s); })", real && !put ? ")" : "");
+            return;
+        }
         int has_ret = b->sig[0] != 'v';
         const char *comma = e->nargs ? ", " : "";
         /* most are entries in the holder's table; a few are helpers compiled into the program itself */
@@ -421,7 +429,7 @@ static void emit_call(Expr *e) {
         int edge[2] = { calls_from, fn->index };
         PUSH(call_edges, ncall_edges, edge[0]);
         PUSH(call_edges, ncall_edges, edge[1]);
-        if (nloops) fn->in_loop = 1;
+        if (nloops) fn->in_loop++;
     } else if (calls_from >= 0) call_unknown = 1;
     if (fn->is_unsafe) {
         if (to_c(fn->ret)) O("(%s)", ctype(fn->ret));
@@ -507,7 +515,7 @@ static void emit_binary(Expr *e) {
         O("((int64_t)(%s - %s))", x, y);
     } else if (!is_int) {
         O("(%s %s %s)", x, op, y);     /* float + - * / */
-    } else emit_integer(ta, op[0], x, y, e->loc.line, e->unchecked);
+    } else emit_integer(ta, op[0], x, y, e->loc.line, e->unchecked || e->safe);
     O("; })");
 }
 
@@ -549,7 +557,7 @@ static void ee(Expr *e) {
         O("; int32_t __t%d = ", id);
         if (e->c) ee(e->c); else O("(int32_t)__v%d.n", id);
         O("; ");
-        if (!e->unchecked) {
+        if (!e->unchecked && !e->safe) {
             O("if ((uint32_t)__f%d > (uint32_t)__t%d || (uint32_t)__t%d > __v%d.n) ", id, id, id, id);
             raise("CB_E_BOUNDS", e->loc.line);
         }
@@ -589,6 +597,8 @@ static void ee(Expr *e) {
             O("(");
             ee(e->a);
             O(")%sf_%s", e->via_ptr ? "->" : ".", cb_cname(e->name));
+        } else if (e->safe) {
+            O("__o_%s->f_%s", vname(e->a->var), cb_cname(e->name));
         } else if (e->unchecked) {
             O("((%s *)cb_at(c, %d, ", sname(e->sd), e->sd->index);
             ee(e->a);
@@ -599,6 +609,7 @@ static void ee(Expr *e) {
             ee(e->a);
             O("; %s *__p%d = (%s *)cb_object(c, %d, __h%d, sizeof(%s)); if (!__p%d) ", sname(e->sd), id, sname(e->sd), e->sd->index, id, sname(e->sd), id);
             raise("CB_E_STALE", e->loc.line);
+            if (e->a->kind == EX_IDENT && e->a->ident_kind == ID_VAR && e->a->var->reused && !in_parallel) O(" __o_%s = __p%d;", vname(e->a->var), id);
             O(" __p%d; })).f_%s", id, cb_cname(e->name));
         }
         as_ours(e, own, 1, 0);
@@ -645,7 +656,7 @@ static void ee(Expr *e) {
             O("]");
             break;
         }
-        if (e->unchecked) {
+        if (e->unchecked || e->safe) {
             if (e->a->type->kind == TY_VECTOR) {
                 O("(*(%s)cb_vec_raw(&c->pools[%d], (uint32_t)", cdecl(e->type, "(*)"), e->a->type->storage);
                 ee(e->b);
@@ -839,7 +850,7 @@ static void emit_core(Stmt *s) {
         O("%s = ({ ", cur);
         if (tl->kind == TY_FLOAT || tl->kind == TY_DOUBLE) O("%s %c %s", cur, op, rhs);
         else if (tl->kind == TY_PTR) O("%s %c %s", cur, op, rhs);
-        else emit_integer(tl, op, cur, rhs, s->loc.line, s->is_unsafe);
+        else emit_integer(tl, op, cur, rhs, s->loc.line, s->is_unsafe || s->safe);
         O("; }); }");
         break;
     }
@@ -900,6 +911,8 @@ static void emit_parallel(Stmt *s) {
     ntgt = 0;
     tgt[ntgt++] = 0;
     nloops = 0;
+    int was_parallel = in_parallel;
+    in_parallel = 1;
     O("struct Env%d {\n", id);
     for (int i = 0; i < s->ncaps; i++) O("    %s;\n", cdecl(s->caps[i]->type, xfmt("l_%s_%d", s->caps[i]->name, s->caps[i]->id)));
     if (!s->ncaps) O("    char _empty;\n");
@@ -942,6 +955,7 @@ static void emit_parallel(Stmt *s) {
     out = save_out;
     ntgt = save_ntgt;
     nloops = save_nloops;
+    in_parallel = was_parallel;
     memcpy(tgt, save_tgt, sizeof tgt);
     memcpy(loops, save_loops, sizeof loops);
 
@@ -1489,6 +1503,7 @@ static void emit_body(Func *f) {
     } else {
         O(" {\n    int __e = 0;\n");
         if (!border || f->ctx & 1) O("    struct S_state *st = (struct S_state *)c->state; (void)st;\n");
+        for (int i = 0; i < f->nkept; i++) O("    %s *__o_%s = 0;\n", sname(f->kept[i]->type->sd), vname(f->kept[i]));
         if (by_pair(f)) O("    %s = %s;\n", cdecl(f->ret, "__rv"), f->ret->kind == TY_HANDLE ? "{ 0, 0 }" : "0");
         emit_received(f);
         if (f->recursive) {
@@ -1517,10 +1532,12 @@ static Loc loc_of(int i) { return i < P->nfuncs ? P->funcs[i]->loc : P->migrates
  * tick against one piece): no copies +8-10%, 2 KB +1-3%, 6 KB -0.5..+0.6%,
  * 12 KB +0.6..+1.5% and a third more compile work. */
 #define DUP_MAX 6144
-/* A function called in a loop, of up to this many bytes of C, is `inline`: gcc then weighs copying one into its
- * callers against a limit made for C, not for C with its checks written out. More is not faster (3000 was slower on
- * an interpreter) and costs compile time: st 1000 +6%, 3000 +15%. */
-#define INLINE_MAX 1000
+/* A function called in a loop is `inline` up to this many bytes of C, a larger one if only a few loops call it: gcc
+ * then weighs copying one into its callers against a limit made for C, not for C with its checks written out.
+ * (Dec 2026: 2500 for all of them costs st 12% more compile time.) */
+#define INLINE_MAX 700
+#define INLINE_FEW 2500
+static int is_inline(Func *f, size_t size) { return f->in_loop && (size <= INLINE_MAX || (size <= INLINE_FEW && f->in_loop <= 3)); }
 static int cmp_run_size(const void *a, const void *b) {
     const Run *x = a, *y = b;
     if (x->size != y->size) return x->size < y->size ? 1 : -1;
@@ -1729,7 +1746,7 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
         for (int i = 0; i < n; i++) {
             if (!ink[i] || (i < p->nfuncs && p->funcs[i]->is_extern)) continue;
             buf_putn(out, texts[i].p, sig_at[i]);
-            O("%s", external[i] ? "CB_FN " : p->funcs[i]->in_loop && texts[i].n <= INLINE_MAX ? "static inline " : "static ");
+            O("%s", external[i] ? "CB_FN " : is_inline(p->funcs[i], texts[i].n) ? "static inline " : "static ");
             buf_putn(out, texts[i].p + sig_at[i], texts[i].n - sig_at[i]);
         }
         out = &b;

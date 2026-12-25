@@ -143,7 +143,8 @@ typedef struct { const char *name; int code; Loc loc; } ErrorDecl;
 /* what stands between the braces of a constant table: a value, or a list for an array or a struct */
 typedef struct Init Init;
 struct Init { Loc loc; const char *field; Expr *at; Expr *e; Init **items; int n; int place; int64_t i; double f; };   /* `.field = `, `[at] = ` */
-typedef struct { const char *name; Type *type; Expr *value; Loc loc; int is_float; int64_t i; double f; int resolved, task_count; Init *table; } ConstDecl;
+typedef struct { const char *name; Type *type; Expr *value; Loc loc; int is_float; int64_t i; double f; int resolved, task_count; Init *table;
+                 int ranged; int64_t least, most; } ConstDecl;      /* prove.c: of the numbers in the table, if ranged is 1 */
 
 struct Var {
     const char *name;
@@ -154,6 +155,7 @@ struct Var {
     int par_level;          /* how many parallel bodies enclose its declaration */
     int is_param;           /* index + 1 among the function's parameters */
     int assigned;           /* reassigned somewhere after its declaration */
+    int reused;             /* prove.c: the address of its object is kept beside this handle */
     Loc loc;
 };
 
@@ -221,6 +223,7 @@ struct Expr {
     int unchecked;          /* unsafe code: no test before it; EX_CAST from a real number: as the machine does it */
     int hex;                /* EX_INT written 0x...: its bits, for an unsigned type */
     int static_ok;          /* EX_INDEX proven safe, ival stores its checked index */
+    int safe;               /* prove.c: its check cannot fail; EX_FIELD: the object's address is at hand */
     int is_alive;           /* EX_CALL alive(h) */
     int is_print;
     int special;            /* EX_CALL: SP_LEN, SP_COPY, SP_FILL */
@@ -253,6 +256,7 @@ struct Stmt {
     int is_try;
     int is_unsafe;          /* ST_BLOCK written `unsafe { }`; a loop in unsafe code, which spends no budget;
                              * ST_ASSIGN whose division is not tested */
+    int safe;               /* ST_ASSIGN: prove.c: the divisor is 1 or more */
     int phase_pct;           /* capped call in tick, 0 for ordinary statements */
     Expr **protected_globals;
     int nprotected;
@@ -267,6 +271,8 @@ struct Stmt {
     Expr *range_end;        /* parallel for (int i = a; i < END; i++) */
 };
 
+typedef struct { __int128 lo, hi; } Span128;
+
 struct Func {
     Module *module;
     Func *contract;         /* registry method implemented by this function */
@@ -280,7 +286,7 @@ struct Func {
     int is_extern;          /* a C function, with no body here */
     int variadic;           /* is_extern, declared with ... */
     const char *c_name;     /* is_extern, `= "free"`: what C calls it */
-    int in_loop;            /* emit.c: some call of it is in a loop */
+    int in_loop;            /* emit.c: how many calls of it are in a loop */
     int spends;             /* facts.c: a call of it uses the budget (0 unknown, 1 no, 2 yes) */
     int is_export;          /* C calls it, by its name without the module or through its address */
     int is_main;            /* is_export: only the program's own thread does, so it may use globals */
@@ -290,6 +296,11 @@ struct Func {
     int ctx;                /* bits: 1 it uses globals, 2 it wants a context (rt.h) of its call, to spend and to fail in */
     int through;            /* EX_CALLP: `c` is the type of the pointer */
     const void *c;          /* a function of C's, or an export a header declares: its CSym */
+    int entry;              /* prove.c: called from where it does not look, with anything */
+    Span128 *takes, gives;  /* prove.c: what its parameters (a view: its length) and its result can be */
+    Var **kept; int nkept;  /* prove.c: its reused handles */
+    int wild;               /* facts.c: unsafe code or C may run in a call of it */
+    uint64_t *frees;        /* facts.c: the structs whose objects a call may free, a bit each */
     int can_fail;           /* emit.c: an Error can leave it (0 unknown, 1 no, 2 yes) */
     int has_phase;
     int has_depth;
@@ -386,6 +397,10 @@ void cb_modules(Program *p);
 const char *cb_cname(const char *name);
 void cb_check(Program *p, const char *entry_file);
 void cb_effects(Program *p);
+int cb_writes(Func *f);         /* anything but its own locals? */
+int cb_writes_global(Func *f, const void *global);
+void cb_facts(Program *p);      /* wild and frees of every function */
+void cb_prove(Program *p);      /* leaves out checks that cannot fail; after cb_check, before cb_emit */
 int cb_spends_only_rounds(Stmt *loop);  /* does nothing in the loop use the budget but its rounds and those of loops in it? */
 char *cb_schema_text(Program *p);
 void cb_layout(Program *p);     /* where everything lies in a program whose memory holds pointers */

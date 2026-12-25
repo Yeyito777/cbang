@@ -540,6 +540,13 @@ static void any_thread(Func *f) {
     }
 }
 
+int cb_writes_global(Func *f, const void *global) { return !f->fx || set_has(f->fx->w, global_region((Field *)global)); }
+int cb_writes(Func *f) {
+    if (!f->fx || set_any(f->fx->w)) return 1;
+    for (int i = 0; i < f->nparams; i++) if (set_any(f->fx->pw[i])) return 1;
+    return 0;
+}
+
 void cb_effects(Program *p) {
     P = p;
     struct_base = xalloc(sizeof(int) * (size_t)(p->nstructs + 1));
