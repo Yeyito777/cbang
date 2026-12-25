@@ -205,8 +205,8 @@ enum { FX_READ = 1, FX_WRITE = 2 };
 
 /* A view chosen by ?: or catch can name more than one place. Carry the
  * access down to each root. The innermost index we pass on the way is
- * the first index into the global. Indexes within a part are relative to
- * its start, so only an index before the part can establish ownership. */
+ * the first index into the global. An index into a part is relative
+ * to its start, so keep it only when the part starts at zero. */
 static void fx_path(Expr *e, int access, Expr *index, Loc loc) {
     int region = -1;
     Origin o = ABS;
@@ -235,19 +235,20 @@ static void fx_path(Expr *e, int access, Expr *index, Loc loc) {
         fx_expr(e->b);
         return;
     case EX_PART:
-        fx_path(e->a, access, NULL, loc);
+        if (e->b && (e->b->kind != EX_INT || e->b->ival != 0)) index = NULL;
+        fx_path(e->a, access, index, loc);
         fx_expr(e->b);
         fx_expr(e->c);
         return;
     case EX_VIEW:
-        fx_path(e->a, access, NULL, loc);
+        fx_path(e->a, access, index, loc);
         return;
     case EX_TRY: case EX_CATCH: case EX_COND:
         if (e->type->kind == TY_SLICE) {
             if (e->kind == EX_COND) fx_expr(e->a);
-            else fx_path(e->a, access, NULL, loc);
-            if (e->b) fx_path(e->b, access, NULL, loc);
-            if (e->c) fx_path(e->c, access, NULL, loc);
+            else fx_path(e->a, access, index, loc);
+            if (e->b) fx_path(e->b, access, index, loc);
+            if (e->c) fx_path(e->c, access, index, loc);
             return;
         }
         /* fall through */

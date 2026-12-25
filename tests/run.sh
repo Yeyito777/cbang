@@ -393,6 +393,9 @@ int rows[64][2];
 int other[64][2];
 void tick() { parallel for (int i = 0; i < 64; i++) { try fill(i < 32 ? rows[i][:] : other[i][:], i); } }
 X
+par_accept "parallel: an unshifted view keeps the global index" <<'X'
+void tick() { parallel for (int i = 0; i < 64; i++) { try (i < 32 ? grid[:] : back[0:])[i] = i; } }
+X
 par_reject "parallel: a local array from outside" "cannot use the local array" <<'X'
 void tick() { int tmp[4]; parallel for (Body@ b in Body) { try b.n = tmp[0]; } }
 X
