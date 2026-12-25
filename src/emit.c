@@ -83,10 +83,16 @@ static const char *vname(Var *v) {
 
 static const char *fname(void) { return F->name; }
 
+/* A loop in which only rounds spend the budget (its own and those of loops in it) holds it in a local, __left:
+ * counting a round is then not a load and a store. It is given back wherever the loop is left. */
+static int held;                /* 1 + how many failure targets there were where that loop began, or 0 */
+static const char *give_back(void) { return held ? "c->budget = __left; " : ""; }
+
 static void jump(const char *code) {
-    int t = tgt[ntgt - 1];
-    if (t == 0) O("{ __e = %s; goto __out; }", code);
-    else O("{ __e%d = %s; goto __catch%d; }", t, code, t);
+    int t = tgt[ntgt - 1], leaves = 0;
+    for (int i = 0; i < held - 1; i++) if (tgt[i] == t) leaves = 1;
+    if (t == 0) O("{ __e = %s; %sgoto __out; }", code, leaves ? give_back() : "");
+    else O("{ __e%d = %s; %sgoto __catch%d; }", t, code, leaves ? give_back() : "", t);
 }
 
 static void raise(const char *code, int line) {
@@ -776,7 +782,14 @@ static void emit_default_init(Type *t, const char *lv) {
 }
 
 static void budget_check(int line) {
-    O("if (--c->budget < 0) { cb_raise(c, CB_E_BUDGET, \"%s\", %d); __e = CB_E_BUDGET; goto __out; }\n", fname(), line);
+    O("if (--%s < 0) { cb_raise(c, CB_E_BUDGET, \"%s\", %d); __e = CB_E_BUDGET; %sgoto __out; }\n", held ? "__left" : "c->budget", fname(), line, give_back());
+}
+
+static int hold(Stmt *loop) {
+    if (held || loop->is_unsafe || !cb_spends_only_rounds(loop)) return 0;
+    O("int64_t __left = c->budget;\n");
+    held = ntgt + 1;
+    return 1;
 }
 
 static void emit_core(Stmt *s) {
@@ -844,14 +857,14 @@ static void emit_core(Stmt *s) {
         } else if (s->e && F->ret->kind != TY_VOID) {
             O("{ %s = ", by_pair(F) ? "__rv" : "*__ret");
             ee(s->e);
-            O("; goto __out; }");
-        } else O("goto __out;");
+            O("; %sgoto __out; }", give_back());
+        } else O("{ %sgoto __out; }", give_back());
         break;
     case ST_FAIL: {
         int id = ++label;
         O("{ int32_t __f%d = ", id);
         ee(s->e);
-        O("; if (__f%d == 0) __f%d = CB_E_USER; cb_raise(c, __f%d, \"%s\", %d); __e = __f%d; goto __out; }", id, id, id, fname(), s->loc.line, id);
+        O("; if (__f%d == 0) __f%d = CB_E_USER; cb_raise(c, __f%d, \"%s\", %d); __e = __f%d; %sgoto __out; }", id, id, id, fname(), s->loc.line, id, give_back());
         break;
     }
     case ST_FREE: {
@@ -1004,6 +1017,7 @@ static void es(Stmt *s) {
         int id = ++label;
         O("{\n");
         if (s->kind == ST_FOR && s->init) es(s->init);
+        int holds = hold(s);
         O("for (;;) {\n");
         if (s->e) { O("if (!("); ee(s->e); O(")) goto __brk%d;\n", id); }
         loops[nloops++] = id;
@@ -1014,12 +1028,15 @@ static void es(Stmt *s) {
         O("__cont%d: ;\n", id);
         if (s->kind == ST_FOR && s->step) es(s->step);
         if (!s->is_unsafe) budget_check(s->loc.line);
-        O("}\n__brk%d: ;\n}\n", id);
+        O("}\n__brk%d: ;\n", id);
+        if (holds) { O("%s\n", give_back()); held = 0; }
+        O("}\n");
         return;
     }
     case ST_FOREACH: {
         int id = ++label;
         O("{\nCbPool *__pool%d = &c->pools[%d];\n", id, s->pool_sd->index);
+        int holds = hold(s);
         O("for (uint32_t __n%d = 0; __n%d < __pool%d->hi; __n%d++) {\n", id, id, id, id);
         O("if (!(__pool%d->gens[__n%d] & 1u)) continue;\n", id, id);
         O("CbHandle %s = { __n%d, __pool%d->gens[__n%d] };\n", vname(s->var), id, id, id);
@@ -1030,7 +1047,9 @@ static void es(Stmt *s) {
         nloops--;
         O("__cont%d: ;\n", id);
         if (!s->is_unsafe) budget_check(s->loc.line);
-        O("}\n__brk%d: ;\n}\n", id);
+        O("}\n__brk%d: ;\n", id);
+        if (holds) { O("%s\n", give_back()); held = 0; }
+        O("}\n");
         return;
     }
     case ST_BREAK: O("goto __brk%d;\n", loops[nloops - 1]); return;
@@ -1408,7 +1427,7 @@ static void emit_export(Func *f) {
             buf_printf(&args, ", (CbSlice){ (void *)a%d, 1u }", k++);
         } else if (t->kind == TY_SLICE) {
             if (!f->is_unsafe) {
-                O("    if ((uint64_t)a%d > INT32_MAX) { cb_raise(&__x, CB_E_TOOBIG, \"%s\", %d); __e = CB_E_TOOBIG; }\n", k + 1, name, f->loc.line);
+                O("    if ((uint64_t)a%d > %lld) { cb_raise(&__x, CB_E_TOOBIG, \"%s\", %d); __e = CB_E_TOOBIG; }\n", k + 1, (long long)CB_VIEW_MAX, name, f->loc.line);
                 O("    else if (!a%d && a%d) { cb_raise(&__x, CB_E_BOUNDS, \"%s\", %d); __e = CB_E_BOUNDS; }\n", k, k + 1, name, f->loc.line);
             }
             buf_printf(&args, ", (CbSlice){ (void *)a%d, (uint32_t)a%d }", k, k + 1);

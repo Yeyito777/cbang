@@ -192,6 +192,9 @@ typedef struct Builtin {
  * new together while it migrates, and a fresh start zeroes all of it. The
  * generated C asserts it too. */
 #define CB_MAX_TYPE_BYTES ((int64_t)1 << 30)
+/* So no array has more elements than this, and no view of one made elsewhere
+ * may: a sum of a place in it and a small number is then an int. */
+#define CB_VIEW_MAX ((int64_t)1 << 30)
 
 struct Expr {
     int kind;
@@ -278,6 +281,7 @@ struct Func {
     int variadic;           /* is_extern, declared with ... */
     const char *c_name;     /* is_extern, `= "free"`: what C calls it */
     int in_loop;            /* emit.c: some call of it is in a loop */
+    int spends;             /* facts.c: a call of it uses the budget (0 unknown, 1 no, 2 yes) */
     int is_export;          /* C calls it, by its name without the module or through its address */
     int is_main;            /* is_export: only the program's own thread does, so it may use globals */
     Expr *otherwise;        /* is_export: what C gets where it fails */
@@ -382,6 +386,7 @@ void cb_modules(Program *p);
 const char *cb_cname(const char *name);
 void cb_check(Program *p, const char *entry_file);
 void cb_effects(Program *p);
+int cb_spends_only_rounds(Stmt *loop);  /* does nothing in the loop use the budget but its rounds and those of loops in it? */
 char *cb_schema_text(Program *p);
 void cb_layout(Program *p);     /* where everything lies in a program whose memory holds pointers */
 int64_t cb_type_layout(Type *t, int64_t *align);
