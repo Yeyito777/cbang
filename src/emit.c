@@ -1743,7 +1743,7 @@ static void assign_units(Program *p, Buf *texts, int n, int units, int *unit_of)
         PUSH(runs, nruns, r);
         i = j;
     }
-    qsort(runs, (size_t)nruns, sizeof *runs, cmp_run_size);
+    if (nruns > 1) qsort(runs, (size_t)nruns, sizeof *runs, cmp_run_size);
     size_t *fill = xalloc(sizeof *fill * (size_t)units);
     for (int r = 0; r < nruns; r++) {
         int best = 0;
