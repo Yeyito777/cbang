@@ -653,6 +653,10 @@ int nothing(const byte* p, int n) { if (n > 99) { fail NotFound; } return n; }
 unsafe int nothing_at(const byte[] d) { return nothing(&d[0], len(d)) catch -1; }
 unsafe int read_at(const byte[] d) { return nothing(null, d[0]) catch -1; }
 unsafe main export int near(const Url& u, const byte[] s) {
+    byte w[4];
+    const byte* none = null;
+    copy(w, 2, text(none), 0, len(w));
+    copy(w, text(none));
     int a = nothing_at(s[0:0]) * 10 + read_at(s[0:0]);
     return a * 1000000 + (Near::third(s) catch 0) * 1000 + (Near::host(u) catch 0) * 10 + (Near::times() catch 0);
 }

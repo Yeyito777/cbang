@@ -930,7 +930,8 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
     if (b->nextra) map = xfmt("%s/exports.main", b->cache);
     const char *names = b->nextra ? fewer : exports;
     if (write_file(rsp, l.p, l.n) || write_file(map, names, strlen(names))) { diag(nowhere, "cannot write into %s", b->cache); goto out; }
-    const char *ld = !sh("command -v ld.lld > /dev/null 2>&1") ? " -fuse-ld=lld" : !sh("command -v mold > /dev/null 2>&1") ? " -fuse-ld=mold" : "";
+    /* with lld the code's place in the file is its address then, without which perf cannot walk its stacks */
+    const char *ld = !sh("command -v ld.lld > /dev/null 2>&1") ? " -fuse-ld=lld -Wl,-z,separate-loadable-segments" : !sh("command -v mold > /dev/null 2>&1") ? " -fuse-ld=mold" : "";
     *link = xfmt(" '@%s'%s -Wl,-Bsymbolic,-z,defs,--version-script='%s',-soname,%s.so,-rpath,'$ORIGIN'%s", rsp, ld, map, code, b->nextra ? ",-z,muldefs" : "");
     *notes = note.p;
     took("stubs");
