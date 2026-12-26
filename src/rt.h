@@ -697,6 +697,24 @@ static inline int cb_get_short(CbCtx *c, CbSlice src, int32_t at, int32_t *out) 
     *out = (int32_t)p[0] | ((int32_t)p[1] << 8);
     return 0;
 }
+/* the same where the place is known to be inside */
+static inline int32_t cb_int_at(CbSlice s, int32_t at) {
+    const uint8_t *p = (const uint8_t *)s.p + at;
+    return (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
+}
+static inline int32_t cb_short_at(CbSlice s, int32_t at) {
+    const uint8_t *p = (const uint8_t *)s.p + at;
+    return (int32_t)p[0] | ((int32_t)p[1] << 8);
+}
+static inline void cb_int_to(CbSlice s, int32_t at, int32_t v) {
+    uint8_t *p = (uint8_t *)s.p + at;
+    uint32_t u = (uint32_t)v;
+    p[0] = (uint8_t)u; p[1] = (uint8_t)(u >> 8); p[2] = (uint8_t)(u >> 16); p[3] = (uint8_t)(u >> 24);
+}
+static inline void cb_short_to(CbSlice s, int32_t at, int32_t v) {
+    uint8_t *p = (uint8_t *)s.p + at;
+    p[0] = (uint8_t)v; p[1] = (uint8_t)((uint32_t)v >> 8);
+}
 static inline int cb_put_float(CbCtx *c, CbSlice dst, int32_t at, float v) { return cb_put_int(c, dst, at, cb_float_bits(v)); }
 static inline int cb_get_float(CbCtx *c, CbSlice src, int32_t at, float *out) {
     int32_t bits = 0;

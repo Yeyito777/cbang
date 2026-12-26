@@ -148,6 +148,10 @@ static const char *vname(Var *v) {
 
 static const char *fname(void) { return F->name; }
 
+/* A loop in which only rounds spend the budget (its own and those of loops in it) holds it in a local, __left:
+ * counting a round is then not a load and a store. It is given back wherever the loop is left. */
+static int in_parallel;         /* in the body of a parallel statement, a function of its own */
+static int held;                /* 1 + how many failure targets there were where that loop began, or 0 */
 /* What a function's C says about the rest of the program. In a light build
  * places, numbers and lines are names that the linker fills in, so that the C
  * of a function that did not change does not change either. */
@@ -171,11 +175,24 @@ static const char *raised(const char *code, int line) {
     if (light) return xfmt("cb_raise_at(c, %s, &ln_%s, %d);", code, own_name(F), line - F->loc.line);
     return xfmt("cb_raise(c, %s, \"%s\", %d);", code, fname(), line);
 }
+/* A counted loop has no test of the budget in it. If there is not enough for all its rounds, its bound is moved to
+ * where the budget ends. Where it is left, its rounds so far are taken off: `var` has come `by` further in each. */
+static Stmt *paid;              /* the loop */
+static int paid_past;           /* after the statement that adds: the round is not over, but var has come further */
+static const char *settle(void) {
+    if (!paid) return "";
+    int64_t by = paid->counted.by;
+    const char *sum = by > 0 ? xfmt("(int64_t)%s - __from", vname(paid->counted.var)) : xfmt("__from - (int64_t)%s", vname(paid->counted.var));
+    if (by < 0) by = -by;
+    return xfmt("__left -= %s%s; ", by == 1 ? sum : xfmt("(%s) / %lld", sum, (long long)by), paid_past ? " - 1" : "");
+}
+static const char *give_back(void) { return held ? xfmt("%sc->budget = __left; ", settle()) : ""; }
 
 static void jump(const char *code) {
-    int t = tgt[ntgt - 1];
-    if (t == 0) O("{ __e = %s; goto __out; }", code);
-    else O("{ __e%d = %s; goto __catch%d; }", t, code, t);
+    int t = tgt[ntgt - 1], leaves = 0;
+    for (int i = 0; i < held - 1; i++) if (tgt[i] == t) leaves = 1;
+    if (t == 0) O("{ __e = %s; %sgoto __out; }", code, leaves ? give_back() : "");
+    else O("{ __e%d = %s; %sgoto __catch%d; }", t, code, leaves ? give_back() : "", t);
 }
 
 static void raise(const char *code, int line) {
@@ -524,6 +541,13 @@ static void emit_call(Expr *e) {
     if (e->bi) {
         /* a floor call; the fallible ones return an Error code */
         const Builtin *b = e->bi;
+        if (e->safe) {          /* get_int and its like, from a place inside */
+            int put = b->name[0] == 'p', real = !strcmp(b->name + 4, "float");
+            O("%scb_%s_%s(__a%d_0, __a%d_1", real && !put ? "cb_bits_float(" : "", strcmp(b->name + 4, "short") ? "int" : "short", put ? "to" : "at", id, id);
+            if (put) O(real ? ", cb_float_bits(__a%d_2)" : ", __a%d_2", id);
+            O("%s); })", real && !put ? ")" : "");
+            return;
+        }
         int has_ret = b->sig[0] != 'v';
         const char *comma = e->nargs ? ", " : "";
         /* most are entries in the holder's table; a few are helpers compiled into the program itself */
@@ -650,11 +674,12 @@ static void emit_binary(Expr *e) {
         O("((int64_t)(%s - %s))", x, y);
     } else if (!is_int) {
         O("(%s %s %s)", x, op, y);     /* float + - * / */
-    } else emit_integer(ta, op[0], x, y, e->loc.line, e->unchecked);
+    } else emit_integer(ta, op[0], x, y, e->loc.line, e->unchecked || e->safe);
     O("; })");
 }
 
 static void ee(Expr *e) {
+    if (paid && e == paid->counted.to && !paid->counted.rounds) { O("__to"); return; }
     switch (e->kind) {
     case EX_LONG:
         if (e->type && (e->type->kind == TY_UINT || e->type->kind == TY_ULONG)) O("((%s)%lluULL)", ctype(e->type), (unsigned long long)e->ival);
@@ -692,7 +717,7 @@ static void ee(Expr *e) {
         O("; int32_t __t%d = ", id);
         if (e->c) ee(e->c); else O("(int32_t)__v%d.n", id);
         O("; ");
-        if (!e->unchecked) {
+        if (!e->unchecked && !e->safe) {
             O("if ((uint32_t)__f%d > (uint32_t)__t%d || (uint32_t)__t%d > __v%d.n) ", id, id, id, id);
             raise("CB_E_BOUNDS", e->loc.line);
         }
@@ -734,6 +759,8 @@ static void ee(Expr *e) {
             O("(");
             ee(e->a);
             O(")%sf_%s", e->via_ptr ? "->" : ".", cb_cname(e->name));
+        } else if (e->safe) {
+            O("__o_%s->f_%s", vname(e->a->var), cb_cname(e->name));
         } else if (e->unchecked) {
             O("((%s *)cb_at(c, %s, ", sname(e->sd), pool_of(e->sd));
             ee(e->a);
@@ -744,6 +771,7 @@ static void ee(Expr *e) {
             ee(e->a);
             O("; %s *__p%d = (%s *)cb_object(c, %s, __h%d, sizeof(%s)); if (!__p%d) ", sname(e->sd), id, sname(e->sd), pool_of(e->sd), id, sname(e->sd), id);
             raise("CB_E_STALE", e->loc.line);
+            if (e->a->kind == EX_IDENT && e->a->ident_kind == ID_VAR && e->a->var->reused && !in_parallel) O(" __o_%s = __p%d;", vname(e->a->var), id);
             O(" __p%d; })).f_%s", id, cb_cname(e->name));
         }
         as_ours(e, own, 1, 0);
@@ -790,7 +818,7 @@ static void ee(Expr *e) {
             O("]");
             break;
         }
-        if (e->unchecked) {
+        if (e->unchecked || e->safe) {
             if (e->a->type->kind == TY_VECTOR) {
                 O("(*(%s)cb_vec_raw(&c->pools[%s], (uint32_t)", cdecl(e->type, "(*)"), vec_of(e->a->type));
                 ee(e->b);
@@ -937,9 +965,23 @@ static void emit_default_init(Type *t, const char *lv) {
     }
 }
 
-static void budget_check(int line) {
-    O("if (--c->budget < 0) { %s __e = CB_E_BUDGET; goto __out; }\n", raised("CB_E_BUDGET", line));
+static void out_of_budget(int line, const char *give) {
+    O("{ %s __e = CB_E_BUDGET; %sgoto __out; }\n", raised("CB_E_BUDGET", line), give);
 }
+static void budget_check(int line) {
+    O("if (--%s < 0) ", held ? "__left" : "c->budget");
+    out_of_budget(line, give_back());
+}
+
+static int crowded;             /* in a loop as large as an interpreter's: what it keeps in registers matters more */
+static int hold(Stmt *loop) {
+    if (held || crowded || loop->is_unsafe || !cb_smaller(loop->then, 300) || !cb_spends_only_rounds(loop)) return 0;
+    if (!loop->counted.var && (!loop->e || (loop->e->kind == EX_BOOL && loop->e->ival)) && loop->kind != ST_FOREACH && cb_plain_loop(loop)) return 0;       /* a search, mostly over soon */
+    O("int64_t __left = c->budget;\n");
+    held = ntgt + 1;
+    return 1;
+}
+static void let_go(int holds) { if (holds) { O("%s\n", give_back()); held = 0; } }
 
 static void emit_core(Stmt *s) {
     switch (s->kind) {
@@ -988,7 +1030,7 @@ static void emit_core(Stmt *s) {
         O("%s = ({ ", cur);
         if (tl->kind == TY_FLOAT || tl->kind == TY_DOUBLE) O("%s %c %s", cur, op, rhs);
         else if (tl->kind == TY_PTR) O("%s %c %s", cur, op, rhs);
-        else emit_integer(tl, op, cur, rhs, s->loc.line, s->is_unsafe);
+        else emit_integer(tl, op, cur, rhs, s->loc.line, s->is_unsafe || s->safe);
         O("; }); }");
         break;
     }
@@ -1006,14 +1048,14 @@ static void emit_core(Stmt *s) {
         } else if (s->e && F->ret->kind != TY_VOID) {
             O("{ %s = ", by_pair(F) ? "__rv" : "*__ret");
             ee(s->e);
-            O("; goto __out; }");
-        } else O("goto __out;");
+            O("; %sgoto __out; }", give_back());
+        } else O("{ %sgoto __out; }", give_back());
         break;
     case ST_FAIL: {
         int id = ++label;
         O("{ int32_t __f%d = ", id);
         ee(s->e);
-        O("; if (__f%d == 0) __f%d = CB_E_USER; %s __e = __f%d; goto __out; }", id, id, raised(xfmt("__f%d", id), s->loc.line), id);
+        O("; if (__f%d == 0) __f%d = CB_E_USER; %s __e = __f%d; %sgoto __out; }", id, id, raised(xfmt("__f%d", id), s->loc.line), id, give_back());
         break;
     }
     case ST_FREE: {
@@ -1050,6 +1092,8 @@ static void emit_parallel(Stmt *s) {
     ntgt = 0;
     tgt[ntgt++] = 0;
     nloops = 0;
+    int was_parallel = in_parallel;
+    in_parallel = 1;
     O("struct Env_%s {\n", own);
     for (int i = 0; i < s->ncaps; i++) O("    %s;\n", cdecl(s->caps[i]->type, xfmt("l_%s_%d", s->caps[i]->name, vnum(s->caps[i]))));
     if (!s->ncaps) O("    char _empty;\n");
@@ -1092,6 +1136,7 @@ static void emit_parallel(Stmt *s) {
     out = save_out;
     ntgt = save_ntgt;
     nloops = save_nloops;
+    in_parallel = was_parallel;
     memcpy(tgt, save_tgt, sizeof tgt);
     memcpy(loops, save_loops, sizeof loops);
 
@@ -1143,6 +1188,60 @@ static void emit_phase(Stmt *s) {
     O("}\n}\n");
 }
 
+static void emit_loop(Stmt *s) {
+    int id = ++label;
+    O("for (;;) {\n");
+    if (s->e) {
+        O("if (!("); ee(s->e); O(")) { %s", settle());
+        if (paid && !paid->counted.rounds) { O("if (__builtin_expect(__short && __left < 0, 0)) "); out_of_budget(s->loc.line, "c->budget = __left; "); }
+        O("goto __brk%d; }\n", id);
+    }
+    loops[nloops++] = id;
+    O("{\n");
+    int was = crowded;
+    if (!crowded) crowded = !cb_smaller(s->then, 900);
+    es(s->then);
+    crowded = was;
+    O("}\n");
+    nloops--;
+    O("__cont%d: ;\n", id);
+    if (s->kind == ST_FOR && s->step) es(s->step);
+    if (!s->is_unsafe && !paid) budget_check(s->loc.line);
+    O("}\n__brk%d: ;\n", id);
+}
+
+/* a round more than the budget pays for is run, as ever, before the Error */
+static void emit_counted(Stmt *s) {
+    if (s->counted.rounds) {       /* the C compiler sees how many, and unrolls it */
+        int holds = hold(s);
+        O("if (__builtin_expect(__left >= %d, 1)) {\nint64_t __from = %s;\n", s->counted.rounds, vname(s->counted.var));
+        paid = s;
+        paid_past = 0;
+        emit_loop(s);
+        paid = NULL;
+        O("} else {\n");
+        emit_loop(s);
+        O("}\n");
+        let_go(holds);
+        return;
+    }
+    Expr *to = s->counted.to;
+    int up = s->counted.by > 0, strict = s->counted.strict;
+    long long by = up ? s->counted.by : -s->counted.by;
+    O("int64_t __from = %s;\n%s __to = ", vname(s->counted.var), ctype(to->type));
+    ee(to);
+    O(";\nint64_t __span = %s - %d;\nif (__span >= 0) {\n", up ? "(int64_t)__to - __from" : "__from - (int64_t)__to", strict);
+    int holds = hold(s);
+    O("int __short = __builtin_expect(__span / %lld >= __left, 0);\n", by);
+    O("if (__short) __to = (%s)(__from %c ((__left < 0 ? 0 : __left) * %lld + %d));\n", ctype(to->type), up ? '+' : '-', by, strict);
+    paid = s;
+    paid_past = 0;
+    emit_loop(s);
+    paid = NULL;
+    let_go(holds);
+    O("}\n");
+}
+
 static void es(Stmt *s) {
     if (border && s->kind != ST_BLOCK) O("\n# %d \"%s\"\n", s->loc.line, border->path);
     if (s->phase_pct) { emit_phase(s); return; }
@@ -1164,25 +1263,21 @@ static void es(Stmt *s) {
         return;
     case ST_WHILE:
     case ST_FOR: {
-        int id = ++label;
         O("{\n");
         if (s->kind == ST_FOR && s->init) es(s->init);
-        O("for (;;) {\n");
-        if (s->e) { O("if (!("); ee(s->e); O(")) goto __brk%d;\n", id); }
-        loops[nloops++] = id;
-        O("{\n");
-        es(s->then);
+        if (!s->is_unsafe && s->counted.var && !crowded && cb_smaller(s->then, CB_SHORT_LOOP) && cb_plain_loop(s)) emit_counted(s);
+        else {
+            int holds = hold(s);
+            emit_loop(s);
+            let_go(holds);
+        }
         O("}\n");
-        nloops--;
-        O("__cont%d: ;\n", id);
-        if (s->kind == ST_FOR && s->step) es(s->step);
-        if (!s->is_unsafe) budget_check(s->loc.line);
-        O("}\n__brk%d: ;\n}\n", id);
         return;
     }
     case ST_FOREACH: {
         int id = ++label;
         O("{\nCbPool *__pool%d = &c->pools[%s];\n", id, pool_of(s->pool_sd));
+        int holds = hold(s);
         O("for (uint32_t __n%d = 0; __n%d < __pool%d->hi; __n%d++) {\n", id, id, id, id);
         O("if (!(__pool%d->gens[__n%d] & 1u)) continue;\n", id, id);
         O("CbHandle %s = { __n%d, __pool%d->gens[__n%d] };\n", vname(s->var), id, id, id);
@@ -1193,10 +1288,12 @@ static void es(Stmt *s) {
         nloops--;
         O("__cont%d: ;\n", id);
         if (!s->is_unsafe) budget_check(s->loc.line);
-        O("}\n__brk%d: ;\n}\n", id);
+        O("}\n__brk%d: ;\n", id);
+        if (holds) { O("%s\n", give_back()); held = 0; }
+        O("}\n");
         return;
     }
-    case ST_BREAK: O("goto __brk%d;\n", loops[nloops - 1]); return;
+    case ST_BREAK: O("{ %sgoto __brk%d; }\n", settle(), loops[nloops - 1]); return;
     case ST_CONTINUE: O("goto __cont%d;\n", loops[nloops - 1]); return;
     case ST_SWITCH:
         O("switch ((%s)(", ctype(s->e->type));
@@ -1231,6 +1328,7 @@ static void es(Stmt *s) {
     if (!s->catch_block) {
         emit_core(s);
         O("\n");
+        if (paid && s == paid->counted.at) paid_past = 1;
         return;
     }
     int id = ++label;
@@ -1586,14 +1684,14 @@ static void emit_export(Func *f) {
             if (!f->is_unsafe) {
                 O("    if (CB_RARE(!a%d)) { ", k);
                 emit_no(f, "CB_E_BOUNDS", here, line);
-                O("    size_t __n%d = strlen(a%d);\n    if (CB_RARE(__n%d > INT32_MAX)) { ", k, k, k);
+                O("    size_t __n%d = strlen(a%d);\n    if (CB_RARE(__n%d > %lld)) { ", k, k, k, (long long)CB_VIEW_MAX);
                 emit_no(f, "CB_E_TOOBIG", here, line);
                 buf_printf(&args, ", (CbSlice){ (void *)a%d, (uint32_t)__n%d }", k, k);
             } else buf_printf(&args, ", cb_cstr(a%d)", k);
             k++;
         } else if (t->kind == TY_SLICE) {
             if (!f->is_unsafe) {
-                O("    if (CB_RARE((uint64_t)a%d > INT32_MAX)) { ", k + 1);
+                O("    if (CB_RARE((uint64_t)a%d > %lld)) { ", k + 1, (long long)CB_VIEW_MAX);
                 emit_no(f, "CB_E_TOOBIG", here, line);
                 O("    if (CB_RARE(!a%d && a%d)) { ", k, k + 1);
                 emit_no(f, "CB_E_BOUNDS", here, line);
@@ -1683,6 +1781,7 @@ static void emit_body(Func *f) {
     } else {
         O(" {\n    int __e = 0;\n");
         if (!border || f->ctx & 1) O("    %s", state_decl());
+        for (int i = 0; i < f->nkept; i++) O("    %s *__o_%s = 0;\n", sname(f->kept[i]->type->sd), vname(f->kept[i]));
         if (by_pair(f)) O("    %s = %s;\n", cdecl(f->ret, "__rv"), f->ret->kind == TY_HANDLE ? "{ 0, 0 }" : "0");
         emit_received(f);
         if (f->recursive) {
@@ -1998,7 +2097,7 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
      * piece, and are CB_FN if a function in another piece calls them. */
     char *small = xalloc((size_t)(n + 1));
     for (int i = 0; i < p->nfuncs && units > 1 && !call_unknown; i++)
-        small[i] = (unit_of[i] < own || plain[i].n) && !p->funcs[i]->island_entry && (plain[i].n ? plain[i].n : texts[i].n) <= DUP_MAX && !is_root(p, i);
+        small[i] = (unit_of[i] < own || plain[i].n) && !p->funcs[i]->island_entry && (plain[i].n ? plain[i].n : texts[i].n) <= (p->funcs[i]->is_inline ? (size_t)-1 : DUP_MAX) && !is_root(p, i);
     char *in = xalloc((size_t)units * (size_t)(n + 1));     /* in[k * n + i]: function i is in piece k */
     for (int k = 0; k < units; k++) {
         char *ink = in + (size_t)k * (size_t)n;
@@ -2048,7 +2147,7 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
             const Buf *t = k != unit_of[i] && plain[i].n ? &plain[i] : &texts[i];
             size_t at = t == &texts[i] ? sig_at[i] : plain_at[i];
             buf_putn(out, t->p, at);
-            O("%s", external[i] ? "CB_FN " : p->funcs[i]->in_loop && (plain[i].n ? plain[i].n : texts[i].n) <= INLINE_MAX ? "static inline " : "static ");
+            O("%s", external[i] ? "CB_FN " : i < p->nfuncs && p->funcs[i]->is_inline ? "static inline __attribute__((always_inline)) " : p->funcs[i]->in_loop && (plain[i].n ? plain[i].n : texts[i].n) <= INLINE_MAX ? "static inline " : "static ");
             buf_putn(out, t->p + at, t->n - at);
         }
         out = &b;

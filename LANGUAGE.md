@@ -151,7 +151,8 @@ int total = try sum(scores);
 
 A view exists only as a parameter. It cannot be stored in a struct, a global
 or a local, or returned, so memory never holds a reference into other memory.
-Indexing a view always needs `try` or `catch`.
+Indexing a view always needs `try` or `catch`. It has at most 2^30 elements, as every
+array has, so `i + 4 <= len(xs)` cannot overflow for an `i` inside it.
 
 A parameter `T& x` is the caller's own `T`, not a copy of it: a struct, a number, a
 handle, in a variable, a field or an element. What the function does to `x` happens
@@ -369,6 +370,17 @@ depth(64) int walk(Node@ n) {
 
 The compiler adds up the worst-case stack from the limits and the real frame
 sizes, and rejects the program if it would not fit.
+
+`inline` before a function puts a copy of it into every call, whatever its
+size, so that an argument that is a number is worked out there and then:
+
+```c
+inline void put_pixel(byte[] row, int x, int size, int c) { ... }   // put_pixel(row, x, 4, c): made for 4
+```
+
+Small functions called in loops need no help; this is for one that takes a
+size or a mode that never changes. The function can do and fail as any other,
+but not call itself. A light build (`CBANG_LIGHT=1`) calls it like the rest.
 
 ## Ordered tasks
 

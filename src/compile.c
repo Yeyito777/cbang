@@ -537,6 +537,7 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
      * always built, so what built before still builds. */
 again:
     retry_whole = 0;
+    cb_prove(p);
     const char *cc = getenv("CBANG_CC");
     if (!cc) cc = "cc";
     /* the compiler's own files are this process's: two builds of one version at once (a start and
@@ -694,5 +695,6 @@ char *cb_emit_only(const char *dir) {
     if (!p) return NULL;
     cb_check(p, main_path);
     if (cb_nerrors) return NULL;
+    cb_prove(p);
     return cb_emit(p, "debug", "debug", "debug", "");
 }
