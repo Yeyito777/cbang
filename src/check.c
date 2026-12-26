@@ -2431,7 +2431,7 @@ static void cs(Stmt *s) {
         break;
     case ST_FAIL: {
         if (F->is_unsafe) diag(s->loc, "an unsafe function cannot fail: return something its callers can tell");
-        Type *t = cx(s->e, 0);
+        Type *t = cx(s->e, cov);
         if (t->kind != TY_ERR && t->kind != TY_BAD) diag(s->loc, "'fail' takes an Error, not %s", type_str(t));
         break;
     }

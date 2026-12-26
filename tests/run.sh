@@ -630,6 +630,33 @@ CBANG_MEM_MB=1 CBANG_BUDGET=300000 start "$d" && {
     "$CB" quit "$d" >/dev/null
 }
 
+reject "fail still needs a handler for a fallible operand" "the call to choose can fail" <<'X'
+Error choose() { return OutOfBounds; }
+void init() {}
+void tick() { fail choose(); }
+X
+
+d=$(mkprog fail_operand)
+cat > "$d/changeable/main.cbang" <<'X'
+error Found, Missing;
+Error choose(bool ok) { if (ok) { return Found; } fail Missing; }
+void fire(bool ok) { try fail choose(ok); }
+void recover(bool ok) { fail choose(ok) catch (e) { print("caught", e); } }
+void init() {
+    fire(true) catch (e) { print("first", e); }
+    fire(false) catch (e) { print("second", e); }
+    recover(true) catch (e) { print("third", e); }
+    recover(false) catch (e) { print("unexpected", e); }
+}
+void tick() {}
+X
+out=$("$CB" "$d" --headless --ticks 1 2>&1)
+has "try fail raises the computed Error" "$out" "^first Found$"
+has "try fail propagates an Error computing the operand" "$out" "^second Missing$"
+has "the handler leaves a successful fail operand alone" "$out" "^third Found$"
+has "fail catches an Error computing its operand" "$out" "^caught Missing$"
+hasnt "the caught Error stays local" "$out" "^unexpected"
+
 d=$(mkprog hang)
 cat > "$d/changeable/main.cbang" <<'X'
 struct Fat { int pad[20000]; }
