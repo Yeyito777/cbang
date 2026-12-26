@@ -718,8 +718,12 @@ static int const_eval(Expr *e, CV *out, int quiet) {
     case EX_BINARY: {
         if (!const_eval(e->a, &a, quiet) || !const_eval(e->b, &b, quiet)) return 0;
         const char *op = e->op;
-        if (!numeric(a.kind) || !numeric(b.kind)) break;
         int shift = !strcmp(op, "<<") || !strcmp(op, ">>");
+        if (shift && (!integral(a.kind) || !integral(b.kind))) {
+            if (!quiet) diag(e->loc, "'%s' needs integers on both sides", op);
+            return 0;
+        }
+        if (!numeric(a.kind) || !numeric(b.kind)) break;
         out->kind = shift && (unsign(a.kind) || unsign(b.kind)) ? a.kind : common_kind(a.kind, b.kind);
         /* As in common_number, a fitting constant only decides the type if there is no common one. */
         if (out->kind == TY_BAD) {
