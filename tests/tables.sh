@@ -44,6 +44,7 @@ reject 'has no field' "$E const S T[1] = { { .b = 3 } };"
 reject 'given twice' "$E const S T[1] = { { 1, .a = 3 } };"
 reject 'has only 3 fields' "$E const S T[1] = { { 1, \"\", A, 4 } };"
 reject 'name a field' "$E const S T[1] = { { [0] = 4 } };"
+reject 'Empty has no fields' 'struct Empty {} const Empty T[] = { { [0] = 1 } };'
 reject 'name an element' 'const int T[1] = { .a = 4 };'
 reject 'constant K' "$E const S T[1] = { { .k = 1 } };"
 reject 'holds numbers' "$E const H T[1] = { { null } };"

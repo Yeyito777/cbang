@@ -2580,6 +2580,7 @@ static void check_init(ConstDecl *cd, Type *t, Init *in) {
     for (int i = 0; i < in->n; i++) {
         Init *item = in->items[i];
         if (t->kind == TY_STRUCT) {
+            if (!t->sd->nfields) { diag(item->loc, "%s has no fields to initialise", t->sd->name); return; }
             if (item->at) { diag(item->loc, "%s is a struct: name a field, as in .%s =", type_str(t), t->sd->fields[0]->name); return; }
             if (item->field) {
                 for (next = 0; next < t->sd->nfields && strcmp(t->sd->fields[next]->name, item->field); next++) { }
