@@ -1078,7 +1078,7 @@ void tick() {
 | `file_writes_left()` | *can fail.* how many of those are not in place yet. Fails once with `IoError` after one that could not be written. A save of several files writes the one that names the others when this is 0 |
 | `file_remove(name)` | *can fail.* Delete the file; `NotFound` if there is none |
 | `file_size(name)` | *can fail.* |
-| `file_lock(name)` | *can fail.* Try to hold an exclusive advisory lock on a plain file in a writable directory. Creates the file if needed. Returns `false` immediately if another process holds it or this program holds a different lock. Repeating the same name returns `true`. Use a dedicated file and never replace or remove it. The lock survives live changes and ends on restart or process exit, including a crash. |
+| `file_lock(name)` | *can fail.* Try to hold an exclusive advisory lock on a plain file in a writable directory. Creates the file if needed. Returns `false` immediately if another process holds it or this program holds a different lock. Repeating the same name returns `true`. A filesystem without locking reports `NotAllowed`. Read-only paths and permission failures report `IoError`. Use a dedicated file and never replace or remove it. The lock survives live changes and ends on restart or process exit, including a crash. |
 | `file_unlock()` | *can fail.* Drop the lock after pending writes finish. Safe if no lock is held. |
 | `file_names(dst)` | the names of all there are, in subdirectories too, one on each line and in no order. Returns the length of the whole list: if that is more than `dst` holds, only the names that fit are in it |
 

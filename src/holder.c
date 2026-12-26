@@ -935,10 +935,12 @@ static int h_file_lock(CbCtx *c, CbSlice name, int32_t *out) {
     struct stat st;
     if (fstat(fd, &st) || !S_ISREG(st.st_mode)) { close(fd); return CB_E_IO; }
     if (flock(fd, LOCK_EX | LOCK_NB)) {
-        int busy = errno == EWOULDBLOCK;
+        int err = errno;
         close(fd);
         *out = 0;
-        return busy ? 0 : CB_E_IO;
+        if (err == EWOULDBLOCK) return 0;
+        if (err == ENOLCK || err == EOPNOTSUPP || err == ENOTSUP || err == ENOSYS) return CB_E_NOTALLOWED;
+        return CB_E_IO;
     }
     held_fd = fd;
     strcpy(held_name, rel);
