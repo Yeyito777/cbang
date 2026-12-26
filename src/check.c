@@ -1072,7 +1072,12 @@ static int coerce(Expr **pe, Type *want) {
         CV cv;
         Type *from = have->kind == TY_INT && e->kind == EX_CAST ? e->a->type : have;     /* a byte or ushort, also once promoted */
         if (from && (from->kind == TY_BYTE || from->kind == TY_USHORT)) { *pe = wrap_cast(e, want); return 1; }
-        if (integral(have->kind) && const_eval(e, &cv, 1) && unsigned_const(want->kind, e, &cv)) { *pe = wrap_cast(e, want); return 1; }
+        if (integral(have->kind) && const_eval(e, &cv, 1) && unsigned_const(want->kind, e, &cv)) {
+            /* An unsuffixed hex literal supplies 32 bits, even beside a ulong. */
+            if (want->kind == TY_ULONG && e->kind == EX_INT && e->hex) e = wrap_cast(e, &t_uint);
+            *pe = wrap_cast(e, want);
+            return 1;
+        }
         return 0;
     }
     if (numeric(want->kind) && small(have->kind)) {
