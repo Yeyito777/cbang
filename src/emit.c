@@ -360,6 +360,7 @@ static void emit_call(Expr *e) {
                 break;
             case TY_UINT: buf_puts(&fmt, "%u"); buf_printf(&args, ", __a%d_%d", id, k); break;
             case TY_ULONG: buf_puts(&fmt, "%llu"); buf_printf(&args, ", (unsigned long long)__a%d_%d", id, k); break;
+            case TY_PTR: case TY_CFUNC: buf_puts(&fmt, "%lld"); buf_printf(&args, ", (long long)(intptr_t)__a%d_%d", id, k); break;
             case TY_LONG: buf_puts(&fmt, "%lld"); buf_printf(&args, ", (long long)__a%d_%d", id, k); break;
             case TY_DOUBLE: buf_puts(&fmt, "%.17g"); buf_printf(&args, ", __a%d_%d", id, k); break;
             case TY_FLOAT: buf_puts(&fmt, "%g"); buf_printf(&args, ", (double)__a%d_%d", id, k); break;

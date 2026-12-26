@@ -175,6 +175,7 @@ void init() {
         m[0] = 7; m[1] = 8;
         int** pp; int* one = &numbers[4]; pp = &one; **pp = 77;
         print("indirect", numbers[4], sizeof(int**));
+        print("address", (void*)4294967297L);
         int* absent = (try ordinary(1)) == 1 ? null : null;
         int* fallback = ((ordinary(5) == 1) ? null : null) catch one;
         print("nulls", absent == (true ? null : null), (int*)(try null) == absent, fallback == one);
@@ -214,6 +215,7 @@ for cc in cc clang; do
     has "$out" 'raw 52 97'
     has "$out" 'c 2 true 3'
     has "$out" 'indirect 77 8'
+    has "$out" 'address 4294967297'
     has "$out" 'nulls true true true'
     has "$out" 'rows 2 47 47'
     has "$out" 'array 9 9 7 true true'
