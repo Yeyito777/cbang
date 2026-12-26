@@ -40,6 +40,11 @@ accept() {
 # pointers are followed and made in unsafe code only
 reject '' 'int a; int* p = &a;' 'belongs in unsafe code'
 reject '' 'int a = 1; print((long)&a);' 'belongs in unsafe code'
+reject 'int* p;' 'p++;' 'pointer arithmetic belongs in unsafe code'
+reject 'int* p;' 'p -= 2;' 'pointer arithmetic belongs in unsafe code'
+reject 'int* p;' 'p = p + 1;' 'pointer arithmetic belongs in unsafe code'
+reject 'int* p; int* q;' 'print(p - q);' 'pointer arithmetic belongs in unsafe code'
+accept 'int* p; int* q;' 'int a[3]; unsafe { q = a; } p = q; print(p == q, p != null); unsafe { p++; p -= 1; p = q + 1; print(p - q); }'
 reject 'int* p;' 'print(p[0]);' 'belongs in unsafe code'
 reject 'struct A { int n; A* next; } A* first;' 'print(first.next.n);' 'belongs in unsafe code'
 reject 'struct A { int n; } A* first;' 'free first;' 'belongs in unsafe code'

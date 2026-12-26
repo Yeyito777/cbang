@@ -1748,6 +1748,7 @@ static Type *pointer_binary(Expr *e, Type *ta, Type *tb) {
         diag(e->loc, "cannot compare %s with %s", type_str(ta), type_str(tb));
         return &t_bool;
     }
+    only_unsafe(e->loc, "pointer arithmetic");
     if (ta->kind == TY_PTR && tb->kind == TY_PTR && !strcmp(op, "-") && type_eq(ta->elem, tb->elem) && ta->elem->kind != TY_VOID) return &t_long;
     if (ta->kind == TY_PTR && integral(tb->kind) && (!strcmp(op, "+") || !strcmp(op, "-"))) {
         if (ta->elem->kind == TY_VOID) diag(e->loc, "a void* has no elements to step over; cast it first");
@@ -2349,6 +2350,7 @@ static void cs(Stmt *s) {
         char op = s->op[0];
         tr = promote(&s->e);
         if (tl->kind == TY_PTR) {
+            only_unsafe(s->loc, "pointer arithmetic");
             if ((op != '+' && op != '-') || !integral(tr->kind) || tl->elem->kind == TY_VOID) diag(s->loc, "'%s' cannot be applied to %s and %s", s->op, type_str(tl), type_str(tr));
             break;
         }
