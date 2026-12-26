@@ -254,6 +254,12 @@ void init() { }
 void tick() { try f(fs); }
 X
 
+reject "a repeated parameter reports once" "1 error" <<'X'
+void f(int x, int x) { }
+void init() { }
+void tick() { }
+X
+
 reject "a loop variable may not hide a parameter" "'k' is already a parameter here" <<'X'
 int kinds[4];
 void drop(int k) { for (int k = 0; k < 4; k++) { kinds[k] = k; } }

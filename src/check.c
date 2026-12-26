@@ -2127,7 +2127,9 @@ static void declare_local(Var *v, Loc loc) {
     Var *other = find_var(v->name);
     int unused;
     EnumDecl *ed;
-    if (other) {
+    if (other && v->is_param) {
+        diag(loc, "parameter '%s' is defined twice", v->name);
+    } else if (other) {
         diag(loc, "'%s' is already %s here (line %d); a second '%s' would hide it, so give this one another name", v->name,
              other->is_param ? "a parameter" : "a variable", other->loc.line, v->name);
     } else if (F && F->module && nmap_get(&F->module->values, v->name)) {
@@ -2962,8 +2964,6 @@ static void check_func(Func *f) {
     loop_depth = 0;
     par_level = 0;
     for (int i = 0; i < f->nparams; i++) {
-        for (int j = 0; j < i; j++)
-            if (!strcmp(f->params[j]->name, f->params[i]->name)) diag(f->params[i]->loc, "parameter '%s' is defined twice", f->params[i]->name);
         if (f->params[i]->type->kind == TY_SLICE && !f->params[i]->type->readonly) impure("a mutable view parameter");
         f->params[i]->is_param = i + 1;
         declare_local(f->params[i], f->params[i]->loc);
