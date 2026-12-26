@@ -430,7 +430,9 @@ static Expr *parse_unary(void) {
         advance();
         Expr *e = new_expr(EX_CAST, t->loc);
         e->cast_to = parse_type();
-        if (e->cast_to->kind == TY_NAMED)
+        /* A type argument can be a struct named long, or even long@.
+         * Resolve (T) when all concrete declarations are known. */
+        if (e->cast_to->kind == TY_NAMED && !type_param(t + 1))
             e->cast_to->kind = cb_number_name(e->cast_to->name);
         expect(")");
         e->a = parse_unary();

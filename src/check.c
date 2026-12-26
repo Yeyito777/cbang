@@ -628,6 +628,7 @@ static int integer_const(int kind, Expr *e, CV *cv) {
 }
 
 static int const_eval(Expr *e, CV *out, int quiet);
+static Type *resolve_type(Program *p, Type *t, int allow_void);
 
 static void resolve_const(Program *p, ConstDecl *cd);
 static int const_ident(Expr *e, CV *out, int quiet) {
@@ -675,6 +676,7 @@ static int const_eval(Expr *e, CV *out, int quiet) {
         if (const_ident(e, out, quiet)) return 1;
         break;
     case EX_CAST:
+        if (e->cast_to->kind == TY_NAMED) resolve_type(P, e->cast_to, 0);
         if (!const_eval(e->a, &a, quiet)) return 0;
         out->kind = e->cast_to->kind;
         if (!scalar_cast(a.kind, out->kind)) {
@@ -2023,6 +2025,7 @@ static Type *cx(Expr *e, int cov) {
         t = check_binary(e, cov);
         break;
     case EX_CAST: {
+        if (e->cast_to->kind == TY_NAMED) resolve_type(P, e->cast_to, 0);
         Type *ta = cx(e->a, cov);
         Type *to = e->cast_to;
         t = to;

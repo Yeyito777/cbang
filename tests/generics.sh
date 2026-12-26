@@ -139,6 +139,26 @@ reject "generic requires a function or struct" <<'GAME'
 generic(T) task A { step b {} }
 GAME
 
+# A cast to T follows the type argument, including names that shadow numbers.
+cat >"$main" <<'GAME'
+generic(T) struct Scale { T factor = (T)3; }
+instantiate Scale(long) as Wide;
+void init() {} void tick() {}
+GAME
+"$CB" check "$d"
+reject "cannot cast int to long@" <<'GAME'
+struct long { int v; }
+generic(T) int bad(int n) { return (int)(T)n; }
+instantiate bad(long@) as f;
+void init() {} void tick() {}
+GAME
+reject "cannot cast int to M::S" <<'GAME'
+module M { pub struct S { int v; } }
+generic(T) T bad(int n) { return (T)n; }
+instantiate bad(M::S) as f;
+void init() {} void tick() {}
+GAME
+
 reject "needs numbers" <<'GAME'
 generic(T) T least(T a, T b) { return a < b ? a : b; }
 instantiate least(int) as good;
