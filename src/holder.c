@@ -324,9 +324,9 @@ static void h_phase_error(int32_t code, const char *phase) {
     log_entry_error(&ctx, code, where);
 }
 
-/* a path built for one call; the main thread only */
+/* A path for one call. Parallel reads can run on different workers. */
 static const char *xfmt_tmp(const char *fmt, ...) {
-    static char buf[2400];
+    static _Thread_local char buf[2400];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
