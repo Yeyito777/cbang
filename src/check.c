@@ -1045,6 +1045,19 @@ static const char *old_name(StructDecl *sd) {
     return sd->renamed_from ? sd->renamed_from->name : sd->name;
 }
 
+/* Until it has a type, null is emitted as a handle. A pointer context
+ * must reach the literals too, without losing a condition or a catch. */
+static void type_null(Expr *e, Type *t) {
+    e->type = t;
+    if (e->kind == EX_COND) {
+        type_null(e->b, t);
+        type_null(e->c, t);
+    } else if (e->kind == EX_CATCH || e->kind == EX_TRY) {
+        type_null(e->a, t);
+        if (e->kind == EX_CATCH) type_null(e->b, t);
+    }
+}
+
 /* make *pe usable where `want` is expected; returns 0 on mismatch */
 static int coerce(Expr **pe, Type *want) {
     Expr *e = *pe;
@@ -1073,9 +1086,8 @@ static int coerce(Expr **pe, Type *want) {
         return 0;
     }
     if (want->kind == TY_SLICE) return coerce_view(pe, want, 1);
-    if ((want->kind == TY_HANDLE || want->kind == TY_CFUNC) && have->kind == TY_NULL) { e->type = want; return 1; }
+    if ((want->kind == TY_HANDLE || want->kind == TY_CFUNC || want->kind == TY_PTR) && have->kind == TY_NULL) { type_null(e, want); return 1; }
     if (want->kind == TY_PTR) {
-        if (have->kind == TY_NULL) { e->type = want; return 1; }
         if (have->kind == TY_PTR) {
             if (have->readonly && !want->readonly) return 0;
             if (want->elem->kind != TY_VOID && !type_eq(want->elem, have->elem)) return 0;
@@ -1715,8 +1727,8 @@ static Type *pointer_binary(Expr *e, Type *ta, Type *tb) {
     const char *op = e->op;
     int compares = !strcmp(op, "==") || !strcmp(op, "!=") || !strcmp(op, "<") || !strcmp(op, "<=") || !strcmp(op, ">") || !strcmp(op, ">=");
     if (compares) {
-        if (ta->kind == TY_NULL) { e->a->type = tb; return &t_bool; }
-        if (tb->kind == TY_NULL) { e->b->type = ta; return &t_bool; }
+        if (ta->kind == TY_NULL) { type_null(e->a, tb); return &t_bool; }
+        if (tb->kind == TY_NULL) { type_null(e->b, ta); return &t_bool; }
         if (ta->kind == TY_PTR && tb->kind == TY_PTR &&
             (type_eq(ta->elem, tb->elem) || ta->elem->kind == TY_VOID || tb->elem->kind == TY_VOID)) return &t_bool;
         diag(e->loc, "cannot compare %s with %s", type_str(ta), type_str(tb));
@@ -1989,7 +2001,7 @@ static Type *cx(Expr *e, int cov) {
             resolve_type(P, to, 0);
             if (to->kind == TY_BAD || to->elem->kind == TY_BAD) break;
             only_unsafe(e->loc, "a pointer");
-            if (ta->kind == TY_NULL) { e->a->type = to; break; }
+            if (ta->kind == TY_NULL) { type_null(e->a, to); break; }
             if (ta->kind == TY_CFUNC && to->elem->kind == TY_VOID) break;
             if (ta->kind == TY_HANDLE && to->elem->kind == TY_STRUCT && to->elem->sd == ta->sd) { pool_schema(); break; }
             if (ta->kind == TY_ARRAY || ta->kind == TY_SLICE) {
@@ -2078,7 +2090,7 @@ static Type *cx(Expr *e, int cov) {
         if (ta->kind == TY_BAD || tb->kind == TY_BAD) break;
         if (ta->kind == TY_VECTOR || ta->kind == TY_ARRAY) { diag(e->loc, "a whole array cannot be used as a value"); break; }
         if (ta->kind == TY_VOID) { diag(e->loc, "this has no value, so 'catch' needs a { block } instead of a fallback value"); break; }
-        if (ta->kind == TY_NULL && tb->kind == TY_HANDLE) { e->a->type = tb; t = tb; break; }
+        if (ta->kind == TY_NULL && (tb->kind == TY_HANDLE || tb->kind == TY_PTR || tb->kind == TY_CFUNC)) { type_null(e->a, tb); t = tb; break; }
         if (small(ta->kind) && !type_eq(ta, tb) && is_numeric(tb)) {
             CV cv;
             if (!const_eval(e->b, &cv, 1) || cv.kind != TY_INT || !in_range(ta->kind, cv.i)) t = ta = promote(&e->a);
@@ -2094,7 +2106,7 @@ static Type *cx(Expr *e, int cov) {
         t = ta;
         if (ta->kind == TY_BAD || tb->kind == TY_BAD) break;
         if (ta->kind == TY_VECTOR) { diag(e->loc, "a whole array cannot be used as a value"); break; }
-        if (ta->kind == TY_NULL && (tb->kind == TY_HANDLE || tb->kind == TY_PTR || tb->kind == TY_CFUNC)) { e->b->type = tb; t = tb; break; }
+        if (ta->kind == TY_NULL && (tb->kind == TY_HANDLE || tb->kind == TY_PTR || tb->kind == TY_CFUNC)) { type_null(e->b, tb); t = tb; break; }
         if (!type_eq(ta, tb) && (small(ta->kind) || small(tb->kind))) { ta = promote(&e->b); tb = promote(&e->c); t = ta; }     /* a byte beside an int is one */
         if (is_numeric(ta) && is_numeric(tb)) { t = common_number(&e->b, &e->c); break; }
         if (!coerce(&e->c, ta)) diag(e->loc, "both branches must have one type, not %s and %s", type_str(ta), type_str(tb));

@@ -170,6 +170,9 @@ void init() {
         m[0] = 7; m[1] = 8;
         int** pp; int* one = &numbers[4]; pp = &one; **pp = 77;
         print("indirect", numbers[4], sizeof(int**));
+        int* absent = (try ordinary(1)) == 1 ? null : null;
+        int* fallback = ((ordinary(5) == 1) ? null : null) catch one;
+        print("nulls", absent == (true ? null : null), (int*)(try null) == absent, fallback == one);
         int grid[3][4];
         (*(grid + 1))[2] = 47;
         print("rows", (grid + 2) - grid, (grid + 2)[-1][2], grid[1][2]);
@@ -206,6 +209,7 @@ for cc in cc clang; do
     has "$out" 'raw 52 97'
     has "$out" 'c 2 true 3'
     has "$out" 'indirect 77 8'
+    has "$out" 'nulls true true true'
     has "$out" 'rows 2 47 47'
     has "$out" 'array 9 9 7 true true'
     has "$out" 'mixed 5 -5 -6'
