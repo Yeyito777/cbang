@@ -3191,10 +3191,12 @@ void cb_check(Program *p, const char *entry_file) {
     /* A phase reports directly to the holder. Keep it on the game thread
      * even when a parallel job calls an ordinary helper indirectly. */
     if (tick->has_phase) {
-        for (int i = 0; i < p->nfuncs; i++)
-            for (int j = 0; j < p->funcs[i]->ncallees; j++)
-                if (p->funcs[i]->callees[j] == tick)
-                    diag(p->funcs[i]->loc, "tick with phases can only be called by the holder");
+        for (int i = 0; i < p->nfuncs + p->nmigrates; i++) {
+            Func *caller = i < p->nfuncs ? p->funcs[i] : p->migrates[i - p->nfuncs];
+            for (int j = 0; j < caller->ncallees; j++)
+                if (caller->callees[j] == tick)
+                    diag(caller->loc, "tick with phases can only be called by the holder");
+        }
         if (cb_nerrors) return;
     }
 

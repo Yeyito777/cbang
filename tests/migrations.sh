@@ -57,6 +57,14 @@ refuse() {
 }
 before=$("$CB" dump "$d")
 cat > "$main" <<'X'
+void update() {}
+void init() {}
+void tick() { phase(50) update(); }
+X
+refuse 'tick with phases can only be called by the holder' <<'X'
+migrate state(old, new) { try tick(); }
+X
+cat > "$main" <<'X'
 enum Tint { GREEN, RED }
 struct Added { int pad; }
 struct Vertex { int amount; Vertex@ edge; int data[3]; Tint tint; int neighbour; }
