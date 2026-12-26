@@ -2113,7 +2113,14 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     free(used);
 
     emit_consts(1);
-    emit_module(p, code_hash, source_hash, schema_hash, from_hash, 0);
+    /* Keep all the same functions together. Only the build id needs another
+     * piece, so that an edit elsewhere leaves the last piece cached too. */
+    int split_id = own > 1 && !p->nincs && total >= 1024 * 1024 && can_split_id(p);
+    emit_module(p, code_hash, source_hash, schema_hash, from_hash, split_id);
+    if (split_id) {
+        O("%s", CB_UNIT_MARK);
+        emit_build_id(code_hash, source_hash);
+    }
     return b.p;
 }
 
