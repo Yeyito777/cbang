@@ -263,6 +263,7 @@ static void offer_upgrade(int fd, char *arg, Buf *reply) {
         buf_puts(reply, "refused: busy or changed since upgrade began\n");
         return;
     }
+    if (held_fd >= 0) { buf_puts(reply, "refused: it holds a file lock\n"); return; }
     later_settle();
     DeviceState *d = calloc(1, sizeof *d);
     if (!d) { buf_puts(reply, "refused: out of memory\n"); return; }

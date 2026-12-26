@@ -1027,6 +1027,40 @@ start "$d" && {
     "$CB" quit "$d" >/dev/null
 }
 
+# One advisory lock across changes, dropped by a restart.
+d=$(mkprog lock)
+other=$(mkprog lock-try)
+mkdir "$d/data"
+ln -s "$d/data" "$other/data"
+cat > "$d/changeable/main.cbang" <<'X'
+int ticks;
+void init() {}
+void tick() {
+    ticks += 1;
+    if (ticks == 1) { print("first", try file_lock("shared/open.lock")); }
+    else { restart(); }
+}
+X
+cat > "$other/changeable/main.cbang" <<'X'
+void init() {}
+void tick() {
+    print("held", try file_lock("shared/open.lock"), try file_lock("shared/open.lock"));
+    try file_unlock();
+    try file_unlock();
+}
+X
+start "$d" && {
+    "$CB" step "$d" 1 >/dev/null
+    has "first holder" "$(cat "$d/out.txt")" "first true"
+    echo 'int more;' >> "$d/changeable/main.cbang"
+    "$CB" apply "$d" >/dev/null || bad "change while locked"
+    has "holder cannot transfer a lock" "$("$CB" upgrade "$d" 2>&1)" "refused: it holds a file lock"
+    has "another copy while locked" "$("$CB" "$other" --headless --ticks 1)" "held false false"
+    "$CB" step "$d" 1 >/dev/null
+    has "lock released on restart" "$("$CB" "$other" --headless --ticks 1)" "held true true"
+    "$CB" quit "$d" >/dev/null
+}
+
 # restart(): after the tick, the same code starts again with new memory, and what it held is let go
 d=$(mkprog restart)
 cat > "$d/changeable/main.cbang" <<'X'

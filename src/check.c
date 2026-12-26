@@ -380,6 +380,8 @@ static const Builtin builtins[] = {
     { "term_suspend", "v", NULL, "term_suspend", 0, 33 },
     { "term_resumes", "i", NULL, "term_resumes", 0, 33 },
     { "tick_wait_fd", "vi", NULL, "tick_wait_fd", 0, 34 },
+    { "file_lock", "bs", NULL, "file_lock", 1, 36 },
+    { "file_unlock", "v", NULL, "file_unlock", 1, 36 },
     { NULL, NULL, NULL }
 };
 

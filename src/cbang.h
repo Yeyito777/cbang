@@ -186,7 +186,7 @@ typedef struct Builtin {
 /* The floor only grows. A running game's holder has the floor it was started
  * with, so a program may use a function only if that holder has it. Levels up
  * to 5 predate this scheme. */
-#define CB_FLOOR_LEVEL 35
+#define CB_FLOOR_LEVEL 36
 #define CB_UNSAFE_LEVEL 32
 #define CB_KINDS_LEVEL 32       /* short, ushort, sbyte, uint and ulong in memory */
 #define CB_POINTERS_LEVEL 33    /* pointers in memory */

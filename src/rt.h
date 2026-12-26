@@ -365,6 +365,9 @@ typedef struct CbHost {
     void (*tick_wait_fd)(CbCtx *, int32_t fd);
     /* floor level 35: a function that C called, on any thread, ended with an Error */
     void (*export_error)(CbCtx *, int32_t code, const char *name);
+    /* floor level 36 */
+    int (*file_lock)(CbCtx *, CbSlice name, int32_t *out);
+    int (*file_unlock)(CbCtx *);
 } CbHost;
 
 struct CbCtx {
