@@ -350,7 +350,8 @@ static void fx_call(Expr *e) {
         return;
     }
     if (e->special == SP_LEN) {
-        if (e->args[0]->type->kind == TY_VECTOR) touch(e->args[0], 0);
+        /* The length is shared, but writing an element never changes it. */
+        if (e->args[0]->type->kind == TY_VECTOR) record(reg_dev0 + DEV_RESIZE, 0, ABS, NULL, e->loc);
         else fx_path(e->args[0], 0, NULL, e->loc);
         return;
     }

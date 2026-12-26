@@ -455,6 +455,15 @@ void tick() {
     }
 }
 X
+par_accept "parallel: the length stays fixed while the jobs write elements" <<'X'
+int values[*];
+int size() { return len(values); }
+void tick() {
+    try resize(values, 64);
+    parallel for (int i = 0; i < len(values); i++) { try values[i] = len(values) - i; }
+    parallel { try values[0] = 1; try shared = size(); }
+}
+X
 par_accept "parallel range: double buffering" <<'X'
 void tick() {
     parallel for (int i = 0; i < 64; i++) {
