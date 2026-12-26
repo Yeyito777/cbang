@@ -12,6 +12,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+/* cccache.c names a compiler by the runtime header too */
+const unsigned char cb_rt_h[] = "rt";
+const unsigned int cb_rt_h_len = 2;
+
 static int checks, builds;
 
 int cb_shader_validate(const void *src, size_t n, char *err, size_t cap) {
