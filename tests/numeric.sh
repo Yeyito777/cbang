@@ -48,12 +48,16 @@ const long MIN = -9223372036854775808L;
 const long MAX = (1L << 63) - 1;
 const long MASK = 0xFFFFFFFFFFFFFFFFL;
 const double EXACT = 16777216.0d + 1;
+const float NEXT = 16777217.000001 + 0.0;
+const float LARGEST = 3.40282347e38;
 struct Pair { byte tag; double f = EXACT + 0.25d; long n = MAX; }
 long read(const long[] a) { return try a[1]; }
 void init() {
     int long = 5;
     int double = 7;
     print("names", (long) - 1, double, 0xFFFFFFFF, (int)16777217.0);
+    // Round once to float, even next to a midpoint or at the largest finite value.
+    print("literals", (int)NEXT, (int)16777217.000001, float_bits(LARGEST), float_bits(3.40282347e38));
     Pair local;
     Pair@ obj = try new Pair;
     print("defaults", local.f, local.n, try obj.f, try obj.n);
@@ -79,6 +83,7 @@ void tick() {}
 X
 out=$("$CB" "$d" --headless --ticks 1)
 has "$out" 'names 4 7 -1 16777216'
+has "$out" 'literals 16777218 16777218 2139095039 2139095039'
 has "$out" 'defaults 16777217.25 9223372036854775807 16777217.25 9223372036854775807'
 has "$out" 'wrap -9223372036854775808 -9223372036854775808 -9223372036854775808 0 -9223372036854775808 -2 0'
 has "$out" 'shift 1 -9223372036854775808 -1 -9223372036854775808 1'
