@@ -575,7 +575,13 @@ void cb_effects(Program *p) {
         f->fx->w = set_new();
         f->fx->pr = xalloc(sizeof(Set) * (size_t)(f->nparams + 1));
         f->fx->pw = xalloc(sizeof(Set) * (size_t)(f->nparams + 1));
-        for (int k = 0; k < f->nparams; k++) { f->fx->pr[k] = set_new(); f->fx->pw[k] = set_new(); }
+        /* Only handles and views can carry effects through a parameter. */
+        for (int k = 0; k < f->nparams; k++) {
+            int kind = f->params[k]->type->kind;
+            if (kind != TY_HANDLE && kind != TY_SLICE) continue;
+            f->fx->pr[k] = set_new();
+            f->fx->pw[k] = set_new();
+        }
     }
     /* Tarjan numbers callees before their callers (check.c). Only calls
      * within a recursive component can therefore see unfinished effects.

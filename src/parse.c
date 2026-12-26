@@ -63,15 +63,31 @@ static void remember_type(const char **name, Loc loc) {
     PUSH(prog->trefs, prog->ntrefs, ref);
 }
 
+/* Syntax nodes live as long as the compiler. Allocate them in batches
+ * so walking a function touches fewer pages. */
 static Expr *new_expr(int kind, Loc loc) {
-    Expr *e = xalloc(sizeof *e);
+    static Expr *next;
+    static int left;
+    if (!left) {
+        left = 256;
+        next = xalloc(sizeof *next * (size_t)left);
+    }
+    Expr *e = next++;
+    left--;
     e->kind = kind;
     e->loc = loc;
     return e;
 }
 
 static Stmt *new_stmt(int kind, Loc loc) {
-    Stmt *s = xalloc(sizeof *s);
+    static Stmt *next;
+    static int left;
+    if (!left) {
+        left = 128;
+        next = xalloc(sizeof *next * (size_t)left);
+    }
+    Stmt *s = next++;
+    left--;
     s->kind = kind;
     s->loc = loc;
     return s;
