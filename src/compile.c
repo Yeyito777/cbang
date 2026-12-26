@@ -431,7 +431,8 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
         p = load_program(dir, from_text, &main_path, &migrate_src, &h);
         if (!p || !migrate_src) { diag(none, "migration source changed during compilation; retry"); return -1; }
         int globals = p->nglobals, structs = p->nstructs, enums = p->nenums;
-        cb_parse(p, xfmt("%s/changeable/migrate.cbang", dir), migrate_src);
+        p->migration_file = xfmt("%s/changeable/migrate.cbang", dir);
+        cb_parse(p, p->migration_file, migrate_src);
         if (globals != p->nglobals || structs != p->nstructs || enums != p->nenums)
             diag(none, "migrate.cbang cannot add globals or types: it is removed after the swap");
         if (cb_nerrors) return -1;

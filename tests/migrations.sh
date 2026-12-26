@@ -234,4 +234,21 @@ has "$out" 'nothing changed'
 has "$out" 'it runs with a change of the source'
 test -f "$mig"
 has "$("$CB" dump "$d")" 'reward = 8000'
+# A one-shot helper may share a name with a builtin used by the running game.
+cat > "$main" <<'X'
+int reward;
+int factor = 3;
+void init() {}
+void tick() { reward = try abs(-8) * factor; }
+X
+cat > "$mig" <<'X'
+const int factor = 100;
+int abs(int value) { return value + factor; }
+migrate state(old, new) { new.reward = try abs(5); }
+X
+has "$("$CB" apply "$d" --quick)" 'memory migrated'
+test ! -f "$mig"
+has "$("$CB" dump "$d")" 'reward = 105'
+"$CB" step "$d" 1 >/dev/null
+has "$("$CB" dump "$d")" 'reward = 24'
 echo 'checked migrations passed'

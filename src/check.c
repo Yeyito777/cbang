@@ -488,15 +488,22 @@ static void idx_reset(void) {
         all[i]->n = all[i]->total = 0;
     }
 }
+/* One-shot helpers and constants must not change what a name means in
+ * the game. Every token from one cb_parse shares the same file pointer. */
+static int migration_only(Loc def, Loc use) {
+    return P->migration_file && def.file == P->migration_file && use.file != P->migration_file;
+}
 static Func *find_func(const char *name) {
     if (func_idx.p != P || func_idx.n > P->nfuncs) { nmap_clear(&func_idx.m); func_idx.p = P; func_idx.n = 0; }
     for (; func_idx.n < P->nfuncs; func_idx.n++) nmap_put(&func_idx.m, P->funcs[func_idx.n]->name, P->funcs[func_idx.n]);
-    return nmap_get(&func_idx.m, name);
+    Func *f = nmap_get(&func_idx.m, name);
+    return f && F && migration_only(f->loc, F->loc) ? NULL : f;
 }
-static ConstDecl *find_const(const char *name) {
+static ConstDecl *find_const(const char *name, Loc use) {
     if (const_idx.p != P || const_idx.n > P->nconsts) { nmap_clear(&const_idx.m); const_idx.p = P; const_idx.n = 0; }
     for (; const_idx.n < P->nconsts; const_idx.n++) nmap_put(&const_idx.m, P->consts[const_idx.n]->name, P->consts[const_idx.n]);
-    return nmap_get(&const_idx.m, name);
+    ConstDecl *cd = nmap_get(&const_idx.m, name);
+    return cd && migration_only(cd->loc, use) ? NULL : cd;
 }
 static Field *find_field(StructDecl *sd, const char *name) {
     if (sd->nfields < 8) {
@@ -632,7 +639,7 @@ static Type *resolve_type(Program *p, Type *t, int allow_void);
 
 static void resolve_const(Program *p, ConstDecl *cd);
 static int const_ident(Expr *e, CV *out, int quiet) {
-    ConstDecl *cd = find_const(e->name);
+    ConstDecl *cd = find_const(e->name, e->loc);
     int v;
     EnumDecl *ed;
     if (cd && cd->table) return 0;
@@ -1860,7 +1867,7 @@ static Type *cx(Expr *e, int cov) {
             if (t->kind == TY_SLICE && t->one) t = what_it_is(e);
             break;
         }
-        if ((cd = find_const(e->name)) && cd->table) {
+        if ((cd = find_const(e->name, e->loc)) && cd->table) {
             e->ident_kind = ID_TABLE;
             e->table = cd;
             t = cd->type;
@@ -2179,7 +2186,7 @@ static void declare_local(Var *v, Loc loc) {
         diag(loc, "'%s' would hide a member of module %s", v->name, F->module->name);
     } else if (P->state && find_field(P->state, v->name)) {
         diag(loc, "'%s' is a global; a %s with the same name would hide it, so give this one another name", v->name, v->is_param ? "parameter" : "local");
-    } else if (find_const(v->name) || find_enum_member(v->name, &ed, &unused)) {
+    } else if (find_const(v->name, loc) || find_enum_member(v->name, &ed, &unused)) {
         diag(loc, "'%s' is already a constant; give this variable another name", v->name);
     }
     push_var(v);
@@ -2765,7 +2772,7 @@ static void declare_types(Program *p) {
 
     for (int i = 0; i < p->nconsts; i++) {
         ConstDecl *cd = p->consts[i];
-        if (find_const(cd->name) != cd) diag(cd->loc, "constant %s is defined twice", cd->name);
+        if (find_const(cd->name, cd->loc) != cd) diag(cd->loc, "constant %s is defined twice", cd->name);
         if (!cd->table) resolve_const(p, cd);       /* tables: once the structs are known */
     }
 

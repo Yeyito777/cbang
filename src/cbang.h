@@ -361,6 +361,7 @@ struct Program {
     ErrorDecl **errors; int nerrors;
     ConstDecl **consts; int nconsts;
     Func **funcs; int nfuncs;
+    const char *migration_file;   /* source identity for one-shot declarations */
     Func **migrates; int nmigrates;
     Rename **renames; int nrenames;
     int migration_v2;        /* renames, graph access or recursive helpers */
