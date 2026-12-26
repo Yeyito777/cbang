@@ -167,6 +167,11 @@ has "$("$CB" dump "$d")" 'n = 41'
 stop
 
 # uint, ulong, short, ushort and sbyte
+for decl in 'const long N = 1uL;' 'long n = 0xFFFFFFFFFFFFFFFFuL;' 'const long L[] = { 1uL };'; do
+    printf '%s void init() {} void tick() {}\n' "$decl" > "$main"
+    if out=$("$CB" check "$d" 2>&1); then echo "unexpectedly accepted: $decl"; exit 1; fi
+    has "$out" 'long'
+done
 reject 'uint u = 1; int i = 1; print(u + i);' 'no common type'
 reject 'uint u = 1; int i = u;' 'uint'
 reject 'int i = 1; uint u = i;' 'int'
@@ -183,6 +188,9 @@ const uint BASIS = 2166136261u;
 const ulong TOP = 0x8000000000000000uL;
 const uint ALL = 0xFFFFFFFF;
 const ulong LOW = 0xFFFFFFFF;
+const ulong WIDE = ALL;
+const ulong VALUES[] = { ALL };
+ulong wideDefault = ALL;
 const long COUNT = ALL + 1L;
 const long DELTA = 1L - ALL;
 struct Small { sbyte a = -5; short b = -300; ushort c = 65535; uint d = 4000000000u; ulong e = 18446744073709551615uL; short row[3]; }
@@ -201,6 +209,7 @@ void init() {
     ulong low = 0xFFFFFFFF;
     print("hex", LOW, low, TOP & 0xFFFFFFFF, 0x80000000 == 2147483648uL, (ulong)0xFFFFFFFF);
     print("hash", try hash("hello"), BASIS, TOP, ALL);
+    switch (WIDE) { case ALL: print("widened", WIDE, VALUES[0], wideDefault, (long)ALL); }
     print("mixed", COUNT, ALL + 1L, DELTA, 1L - ALL);
     uint u = 1; u -= 2; print("wrap", u, u + 2, u * 2, -5u, ~0u, u / 2, u % 10, u >> 28, u << 4, 1u << 33);
     ulong w = 0; w -= 1; print("wide", w, w / 3, w >> 60, w % 10, (long)w, TOP > 1, TOP / 2 > 1uL);
@@ -225,6 +234,7 @@ out=$(cat "$d/out" "$d/err")
 has "$out" 'defaults -5 -300 65535 4000000000 18446744073709551615 -300'
 has "$out" 'hex 4294967295 4294967295 0 true 18446744073709551615'
 has "$out" 'hash 1335831723 2166136261 9223372036854775808 4294967295'
+has "$out" 'widened 4294967295 4294967295 4294967295 4294967295'
 has "$out" 'mixed 4294967296 4294967296 -4294967294 -4294967294'
 has "$out" 'wrap 4294967295 1 4294967294 4294967291 4294967295 2147483647 5 15 4294967280 2'
 has "$out" 'wide 18446744073709551615 6148914691236517205 15 5 -1 true true'

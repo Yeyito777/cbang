@@ -613,6 +613,12 @@ static int unsigned_const(int kind, Expr *e, CV *cv) {
     return 1;
 }
 
+/* A constant can widen wherever a variable can, including uint to either 64-bit type. */
+static int integer_const(int kind, Expr *e, CV *cv) {
+    if (integral(kind) && integral(cv->kind) && common_kind(kind, cv->kind) == kind) return 1;
+    return unsigned_const(kind, e, cv);
+}
+
 static int const_eval(Expr *e, CV *out, int quiet);
 
 static void resolve_const(Program *p, ConstDecl *cd);
@@ -2475,7 +2481,7 @@ static void cs(Stmt *s) {
                 CV cv;
                 Type *lt = cx(c->labels[k], 1);
                 if (!const_eval(c->labels[k], &cv, 0)) continue;
-                if (t->kind != TY_BAD && lt->kind != TY_BAD && !type_eq(lt, t) && !(t->kind == TY_LONG && lt->kind == TY_INT) && !unsigned_const(t->kind, c->labels[k], &cv)) diag(c->labels[k]->loc, "case label is %s but the switch is on %s", type_str(lt), type_str(t));
+                if (t->kind != TY_BAD && lt->kind != TY_BAD && !type_eq(lt, t) && !integer_const(t->kind, c->labels[k], &cv)) diag(c->labels[k]->loc, "case label is %s but the switch is on %s", type_str(lt), type_str(t));
                 for (int q = 0; q < nseen; q++)
                     if (seen[q] == cv.i) diag(c->labels[k]->loc, "duplicate case label");
                 PUSH(seen, nseen, cv.i);
@@ -2547,9 +2553,9 @@ static void resolve_const(Program *p, ConstDecl *cd) {
     }
     if (const_eval(cd->value, &cv, 0)) {
         if (cd->type->kind == TY_DOUBLE && numeric(cv.kind)) cd->f = as_double(cv);
-        else if (cd->type->kind == TY_LONG && integral(cv.kind)) cd->i = cv.i;
+        else if (integer_const(cd->type->kind, cd->value, &cv)) cd->i = cv.i;
         else if (cd->type->kind == TY_FLOAT && (cv.kind == TY_FLOAT || cv.kind == TY_INT)) cd->f = cb_d2f(as_double(cv));
-        else if (unsigned_const(cd->type->kind, cd->value, &cv) || cd->type->kind == cv.kind) cd->i = cv.i;
+        else if (cd->type->kind == cv.kind) cd->i = cv.i;
         else diag(cd->loc, "constant %s must be %s", cd->name, type_str(cd->type));
     }
     if (cd->task_count && cd->i < 0) diag(cd->loc, "a task count cannot be negative");
@@ -2558,10 +2564,9 @@ static void resolve_const(Program *p, ConstDecl *cd) {
 
 static int const_as(Type *t, Expr *e, CV v, int64_t *i, double *f) {
     if (t->kind == TY_DOUBLE && numeric(v.kind)) *f = as_double(v);
-    else if (t->kind == TY_LONG && integral(v.kind)) *i = v.i;
+    else if (integer_const(t->kind, e, &v)) *i = v.i;
     else if (t->kind == TY_FLOAT && (v.kind == TY_FLOAT || v.kind == TY_INT)) *f = cb_d2f(as_double(v));
     else if (small(t->kind) && v.kind == TY_INT && in_range(t->kind, v.i)) *i = (int32_t)v.i;
-    else if (unsigned_const(t->kind, e, &v) || (unsign(t->kind) && v.kind == t->kind)) *i = v.i;
     else if (t->kind == v.kind && (t->kind != TY_ENUM || t->ed == v.ed)) *i = (int32_t)v.i;
     else return 0;
     return 1;
