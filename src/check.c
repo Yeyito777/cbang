@@ -1156,7 +1156,10 @@ static int is_lvalue_path(Expr *e) {
     case EX_IDENT: return e->ident_kind == ID_GLOBAL || e->ident_kind == ID_VAR || e->ident_kind == ID_TABLE || (e->ident_kind == ID_C && e->cn->lvalue);
     case EX_FIELD: if (e->field && e->field->how == CH_FIRST) return 0;
         return e->via_handle || e->via_ptr || is_lvalue_path(e->a);
-    case EX_INDEX: return (e->a->type && e->a->type->kind == TY_PTR) || is_lvalue_path(e->a);
+    case EX_INDEX:
+        /* Even a computed view refers to storage owned by the caller. */
+        if (e->a->type && (e->a->type->kind == TY_PTR || e->a->type->kind == TY_SLICE)) return 1;
+        return is_lvalue_path(e->a);
     case EX_DEREF: return 1;
     default: return 0;
     }
