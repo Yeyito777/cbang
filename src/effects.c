@@ -218,6 +218,13 @@ static void fx_path(Expr *e, int access, Expr *index, Loc loc) {
             region = reg_view;
             index = NULL;
             if (v->is_param && v->is_param <= F->nparams && F->params[v->is_param - 1] == v) o = (Origin){ O_PARAM, v->is_param - 1, NULL };
+        } else if (report && npars && (access & FX_WRITE) && e->ident_kind == ID_VAR) {
+            /* A view of a captured struct's array is a view of the copy.
+             * All jobs in a chunk would see changes made by earlier jobs. */
+            Stmt *s = pars[npars - 1]->s;
+            for (int i = 0; i < s->ncaps; i++)
+                if (s->caps[i] == e->var)
+                    diag(loc, "a parallel body cannot write to '%s' through a view: it is declared outside the job", e->var->name);
         }
         break;
     case EX_FIELD:

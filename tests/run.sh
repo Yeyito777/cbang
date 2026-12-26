@@ -433,6 +433,16 @@ par_reject "parallel: a local array from outside" "cannot use the local array" <
 void tick() { int tmp[4]; parallel for (Body@ b in Body) { try b.n = tmp[0]; } }
 X
 
+par_reject "parallel: fill a captured struct's array" "cannot write to 'v' through a view" <<'X'
+void tick() { Body v; parallel for (int i = 0; i < 64; i++) { fill(v.hist, i); } }
+X
+par_reject "parallel: passing a slice of a captured field to a writer" "cannot write to 'v' through a view" <<'X'
+void put(int[] dst) { try dst[0] = 1; }
+void tick() { Body v; parallel { try put(v.hist[1:]); } }
+X
+par_accept "parallel: copy from a captured struct into a job's own array" <<'X'
+void tick() { Body v; parallel for (Body@ b in Body) { try copy(b.hist, v.hist); } }
+X
 par_accept "parallel: own object, callee through the job's handle, shared reads" <<'X'
 void move(Body@ p, float g) { try p.vx -= g; try p.x += p.vx; try p.n += 1; }
 void tick() {
