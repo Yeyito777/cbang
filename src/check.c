@@ -3214,16 +3214,15 @@ char *cb_schema_text(Program *p) {
 }
 
 /* ---------- worst-case stack, from the compiler's per-function frame sizes ---------- */
-static long *scc_total;
-static int *scc_done;
+typedef struct {
+    int first;
+    long total;
+} StackGroup;
 
-static long scc_bound(Program *p, int id) {
-    if (scc_done[id]) return scc_total[id];
-    scc_done[id] = 1;
+static long scc_bound(Program *p, int id, const StackGroup *groups, const int *next) {
     long self = 0, out = 0;
-    for (int i = 0; i < p->nfuncs; i++) {
+    for (int i = groups[id].first; i >= 0; i = next[i]) {
         Func *f = p->funcs[i];
-        if (f->scc != id) continue;
         /* Some .su reports exclude by-value arguments placed on the
          * caller's stack. In recursion each live frame may require a
          * separate copy, even when the compiler optimized this test case. */
@@ -3237,16 +3236,15 @@ static long scc_bound(Program *p, int id) {
             if (args > frame) frame = args;
         }
         long depth = f->recursive ? f->depth_limit : 1;
-        if (frame > (CB_THREAD_STACK - self) / depth) return scc_total[id] = CB_THREAD_STACK;
+        if (frame > (CB_THREAD_STACK - self) / depth) return CB_THREAD_STACK;
         self += frame * depth;
         for (int k = 0; k < f->ncallees; k++) {
             if (f->callees[k]->scc == id) continue;
-            long b = scc_bound(p, f->callees[k]->scc);
+            long b = groups[f->callees[k]->scc].total;
             if (b > out) out = b;
         }
     }
-    scc_total[id] = self + out > CB_THREAD_STACK ? CB_THREAD_STACK : self + out;
-    return scc_total[id];
+    return self + out > CB_THREAD_STACK ? CB_THREAD_STACK : self + out;
 }
 
 long cb_stack_bound(Program *p, const char *su_text) {
@@ -3280,12 +3278,22 @@ long cb_stack_bound(Program *p, const char *su_text) {
     }
     nmap_clear(&by_name);
     if (!p->nscc) return other;
-    scc_total = xalloc(sizeof(long) * (size_t)p->nscc);
-    scc_done = xalloc(sizeof(int) * (size_t)p->nscc);
-    long worst = 0;
-    for (int i = 0; i < p->nfuncs; i++) {
-        long b = scc_bound(p, p->funcs[i]->scc);
-        if (b > worst) worst = b;
+    /* Tarjan numbers each group when it finishes, so the groups called
+     * from it already have smaller numbers. Visit each function just once. */
+    StackGroup *groups = xalloc(sizeof *groups * (size_t)p->nscc);
+    int *next = xalloc(sizeof *next * (size_t)p->nfuncs);
+    for (int id = 0; id < p->nscc; id++) groups[id].first = -1;
+    for (int i = p->nfuncs - 1; i >= 0; i--) {
+        StackGroup *group = &groups[p->funcs[i]->scc];
+        next[i] = group->first;
+        group->first = i;
     }
+    long worst = 0;
+    for (int id = 0; id < p->nscc; id++) {
+        groups[id].total = scc_bound(p, id, groups, next);
+        if (groups[id].total > worst) worst = groups[id].total;
+    }
+    free(next);
+    free(groups);
     return worst + other;
 }
