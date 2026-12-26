@@ -48,8 +48,8 @@ static void usage(void) {
         "  cbang perf DIR [reset] how long ticks, frames and swaps take\n"
         "  cbang step DIR N       run N ticks (with --paused)\n"
         "  cbang shot DIR FILE    write the pixel buffer to FILE as PPM\n"
-#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
-        "  cbang record DIR FILE  start a Metal canvas and stereo sound recording (MP4)\n"
+#ifdef CB_NATIVE_GPU
+        "  cbang record DIR FILE  start a GPU canvas and stereo sound recording (MP4)\n"
         "  cbang record-stop DIR  finish the current recording\n"
 #endif
         "  cbang audio DIR        how much sound was pushed, its peak and rms; the microphone\n"

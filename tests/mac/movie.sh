@@ -1,7 +1,7 @@
 #!/bin/sh
-# Real Metal window, dummy audio device. Run from the repo root with
+# Real Metal or Vulkan window and dummy audio device. On Linux run in
+# a nested desktop with ffmpeg on PATH. On macOS use the repo root and
 # LAUNCH="fg-run aerospace spawn --workspace test --" as for window.sh.
-# ffprobe and ffmpeg only inspect test output. The recorder uses AVFoundation.
 set -eu
 cb="${CBANG:-$PWD/cbang}"
 dir="$(mktemp -d /tmp/cbang-movie.XXXXXX)"
@@ -29,7 +29,8 @@ void tick() {
 GAME
 
 ${LAUNCH:-} /usr/bin/env SDL_AUDIODRIVER=dummy "$cb" "$dir" --fps 120 >"$dir/log" 2>&1 &
-trap '"$cb" quit "$dir" || true; tail -10 "$dir/log"; rm -rf "$dir"' EXIT
+pid=$!
+trap '"$cb" quit "$dir" 2>/dev/null || true; tail -10 "$dir/log"; rm -rf "$dir"' EXIT
 until "$cb" gpu "$dir" 2>/dev/null | grep -q '3024x1890'; do
     i=$((${i:-0} + 1))
     [ "$i" -lt 150 ] || exit 1
@@ -64,7 +65,17 @@ ffprobe -v error -show_entries stream=duration -of csv=p=0 "$file" | awk '
     NR == 2 { a=$1 }
     END { exit !(v>1 && a>1 && v-a < 0.12 && a-v < 0.12) }'
 ffmpeg -v error -xerror -i "$file" -fps_mode passthrough -f null -
+# Both channels of the synthetic tone must be audible.
+ffmpeg -nostats -i "$file" -vn -af astats -f null - 2>&1 | awk '
+    /Peak level dB:/ { if ($NF > -40) peaks++ }
+    END { exit !(peaks >= 3) }'
+if "$cb" record-stop "$dir"; then exit 1; fi
 "$cb" record "$dir" "$dir/again.mp4"
 # The start acknowledgement itself guarantees that the clip has a frame.
 "$cb" record-stop "$dir"
 ffmpeg -v error -xerror -i "$dir/again.mp4" -fps_mode passthrough -f null -
+# Normal exit also flushes the trailer.
+"$cb" record "$dir" "$dir/exit.mp4"
+"$cb" quit "$dir"
+wait "$pid"
+ffmpeg -v error -xerror -i "$dir/exit.mp4" -fps_mode passthrough -f null -

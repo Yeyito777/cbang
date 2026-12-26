@@ -85,8 +85,9 @@ is typed there and draws with what it writes.
 For automation there is `--headless --paused` with `cbang step DIR N`,
 `cbang key DIR CODE 0|1` and `cbang shot DIR FILE`. Run `./cbang --help`.
 
-On a Mac with a Metal window, `cbang record DIR FILE.mp4` starts recording
-the canvas and stereo output. `cbang record-stop DIR` waits for the MP4 to
+With a Metal or Linux Vulkan window, `cbang record DIR FILE.mp4` starts
+recording the canvas and stereo output. On Linux this requires `ffmpeg`
+with libx264 and AAC on PATH. `cbang record-stop DIR` waits for the MP4 to
 finish. A REC timer appears on the display alone. The H.264 picture fits
 within 1920×1200 (1200×1920 in portrait) at up to 60 fps. A resize keeps
 the same video dimensions and centres the new picture. Normal exit also

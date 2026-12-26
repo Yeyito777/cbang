@@ -44,6 +44,53 @@ queue and compatible surface. SDL can display a copied frame otherwise.
 - `CBANG_PRESENT=copy` requests the SDL presentation path.
   `CBANG_METAL_MATH=precise` requests precise math for Metal shaders.
 
+## Reusing WGSL stages
+
+Vulkan builds keep successful validation results and translated stages
+between launches. The driver still creates the device's libraries and
+pipelines. CUDA kernels use their own compiler.
+
+Metal builds use the original translator path by default. The adapter
+is untested on macOS. To include it for testing, build with
+`make METAL_STAGE_CACHE=1`. Runtime cache settings only affect backends
+built with stage reuse.
+
+The default directory is `$XDG_CACHE_HOME/cbang/stages`, or
+`$HOME/.cache/cbang/stages`. Setting `CBANG_CACHE=DIR` puts the stages
+in `DIR/stages` alongside the C compiler cache. `CBANG_CACHE=off` disables
+both. `CBANG_STAGE_CACHE` overrides this choice for graphics alone.
+Set it to an absolute directory dedicated to stages, or to `off` to
+always check and translate from scratch.
+
+Keep the directory private. Entries contain translated code and resource
+layouts. The original WGSL and its file name are omitted, but generated
+code may still reveal implementation details. The holder skips reuse for
+paths through the program directory, symlinks, unsafe ancestors or a
+directory accessible to another user. Like the compiler cache, it trusts
+native processes running as the same user. The checksums detect damage
+and misplaced records. They do not authenticate the writer.
+
+The key includes a SHA-256 digest covering all the WGSL passed to the
+translator, including assembled sources, selected entry points and patched
+constants. Validation and each target stage have distinct keys. The keys
+also cover the C! version, linked translator archive, host interface and
+graphics code, backend, device, driver and device features. Vulkan keys
+include the vendor and device IDs, API and driver versions, and the device,
+driver and pipeline cache UUIDs. Metal keys include the OS build and math
+policy. Reuse is disabled if neither
+`sha256sum` nor `shasum` could identify the build at link time.
+
+The optional Metal adapter uses CommonCrypto for SHA-256. A Linux build with
+OpenSSL 3 headers can load `libcrypto.so.3` when it opens the cache.
+The built-in SHA-256 works without either and uses the same records.
+
+An absent, damaged or incompatible entry goes through the normal checker
+or translator. Reads need no lock. A writer skips publication when another
+writer is busy and publishes complete files by atomic rename. At most
+512 records of up to 1 MiB each plus small headers and one pending write
+are kept. When a key's candidate slots fill, the oldest of them is replaced.
+Deleting the cache is safe. The next launch rebuilds what it uses.
+
 ## Measure
 
 Floor level 20 adds three infallible queries.

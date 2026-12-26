@@ -5,7 +5,13 @@
 #include "rt.h"
 #include "floor.h"
 #include "queue.h"
+#ifdef CB_METAL_STAGE_CACHE
+#include "stage_cache.h"
+#else
 #include "gpu_shader.h"
+#define cb_stage_validate cb_shader_validate
+#define cb_stage_translate cb_shader_translate
+#endif
 #import <Metal/Metal.h>
 #import <dispatch/dispatch.h>
 #import <QuartzCore/CABase.h>
@@ -233,6 +239,23 @@ static int make_canvas(int w, int h) {
     return 0;
 }
 
+#ifdef CB_METAL_STAGE_CACHE
+/* Device drivers ship with macOS. Include its build, the device and
+ * its thread limits, and the same math policy as compile_stage. */
+static void open_stage_cache(void) {
+    if (@available(macOS 10.13,*)) {
+        const char *os = [NSProcessInfo processInfo].operatingSystemVersionString.UTF8String;
+        const char *math = getenv("CBANG_METAL_MATH");
+        MTLSize max = dev.maxThreadsPerThreadgroup;
+        char key[512];
+        if (!os || !dev.registryID) return;
+        int n = snprintf(key,sizeof key,"%s/%llu/%zu/%zu/%zu/%d",os,(unsigned long long)dev.registryID,
+                         (size_t)max.width,(size_t)max.height,(size_t)max.depth,math && !strcmp(math,"precise"));
+        if (n > 0 && (size_t)n < sizeof key) cb_stage_open(cb_program_dir(),CB_MSL,key,(size_t)n);
+    }
+}
+#endif
+
 static int gpu_start(void) {
     if (state) return state == 1 && !lost;
     @autoreleasepool {
@@ -253,6 +276,9 @@ static int gpu_start(void) {
         }
         [d release];
         if (make_canvas(canvas_w,canvas_h)) return 0;
+#ifdef CB_METAL_STAGE_CACHE
+        open_stage_cache();
+#endif
         state = 1;
         return 1;
     }
@@ -914,7 +940,7 @@ static int g_shader(CbCtx *c, CbSlice text, int32_t *out) {
     double t0 = ms_now();
     r->len = (size_t)cb_textlen(text);
     char error[sizeof gpu_msg];
-    int bad = !prepared_shader(text.p, r->len) && !cb_shader_validate(text.p,r->len,error,sizeof error);
+    int bad = !prepared_shader(text.p, r->len) && !cb_stage_validate(text.p,r->len,error,sizeof error);
     built(B_SHADER, t0);
     if (bad) { drop(r); return fail(CB_E_GPU,error); }
     r->source = malloc(r->len + 1);
@@ -976,7 +1002,7 @@ static int compile_stage(Res *r, int place, const void *text, size_t len, int ki
     if (!s) return fail(CB_E_NOMEM,"out of shader memory");
     CbShader t = {0};
     char error[sizeof gpu_msg];
-    if (!cb_shader_translate(text,len,CB_MSL,kind,&t,error,sizeof error)) return fail(CB_E_GPU,error);
+    if (!cb_stage_translate(text,len,CB_MSL,kind,&t,error,sizeof error)) return fail(CB_E_GPU,error);
     s->info = t;
     s->info.data = NULL;
     @autoreleasepool {
@@ -1272,7 +1298,7 @@ static int g_pipeline_with(CbCtx *c, int32_t shader, CbSlice options, int32_t *o
 int gpu_prepare_pipeline(const char *text, size_t len, const CbSlice *options) {
     if (state != 1 || lost) return CB_E_NOGPU;
     char why[sizeof gpu_msg];
-    if (!cb_shader_validate(text,len,why,sizeof why)) return fail(CB_E_GPU,why);
+    if (!cb_stage_validate(text,len,why,sizeof why)) return fail(CB_E_GPU,why);
     Prepared *p = calloc(1,sizeof *p);
     if (!p) return CB_E_NOMEM;
     Res *r = &p->r;
@@ -1315,7 +1341,7 @@ static int g_compute(CbCtx *c, int32_t shader, int32_t *out) {
 }
 
 /* On the swap worker compile the previous layout, or infer a layout from
- * reflection on the first edit. Only the driver cache is shared. */
+ * reflection on the first edit. The worker owns its temporary pipelines. */
 void gpu_warm(const char *old_hash, const char *new_hash, const void *text, size_t n) {
     if (state != 1 || !n || n > 1024*1024) return;
     double t0 = ms_now();
@@ -2513,6 +2539,9 @@ static void g_restart(void) {
 static void g_shutdown(void) {
     if (state == -2) return;
     state = -2;
+#ifdef CB_METAL_STAGE_CACHE
+    cb_stage_close();
+#endif
     gpu_prepare_begin();
     reset();
     surface_ok = 0;

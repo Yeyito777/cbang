@@ -29,6 +29,30 @@ has() { printf '%s\n' "$1" | grep -F -q -- "$2" || { printf 'missing %s in\n%s\n
 same() { [ "$1" = "$2" ] || { cat "$d/err"; false; } || { printf 'wanted\n%s\ngot\n%s\n' "$1" "$2"; exit 1; }; }
 clear() { rm -rf "$src"; mkdir -p "$src"; printf 'void init() { }\nvoid tick() { }\n' >"$src/main.cbang"; }
 
+# No .c file to signal the need for C. Both a build and a cached start
+# must notice the header, even with extra space between tokens.
+clear
+cat > "$src/main.cbang" <<'C'
+include  "game.h";
+void init() {}
+void tick() { print(SPEED); }
+C
+for speed in 7 8; do
+    echo "enum { SPEED = $speed };" > "$src/game.h"
+    "$CB" "$d" --headless --allow unsafe --ticks 1 >"$d/out" 2>"$d/err" || { cat "$d/err"; exit 1; }
+    same "$(cat "$d/out")" "$speed"
+done
+
+# An export alone also needs its C translation unit.
+clear
+cat > "$src/main.cbang" <<'C'
+export
+int speed() else 0 { return 7; }
+void init() {}
+void tick() { print(try speed()); }
+C
+"$CB" build "$d" >/dev/null
+
 # ---- a type that C only names, and one it knows
 clear
 cat > "$src/c.h" <<'C'

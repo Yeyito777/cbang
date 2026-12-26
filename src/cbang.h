@@ -186,7 +186,7 @@ typedef struct Builtin {
 /* The floor only grows. A running game's holder has the floor it was started
  * with, so a program may use a function only if that holder has it. Levels up
  * to 5 predate this scheme. */
-#define CB_FLOOR_LEVEL 35
+#define CB_FLOOR_LEVEL 36
 #define CB_UNSAFE_LEVEL 32
 #define CB_KINDS_LEVEL 32       /* short, ushort, sbyte, uint and ulong in memory */
 #define CB_POINTERS_LEVEL 33    /* pointers in memory */
@@ -510,6 +510,7 @@ int cb_upgrade(const char *dir, int report);
 int cb_restoring(void);
 int cb_run(const char *dir, RunOpts *o);
 void cb_notify(void);                   /* something happened that a sleeping program wants to know of; any thread */
+const char *cb_program_dir(void);     /* program root, to keep private caches outside it */
 char *cb_plain_dir(const char *dir, int *copy);     /* DIR of DIR@N, and N (0: no number given) */
 int cb_copies(const char *dir, int *numbers, int max);
 int cb_client(const char *dir, const char *cmd, int quiet, char **reply);

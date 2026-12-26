@@ -6,7 +6,7 @@
 #include "cbang.h"
 #include "rt.h"
 #include "floor.h"
-#include "gpu_shader.h"
+#include "stage_cache.h"
 #if __has_include(<X11/Xlib.h>)
 #define VK_USE_PLATFORM_XLIB_KHR
 #endif
@@ -77,7 +77,7 @@ static int64_t total_bytes;
 static int max_layers;
 static pthread_mutex_t queue_mu = PTHREAD_MUTEX_INITIALIZER, canvas_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t presents, present_skips, present_errors;
-static int front_ready, carry, canvas_aa, made_aa;
+static int picture_ready, carry, canvas_aa, made_aa;
 static int canvas_w = 960, canvas_h = 720, default_w = 960, default_h = 720;
 void gpu_set_default_size(int w, int h) {
     if (state || w < 1 || h < 1 || w > MAX_CANVAS || h > MAX_CANVAS) return;
@@ -563,7 +563,7 @@ static int make_canvas(int w, int h) {
         canvas_depth = (Image){0};
         canvas_w = w;
         canvas_h = h;
-        front_ready = carry = tick_drew = 0;
+        picture_ready = carry = tick_drew = 0;
         made_aa = canvas_aa;
         pthread_mutex_unlock(&canvas_mu);
     }
@@ -629,6 +629,22 @@ static int open_device(VkPhysicalDevice candidate, int rank) {
     return 1;
 }
 
+/* Use only fixed-width properties. In particular, the pNext chains
+ * and their padding are never part of the on-disk identity. */
+static void open_stage_cache(void) {
+    VkPhysicalDeviceIDProperties uuid = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+    VkPhysicalDeviceProperties2 p = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &uuid };
+    vkGetPhysicalDeviceProperties2(phys, &p);
+    uint32_t ids[] = { props.vendorID, props.deviceID, props.driverVersion, props.apiVersion };
+    unsigned char key[sizeof ids + 3 * VK_UUID_SIZE + sizeof features];
+    memcpy(key, ids, sizeof ids);
+    memcpy(key + sizeof ids, uuid.deviceUUID, VK_UUID_SIZE);
+    memcpy(key + sizeof ids + VK_UUID_SIZE, uuid.driverUUID, VK_UUID_SIZE);
+    memcpy(key + sizeof ids + 2 * VK_UUID_SIZE, props.pipelineCacheUUID, VK_UUID_SIZE);
+    memcpy(key + sizeof ids + 3 * VK_UUID_SIZE, &features, sizeof features);
+    cb_stage_open(cb_program_dir(), CB_SPV, key, sizeof key);
+}
+
 static int gpu_start(void) {
     if (state) return state == 1 && !lost;
     state = -1;
@@ -652,6 +668,7 @@ static int gpu_start(void) {
             for (int rank = 0; rank < 3; rank++)
                 for (uint32_t i = 0; i < n; i++) if (open_device(gpus[i], rank)) {
                     if (make_canvas(canvas_w, canvas_h)) return 0;
+                    open_stage_cache();
                     state = 1;
                     return 1;
                 }
@@ -720,7 +737,7 @@ static int g_shader(CbCtx *c, CbSlice text, int32_t *out) {
     if (e) return e;
     double t0 = ms_now();
     size_t n = cb_textlen(text);
-    if (!cb_shader_validate(text.p, n, gpu_msg, sizeof gpu_msg)) { drop(r); return CB_E_GPU; }
+    if (!cb_stage_validate(text.p, n, gpu_msg, sizeof gpu_msg)) { drop(r); return CB_E_GPU; }
     r->text = malloc(n + 1);
     if (!r->text) { drop(r); return fail(CB_E_NOMEM, "out of memory"); }
     memcpy(r->text, text.p, n);
@@ -1139,7 +1156,7 @@ static int compile_pipeline(Pipeline *p, const char *text, size_t size, int comp
         int kind = compute ? CB_COMPUTE : i ? CB_FRAGMENT : p->desc.topo == 2 ? CB_POINT_VERTEX : CB_VERTEX;
         VkShaderStageFlagBits stage = compute ? VK_SHADER_STAGE_COMPUTE_BIT : i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
         CbShader s = {0};
-        if (!cb_shader_translate(text, size, CB_SPV, kind, &s, err, 1024)) return 0;
+        if (!cb_stage_translate(text, size, CB_SPV, kind, &s, err, 1024)) return 0;
         const char *problem = stage_info(p, &s, stage, guess);
         VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = s.bytes, .pCode = s.data };
         if (!problem && vkCreateShaderModule(dev, &ci, NULL, &p->module[i])) {
@@ -1914,15 +1931,15 @@ static int g_free(CbCtx *c, int32_t h) {
 static void frame_over(void) {
     if (!submit_batch(tick_drew) || !tick_drew) return;
     tick_drew = 0;
+    pthread_mutex_lock(&canvas_mu);
     if (surface_ok && front.image) {
-        pthread_mutex_lock(&canvas_mu);
         Image tmp = front;
         front = canvas;
         canvas = tmp;
-        front_ready = 1;
-        pthread_mutex_unlock(&canvas_mu);
         carry = !canvas_aa;
     }
+    picture_ready = 1;
+    pthread_mutex_unlock(&canvas_mu);
     frames_sent++;
 }
 
@@ -1982,7 +1999,7 @@ const uint8_t *gpu_capture(int *w, int *h, int wait_ms) {
             readback_w = canvas_w;
             readback_h = canvas_h;
         }
-        VkImage latest = front_ready ? front.image : canvas.image;
+        VkImage latest = picture_ready && front.image ? front.image : canvas.image;
         VkBufferImageCopy region = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { canvas_w, canvas_h, 1 } };
         barrier(active->cmd);
         vkCmdCopyImageToBuffer(active->cmd, latest, VK_IMAGE_LAYOUT_GENERAL, readback.buffer, 1, &region);
@@ -2004,7 +2021,17 @@ const uint8_t *gpu_capture(int *w, int *h, int wait_ms) {
     return readback.map;
 }
 
+#define NSEC_PER_SEC 1000000000ULL
+#define MIN(a,b) ((a) < (b) ? (a) : (b))
+#define MAX(a,b) ((a) > (b) ? (a) : (b))
+static uint64_t movie_now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * NSEC_PER_SEC + t.tv_nsec;
+}
+#include "movie_common.h"
 #include "gpu_present_vk.h"
+#include "movie_vk.h"
 
 void gpu_picture_size(int show_canvas, int fbw, int fbh, int *w, int *h) {
     pthread_mutex_lock(&canvas_mu);
@@ -2080,6 +2107,7 @@ static void g_restart(void) {
 static void g_shutdown(void) {
     state = -1;
     pthread_mutex_lock(&warm_mu);
+    cb_stage_close();
     if (dev) {
         vkDeviceWaitIdle(dev);
         vk_present_shutdown();

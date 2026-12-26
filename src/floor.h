@@ -152,13 +152,23 @@ void gpu_prepare_begin(void);
 int gpu_prepare_pipeline(const char *text, size_t len, const CbSlice *options);
 void gpu_warm(const char *old_hash, const char *new_hash, const void *text, size_t n);
 const uint8_t *gpu_capture(int *w, int *h, int wait_ms);
-#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
+#ifdef CB_NATIVE_GPU
 void movie_start(const char *path, int fd, ShotReply reply);
 void movie_stop(int fd, ShotReply reply);
 void movie_audio(const float *samples, uint32_t frames);
-void movie_poll(void);
 int movie_recording(void);
 void movie_shutdown(void);
+#ifdef __linux__
+#ifdef CB_SDL
+void floor_movie_redraw(void);
+#else
+static inline void floor_movie_redraw(void) {}
+#endif
+int movie_overlay(int w, int h, int vw, int vh, uint32_t *px, int rgba, int *left, int *top);
+#endif
+#endif
+#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
+void movie_poll(void);
 /* On success, call back once on a worker with RGBA rows (NULL on GPU failure). */
 int gpu_capture_async(void (^done)(const uint8_t *, int, int, size_t));
 #endif

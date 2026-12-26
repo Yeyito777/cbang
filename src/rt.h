@@ -365,6 +365,9 @@ typedef struct CbHost {
     void (*tick_wait_fd)(CbCtx *, int32_t fd);
     /* floor level 35: a function that C called, on any thread, ended with an Error */
     void (*export_error)(CbCtx *, int32_t code, const char *name);
+    /* floor level 36 */
+    int (*file_lock)(CbCtx *, CbSlice name, int32_t *out);
+    int (*file_unlock)(CbCtx *);
 } CbHost;
 
 struct CbCtx {
@@ -550,7 +553,13 @@ static inline int cb_vec_resize(CbCtx *c, int pool, int64_t n) {
     uint32_t start = p->hi;
     while (p->hi < (uint32_t)n) {
         CbHandle h;
-        int err = c->budget < (int64_t)(p->slot_size / 64 + 1) ? CB_E_BUDGET : c->host->alloc(c, pool, &h);
+        int err;
+        if (c->budget < (int64_t)(p->slot_size / 64 + 1)) {
+            /* No allocation to charge. A phase must still see exhaustion
+             * even if the caller catches the Error. */
+            c->budget = -1;
+            err = CB_E_BUDGET;
+        } else err = c->host->alloc(c, pool, &h);
         if (err) {
             p->hi = p->live = start;
             return err;

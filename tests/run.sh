@@ -14,6 +14,8 @@ trap 'for d in "$T"/*/; do "$CB" quit "$d" >/dev/null 2>&1; done; [ -n "$KEEP" ]
 ok() { PASS=$((PASS + 1)); }
 bad() { FAIL=$((FAIL + 1)); echo "FAIL: $1"; [ -n "$2" ] && echo "$2" | sed 's/^/    /'; }
 
+if out=$(sh tests/stage_cache.sh 2>&1); then ok; else bad stage-cache "$out"; fi
+
 # mkprog NAME: creates $T/NAME/changeable and prints the program dir
 mkprog() { mkdir -p "$T/$1/changeable"; echo "$T/$1"; }
 
@@ -376,6 +378,25 @@ X
 par_reject "parallel: writing through a view parameter" "writes an array passed in as a view" <<'X'
 void each(int[] xs) { parallel for (int i = 0; i < len(xs); i++) { try xs[i] = i; } }
 void tick() { try each(grid); }
+X
+par_reject "parallel: a helper writes through a choice of views" "writes the global 'grid'" <<'X'
+void bump(int[] dst) { try dst[0] += 1; }
+void tick() { parallel for (int i = 0; i < 64; i++) { try bump(i < 32 ? grid[:] : back[:]); } }
+X
+par_reject "parallel: the fallback view is shared" "writes the global 'back'" <<'X'
+int rows[8][2];
+void tick() { parallel for (int i = 0; i < 64; i++) { try (rows[i][:] catch back)[0] = i; } }
+X
+par_reject "parallel: a read through a part may overlap the next job" "reads the global 'grid' outside" <<'X'
+void tick() { parallel for (int i = 0; i < 63; i++) { try grid[i] = (try grid[1:])[i]; } }
+X
+par_accept "parallel: both views belong to this job" <<'X'
+int rows[64][2];
+int other[64][2];
+void tick() { parallel for (int i = 0; i < 64; i++) { try fill(i < 32 ? rows[i][:] : other[i][:], i); } }
+X
+par_accept "parallel: an unshifted view keeps the global index" <<'X'
+void tick() { parallel for (int i = 0; i < 64; i++) { try (i < 32 ? grid[:] : back[0:])[i] = i; } }
 X
 par_reject "parallel: a local array from outside" "cannot use the local array" <<'X'
 void tick() { int tmp[4]; parallel for (Body@ b in Body) { try b.n = tmp[0]; } }
@@ -906,6 +927,48 @@ rc=$?
 has "quit() lets its tick finish" "$out" "after quit"
 has "and runs no tick after it" "$out" "stopped at tick 3"
 
+# As in an ordinary tick, quit wins over a restart requested in the same step.
+d=$(mkprog quitstep)
+cat > "$d/changeable/main.cbang" <<'X'
+void init() { try file_write("save", "init", 4); }
+void tick() {
+    try file_write("save", "done", 4);
+    restart();
+    exit_status(23);
+    quit();
+}
+X
+timeout 20 "$CB" "$d" --headless --paused >"$d/out.txt" 2>"$d/err.txt" &
+pid=$!
+i=0
+while [ "$i" -lt 100 ] && ! "$CB" status "$d" >/dev/null 2>&1; do
+    sleep .05; i=$((i + 1))
+done
+"$CB" step "$d" 2 >/dev/null || bad "could not step quit with restart" "$(cat "$d/err.txt")"
+wait "$pid"
+[ $? -eq 23 ] && ok || bad "a stepped quit keeps its exit status" "$(cat "$d/err.txt")"
+has "a stepped quit does not run init again" "$(cat "$d/data/save")" "^done$"
+
+# An upgrade can be followed by quit before the new holder has run even one tick.
+d=$(mkprog closingupgrade)
+cat > "$d/changeable/main.cbang" <<'X'
+void init() { }
+void tick() {
+    if (closing()) { try file_write("save", "ok", 2); }
+}
+X
+start "$d" && {
+    "$CB" step "$d" 1 >/dev/null
+    if out=$("$CB" upgrade "$d" 2>&1); then
+        "$CB" quit "$d" >/dev/null
+        i=0
+        while [ "$i" -lt 100 ] && ! grep -qs 'stopped at tick' "$d"/binary/upgrade-*; do
+            sleep .05; i=$((i + 1))
+        done
+        has "closing() still gets its last tick after upgrade" "$(cat "$d/data/save" 2>/dev/null)" "^ok$"
+    else bad "upgrade before quit" "$out"; fi
+}
+
 # UTC time, and random bytes that fill what they are given
 d=$(mkprog secrets)
 cat > "$d/changeable/main.cbang" <<'X'
@@ -961,6 +1024,40 @@ start "$d" && {
     set -- $m
     [ "$1" -ge 1 ] && [ "$1" -le 12 ] && [ "$2" -ge 1 ] && [ "$2" -le 31 ] && [ "$3" -le 23 ] && [ "$4" -le 59 ] && [ "$5" -le 60 ] && ok || bad "local_time parts in range" "$out"
     [ "$3" = "$(date +%-H)" ] || [ "$4" = "0" ] && ok || bad "local_time is local, not UTC" "hour $3, date says $(date +%-H)"
+    "$CB" quit "$d" >/dev/null
+}
+
+# One advisory lock across changes, dropped by a restart.
+d=$(mkprog lock)
+other=$(mkprog lock-try)
+mkdir "$d/data"
+ln -s "$d/data" "$other/data"
+cat > "$d/changeable/main.cbang" <<'X'
+int ticks;
+void init() {}
+void tick() {
+    ticks += 1;
+    if (ticks == 1) { print("first", try file_lock("shared/open.lock")); }
+    else { restart(); }
+}
+X
+cat > "$other/changeable/main.cbang" <<'X'
+void init() {}
+void tick() {
+    print("held", try file_lock("shared/open.lock"), try file_lock("shared/open.lock"));
+    try file_unlock();
+    try file_unlock();
+}
+X
+start "$d" && {
+    "$CB" step "$d" 1 >/dev/null
+    has "first holder" "$(cat "$d/out.txt")" "first true"
+    echo 'int more;' >> "$d/changeable/main.cbang"
+    "$CB" apply "$d" >/dev/null || bad "change while locked"
+    has "holder cannot transfer a lock" "$("$CB" upgrade "$d" 2>&1)" "refused: it holds a file lock"
+    has "another copy while locked" "$("$CB" "$other" --headless --ticks 1)" "held false false"
+    "$CB" step "$d" 1 >/dev/null
+    has "lock released on restart" "$("$CB" "$other" --headless --ticks 1)" "held true true"
     "$CB" quit "$d" >/dev/null
 }
 

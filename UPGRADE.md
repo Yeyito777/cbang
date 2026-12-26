@@ -39,7 +39,7 @@ the new PID and log in `binary/`. Use `cbang quit DIR` to stop it.
 Input events, held keys, sound queues, pending lookups, clipboard requests,
 diagnostic counters and window placement start afresh. Arguments, what the
 program was allowed, the window's title, class, least size and properties, whether it is
-hidden or bare, and the pointer's shape carry over. Live network sockets, remembered addresses, open ptys or open decoders
+hidden or bare, and the pointer's shape carry over. A file lock, live network sockets, remembered addresses, open ptys or open decoders
 prevent upgrade, and a copy that waits (`--spare`) is not upgraded: quit it. The GPU canvas size and antialias setting carry
 over. Its contents, GPU objects and pending readbacks are lost. Old handle
 generations carry over to prevent accidental reuse. A program with live GPU

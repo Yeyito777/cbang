@@ -256,9 +256,9 @@ below exists to keep the two cleanly separable.
   CPU. A program cannot tell: a frame that starts by keeping what is on the
   screen (`gpu_resume`) first has last frame's picture fetched across, and
   only such a frame pays for it. The pixel buffer reaches the window through
-  the same presenter. Frames are copied back only
-  for `cbang shot` and where the window cannot be drawn to directly, so output
-  is the same with and without a window.
+  the same presenter. Frames are copied back for `cbang shot`, for Vulkan
+  recordings, and where the window cannot be drawn to directly. The recorder
+  uses its own buffer and waits for the copy on a worker thread.
 - The device is whole, not a 2D subset: instancing, depth, several targets,
   float and depth textures, compute shaders, and buffers a compute shader
   writes and a draw reads. What stays out is what C! can do itself (matrices,

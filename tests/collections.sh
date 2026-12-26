@@ -35,6 +35,24 @@ reject 'every job shares' 'int x[5][5]; void init() {} void tick() { parallel fo
 reject 'outside the job' 'int x[*]; void init() {} void tick() { parallel for (int i=0; i<5; i++) { try x[i] = x[i+1]; } }'
 reject 'const' 'void edit(const int[] a) { try a[0] = 1; } void init() {} void tick() {}'
 
+# Indexing a computed view must select the row just once, for reads and writes.
+cat >"$main" <<'CB'
+int rows[*][2];
+int fallback[1];
+int cursor;
+int next_row() { cursor++; return cursor - 1; }
+void init() {
+    try resize(rows, 1);
+    try rows[0][1] = 42;
+    int x = (rows[next_row()][:] catch fallback)[1] catch -1;
+    try (rows[next_row()][:] catch fallback)[0] = 7;
+    print(x, cursor, fallback[0]);
+}
+void tick() {}
+CB
+"$CB" "$d" --headless --ticks 1 >"$d/result" 2>&1
+grep -Fqx '42 2 7' "$d/result" || { cat "$d/result"; exit 1; }
+
 cat >"$main" <<'CB'
 int numbers[*];
 void init() {
@@ -47,6 +65,27 @@ CBANG_BUDGET=5000 "$CB" "$d" --headless --ticks 1 >"$d/result" 2>&1
 grep -q 'OutOfBudget 1 51' "$d/result" || { cat "$d/result"; exit 1; }
 CBANG_MEM_MB=1 "$CB" "$d" --headless --ticks 1 >"$d/result" 2>&1
 grep -q 'OutOfMemory 1 51' "$d/result" || { cat "$d/result"; exit 1; }
+
+# After protection, 499 units buy 166 three-unit rows. Catching the
+# failed growth must still roll back count and leave only the reserve.
+cat >"$main" <<'CB'
+struct Row { int data[32]; }
+Row rows[*];
+int count;
+bool handled;
+void init() {}
+void grow() {
+    count = 4000;
+    resize(rows, count) catch (e) { handled = e == OutOfBudget; }
+}
+void tick() {
+    bool failed;
+    phase(50) grow() protect(count) catch (e) { failed = e == OutOfBudget; }
+    print("after", handled, failed, count, len(rows), budget_left());
+}
+CB
+CBANG_BUDGET=1002 "$CB" "$d" --headless --ticks 1 >"$d/result" 2>&1
+grep -Fxq 'after true true 0 0 501' "$d/result" || { cat "$d/result"; exit 1; }
 
 cat >"$main" <<'CB'
 enum Color { Red, Blue }

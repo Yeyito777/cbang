@@ -380,6 +380,8 @@ static const Builtin builtins[] = {
     { "term_suspend", "v", NULL, "term_suspend", 0, 33 },
     { "term_resumes", "i", NULL, "term_resumes", 0, 33 },
     { "tick_wait_fd", "vi", NULL, "tick_wait_fd", 0, 34 },
+    { "file_lock", "bs", NULL, "file_lock", 1, 36 },
+    { "file_unlock", "v", NULL, "file_unlock", 1, 36 },
     { NULL, NULL, NULL }
 };
 
@@ -651,7 +653,11 @@ static int const_eval(Expr *e, CV *out, int quiet) {
     CV a, b;
     memset(out, 0, sizeof *out);
     switch (e->kind) {
-    case EX_LONG: out->kind = TY_LONG; out->i = e->ival; return 1;
+    case EX_LONG:
+        /* After type checking, named uint and ulong constants are EX_LONG too. */
+        out->kind = e->type ? e->type->kind : TY_LONG;
+        out->i = e->ival;
+        return 1;
     case EX_DOUBLE: out->kind = TY_DOUBLE; out->f = e->fval; return 1;
     case EX_INT: out->kind = TY_INT; out->i = (int32_t)e->ival; return 1;
     case EX_FLOAT: out->kind = TY_FLOAT; out->f = e->fval; return 1;
@@ -706,9 +712,13 @@ static int const_eval(Expr *e, CV *out, int quiet) {
         const char *op = e->op;
         if (!numeric(a.kind) || !numeric(b.kind)) break;
         int shift = !strcmp(op, "<<") || !strcmp(op, ">>");
-        if (unsign(a.kind)) { if (!shift) unsigned_const(a.kind, e->b, &b); }
-        else if (unsign(b.kind) && !shift) unsigned_const(b.kind, e->a, &a);
         out->kind = shift && (unsign(a.kind) || unsign(b.kind)) ? a.kind : common_kind(a.kind, b.kind);
+        /* As in common_number, a fitting constant only decides the type if there is no common one. */
+        if (out->kind == TY_BAD) {
+            if (unsigned_const(a.kind, e->b, &b)) out->kind = a.kind;
+            else if (unsigned_const(b.kind, e->a, &a)) out->kind = b.kind;
+            else break;
+        }
         if (out->kind == TY_DOUBLE && !quiet) { not_short(e->a); not_short(e->b); }
         if (unsign(out->kind)) {
             uint64_t x = (uint64_t)a.i, y = (uint64_t)b.i, r = 0;
@@ -1636,9 +1646,14 @@ static Type *check_call(Expr *e, int cov) {
         Type *wide = NULL;
         for (int k = 0; k < e->nargs; k++) {
             if (k < np && b->sig[k + 1] == 'W') {
-                /* A bare function name, never a value or a call on this stack. */
+                /* The bare name denotes a function here, not a value.
+                 * Look it up like a call, starting in the current module. */
                 Expr *a = e->args[k];
-                Func *worker = a->kind == EX_IDENT ? find_func(a->name) : NULL;
+                Func *worker = NULL;
+                if (a->kind == EX_IDENT) {
+                    if (F && F->module) worker = nmap_get(&F->module->functions, a->name);
+                    if (!worker) worker = find_func(a->name);
+                }
                 if (!worker || worker->ret->kind != TY_VOID || worker->nparams)
                     diag(a->loc, "island_start needs the name of a void function taking no arguments");
                 else { a->fn = worker; worker->island_entry = 1; }

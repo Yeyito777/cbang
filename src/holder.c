@@ -46,6 +46,7 @@ static int report_fd = -1;
 static CbCtx ctx;
 static CbHost host;
 static const char *prog_dir;
+const char *cb_program_dir(void) { return prog_dir; }
 static long tick_no;
 static int64_t tick_budget = 20000000;
 static size_t mem_used, mem_limit = (size_t)1 << 30;
@@ -376,6 +377,7 @@ static void init_value(const CbModule *m, const CbType *t, uint8_t *p) {
 
 static int alloc_in(const CbModule *m, CbCtx *c, int pool, CbHandle *out, size_t *used) {
     CbPool *p = &c->pools[pool];
+    uint32_t cap = p->cap;
     uint32_t idx;
     if (p->nfree) idx = p->free_list[--p->nfree];
     else {
@@ -385,7 +387,10 @@ static int alloc_in(const CbModule *m, CbCtx *c, int pool, CbHandle *out, size_t
     p->gens[idx]++;
     p->live++;
     c->budget -= p->slot_size / 64 + 1;
-    init_value(m, &m->types[pool], pool_slot(p, idx));
+    /* Only a chunk grown by this call is fresh from calloc. A free
+     * slot or a slot in a previously reserved chunk still needs clearing. */
+    if (p->cap != cap) init_fields(m, &m->types[pool], pool_slot(p, idx));
+    else init_value(m, &m->types[pool], pool_slot(p, idx));
     out->idx = idx;
     out->gen = p->gens[idx];
     return 0;
@@ -771,15 +776,20 @@ static int h_disk_read(CbCtx *c, CbSlice name, int64_t at, CbSlice dst, int32_t 
     return 0;
 }
 
-/* Writes the file whole, or not at all. Makes the directories on the way: `root` characters of the path are there already. */
-static int put_file(char *path, size_t root, const void *data, size_t n) {
-    char tmp[2100], *me = process_name();
+/* The first `root` characters of the path are there already. */
+static void make_parents(char *path, size_t root) {
     for (char *p = path + root + 1; *p; p++) {
         if (*p != '/') continue;
         *p = 0;
         mkdir(path, 0755);
         *p = '/';
     }
+}
+
+/* Writes the file whole, or not at all. */
+static int put_file(char *path, size_t root, const void *data, size_t n) {
+    char tmp[2100], *me = process_name();
+    make_parents(path, root);
     snprintf(tmp, sizeof tmp, "%s.%s.tmp", path, me);      /* other copies of the program may be writing it too */
     free(me);
     FILE *f = fopen(tmp, "wb");
@@ -893,6 +903,56 @@ static int h_file_remove(CbCtx *c, CbSlice name) {
     if (!take_name(name, rel)) return CB_E_BADNAME;
     c->budget -= 100;
     if (unlink(xfmt_tmp("%s/data/%s", prog_dir, rel))) return errno == ENOENT ? CB_E_NOTFOUND : CB_E_IO;
+    return 0;
+}
+
+/* A program can hold one advisory lock. Keep its descriptor here across
+ * code changes. The file stays in place even after its owner has gone. */
+static int held_fd = -1;
+static char held_name[256];
+
+static void release_file(void) {
+    if (held_fd >= 0) close(held_fd);
+    held_fd = -1;
+}
+
+static int h_file_lock(CbCtx *c, CbSlice name, int32_t *out) {
+    if (cb_restoring()) return CB_E_BUSY;
+    char rel[256], path[2048];
+    if (!take_name(name, rel)) return CB_E_BADNAME;
+    c->budget -= 100;
+    if (held_fd >= 0) { *out = !strcmp(rel, held_name); return 0; }
+    if (snprintf(path, sizeof path, "%s/data/%s", prog_dir, rel) >= (int)sizeof path) return CB_E_BADNAME;
+    later_settle();
+    make_parents(path, strlen(prog_dir));
+    char *slash = strrchr(path, '/');
+    *slash = 0;
+    int writable = !access(path, W_OK);
+    *slash = '/';
+    if (!writable) return CB_E_IO;
+    int fd = open(path, O_RDWR | O_CREAT | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW | O_NOCTTY, 0600);
+    if (fd < 0) return CB_E_IO;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) { close(fd); return CB_E_IO; }
+    if (flock(fd, LOCK_EX | LOCK_NB)) {
+        int err = errno;
+        close(fd);
+        *out = 0;
+        if (err == EWOULDBLOCK) return 0;
+        if (err == ENOLCK || err == EOPNOTSUPP || err == ENOTSUP || err == ENOSYS) return CB_E_NOTALLOWED;
+        return CB_E_IO;
+    }
+    held_fd = fd;
+    strcpy(held_name, rel);
+    *out = 1;
+    return 0;
+}
+
+static int h_file_unlock(CbCtx *c) {
+    if (cb_restoring()) return CB_E_BUSY;
+    c->budget -= 100;
+    later_settle();
+    release_file();
     return 0;
 }
 
@@ -1948,7 +2008,7 @@ static void shot_reply(int fd, const char *path, int failed) {
     send_reply(fd, &reply);
 }
 
-#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
+#ifdef CB_NATIVE_GPU
 static void movie_reply(int fd, const char *path, int failed) {
     Buf reply = { 0 };
     buf_printf(&reply, failed ? "failed: cannot record %s\n" : "ok: %s\n", path);
@@ -2059,7 +2119,7 @@ static void server_poll(void) {
             n++;
         }
         line[n] = 0;
-#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
+#ifdef CB_NATIVE_GPU
         if (!strncmp(line, "record ", 7)) { movie_start(line + 7, fd, movie_reply); continue; }
         if (!strcmp(line, "record-stop")) { movie_stop(fd, movie_reply); continue; }
 #endif
@@ -2114,7 +2174,7 @@ static void server_poll(void) {
                 floor_after_tick(1);
                 tick_no++;
                 pending_steps--;
-                if (__atomic_load_n(&want_restart, __ATOMIC_RELAXED)) do_restart();
+                if (__atomic_load_n(&want_restart, __ATOMIC_RELAXED) && !quitting()) do_restart();
             }
         }
         send_reply(fd, &reply);
@@ -2575,6 +2635,7 @@ static void do_restart(void) {
     __atomic_store_n(&want_restart, 0, __ATOMIC_RELAXED);
     if (cfiles_stay) { fprintf(stderr, "cbang: restart() does nothing in a program with C files: their memory cannot be made new\n"); return; }
     if (fresh_memory()) { fprintf(stderr, "cbang: no memory to restart %s in; it carries on as it was\n", prog_dir); return; }
+    release_file();
     islands_reset(NULL);
     net_restart();
     pty_shutdown();
@@ -2601,6 +2662,8 @@ static void fill_host(void) {
     host.file_write_later = h_file_write_later;
     host.file_writes_left = h_file_writes_left;
     host.file_remove = h_file_remove;
+    host.file_lock = h_file_lock;
+    host.file_unlock = h_file_unlock;
     host.tick_rate = h_tick_rate;
     host.source_write = h_source_write;
     host.source_read = h_source_read;
@@ -2826,6 +2889,7 @@ int cb_run(const char *dir, RunOpts *o) {
     swap_poll(1);
     close(srv);
     later_settle();
+    release_file();
     if (report_fd < 0 && !retired) unlink(sock_path);
     net_shutdown();
     pty_shutdown();
