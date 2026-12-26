@@ -1242,6 +1242,10 @@ static void es(Stmt *s) {
     emit_core(s);
     ntgt--;
     O(" goto __done%d; __catch%d: ;\n{\n", id, id);
+    /* A failed initializer leaves the local visible to its handler and
+     * subsequent statements. Give it the defaults of a bare declaration. */
+    if (s->kind == ST_DECL && s->e && cb_has_default(s->var->type))
+        emit_default_init(s->var->type, vname(s->var));
     if (s->catch_var) O("int32_t %s = __e%d; (void)%s;\n", vname(s->catch_var), id, vname(s->catch_var));
     es(s->catch_block);
     O("}\n__done%d: ; }\n", id);

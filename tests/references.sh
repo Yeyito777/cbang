@@ -78,4 +78,18 @@ CB
 sed -i.old 's/try next("abc", m.r) catch (e)/next("abc", m.r) catch (e)/' "$main"
 got=$("$CB" --headless --quiet --allow unsafe "$d" | tr '\n' ' ')
 [ "$got" = "294 303 6 1 1 5 7 -1 30 1 2 19 1 1 1 0 " ] || { echo "references: $got"; exit 1; }
+# A caught initializer leaves a record with its defaults, also in the handler.
+cat >"$main" <<'CB'
+struct Cell { int n = 8; }
+struct Pair { Cell data[2]; }
+Pair broken() { fail OutOfBounds; }
+void add(int& n) { n++; }
+void init() {
+    Pair p = broken() catch { try add(p.data[0].n); }
+    print(p.data[0].n, p.data[1].n);
+}
+void tick() { quit(); }
+CB
+got=$("$CB" --headless --quiet "$d")
+[ "$got" = "9 8" ] || { echo "caught record initializer: $got"; exit 1; }
 echo "references: ok"
