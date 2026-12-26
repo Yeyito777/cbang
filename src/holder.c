@@ -377,6 +377,7 @@ static void init_value(const CbModule *m, const CbType *t, uint8_t *p) {
 
 static int alloc_in(const CbModule *m, CbCtx *c, int pool, CbHandle *out, size_t *used) {
     CbPool *p = &c->pools[pool];
+    uint32_t cap = p->cap;
     uint32_t idx;
     if (p->nfree) idx = p->free_list[--p->nfree];
     else {
@@ -386,7 +387,10 @@ static int alloc_in(const CbModule *m, CbCtx *c, int pool, CbHandle *out, size_t
     p->gens[idx]++;
     p->live++;
     c->budget -= p->slot_size / 64 + 1;
-    init_value(m, &m->types[pool], pool_slot(p, idx));
+    /* Only a chunk grown by this call is fresh from calloc. A free
+     * slot or a slot in a previously reserved chunk still needs clearing. */
+    if (p->cap != cap) init_fields(m, &m->types[pool], pool_slot(p, idx));
+    else init_value(m, &m->types[pool], pool_slot(p, idx));
     out->idx = idx;
     out->gen = p->gens[idx];
     return 0;
