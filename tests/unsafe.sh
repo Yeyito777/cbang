@@ -170,6 +170,9 @@ void init() {
         m[0] = 7; m[1] = 8;
         int** pp; int* one = &numbers[4]; pp = &one; **pp = 77;
         print("indirect", numbers[4], sizeof(int**));
+        int grid[3][4];
+        (*(grid + 1))[2] = 47;
+        print("rows", (grid + 2) - grid, (grid + 2)[-1][2], grid[1][2]);
     }
     unsafe { int* e = numbers + 9; print("array", *e, e - numbers, *(e - 2), e > numbers, numbers == &numbers[0]); }
     print("mixed", try mixed(0), mixed(997) catch -5, mixed(500) catch -6);
@@ -203,6 +206,7 @@ for cc in cc clang; do
     has "$out" 'raw 52 97'
     has "$out" 'c 2 true 3'
     has "$out" 'indirect 77 8'
+    has "$out" 'rows 2 47 47'
     has "$out" 'array 9 9 7 true true'
     has "$out" 'mixed 5 -5 -6'
     has "$out" 'tick 2 9 8'

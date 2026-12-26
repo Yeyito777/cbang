@@ -120,7 +120,9 @@ static const char *ctype(Type *t) {
     case TY_STRUCT: return sname(t->sd);
     case TY_PTR: {
         if (t->elem->kind == TY_STRUCT && t->elem->sd->c_key && !cinc_spell(t->elem->sd)) return "__auto_type";
-        if (t->elem->kind == TY_ARRAY) return cdecl(t->elem, xfmt("(*%s)", t->readonly ? "const" : ""));
+        /* A stepped grid points to a row. Keep the dimensions in the type so
+         * its temporary's name can follow it, just like any other pointer. */
+        if (t->elem->kind == TY_ARRAY) return xfmt("%s__typeof__(%s) *", t->readonly ? "const " : "", cdecl(t->elem, ""));
         return xfmt("%s%s%s*", t->readonly && t->elem->kind != TY_PTR ? "const " : "", ctype(t->elem), t->readonly && t->elem->kind == TY_PTR ? "const " : " ");
     }
     case TY_CFUNC: return t->name && !t->bare ? t->name : "void *";
