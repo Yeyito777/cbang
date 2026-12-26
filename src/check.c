@@ -598,6 +598,14 @@ static int common_kind(int a, int b) {
     return a == TY_FLOAT || b == TY_FLOAT ? TY_FLOAT : TY_INT;
 }
 
+/* Initializers are folded before function bodies are checked. Casts obey the same rules in both. */
+static int scalar_cast(int from, int to) {
+    if (integral(to)) return numeric(from) || from == TY_BOOL || from == TY_ENUM || from == TY_ERR || small(from);
+    if (real(to)) return numeric(from) || small(from);
+    if (to == TY_BOOL || small(to)) return integral(from) || from == TY_BOOL || small(from);
+    return 0;
+}
+
 static double as_double(CV v) {
     if (v.kind == TY_FLOAT) return cb_d2f(v.f);
     if (v.kind == TY_ULONG) return (double)(uint64_t)v.i;
@@ -669,7 +677,12 @@ static int const_eval(Expr *e, CV *out, int quiet) {
     case EX_CAST:
         if (!const_eval(e->a, &a, quiet)) return 0;
         out->kind = e->cast_to->kind;
-        if (out->kind == TY_DOUBLE && numeric(a.kind)) { out->f = as_double(a); return 1; }
+        if (!scalar_cast(a.kind, out->kind)) {
+            if (!quiet) diag(e->loc, "cannot cast %s to %s", a.ed ? a.ed->name : type_str(ty_prim(a.kind)), type_str(e->cast_to));
+            return 0;
+        }
+        if (out->kind == TY_BOOL) { out->i = a.i != 0; return 1; }
+        if (out->kind == TY_DOUBLE) { out->f = as_double(a); return 1; }
         if (out->kind == TY_FLOAT) {
             out->f = a.kind == TY_LONG ? (float)a.i : a.kind == TY_ULONG ? (float)(uint64_t)a.i : cb_d2f(as_double(a));
             return 1;
@@ -684,7 +697,7 @@ static int const_eval(Expr *e, CV *out, int quiet) {
             out->i = real(a.kind) ? cb_f2i(as_double(a)) : (int32_t)a.i;
             return 1;
         }
-        if (small(out->kind) && !real(a.kind)) {
+        if (small(out->kind)) {
             out->i = truncated(out->kind, a.i);
             out->kind = TY_INT;
             return 1;
@@ -2010,7 +2023,6 @@ static Type *cx(Expr *e, int cov) {
         Type *to = e->cast_to;
         t = to;
         if (ta->kind == TY_BAD) break;
-        int ok = 0;
         if (e->a->special == SP_MACRO) { resolve_type(P, to, 0); break; }
         if (to->kind == TY_PTR) {
             resolve_type(P, to, 0);
@@ -2032,10 +2044,7 @@ static Type *cx(Expr *e, int cov) {
         }
         if (ta->kind == TY_PTR && to->kind == TY_LONG) break;
         if (unsafe_level && !cov && integral(to->kind) && real(ta->kind)) e->unchecked = 1;
-        if (integral(to->kind)) ok = is_numeric(ta) || ta->kind == TY_BOOL || ta->kind == TY_ENUM || ta->kind == TY_ERR || small(ta->kind);
-        else if (real(to->kind)) ok = is_numeric(ta) || small(ta->kind);
-        else if (to->kind == TY_BOOL || small(to->kind)) ok = integral(ta->kind) || ta->kind == TY_BOOL || small(ta->kind);
-        if (!ok) diag(e->loc, "cannot cast %s to %s", type_str(ta), type_str(to));
+        if (!scalar_cast(ta->kind, to->kind)) diag(e->loc, "cannot cast %s to %s", type_str(ta), type_str(to));
         break;
     }
     case EX_NEW: {
