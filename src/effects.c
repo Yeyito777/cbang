@@ -17,7 +17,7 @@ enum { DEV_SCREEN, DEV_RNG, DEV_AUDIO, DEV_GPU, DEV_FILES, DEV_WINDOW, DEV_NET, 
 static const char *dev_names[NDEV] = { "the screen", "the random number generator", "the sound queue", "the GPU", "the data files", "the window", "the network", "the program's source", "an island queue", "a growable array's length", "a pty", "the input queue", "the clipboard", "the terminal", "a decoder", "an Opus coder", "the microphone" };
 
 typedef struct { uint64_t *w; } Set;
-struct Effects { Set r, w; Set *pr, *pw; int has_parallel; };
+struct Effects { Set r, w; Set *pr, *pw; int has_parallel; Func *next_in_scc; };
 
 static Program *P;
 static Func *F;
@@ -577,19 +577,30 @@ void cb_effects(Program *p) {
         f->fx->pw = xalloc(sizeof(Set) * (size_t)(f->nparams + 1));
         for (int k = 0; k < f->nparams; k++) { f->fx->pr[k] = set_new(); f->fx->pw[k] = set_new(); }
     }
-    /* effects only grow, so repeat until a whole pass adds nothing (recursion needs this) */
+    /* Tarjan numbers callees before their callers (check.c). Only calls
+     * within a recursive component can therefore see unfinished effects.
+     * These sets only grow, so repeat just that component until stable. */
+    Func **heads = xalloc(sizeof *heads * (size_t)p->nscc);
+    for (int i = p->nfuncs - 1; i >= 0; i--) {
+        Func *f = p->funcs[i];
+        f->fx->next_in_scc = heads[f->scc];
+        heads[f->scc] = f;
+    }
     report = 0;
-    do {
-        changed = 0;
-        for (int i = 0; i < p->nfuncs; i++) {
-            F = p->funcs[i];
-            npars = 0;
-            fx_stmt(F->body);
-        }
-    } while (changed);
+    for (int i = 0; i < p->nscc; i++) {
+        do {
+            changed = 0;
+            for (F = heads[i]; F; F = F->fx->next_in_scc) {
+                npars = 0;
+                fx_stmt(F->body);
+            }
+        } while (changed && heads[i]->recursive);
+    }
+    free(heads);
     report = 1;
     for (int i = 0; i < p->nfuncs; i++) {
         F = p->funcs[i];
+        if (!F->fx->has_parallel) continue;
         npars = 0;
         fx_stmt(F->body);
     }
