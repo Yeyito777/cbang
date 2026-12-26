@@ -2290,7 +2290,12 @@ static void cs(Stmt *s) {
             par_level--;
             break;
         }
-        if (s->is_unsafe) { unsafe_level++; impure("unsafe code"); warm_forbid("unsafe code"); }
+        if (s->is_unsafe) {
+            if (F && F->is_migrate) diag(s->loc, "migrate cannot use unsafe code");
+            unsafe_level++;
+            impure("unsafe code");
+            warm_forbid("unsafe code");
+        }
         check_body(s->body, s->nbody);
         if (s->is_unsafe) unsafe_level--;
         if (s->is_unsafe) P->uses_unsafe = 1;

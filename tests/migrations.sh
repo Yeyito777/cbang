@@ -104,6 +104,10 @@ X
 refuse 'cannot call file_write' <<'X'
 migrate state(old, new) { try file_write("bad", "bad", 3); }
 X
+refuse 'migrate cannot use unsafe code' <<'X'
+migrate Node to Vertex;
+migrate state(old, new) { unsafe { new.total = old.points; } }
+X
 refuse 'cannot call print' <<'X'
 migrate state(old, new) { print(old.points); }
 X
