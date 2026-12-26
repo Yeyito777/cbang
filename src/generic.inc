@@ -31,9 +31,19 @@ static void bind_type(Type *ty) {
         Type *arg = binding->args[i];
         if (ty->is_handle && (arg->kind != TY_NAMED || arg->is_handle))
             diag(ty->loc, "%s@ needs a struct type in '%s'", ty->name, binding->name);
-        ty->kind = arg->kind;
-        ty->name = arg->name;
-        ty->is_handle |= arg->is_handle;
+        /* Each use needs its own pointer chain: const qualification and
+         * type resolution both change nodes in place. */
+        Loc loc = ty->loc;
+        int handle = ty->is_handle;
+        for (;;) {
+            *ty = *arg;
+            ty->loc = loc;
+            if (arg->kind != TY_PTR) break;
+            ty->elem = xalloc(sizeof *ty);
+            ty = ty->elem;
+            arg = arg->elem;
+        }
+        ty->is_handle |= handle;
     } else if (pattern->is_struct && !strcmp(ty->name, pattern->name)) {
         ty->name = binding->name;  /* Node@ next inside Node */
     }

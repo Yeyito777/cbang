@@ -109,6 +109,21 @@ wait "$pid"
 pid=
 rm "$src"
 
+# Pointer arguments keep the pointed-to type and each layer of const.
+cat >"$main" <<'GAME'
+generic(T) struct Box { T item; }
+instantiate Box(int*) as IntBox;
+generic(T) unsafe int read(T p) { return **p; }
+instantiate read(const int**) as read_int;
+void init() {} void tick() {}
+GAME
+"$CB" check "$d"
+reject "this pointer is const" <<'GAME'
+generic(T) unsafe void store(T p) { *p = 1; }
+instantiate store(const int*) as put;
+void init() {} void tick() {}
+GAME
+
 reject "needs numbers" <<'GAME'
 generic(T) T least(T a, T b) { return a < b ? a : b; }
 instantiate least(int) as good;
