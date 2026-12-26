@@ -17,7 +17,7 @@ static Token *peekn(int k) { return &toks[pos + k < ntoks ? pos + k : ntoks - 1]
 static Token *advance(void) { Token *t = &toks[pos]; if (pos < ntoks - 1) pos++; return t; }
 
 static int is_tok(Token *t, const char *s) {
-    return (t->kind == T_PUNCT || t->kind == T_KW) && !strcmp(t->text, s);
+    return (t->kind == T_PUNCT || t->kind == T_KW) && t->text[0] == s[0] && !strcmp(t->text, s);
 }
 static int at(const char *s) { return is_tok(peek(), s); }
 static int accept(const char *s) { if (at(s)) { advance(); return 1; } return 0; }
@@ -468,14 +468,21 @@ static Expr *parse_unary(void) {
 
 static int binary_prec(Token *t) {
     if (t->kind != T_PUNCT) return -1;
-    static const struct { const char *op; int prec; } table[] = {
-        { "||", 1 }, { "&&", 2 }, { "|", 3 }, { "^", 4 }, { "&", 5 },
-        { "==", 6 }, { "!=", 6 }, { "<", 7 }, { "<=", 7 }, { ">", 7 }, { ">=", 7 },
-        { "<<", 8 }, { ">>", 8 }, { "+", 9 }, { "-", 9 }, { "*", 10 }, { "/", 10 }, { "%", 10 },
-        { NULL, 0 }
+    /* Most punctuation here is a single operator or ends the expression. */
+    static const unsigned char single[256] = {
+        ['|'] = 3, ['^'] = 4, ['&'] = 5, ['<'] = 7, ['>'] = 7,
+        ['+'] = 9, ['-'] = 9, ['*'] = 10, ['/'] = 10, ['%'] = 10
     };
-    for (int i = 0; table[i].op; i++)
-        if (!strcmp(t->text, table[i].op)) return table[i].prec;
+    const char *op = t->text;
+    if (!op[1]) {
+        int prec = single[(unsigned char)*op];
+        return prec ? prec : -1;
+    }
+    if (!strcmp(op, "||")) return 1;
+    if (!strcmp(op, "&&")) return 2;
+    if (!strcmp(op, "==") || !strcmp(op, "!=")) return 6;
+    if (!strcmp(op, "<=") || !strcmp(op, ">=")) return 7;
+    if (!strcmp(op, "<<") || !strcmp(op, ">>")) return 8;
     return -1;
 }
 
@@ -1341,9 +1348,9 @@ static void unpack_storage(Program *p) {
 }
 
 void cb_parse(Program *p, const char *file, const char *src) {
-    int before = cb_nerrors;
+    int before = cb_nerrors, generics = p->generics.n;
     toks = cb_lex(file, src, &ntoks);
-    if (cb_nerrors != before) return;
+    if (cb_nerrors != before) { free(toks); return; }
     if (p->is_old) {
         int n = 0;
         for (int i = 0; i < ntoks; i++) {
@@ -1377,4 +1384,7 @@ void cb_parse(Program *p, const char *file, const char *src) {
         }
         nmap_clear(&seen);
     }
+    /* Only generic declarations replay tokens later. The rest of the
+     * tree keeps the separately allocated text and copies locations. */
+    if (p->generics.n == generics) free(toks);
 }

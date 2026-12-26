@@ -1603,12 +1603,12 @@ static Type *check_call(Expr *e, int cov) {
         }
         return &t_int;
     }
-    for (int i = 0; builtins[i].name; i++) {
+    Func *fn = find_func(e->name);   /* a user function with the same name wins */
+    for (int i = 0; !fn && builtins[i].name; i++) {
         if (strcmp(builtins[i].name, e->name)) continue;
         const Builtin *b = &builtins[i];
         int np = (int)strlen(b->sig) - 1;
         e->bi = b;
-        if (find_func(e->name)) break;   /* a user function with the same name wins */
         if (b->host || strstr(b->cfmt, "c->")) context(2);
         if (!b->pure) {
             impure(b->name);
@@ -1660,7 +1660,6 @@ static Type *check_call(Expr *e, int cov) {
         return wide ? wide : sig_type(b->sig[0]);
     }
     e->bi = NULL;
-    Func *fn = find_func(e->name);
     CName *n = fn ? NULL : cinc_name(P, e->loc, e->name);
     if (n && n->kind == CN_FUNC) { fn = n->fn; e->cn = n; }
     else if (n && n->kind == CN_MACRO) {
@@ -2728,8 +2727,9 @@ static void declare_types(Program *p) {
     p->state = NULL;    /* not visible as a type name while resolving */
     for (int k = 0; k < st->nfields; k++) {
         Field *f = st->fields[k];
-        for (int j = 0; j < k; j++)
-            if (!strcmp(st->fields[j]->name, f->name)) diag(f->loc, "global '%s' is defined twice", f->name);
+        /* Globals are sorted by name. Only the adjacent run can match. */
+        for (int j = k - 1; j >= 0 && !strcmp(st->fields[j]->name, f->name); j--)
+            diag(f->loc, "global '%s' is defined twice", f->name);
         resolve_type(p, f->type, 0);
         p->pointers |= holds_pointer(f->type);
         not_c(f);
