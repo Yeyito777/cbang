@@ -1830,18 +1830,35 @@ unset CBANG_TEST_FLOOR
 
 d=$(mkprog spaceandwindow)
 cat > "$d/changeable/main.cbang" <<'X'
+int wrong;
+int unavailable;
+void measure() {
+    for (int i = 0; i < 7500; i++) {
+        long bytes = file_space() catch -1;
+        if (bytes < 0) { unavailable++; }
+    }
+}
+void lengths() {
+    for (int i = 0; i < 16000; i++) {
+        int n = file_size("note") catch -1;
+        if (n != 4) { wrong++; }
+    }
+}
 void init() {}
 void tick() {
     long before = try file_space();
     try file_write("note","here",4);
     long after = try file_space();
     print("space",before >= 0,after >= 0);
+    parallel { try measure(); try lengths(); }
+    print("parallel",wrong,unavailable);
     window_fullscreen(true);
     print("window",window_is_fullscreen());
     window_fullscreen(false);
 }
 X
 out=$("$CB" "$d" --headless --ticks 1 2>&1)
+has "parallel filesystem queries keep their own paths" "$out" "^parallel 0 0"
 has "available space before and after making the first data file" "$out" "^space true true"
 has "no window to put in fullscreen" "$out" "^window false"
 
