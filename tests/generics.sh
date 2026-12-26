@@ -124,6 +124,21 @@ instantiate store(const int*) as put;
 void init() {} void tick() {}
 GAME
 
+# Two leading identifiers can start a function with a named return type.
+cat >"$main" <<'GAME'
+generic(T) unsafe T identity(T x) { return x; }
+module M { pub struct Point { int n; } }
+instantiate identity(M::Point) as copy_point;
+void init() {} void tick() {}
+GAME
+"$CB" check "$d"
+reject "generic requires a function or struct" <<'GAME'
+generic(T) module M { void f() {} }
+GAME
+reject "generic requires a function or struct" <<'GAME'
+generic(T) task A { step b {} }
+GAME
+
 reject "needs numbers" <<'GAME'
 generic(T) T least(T a, T b) { return a < b ? a : b; }
 instantiate least(int) as good;
