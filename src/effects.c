@@ -275,7 +275,8 @@ static int device_of(const char *name, int *write) {
     *write = 1;
     if (!strcmp(name, "clear") || !strcmp(name, "pixel") || !strcmp(name, "rect") || !strcmp(name, "blit")) return DEV_SCREEN;
     if (!strcmp(name, "rand")) return DEV_RNG;
-    if (!strcmp(name, "mouse_capture") || !strcmp(name, "mouse_show") || !strcmp(name, "window_title") || !strcmp(name, "mouse_shape") || !strcmp(name, "window_attention") ||
+    if (!strcmp(name, "window_is_fullscreen")) { *write = 0; return DEV_WINDOW; }
+    if (!strcmp(name, "window_fullscreen") || !strcmp(name, "mouse_capture") || !strcmp(name, "mouse_show") || !strcmp(name, "window_title") || !strcmp(name, "mouse_shape") || !strcmp(name, "window_attention") ||
         !strcmp(name, "window_show") || !strcmp(name, "window_opacity") || !strcmp(name, "window_steps") || !strcmp(name, "window_resize") || !strcmp(name, "window_move") || !strcmp(name, "window_resizable") || !strcmp(name, "window_min_size") ||
         !strcmp(name, "window_class") || !strcmp(name, "window_text_area") || !strcmp(name, "option_is_alt") || !strcmp(name, "exit_status") ||
         !strncmp(name, "prop_", 5) || !strncmp(name, "tick_wait", 9)) return DEV_WINDOW;
@@ -290,7 +291,7 @@ static int device_of(const char *name, int *write) {
     if (!strcmp(name, "audio_queued") || !strcmp(name, "audio_delay_us")) { *write = 0; return DEV_AUDIO; }
     if (!strncmp(name, "file_write", 10) || !strcmp(name, "file_remove") ||
         !strcmp(name, "file_lock") || !strcmp(name, "file_unlock")) return DEV_FILES;
-    if (!strcmp(name, "file_read") || !strcmp(name, "file_size") || !strcmp(name, "file_names") || !strncmp(name, "disk_", 5)) { *write = 0; return DEV_FILES; }
+    if (!strcmp(name, "file_read") || !strcmp(name, "file_size") || !strcmp(name, "file_space") || !strcmp(name, "file_names") || !strncmp(name, "disk_", 5)) { *write = 0; return DEV_FILES; }
     if (!strncmp(name, "net_", 4) || !strncmp(name, "udp_", 4) || !strncmp(name, "tcp_", 4) || !strcmp(name, "local_connect") || !strcmp(name, "local_listen")) return DEV_NET;
     if (!strncmp(name, "island_", 7)) return DEV_ISLAND;
     if (!strncmp(name, "source_", 7)) return DEV_SOURCE;

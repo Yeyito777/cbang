@@ -29,6 +29,7 @@
 #include <sys/socket.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <time.h>
@@ -672,6 +673,19 @@ static int read_into(CbCtx *c, const char *path, CbSlice dst, int32_t *out) {
 }
 
 static void later_settle(void);
+/* A snapshot of the bytes available to the caller on the volume used by
+ * file_write. A new program need not have made its data directory yet. */
+static int h_file_space(CbCtx *c, int64_t *out) {
+    struct statvfs st;
+    c->budget -= 100;
+    if (statvfs(xfmt_tmp("%s/data", prog_dir), &st) &&
+        (errno != ENOENT || statvfs(prog_dir, &st))) return CB_E_IO;
+    uint64_t blocks = st.f_bavail, unit = st.f_frsize ? st.f_frsize : st.f_bsize;
+    if (!unit || blocks > st.f_blocks) return CB_E_IO;
+    *out = blocks > INT64_MAX / unit ? INT64_MAX : (int64_t)(blocks * unit);
+    return 0;
+}
+
 static int h_file_read(CbCtx *c, CbSlice name, CbSlice dst, int32_t *out) {
     later_settle();
     char rel[256];
@@ -2663,6 +2677,7 @@ static void fill_host(void) {
     host.file_write_later = h_file_write_later;
     host.file_writes_left = h_file_writes_left;
     host.file_remove = h_file_remove;
+    host.file_space = h_file_space;
     host.file_lock = h_file_lock;
     host.file_unlock = h_file_unlock;
     host.tick_rate = h_tick_rate;

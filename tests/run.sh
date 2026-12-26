@@ -1828,6 +1828,39 @@ start "$d" && {
 }
 unset CBANG_TEST_FLOOR
 
+d=$(mkprog spaceandwindow)
+cat > "$d/changeable/main.cbang" <<'X'
+void init() {}
+void tick() {
+    long before = try file_space();
+    try file_write("note","here",4);
+    long after = try file_space();
+    print("space",before >= 0,after >= 0);
+    window_fullscreen(true);
+    print("window",window_is_fullscreen());
+    window_fullscreen(false);
+}
+X
+out=$("$CB" "$d" --headless --ticks 1 2>&1)
+has "available space before and after making the first data file" "$out" "^space true true"
+has "no window to put in fullscreen" "$out" "^window false"
+
+d=$(mkprog windowfloor)
+printf 'int n; void init() {} void tick() { n++; }\n' > "$d/changeable/main.cbang"
+export CBANG_TEST_FLOOR=36
+start "$d" && {
+    unset CBANG_TEST_FLOOR
+    for use in 'print(try file_space());' 'window_fullscreen(true);' 'print(window_is_fullscreen());'; do
+        printf 'int n; void init() {} void tick() { %s }\n' "$use" > "$d/changeable/main.cbang"
+        out=$("$CB" apply "$d" --quick 2>&1)
+        has "a floor-36 holder rejects $use" "$out" "needs a newer cbang"
+    done
+    "$CB" step "$d" 1 >/dev/null
+    has "the old code still runs" "$("$CB" dump "$d")" "n = 1"
+    "$CB" quit "$d" >/dev/null
+}
+unset CBANG_TEST_FLOOR
+
 d=$(mkprog countedfloor)
 printf 'void init() {} void tick() {}\n' > "$d/changeable/main.cbang"
 export CBANG_TEST_FLOOR=20
