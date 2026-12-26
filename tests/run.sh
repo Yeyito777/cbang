@@ -278,6 +278,21 @@ void init() { }
 void tick() { int e = 3; a[e] = 1 catch (e) { } }
 X
 
+reject "a for step local does not exist in the loop body" "unknown name 'next'" <<'X'
+void init() {}
+void tick() { for (int i = 0; i < 3; int next = i) { print(next); i++; } }
+X
+
+accept "a for step and the body have separate local scopes" <<'X'
+void init() {}
+void tick() {
+    for (int i = 0; i < 3; int n = 4 / i catch { n = 1; }) {
+        int n = i;
+        i = n + 1;
+    }
+}
+X
+
 reject "a local may not hide a global" "'score' is a global; a local with the same name would hide it" <<'X'
 int score;
 void init() { }

@@ -2362,7 +2362,7 @@ static void cs(Stmt *s) {
         for_header_depth++;  /* a step can have a catch block of its own */
         if (s->init) cs(s->init);
         if (s->e) check_cond(s->e);
-        if (s->step) cs(s->step);
+        if (s->step) check_body(&s->step, 1);  /* step locals are not in scope in the loop body */
         for_header_depth--;
         if (s->is_parallel) {
             /* only the plainest shape: for (int i = a; i < b; i++) */
