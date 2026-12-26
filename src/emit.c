@@ -698,7 +698,8 @@ static void ee(Expr *e) {
             O("if ((uint32_t)__f%d > (uint32_t)__t%d || (uint32_t)__t%d > __v%d.n) ", id, id, id, id);
             raise("CB_E_BOUNDS", e->loc.line);
         }
-        O(" (CbSlice){ (%s *)__v%d.p + __f%d, (uint32_t)(__t%d - __f%d) }; })", ctype(e->a->type->elem), id, id, id, id);
+        /* An outer slice advances by whole rows, including all trailing dimensions. */
+        O(" (CbSlice){ (%s)__v%d.p + __f%d, (uint32_t)(__t%d - __f%d) }; })", cdecl(e->a->type->elem, "(*)"), id, id, id, id);
         break;
     }
     case EX_IDENT:

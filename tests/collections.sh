@@ -35,6 +35,19 @@ reject 'every job shares' 'int x[5][5]; void init() {} void tick() { parallel fo
 reject 'outside the job' 'int x[*]; void init() {} void tick() { parallel for (int i=0; i<5; i++) { try x[i] = x[i+1]; } }'
 reject 'const' 'void edit(const int[] a) { try a[0] = 1; } void init() {} void tick() {}'
 
+# A slice of a grid starts a whole number of rows into the grid.
+cat >"$main" <<'CB'
+byte grid[3][2][4];
+void init() {
+    grid[1][0][0] = 7;
+    try (try grid[1:])[1][1][2] = 9;
+    print(try (try grid[1:])[0][0][0], grid[2][1][2]);
+}
+void tick() {}
+CB
+"$CB" "$d" --headless --ticks 1 >"$d/result" 2>&1
+grep -Fqx '7 9' "$d/result" || { cat "$d/result"; exit 1; }
+
 # Indexing a computed view must select the row just once, for reads and writes.
 cat >"$main" <<'CB'
 int rows[*][2];
