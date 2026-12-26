@@ -35,6 +35,21 @@ reject 'every job shares' 'int x[5][5]; void init() {} void tick() { parallel fo
 reject 'outside the job' 'int x[*]; void init() {} void tick() { parallel for (int i=0; i<5; i++) { try x[i] = x[i+1]; } }'
 reject 'const' 'void edit(const int[] a) { try a[0] = 1; } void init() {} void tick() {}'
 
+# Partial copy evaluates its offset before selecting the source row.
+cat >"$main" <<'CB'
+int rows[2][1];
+int cursor;
+int next() { cursor++; return cursor - 1; }
+void init() {
+    rows[1][0] = 7;
+    int n = try copy(rows[0], next(), rows[next()], 0, 1);
+    print(n, rows[0][0], cursor);
+}
+void tick() {}
+CB
+"$CB" "$d" --headless --ticks 1 >"$d/result" 2>&1
+grep -Fqx '1 7 2' "$d/result" || { cat "$d/result"; exit 1; }
+
 # Elements of computed views still have storage, with the original permissions.
 reject 'view is const' 'void set(int& x) { x = 9; } void f(const int[] v) { try set((v[:] catch v)[0]); } void init() {} void tick() {}'
 cat >"$main" <<'CB'

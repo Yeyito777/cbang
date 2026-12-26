@@ -456,11 +456,15 @@ static void emit_call(Expr *e) {
     if (e->special == SP_COPY) {
         O("({ CbSlice __d%d = ", id);
         ee(e->args[0]);
-        O("; CbSlice __s%d = ", id);
-        ee(e->args[1]);
+        /* The checker groups the views together. Evaluate in source order,
+         * so the destination offset runs before the source view. */
         if (e->nargs == 5) {
             O("; int32_t __at%d = ", id);
             ee(e->args[2]);
+        }
+        O("; CbSlice __s%d = ", id);
+        ee(e->args[1]);
+        if (e->nargs == 5) {
             O("; int32_t __from%d = ", id);
             ee(e->args[3]);
             O("; int32_t __n%d = ", id);
