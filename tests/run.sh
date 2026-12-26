@@ -346,6 +346,12 @@ X
 par_reject "parallel: break" "cannot be left with 'break'" <<'X'
 void tick() { parallel for (Body@ b in Body) { break; } }
 X
+par_reject "parallel: an inner job's loop does not allow breaking the outer parallel loop" "cannot be left with 'break'" <<'X'
+void tick() { parallel for (Body@ b in Body) { parallel { while (false) {} } break; } }
+X
+par_accept "parallel: an inner parallel loop leaves an ordinary outer break alone" <<'X'
+void tick() { while (true) { parallel { parallel for (Body@ b in Body) {} } break; } }
+X
 par_reject "parallel: return" "cannot 'return'" <<'X'
 void tick() { parallel for (Body@ b in Body) { return; } }
 X

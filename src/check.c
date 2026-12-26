@@ -453,9 +453,9 @@ static Func *F;
 /* parallel bodies being checked, outermost first */
 static Stmt *par_stack[16];
 static int par_level;
-static int loop_par[128];       /* for each enclosing loop: is it a parallel one */
+static Stmt *enclosing_loop;    /* break and continue target in this job */
 static void capture(Var *v, Loc loc);
-static int loop_depth, for_header_depth;
+static int for_header_depth;
 static int unsafe_level;        /* inside unsafe code: a check nobody asked for with try or catch is not made */
 static Var **scope;
 static int nscope;
@@ -2191,10 +2191,17 @@ static void check_body(Stmt **body, int n) {
     nscope = mark;
 }
 
+static void check_loop_body(Stmt *s) {
+    Stmt *saved = enclosing_loop;
+    enclosing_loop = s;
+    check_body(&s->then, 1);
+    enclosing_loop = saved;
+}
+
 static int64_t cb_type_bytes(Type *t);
 
 static void check_phase(Stmt *s) {
-    if (strcmp(F->name, "tick") || F->is_migrate || par_level || loop_depth || for_header_depth)
+    if (strcmp(F->name, "tick") || F->is_migrate || par_level || enclosing_loop || for_header_depth)
         diag(s->loc, "a phase belongs in tick, outside loops and parallel jobs");
     game_only(s->loc, "a tick phase");
     warm_forbid("a tick phase");
@@ -2240,10 +2247,10 @@ static void cs(Stmt *s) {
             /* each statement is a job; the jobs run at the same time */
             if (s->nbody < 1) diag(s->loc, "a parallel block needs at least one job");
             enter_parallel(s);
-            int saved_depth = loop_depth;
-            loop_depth = 0;
+            Stmt *saved = enclosing_loop;
+            enclosing_loop = NULL;
             for (int i = 0; i < s->nbody; i++) check_body(&s->body[i], 1);
-            loop_depth = saved_depth;
+            enclosing_loop = saved;
             par_level--;
             break;
         }
@@ -2338,9 +2345,7 @@ static void cs(Stmt *s) {
     case ST_WHILE:
         s->is_unsafe = unsafe_level > 0;
         check_cond(s->e);
-        loop_par[loop_depth++ & 127] = 0;
-        check_body(&s->then, 1);
-        loop_depth--;
+        check_loop_body(s);
         break;
     case ST_FOR: {
         int mark = nscope;
@@ -2369,9 +2374,7 @@ static void cs(Stmt *s) {
             enter_parallel(s);
             v->par_level = par_level;       /* each job has its own i */
         }
-        loop_par[loop_depth++ & 127] = s->is_parallel;
-        check_body(&s->then, 1);
-        loop_depth--;
+        check_loop_body(s);
         if (s->is_parallel) par_level--;
         nscope = mark;
         break;
@@ -2393,17 +2396,15 @@ static void cs(Stmt *s) {
             enter_parallel(s);
             s->var->par_level = par_level;  /* each job has its own object */
         }
-        loop_par[loop_depth++ & 127] = s->is_parallel;
-        check_body(&s->then, 1);
-        loop_depth--;
+        check_loop_body(s);
         if (s->is_parallel) par_level--;
         nscope = mark;
         break;
     }
     case ST_BREAK:
     case ST_CONTINUE:
-        if (!loop_depth) diag(s->loc, "'%s' outside a loop", s->kind == ST_BREAK ? "break" : "continue");
-        else if (s->kind == ST_BREAK && loop_par[(loop_depth - 1) & 127])
+        if (!enclosing_loop) diag(s->loc, "'%s' outside a loop", s->kind == ST_BREAK ? "break" : "continue");
+        else if (s->kind == ST_BREAK && enclosing_loop->is_parallel)
             diag(s->loc, "a parallel for cannot be left with 'break': its iterations run at the same time");
         break;
     case ST_RETURN:
@@ -2961,7 +2962,7 @@ static void check_func(Func *f) {
     F = f;
     unsafe_level = f->is_unsafe;
     nscope = 0;
-    loop_depth = 0;
+    enclosing_loop = NULL;
     par_level = 0;
     for (int i = 0; i < f->nparams; i++) {
         if (f->params[i]->type->kind == TY_SLICE && !f->params[i]->type->readonly) impure("a mutable view parameter");
@@ -3100,7 +3101,7 @@ void cb_check(Program *p, const char *entry_file) {
         if (!f->mig_sd) continue;
         F = f;
         nscope = 0;
-        loop_depth = 0;
+        enclosing_loop = NULL;
         Type *ot = xalloc(sizeof *ot), *nt = xalloc(sizeof *nt);
         ot->kind = TY_STRUCT; ot->sd = f->mig_old_sd;
         nt->kind = TY_STRUCT; nt->sd = f->mig_sd;
