@@ -377,6 +377,10 @@ X
 par_reject "parallel range: only the plain loop shape" "must have the form" <<'X'
 void tick() { parallel for (int i = 0; i < 64; i += 2) { try grid[i] = 1; } }
 X
+par_reject "parallel range: bound depends on the job" "cannot use its own index 'i'" <<'X'
+int end(int k) { return k + 2; }
+void tick() { parallel for (int i = 0; i < try end(i + 1); i++) {} }
+X
 par_reject "parallel block: two jobs writing one global" "jobs 1 and 2 of this parallel block both use the global 'shared'" <<'X'
 void a() { shared += 1; }
 void b() { shared += 2; }

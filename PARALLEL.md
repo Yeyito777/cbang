@@ -20,6 +20,9 @@ void mix(int n) {
 }
 ```
 
+Both bounds of a parallel range are evaluated once before the jobs start.
+The upper bound cannot refer to the job index.
+
 A job can reread either sample. If another job could write the sample being
 read, the compiler refuses the loop. Indexing still needs `try` or `catch`
 and still returns `OutOfBounds` if the index is outside the array.

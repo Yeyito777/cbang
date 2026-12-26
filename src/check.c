@@ -2191,6 +2191,15 @@ static void check_body(Stmt **body, int n) {
     nscope = mark;
 }
 
+/* Both bounds are evaluated before any job has its index. */
+static int mentions_var(Expr *e, Var *v) {
+    if (!e) return 0;
+    if (e->kind == EX_IDENT && e->ident_kind == ID_VAR && e->var == v) return 1;
+    for (int i = 0; i < e->nargs; i++)
+        if (mentions_var(e->args[i], v)) return 1;
+    return mentions_var(e->a, v) || mentions_var(e->b, v) || mentions_var(e->c, v);
+}
+
 static void check_loop_body(Stmt *s) {
     Stmt *saved = enclosing_loop;
     enclosing_loop = s;
@@ -2368,6 +2377,8 @@ static void cs(Stmt *s) {
                 nscope = mark;
                 break;
             }
+            if (mentions_var(c->b, v))
+                diag(c->b->loc, "the upper bound of a parallel for cannot use its own index '%s'", v->name);
             s->range_end = c->b;
             v->assigned = 0;
             v->readonly = 1;
