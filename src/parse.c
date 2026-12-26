@@ -260,13 +260,16 @@ static int starts_decl(void) {
     return 0;
 }
 
+/* Decimal magnitudes allowed only after unary minus. The int magnitude
+ * fits in a token's int64_t, and hex tokens already hold their signed value. */
+static int min_magnitude(Token *t) {
+    return t->kind == T_LONG_MIN_MAG || (t->kind == T_INT && t->ival > INT32_MAX);
+}
+
 static Expr *parse_primary(void) {
     Token *t = peek();
     Expr *e;
     switch (t->kind) {
-    case T_LONG_MIN_MAG:
-        diag(t->loc, "integer literal %s does not fit in long", t->text);
-        /* fall through */
     case T_UINT: case T_ULONG:
         advance();
         e = new_expr(EX_CAST, t->loc);
@@ -274,7 +277,8 @@ static Expr *parse_primary(void) {
         e->a = new_expr(EX_LONG, t->loc);
         e->a->ival = t->ival;
         return e;
-    case T_LONG: case T_INT:
+    case T_LONG_MIN_MAG: case T_LONG: case T_INT:
+        if (min_magnitude(t)) diag(t->loc, "integer literal %s does not fit in %s", t->text, t->kind == T_INT ? "int" : "long");
         advance();
         e = new_expr(t->kind == T_INT ? EX_INT : EX_LONG, t->loc);
         e->hex = t->kind == T_INT && t->text[0] == '0' && (t->text[1] == 'x' || t->text[1] == 'X');
@@ -412,11 +416,11 @@ static Expr *parse_unary(void) {
         e->a = parse_unary();
         return e;
     }
-    if (at("-") && peekn(1)->kind == T_LONG_MIN_MAG) {
+    if (at("-") && min_magnitude(peekn(1))) {
         advance();
-        advance();
-        Expr *e = new_expr(EX_LONG, t->loc);
-        e->ival = INT64_MIN;
+        int wide = advance()->kind == T_LONG_MIN_MAG;
+        Expr *e = new_expr(wide ? EX_LONG : EX_INT, t->loc);
+        e->ival = wide ? INT64_MIN : INT32_MIN;
         return e;
     }
     if (at("-") || at("!") || at("~")) {

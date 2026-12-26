@@ -37,6 +37,9 @@ reject 'long z = 0; long v = 3L / z;' 'integer division can fail'
 reject 'long z = 0; long v = 3; v %= z;' 'integer remainder can fail'
 reject 'int v = 0; v += 3L;' 'cannot store long into int'
 reject 'float f = 0.1d;' 'double'
+reject 'long x = 2147483648;' 'does not fit in int'
+reject 'int x = 0 - 2147483648;' 'does not fit in int'
+reject 'int x = -2147483649;' 'does not fit in int'
 reject 'long x = 9223372036854775808L;' 'does not fit in long'
 reject 'long x = -9223372036854775809L;' 'does not fit in long'
 reject 'long x = 0x10000000000000000L;' '1 to 16 digits'
@@ -44,6 +47,7 @@ reject 'long x = 4294967296;' 'does not fit in int'
 reject 'int a[2]; print(a[(int)4294967298L]);' 'outside the array'
 
 cat > "$main" <<'X'
+const int MIN32 = -2147483648;
 const long MIN = -9223372036854775808L;
 const long MAX = (1L << 63) - 1;
 const long MASK = 0xFFFFFFFFFFFFFFFFL;
@@ -55,6 +59,7 @@ long read(const long[] a) { return try a[1]; }
 void init() {
     int long = 5;
     int double = 7;
+    print("limits", MIN32, -2147483648, (int)0x80000000, 2147483647, 2147483648u, 2147483648L);
     print("names", (long) - 1, double, 0xFFFFFFFF, (int)16777217.0);
     // Round once to float, even next to a midpoint or at the largest finite value.
     print("literals", (int)NEXT, (int)16777217.000001, float_bits(LARGEST), float_bits(3.40282347e38));
@@ -82,6 +87,7 @@ void init() {
 void tick() {}
 X
 out=$("$CB" "$d" --headless --ticks 1)
+has "$out" 'limits -2147483648 -2147483648 -2147483648 2147483647 2147483648 2147483648'
 has "$out" 'names 4 7 -1 16777216'
 has "$out" 'literals 16777218 16777218 2139095039 2139095039'
 has "$out" 'defaults 16777217.25 9223372036854775807 16777217.25 9223372036854775807'
