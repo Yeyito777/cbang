@@ -65,6 +65,7 @@ enum { R_FREE, R_SHADER, R_BUFFER, R_TEXTURE, R_PIPELINE, R_BIND, R_COMPUTE };
 
 static VkInstance inst;
 static VkDevice dev;
+static VkPipelineCache pipeline_cache;
 static VkPhysicalDevice phys;
 static VkPhysicalDeviceProperties props;
 static VkPhysicalDeviceMemoryProperties memory;
@@ -667,6 +668,49 @@ static int open_device(VkPhysicalDevice candidate, int rank) {
     return 1;
 }
 
+/* The outer checksum also covers the exact device and driver. Check
+ * Vulkan's own header before handing opaque data back to the driver.
+ * A missing, rejected or unavailable cache must never prevent startup. */
+static int pipeline_header(const void *data, size_t bytes) {
+    if (bytes < sizeof(VkPipelineCacheHeaderVersionOne)) return 0;
+    VkPipelineCacheHeaderVersionOne h;
+    memcpy(&h,data,sizeof h);
+    return h.headerSize == sizeof h && h.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+           h.vendorID == props.vendorID && h.deviceID == props.deviceID &&
+           !memcmp(h.pipelineCacheUUID,props.pipelineCacheUUID,VK_UUID_SIZE);
+}
+
+static void open_pipeline_cache(void) {
+    size_t n;
+    void *data = cb_pipe_cache_read(&n);
+    VkPipelineCacheCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+    if (pipeline_header(data,n)) { ci.initialDataSize = n; ci.pInitialData = data; }
+    if (vkCreatePipelineCache(dev,&ci,NULL,&pipeline_cache)) {
+        pipeline_cache = VK_NULL_HANDLE;
+        if (ci.initialDataSize) {
+            ci.initialDataSize = 0;
+            ci.pInitialData = NULL;
+            if (vkCreatePipelineCache(dev,&ci,NULL,&pipeline_cache)) pipeline_cache = VK_NULL_HANDLE;
+        }
+    }
+    free(data);
+}
+
+/* The loader has stopped and no creation calls can race the snapshot. */
+static void close_pipeline_cache(void) {
+    if (!pipeline_cache) return;
+    size_t n = 0;
+    if (!lost && !vkGetPipelineCacheData(dev,pipeline_cache,&n,NULL) &&
+        n > sizeof(VkPipelineCacheHeaderVersionOne) && n <= CB_PIPE_CACHE_LIMIT) {
+        void *data = malloc(n);
+        if (data && !vkGetPipelineCacheData(dev,pipeline_cache,&n,data) && pipeline_header(data,n))
+            cb_pipe_cache_write(data,n);
+        free(data);
+    }
+    vkDestroyPipelineCache(dev,pipeline_cache,NULL);
+    pipeline_cache = VK_NULL_HANDLE;
+}
+
 /* Use only fixed-width properties. In particular, the pNext chains
  * and their padding are never part of the on-disk identity. */
 static void open_stage_cache(void) {
@@ -707,6 +751,7 @@ static int gpu_start(void) {
                 for (uint32_t i = 0; i < n; i++) if (open_device(gpus[i], rank)) {
                     if (make_canvas(canvas_w, canvas_h)) return 0;
                     open_stage_cache();
+                    open_pipeline_cache();
                     state = 1;
                     return 1;
                 }
@@ -1185,7 +1230,7 @@ static int graphics(Pipeline *p, int form) {
         .stageCount = d->ntargets ? 2 : 1, .pStages = stages, .layout = p->layout, .pVertexInputState = &vertices, .pInputAssemblyState = &input,
         .pViewportState = &viewport, .pRasterizationState = &raster, .pMultisampleState = &ms,
         .pDepthStencilState = &ds, .pColorBlendState = &bs, .pDynamicState = &dyn };
-    return !vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &p->variant[form]);
+    return !vkCreateGraphicsPipelines(dev, pipeline_cache, 1, &ci, NULL, &p->variant[form]);
 }
 
 static int compile_pipeline(Pipeline *p, const char *text, size_t size, int compute, int guess, char err[1024]) {
@@ -1217,7 +1262,7 @@ static int compile_pipeline(Pipeline *p, const char *text, size_t size, int comp
         if (compute) {
             VkComputePipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                 .stage = shader_stage(p, 0, VK_SHADER_STAGE_COMPUTE_BIT), .layout = p->layout };
-            if (!vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &p->variant[0])) return 1;
+            if (!vkCreateComputePipelines(dev, pipeline_cache, 1, &ci, NULL, &p->variant[0])) return 1;
         } else if (graphics(p, 0)) return 1;
     }
     snprintf(err, 1024, "Vulkan could not create this pipeline");
@@ -2155,6 +2200,7 @@ static void g_restart(void) {
 static void g_shutdown(void) {
     state = -1;
     pthread_mutex_lock(&warm_mu);
+    close_pipeline_cache();
     cb_stage_close();
     if (dev) {
         vkDeviceWaitIdle(dev);

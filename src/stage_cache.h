@@ -5,6 +5,11 @@
 #include "gpu_shader.h"
 void cb_stage_open(const char *program, int backend, const void *device, size_t bytes);
 void cb_stage_close(void);
+/* An opaque Vulkan cache per device, under the same private directory.
+ * The driver checks the inner header. The caller frees a returned blob. */
+#define CB_PIPE_CACHE_LIMIT (64u * 1024u * 1024u)
+void *cb_pipe_cache_read(size_t *bytes);
+void cb_pipe_cache_write(const void *data, size_t bytes);
 int cb_stage_validate(const void *text, size_t n, char *err, size_t cap);
 int cb_stage_translate(const void *text, size_t n, int target, int stage, CbShader *out, char *err, size_t cap);
 #endif
