@@ -958,7 +958,10 @@ static int put_file(char *path, size_t root, const void *data, size_t n) {
 }
 #else
 /* The first `root` characters of the path are there already. */
-static void make_parents(char *path, size_t root) {
+static void make_parents(const char *file, size_t root) {
+    // Queued names are also read by the program while the writer runs.
+    char path[2048];
+    strcpy(path, file);
     for (char *p = path + root + 1; *p; p++) {
         if (*p != '/') continue;
         *p = 0;
@@ -984,7 +987,7 @@ static int put_file(char *path, size_t root, const void *data, size_t n) {
 
 /* Files written beside the program (file_write_later): copies of what they are to hold, in the order they were asked for.
  * A disk that others keep busy can take tens of milliseconds over a file that takes a third of one otherwise. */
-typedef struct Later { struct Later *next; size_t n; char path[2048]; uint8_t data[]; } Later;
+typedef struct Later { struct Later *next; size_t n; int save; char path[2048]; uint8_t data[]; } Later;
 enum { LATER_BYTES = 256 * 1024 * 1024 };
 static pthread_mutex_t later_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t later_more = PTHREAD_COND_INITIALIZER, later_done = PTHREAD_COND_INITIALIZER;
@@ -1099,17 +1102,18 @@ static void *later_main(void *arg) {
         int count = 1;
 #ifndef _WIN32
         size_t prefix = (size_t)(strrchr(l->path, '/') - l->path) + 1;
-        for (Later *p = l->next; p && count < WRITE_BATCH; p = p->next) {
+        for (Later *p = l->next; l->save && p && p->save && count < WRITE_BATCH; p = p->next) {
             if (strncmp(p->path, l->path, prefix) || strchr(p->path + prefix, '/')) break;
             count++;
         }
 #endif
         pthread_mutex_unlock(&later_mu);
-#ifdef _WIN32
-        int e = put_file(l->path, strlen(prog_dir), l->data, l->n);
-#else
-        int e = put_batch(l, count);
+        int e;
+#ifndef _WIN32
+        if (l->save) e = put_batch(l, count);
+        else
 #endif
+            e = put_file(l->path, strlen(prog_dir), l->data, l->n);
         pthread_mutex_lock(&later_mu);
         if (e) later_failed = e;
         for (int i = 0; i < count; i++) {
@@ -1172,7 +1176,7 @@ static int write_under(CbCtx *c, const char *sub, CbSlice name, CbSlice src, int
 
 static int h_file_write(CbCtx *c, CbSlice name, CbSlice src, int32_t n) { later_settle(); return write_under(c, "data", name, src, n); }
 
-static int h_file_write_later(CbCtx *c, CbSlice name, CbSlice src, int32_t n) {
+static int queue_file(CbCtx *c, CbSlice name, CbSlice src, int32_t n, int save) {
     char path[2048];
     int e = write_name("data", name, src, n, path);
     if (e) return e;
@@ -1187,6 +1191,7 @@ static int h_file_write_later(CbCtx *c, CbSlice name, CbSlice src, int32_t n) {
     if (!l) return CB_E_NOMEM;
     l->next = NULL;
     l->n = (size_t)n;
+    l->save = save;
     memcpy(l->path, path, sizeof l->path);
     memcpy(l->data, src.p, (size_t)n);
     pthread_mutex_lock(&later_mu);
@@ -1199,6 +1204,9 @@ static int h_file_write_later(CbCtx *c, CbSlice name, CbSlice src, int32_t n) {
     c->budget -= n / 64 + 16;
     return 0;
 }
+
+static int h_file_write_later(CbCtx *c, CbSlice name, CbSlice src, int32_t n) { return queue_file(c, name, src, n, 0); }
+static int h_file_save_later(CbCtx *c, CbSlice name, CbSlice src, int32_t n) { return queue_file(c, name, src, n, 1); }
 
 /* How many are not in place yet. Says once that one could not be written. */
 static int h_file_writes_left(CbCtx *c, int32_t *out) {
@@ -3205,6 +3213,7 @@ static void fill_host(void) {
     host.file_read = h_file_read;
     host.file_write = h_file_write;
     host.file_write_later = h_file_write_later;
+    host.file_save_later = h_file_save_later;
     host.file_writes_left = h_file_writes_left;
     host.file_remove = h_file_remove;
     host.file_space = h_file_space;

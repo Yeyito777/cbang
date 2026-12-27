@@ -353,6 +353,7 @@ static const Builtin builtins[] = {
     { "frame_us", "l", NULL, "frame_us", 0, 27 },
     { "audio_unqueue", "i", NULL, "audio_unqueue", 0, 27 },
     { "file_write_later", "vssi", NULL, "file_write_later", 1, 28 },
+    { "file_save_later", "vssi", NULL, "file_save_later", 1, 40 },
     { "file_writes_left", "i", NULL, "file_writes_left", 1, 28 },
     { "opus_decoder", "i", NULL, "opus_decoder", 1, 29 },
     { "opus_decode", "iisiiG", NULL, "opus_decode", 1, 29 },

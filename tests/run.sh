@@ -1212,6 +1212,18 @@ start "$d" && {
 }
 unset CBANG_TEST_FLOOR
 
+d=$(mkprog savefloor)
+printf 'void init() {} void tick() {}\n' > "$d/changeable/main.cbang"
+export CBANG_TEST_FLOOR=39
+start "$d" && {
+    unset CBANG_TEST_FLOOR
+    printf 'void init() {} void tick() { try file_save_later("x","",0); }\n' > "$d/changeable/main.cbang"
+    out=$("$CB" apply "$d" --quick 2>&1)
+    has "a floor-39 holder refuses file_save_later" "$out" "needs a newer cbang"
+    "$CB" quit "$d" >/dev/null
+}
+unset CBANG_TEST_FLOOR
+
 # restart(): after the tick, the same code starts again with new memory, and what it held is let go
 d=$(mkprog restart)
 cat > "$d/changeable/main.cbang" <<'X'
