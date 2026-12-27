@@ -132,6 +132,10 @@ static void *game(void *arg) {
     WAIT(SDL_GetRelativeMouseMode());
     f_mouse_capture(&c, 0);
     WAIT(!SDL_GetRelativeMouseMode());
+    assert(PostMessageW(window, WM_SYSCOMMAND, SC_MINIMIZE, 0));
+    WAIT(IsIconic(window) && !f_window_visible(&c));
+    assert(!floor_window_show(1));
+    WAIT(!IsIconic(window) && f_window_visible(&c) && GetForegroundWindow() == window);
     f_window_resize(&c, 480, 320);
     WAIT(__atomic_load_n(&win_pw, __ATOMIC_RELAXED) == 480 && __atomic_load_n(&win_ph, __ATOMIC_RELAXED) == 320);
     __atomic_store_n(&closing, 1, __ATOMIC_RELEASE);

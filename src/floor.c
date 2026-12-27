@@ -1001,6 +1001,9 @@ enum { ASK_SIZE = 1, ASK_MOVE = 2, ASK_FIXED = 4, ASK_MIN = 8, ASK_CLASS = 16, A
 typedef struct { int what, w, h, x, y, fixed, min_w, min_h, step_w, step_h, option, clear; int32_t area[4]; char instance[64], kind[64]; } Asks;
 static Asks asks;                       /* guarded by title_mu; `what` says which the window thread has yet to do */
 static int want_shown = 1;
+#if defined(CB_SDL) && defined(_WIN32)
+static int want_raise;
+#endif
 static int seen = 1;                    /* whether any of the window can be seen, as far as the window system says */
 
 static void ask(int what, void (*set)(Asks *, const int32_t *), const int32_t *v) {
@@ -2826,6 +2829,11 @@ int floor_window_show(int show) {
 #ifdef CB_SDL
     if (headless || !win) return -1;
     __atomic_store_n(&want_shown, show, __ATOMIC_RELAXED);
+#ifdef _WIN32
+    /* A second launch of a bundle asks its first window to come forward,
+     * even if it was never hidden with window_show. */
+    __atomic_store_n(&want_raise, show, __ATOMIC_RELEASE);
+#endif
     floor_wake();
     return 0;
 #else
@@ -3033,6 +3041,9 @@ void floor_window_loop(int *quit) {
             got = SDL_PollEvent(&ev);
         }
         if (busy0 - checked > 1000) { update_display_period(); update_window_pixels(); checked = busy0; }
+#ifdef _WIN32
+        int raise_now = __atomic_exchange_n(&want_raise, 0, __ATOMIC_ACQUIRE);
+#endif
         int shown_now = __atomic_load_n(&want_shown, __ATOMIC_RELAXED);
         window_wishes();                /* before it is shown: window managers look then */
         /* one asked for but not on the screen yet cannot be taken off it: when it is */
@@ -3057,6 +3068,12 @@ void floor_window_loop(int *quit) {
 #endif
             have_shown = shown_now;
         }
+#ifdef _WIN32
+        if (raise_now && shown_now) {
+            if (SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED) SDL_RestoreWindow(win);
+            SDL_RaiseWindow(win);
+        }
+#endif
 #ifdef __APPLE__
         if (veiled) {
             pthread_mutex_lock(&stats_mu);
