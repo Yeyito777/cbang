@@ -286,6 +286,9 @@ cat > "$src/work/where.c" <<'C'
 typedef struct { const char *name; int v; } Def;
 #define TABLE(t) static const int t[] = { V, V + 1, V + 2, V + 3 }; static const int *t##_held;
 TABLE(minus) TABLE(bytes) TABLE(range) TABLE(first) TABLE(number) TABLE(either) TABLE(equal) TABLE(past)
+/* Three ints: consecutive images can be four bytes off a word boundary. */
+static const int odd1[] = { V, V + 1, V + 2 }, odd2[] = { V + 3, V + 4, V + 5 };
+static const int *held1, *held2;
 static const int grid[3][2] = { { V, V }, { V + 1, V + 1 }, { V + 2, V + 2 } }, *grid_held;
 static const Def defs[] = { { "a", V }, { "b", V + 1 }, { "c", V + 2 } };
 static const Def one = { "one", V }, two = { "two", V };
@@ -304,6 +307,7 @@ void where_tick(int n) {
     if (n == 1) {
         minus_held = &minus[1], bytes_held = &bytes[1], range_held = &range[1], first_held = &first[1], number_held = &number[1], either_held = &either[1], equal_held = &equal[1], past_held = &past[1];
         grid_held = grid[1];
+        held1 = odd1; held2 = odd2;
         def_held = def_of(1);
         one_held = plain_of(1);
         inside_held = &inside.d[1];
@@ -326,6 +330,8 @@ void where_tick(int n) {
     MUST(equal_held == &equal[1], 1);
     MUST(past + 4 - past_held, 3);
     MUST(grid_held == grid[1], 1);
+    MUST(held1 == odd1 && held2 == odd2, 1);
+    MUST(held1[1] + held2[1], 2 * V + 5);
     MUST(def_held == def_of(1), 1);
     MUST(one_held == plain_of(1), 1);
     MUST(inside_held == &inside.d[1], 1);
