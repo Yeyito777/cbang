@@ -147,6 +147,24 @@ static void clipboard(CbCtx *c) {
     assert(IsClipboardFormatAvailable(RegisterClipboardFormatW(L"HTML Format")));
 }
 
+/* SDL centers the client on the whole display. A taskbar can cover the
+ * bottom of the window even if there is room for the frame above it. */
+static void taskbar(void) {
+    SDL_Rect display;
+    RECT frame, after;
+    assert(!SDL_GetDisplayBounds(0, &display));
+    assert(GetWindowRect(window, &frame));
+    if (frame.top < display.y + 16) return;
+    char work[80];
+    snprintf(work, sizeof work, "%d,%d,%d,%ld", display.x, display.y, display.w, frame.bottom - display.y - 16);
+    assert(SDL_SetHint(SDL_HINT_DISPLAY_USABLE_BOUNDS, work));
+    fit_window();
+    assert(GetWindowRect(window, &after));
+    assert(after.top >= display.y && after.bottom <= frame.bottom - 16);
+    assert(after.bottom - after.top == frame.bottom - frame.top && after.right - after.left == frame.right - frame.left);
+    SDL_ResetHint(SDL_HINT_DISPLAY_USABLE_BOUNDS);
+}
+
 static BOOL CALLBACK check_display(HMONITOR monitor, HDC dc, RECT *r, LPARAM arg) {
     (void)dc;
     CbCtx *c = (CbCtx *)arg;
@@ -333,6 +351,7 @@ int main(void) {
         assert(IsWindow(window));
     }
     assert(boot_w == 1 && boot_h == 1 && boot_px[0] == 0xff414243u);
+    taskbar();
     pthread_t th;
     assert(!pthread_create(&th, NULL, game, NULL));
     floor_window_loop(&quit);

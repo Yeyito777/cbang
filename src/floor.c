@@ -1590,13 +1590,19 @@ static void fit_window(void) {
     SDL_GetWindowSize(win, &w, &h);
     if (SDL_GetDisplayUsableBounds(SDL_GetWindowDisplayIndex(win), &work) ||
         SDL_GetWindowBordersSize(win, &t, &l, &b, &r) || w < 1 || h < 1) return;
+    /* SDL centers the client on the whole display, including the taskbar.
+     * The frame may need moving even when it needn't shrink. */
+    int x, y;
+    SDL_GetWindowPosition(win, &x, &y);
+    if (x - l >= work.x && y - t >= work.y && x + w + r <= work.x + work.w && y + h + b <= work.y + work.h) return;
     double scale = fmin((double)(work.w - l - r) / w, (double)(work.h - t - b) / h);
-    if (scale > 0 && scale < 1) {
+    if (scale <= 0) return;
+    if (scale < 1) {
         w = (int)(scale * w);
         h = (int)(scale * h);
         SDL_SetWindowSize(win, w, h);
-        SDL_SetWindowPosition(win, work.x + l + (work.w - w - l - r) / 2, work.y + t + (work.h - h - t - b) / 2);
     }
+    SDL_SetWindowPosition(win, work.x + l + (work.w - w - l - r) / 2, work.y + t + (work.h - h - t - b) / 2);
 }
 #endif
 
