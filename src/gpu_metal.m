@@ -2217,8 +2217,9 @@ static id<MTLBuffer> readback;
 static id<MTLCommandBuffer> capture;
 static uint8_t *frame_px;
 static int readback_w, readback_h;
+static uint64_t capture_frame;
 
-const uint8_t *gpu_capture(int *w, int *h, int wait_ms) {
+const uint8_t *gpu_capture(int *w, int *h, int wait_ms, int *again) {
     if (state != 1 || in_pass || !frames_sent) return NULL;
     if (!capture) {
         size_t row = (canvas_w*4 + 255) & ~255;
@@ -2233,14 +2234,16 @@ const uint8_t *gpu_capture(int *w, int *h, int wait_ms) {
         }
         if (!copy_canvas(readback, row)) return NULL;
         capture = [batch retain];
+        capture_frame = frames_sent;
         flush(0);
     }
     double deadline = ms_now()+wait_ms;
     while (capture.status < MTLCommandBufferStatusCompleted) {
-        if (ms_now() >= deadline) return NULL;
+        if (ms_now() >= deadline) { if (again) *again = 1; return NULL; }
         struct timespec nap = { 0, 200000 };
         nanosleep(&nap,NULL);
     }
+    if (again) *again = capture_frame != frames_sent;
     int ok = capture.status == MTLCommandBufferStatusCompleted;
     [capture release]; capture = nil;
     if (!ok || canvas_w != readback_w || canvas_h != readback_h) return NULL;
@@ -2321,8 +2324,8 @@ double gpu_window_early(void) {
 /* the size of the picture being shown, for placing the pointer */
 void gpu_picture_size(int show_canvas, int fbw, int fbh, int *w, int *h) {
     pthread_mutex_lock(&canvas_mu);
-    *w = show_canvas && surface_ok ? canvas_w : fbw;
-    *h = show_canvas && surface_ok ? canvas_h : fbh;
+    *w = show_canvas ? canvas_w : fbw;
+    *h = show_canvas ? canvas_h : fbh;
     pthread_mutex_unlock(&canvas_mu);
 }
 

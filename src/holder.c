@@ -2732,7 +2732,7 @@ static void sleeps_between(int on) {
 static int doze(void) {
     static struct pollfd p[MAX_WAITS];
     double begun = now_ms(), end = wait_len < 0 ? INFINITY : begun + wait_len, soonest = begun + frame_ms;
-    int by_frame = wait_frame, refreshes = 0;
+    int by_frame = wait_frame, refreshes = 0, copy_ms = 1;
     if (!sleeper) frame_slept = begun;
     sleeps_between(1);
     if (by_frame) {
@@ -2779,6 +2779,7 @@ static int doze(void) {
             stirred = now_ms();
             break;
         }
+        int copying = floor_retry_picture();
         double now = now_ms();
         if (now >= end) {
             if (by_frame) {
@@ -2796,6 +2797,10 @@ static int doze(void) {
             else left = fmin(left, frame_slept + LINK_LINGERS - now);
         }
         /* these have no way to say that they are done, or have work between ticks */
+        if (copying) {
+            left = fmin(left, copy_ms);
+            if (copy_ms < 128) copy_ms *= 2;
+        }
         if (apply_state == 1) left = fmin(left, 20);
         if (spare_waits) { left = fmin(left, 60000); spare_look(); }
 #if defined(__APPLE__) && defined(CB_NATIVE_GPU)

@@ -807,7 +807,7 @@ enum { EV_KEY = 1, EV_KEY_UP, EV_TEXT, EV_MOUSE, EV_BUTTON, EV_BUTTON_UP, EV_WHE
 enum { MOD_SHIFT = 1, MOD_CTRL = 2, MOD_ALT = 4, MOD_CMD = 8, MOD_CAPS = 16, MOD_NUM = 32 };
 enum { WHEEL_STEPS, WHEEL_TOUCH, WHEEL_GLIDE, WHEEL_END };
 #define MAX_EVENTS 4096
-typedef struct { int32_t v[8]; } Event;
+typedef struct { int32_t v[9]; } Event;
 static Event coming[MAX_EVENTS], events[MAX_EVENTS];    /* being gathered (in_mu); this tick's (game thread) */
 static int ncoming, nlost, nevents, event_at;
 static int now_mods;                    /* held right now, by the events seen so far (in_mu) */
@@ -816,9 +816,11 @@ static int takes_events, takes_text;    /* the program has called input_next, te
 static int32_t f_time_ms(CbCtx *c);
 
 /* callers hold in_mu */
-static void in_event(int kind, int a, int b, int mods, int d, int e, int f) {
-    if (ncoming == MAX_EVENTS) { nlost++; return; }
-    coming[ncoming++] = (Event){ { kind, a, b, mods, d, e, f, f_time_ms(NULL) } };
+static Event *in_event(int kind, int a, int b, int mods, int d, int e, int f) {
+    if (ncoming == MAX_EVENTS) { nlost++; return NULL; }
+    Event *ev = &coming[ncoming++];
+    *ev = (Event){ { kind, a, b, mods, d, e, f, f_time_ms(NULL) } };
+    return ev;
 }
 
 /* typed text, one event for each character; bytes that are not UTF-8 are passed over */
@@ -848,7 +850,7 @@ static int32_t f_input_next(CbCtx *c, CbSlice ev) {
     if (event_at >= nevents) return 0;
     c->budget -= 1;
     const Event *e = &events[event_at++];
-    uint32_t n = ev.n < 8 ? ev.n : 8;
+    uint32_t n = ev.n < 9 ? ev.n : 9;
     memcpy(ev.p, e->v, n * sizeof(int32_t));
     if (ev.n > n) memset((int32_t *)ev.p + n, 0, (ev.n - n) * sizeof(int32_t));
     return 1;
@@ -1781,7 +1783,6 @@ int floor_init(RunOpts *o, const char *title) {
         if (!ren) ren = SDL_CreateRenderer(win, -1, 0);
 #endif
         if (!ren) { fprintf(stderr, "cbang: SDL: %s\n", SDL_GetError()); return -1; }
-        SDL_RenderSetLogicalSize(ren, fbw, fbh);
         tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, fbw, fbh);
         if (!tex) { fprintf(stderr, "cbang: SDL: %s\n", SDL_GetError()); return -1; }
         cur_tex = tex;
@@ -2507,10 +2508,13 @@ static int mods_of(int k) {
  * 0 where it types nothing. The window system only says so by its own means;
  * elsewhere the second is guessed from the first. */
 #ifdef CB_X11
-static int x_typed;                     /* of the X11 key press just seen, which SDL passes on right before its own event */
+static int x_native, x_press;
+static KeySym x_sym;                    /* SDL forwards the X11 key right before its own event */
+static int x_altgr;                     /* which of SDL's Alt bits are really level switches */
 
 static int keysym_char(KeySym k) {
-    if ((k >= 0x20 && k < 0x7F) || (k >= 0xA0 && k <= 0xFF)) return (int)k;
+    /* Latin-1 and the legacy EuroSign have their Unicode values directly. */
+    if ((k >= 0x20 && k < 0x7F) || (k >= 0xA0 && k <= 0xFF) || k == XK_EuroSign) return (int)k;
     if (k >= 0x01000100 && k <= 0x0110FFFF) return (int)(k - 0x01000000);
     return 0;
 }
@@ -2518,13 +2522,26 @@ static int keysym_char(KeySym k) {
 static void see_x_event(const SDL_Event *ev) {
     if (!ev->syswm.msg || ev->syswm.msg->subsystem != SDL_SYSWM_X11) return;
     const XEvent *x = &ev->syswm.msg->msg.x11.event;
-    if (x->type != KeyPress && x->type != KeyRelease) return;
+    x_native = 1;
+    x_press = 0;
+    x_sym = NoSymbol;
+    if ((x->type != KeyPress && x->type != KeyRelease) || !x->xkey.keycode) return;
+    x_press = x->type == KeyPress;
     XKeyEvent k = x->xkey;
     k.state &= ~(unsigned)(ControlMask | Mod1Mask | Mod4Mask);
     char buf[32];
-    KeySym sym = NoSymbol;
-    XLookupString(&k, buf, sizeof buf, &sym, NULL);
-    x_typed = keysym_char(sym);
+    XLookupString(&k, buf, sizeof buf, &x_sym, NULL);
+}
+
+/* Classic SDL2 calls both Alt and AltGr Alt by position. Keep an actual
+ * Alt on either side, even when both keys are held together. */
+static void x_keymods(SDL_Keysym *key) {
+    if (x_sym == XK_ISO_Level3_Shift) {
+        if (key->scancode == SDL_SCANCODE_RALT) x_altgr |= KMOD_RALT;
+        if (key->scancode == SDL_SCANCODE_LALT) x_altgr |= KMOD_LALT;
+    }
+    x_altgr &= key->mod;
+    key->mod &= ~x_altgr;
 }
 #endif
 
@@ -2597,7 +2614,11 @@ static void key_types(const SDL_KeyboardEvent *k, int *plain, int *typed) {
     if (*typed || mac_key(k->keysym.scancode) >= 0) return;
 #endif
 #ifdef CB_X11
-    if (SDL_GetEventState(SDL_SYSWMEVENT) == SDL_ENABLE && x_typed) { *typed = x_typed; x_typed = 0; return; }
+    if (x_sym != NoSymbol) {
+        *typed = keysym_char(x_sym);
+        x_sym = NoSymbol;
+        if (*typed) return;
+    }
 #endif
     int upper = !(k->keysym.mod & KMOD_SHIFT) != !(k->keysym.mod & KMOD_CAPS);
     *typed = upper && *plain >= 'a' && *plain <= 'z' ? *plain - 32 : *plain;
@@ -2677,7 +2698,6 @@ static void watch_option(void) {
 
 /* where a point of the window falls on the picture, in pixel-buffer units */
 static void window_to_picture(int wx, int wy, float *lx, float *ly) {
-    if (ren) { SDL_RenderWindowToLogical(ren, wx, wy, lx, ly); return; }
     int ww = 0, wh = 0, pw = fbw, ph = fbh;
     SDL_GetWindowSize(win, &ww, &wh);
     gpu_picture_size(__atomic_load_n(&shown_kind, __ATOMIC_RELAXED), fbw, fbh, &pw, &ph);
@@ -2761,6 +2781,7 @@ static void handle_event(SDL_Event *ev, int *quit) {
     }
 #ifdef CB_X11
     if (ev->type == SDL_SYSWMEVENT) { see_x_event(ev); return; }
+    if (ev->type == SDL_KEYDOWN || ev->type == SDL_KEYUP) x_keymods(&ev->key.keysym);
 #endif
     /* ctrl+V or cmd+V: the clipboard comes as typed text, in the same tick as the key. Fetched before the
      * lock, since the program that holds it may be slow to answer. Not for a program that only takes
@@ -2780,7 +2801,16 @@ static void handle_event(SDL_Event *ev, int *quit) {
         in_key(0, symbol, down, ev->key.repeat);
         in_key(1, place, down, ev->key.repeat);
         now_mods = mods_of(ev->key.keysym.mod);
-        in_event(down ? EV_KEY : EV_KEY_UP, symbol, place, now_mods, ev->key.repeat, plain, typed);
+        Event *key = in_event(down ? EV_KEY : EV_KEY_UP, symbol, place, now_mods, ev->key.repeat, plain, typed);
+#ifdef CB_X11
+        /* SDL2 sends the physical press even when XFilterEvent consumed it,
+         * before the X event could be forwarded. Only infer that once we
+         * have seen native X events from this driver. */
+        if (key && down && x_native && !x_press) key->v[8] = 1;
+        x_press = 0;
+#else
+        (void)key;
+#endif
         if (clip) in_text(clip);
         break;
     }
@@ -2812,8 +2842,7 @@ static void handle_event(SDL_Event *ev, int *quit) {
         in_move(lx, ly, (float)ev->motion.xrel, (float)ev->motion.yrel);
         pending.inside = lx >= 0 && ly >= 0 && lx < (float)fbw && ly < (float)fbh;
         int32_t px, py;
-        if (!ren) { wx = ev->motion.x; wy = ev->motion.y; }     /* where it was then; the copying renderer has made picture pixels of it */
-        window_pixel(wx, wy, &px, &py);
+        window_pixel(ev->motion.x, ev->motion.y, &px, &py);
         in_event(EV_MOUSE, ev->motion.xrel, ev->motion.yrel, now_mods, 0, px, py);
         at_x = px;
         at_y = py;
@@ -2822,7 +2851,7 @@ static void handle_event(SDL_Event *ev, int *quit) {
     case SDL_MOUSEBUTTONDOWN:
     case SDL_MOUSEBUTTONUP:
         in_button(ev->button.button, ev->type == SDL_MOUSEBUTTONDOWN);
-        if (!ren) window_pixel(ev->button.x, ev->button.y, &at_x, &at_y);
+        window_pixel(ev->button.x, ev->button.y, &at_x, &at_y);
         in_event(ev->type == SDL_MOUSEBUTTONDOWN ? EV_BUTTON : EV_BUTTON_UP, ev->button.button, 0, now_mods, ev->button.clicks, at_x, at_y);
         break;
     case SDL_MOUSEWHEEL: {
@@ -3094,8 +3123,12 @@ static double wall_ms(void) {
 }
 #endif
 
+static int copy_late;                   /* game thread only: SDL still needs the last GPU picture */
+
 /* The game thread hands over the picture it just finished. */
-void floor_publish(void) {
+static void publish(int wait_ms) {
+    copy_late = 0;
+    (void)wait_ms;
     if (headless) return;
 #ifdef CB_SDL
     if (booting) {
@@ -3125,7 +3158,7 @@ void floor_publish(void) {
         return;
     }
     int gw = 0, gh = 0;
-    const uint8_t *g = show_gpu ? gpu_capture(&gw, &gh, 6) : NULL;
+    const uint8_t *g = show_gpu ? gpu_capture(&gw, &gh, wait_ms, &copy_late) : NULL;
     if (show_gpu && !g) return;         /* not back from the GPU yet: the last picture stays up */
     pthread_mutex_lock(&shown_mu);
     if (g) {
@@ -3156,6 +3189,15 @@ void floor_publish(void) {
     pthread_mutex_unlock(&shown_mu);
     if (!was_dirty) floor_wake();
 #endif
+}
+
+void floor_publish(void) { publish(6); }
+
+/* A sleeping program may never draw again. Collect a late copy without
+ * waiting on the GPU or making the program take another tick. */
+int floor_retry_picture(void) {
+    if (copy_late) publish(0);
+    return copy_late;
 }
 
 /* for tests: asks the window thread to take the window off the screen, or put it back */
@@ -3334,9 +3376,7 @@ static inline void upload_picture(int canvas, int w, int h, const uint8_t *rgba,
             tex_gpu_h = h;
         }
         if (tex_gpu) { SDL_UpdateTexture(tex_gpu, NULL, rgba, w * 4); cur_tex = tex_gpu; }
-#ifdef _WIN32
         else cur_tex = tex;
-#endif
     } else {
         SDL_UpdateTexture(tex, NULL, pixels, fbw * (int)sizeof *pixels);
         cur_tex = tex;
@@ -3368,7 +3408,7 @@ void floor_window_loop(int *quit) {
 #if !defined(CB_DISPLAYLINK) && !defined(_WIN32)
     int retry = 0;
 #endif
-    int have_capture = 0, have_cursor = 1, have_shown = !(SDL_GetWindowFlags(win) & SDL_WINDOW_HIDDEN), boot_logical = 0;
+    int have_capture = 0, have_cursor = 1, have_shown = !(SDL_GetWindowFlags(win) & SDL_WINDOW_HIDDEN);
     pthread_t present_thread;
     int presenting = direct && pthread_create(&present_thread, NULL, present_main, quit) == 0;
     SDL_StartTextInput();
@@ -3508,21 +3548,24 @@ void floor_window_loop(int *quit) {
                 skipped_presents++;
                 pthread_mutex_unlock(&stats_mu);
             } else {
-                if (is_boot != boot_logical) {
-                    /* the boot picture is placed on the window's own pixels, not the buffer's */
-                    if (is_boot) SDL_RenderSetLogicalSize(ren, 0, 0);
-                    else SDL_RenderSetLogicalSize(ren, fbw, fbh);
-                    boot_logical = is_boot;
-                }
+                /* Fit the texture here. SDL_RenderSetLogicalSize would also
+                 * change the coordinates in every queued mouse event. */
+                int ww = __atomic_load_n(&win_pw, __ATOMIC_RELAXED), wh = __atomic_load_n(&win_ph, __ATOMIC_RELAXED);
+                int pw = cur_tex == tex_gpu ? tex_gpu_w : fbw, ph = cur_tex == tex_gpu ? tex_gpu_h : fbh;
+                double scale = fmin((double)ww / pw, (double)wh / ph);
+                int vw = (int)round(pw * scale), vh = (int)round(ph * scale);
+                if (vw < 1) vw = 1;
+                if (vh < 1) vh = 1;
+                SDL_Rect fit = { (ww - vw) / 2, (wh - vh) / 2, vw, vh };
                 SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
                 SDL_RenderClear(ren);
                 if (is_boot) boot_render();
-                else SDL_RenderCopy(ren, cur_tex, NULL, NULL);
+                else SDL_RenderCopy(ren, cur_tex, NULL, &fit);
 #if (defined(__linux__) || defined(_WIN32)) && defined(CB_NATIVE_GPU)
                 if (movie_recording()) {
                     static SDL_Texture *badge;
                     uint32_t px[62 * 15];
-                    int x, y, scale = movie_overlay(fbw, fbh, fbw, fbh, px, 0, &x, &y);
+                    int x, y, scale = movie_overlay(ww, wh, vw, vh, px, 0, &x, &y);
                     if (!badge) badge = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, 62, 15);
                     if (scale && badge) {
                         SDL_UpdateTexture(badge, NULL, px, 62 * 4);
@@ -3721,7 +3764,7 @@ void floor_shot(const char *path, int fd, ShotReply reply) {
     }
 #endif
     int w = 0, h = 0;
-    const uint8_t *g = show_gpu ? gpu_capture(&w, &h, 2000) : NULL;
+    const uint8_t *g = show_gpu ? gpu_capture(&w, &h, 2000, NULL) : NULL;
     int failed = g ? write_ppm(path, w, h, g, (size_t)w * 4, NULL)
                    : write_ppm(path, fbw, fbh, NULL, 0, fb);
     reply(fd, path, failed);

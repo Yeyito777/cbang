@@ -344,6 +344,7 @@ static int32_t g_frame_us(CbCtx *c) { (void)c; return frame_us; }
 static uint32_t head, pending;
 static Buffer readback;
 static int readback_w, readback_h, capture_state;
+static uint64_t capture_frame;
 
 static void free_chunk(Chunk *k) {
     free_buffer(&k->staging);
@@ -2211,7 +2212,7 @@ void gpu_tick_end(int patient) {
     pump();
 }
 
-const uint8_t *gpu_capture(int *w, int *h, int wait_ms) {
+const uint8_t *gpu_capture(int *w, int *h, int wait_ms, int *again) {
     if (state != 1 || lost || in_pass || !frames_sent) return NULL;
     pump();
     if (!capture_state) {
@@ -2228,6 +2229,7 @@ const uint8_t *gpu_capture(int *w, int *h, int wait_ms) {
         barrier(active->cmd);
         vkCmdCopyImageToBuffer(active->cmd, latest, VK_IMAGE_LAYOUT_GENERAL, readback.buffer, 1, &region);
         active->capture = capture_state = 1;
+        capture_frame = frames_sent;
         if (!submit_batch(0)) return NULL;
     }
     if (wait_ms > 0 && capture_state == 1) {
@@ -2237,6 +2239,7 @@ const uint8_t *gpu_capture(int *w, int *h, int wait_ms) {
         }
     }
     pump();
+    if (again && !lost) *again = capture_state == 1 || capture_frame != frames_sent;
     if (capture_state != 2) return NULL;
     capture_state = 0;
     if (readback_w != canvas_w || readback_h != canvas_h) return NULL;
@@ -2259,8 +2262,8 @@ static uint64_t movie_now(void) {
 
 void gpu_picture_size(int show_canvas, int fbw, int fbh, int *w, int *h) {
     pthread_mutex_lock(&canvas_mu);
-    *w = show_canvas && surface_ok ? canvas_w : fbw;
-    *h = show_canvas && surface_ok ? canvas_h : fbh;
+    *w = show_canvas ? canvas_w : fbw;
+    *h = show_canvas ? canvas_h : fbh;
     pthread_mutex_unlock(&canvas_mu);
 }
 

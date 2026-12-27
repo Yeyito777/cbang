@@ -92,8 +92,8 @@ void gpu_shutdown(void) {}
 void gpu_restart(void) {}
 void gpu_tick_end(int patient) { (void)patient; }
 uint64_t gpu_frame_count(void) { return 0; }
-const uint8_t *gpu_capture(int *w, int *h, int wait_ms) {
-    (void)wait_ms; *w = canvas_width; *h = 16;
+const uint8_t *gpu_capture(int *w, int *h, int wait_ms, int *again) {
+    (void)wait_ms; (void)again; *w = canvas_width; *h = 16;
     memset(canvas_pixels, *w, sizeof canvas_pixels);
     return canvas_pixels;
 }

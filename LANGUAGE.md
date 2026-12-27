@@ -603,6 +603,11 @@ happened, as `time_ms()`. The pointer is in the window's own pixels
 (`window_width()` across), not the picture's. A key that types something gives
 an `INPUT_KEY` and then an `INPUT_TEXT`; ctrl with a letter gives only the key.
 
+With an `int[9]`, `ev[8]` is 1 for a physical `INPUT_KEY` press that X11
+filtered out (for example, a letter in a compose sequence), 0 otherwise.
+A terminal should skip that press and take the finished `INPUT_TEXT`.
+Some drivers leave out such presses altogether. Older holders give 0.
+
 The wheel's `ev[4]` is `WHEEL_STEPS` for a wheel that clicks: 1000 is one
 click. A touchpad on macOS counts window pixels instead, and says
 `WHEEL_TOUCH` while fingers are on it, `WHEEL_GLIDE` while it runs on by
