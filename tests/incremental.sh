@@ -94,6 +94,29 @@ for light in 0 1; do
     [ "$(wc -l < "$t/jobs")" -eq 1 ] || fail 'reordered tables recompiled their caller'
 done
 
+# A separate C file can define a name that never appears in C! or a
+# header. Private build tables and error lines must not claim those names.
+if [ "$(uname -s)" = Linux ]; then
+    cat > "$g/changeable/main.cbang" <<'X'
+extern int from_c();
+int read_value(int i) { return try A[i]; }
+void init() { unsafe { print(from_c()); } }
+void tick() { print(try read_value(0)); }
+X
+    cat > "$g/changeable/lib.c" <<'X'
+int cb_module(void) { return 2; }
+int cb_source_hash(void) { return 3; }
+int cb_init_entry(void) { return 5; }
+int cb_line_read_value(void) { return 7; }
+int from_c(void) { return cb_module() + cb_source_hash() + cb_init_entry() + cb_line_read_value(); }
+X
+    for light in 0 1; do
+        out=$(CBANG_LIGHT=$light "$CB" "$g" --allow unsafe --headless --ticks 1)
+        [ "$out" = "17
+10" ] || fail 'a C function was bound to a private table'
+    done
+fi
+
 cat > "$d/changeable/data.cbang" <<'X'
 struct Leaf { int n = 8; }
 struct Node { Leaf leaves[4]; }

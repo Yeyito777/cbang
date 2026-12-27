@@ -715,7 +715,7 @@ static Program *load_program(const char *dir, const char *from_text, char **main
     cfiles = cb_target_windows() ? NULL : cfb_open(changeable, may || nmains);
     if (cfiles) h ^= cfb_hash(cfiles);
     if (cfiles && !cfb_units(cfiles) && !p->nincs && !nmains) cfiles = NULL;
-    if (cfiles) p->uses_unsafe = 1;
+    if (cfiles) p->has_c = p->uses_unsafe = 1;
 #endif
     *src_hash = h;
     if (p->nmigrates || p->nrenames)

@@ -2266,12 +2266,24 @@ static int can_split_id(Program *p) {
     return 1;
 }
 
+/* A C file may also have private declarations that C! never sees.
+ * Use linker names outside C's identifiers for the pieces to share. */
+static const char *private_name(const char *name) {
+    return P->has_c ? xfmt(" __asm__(\"cb.%s\")", name) : "";
+}
+
+static void build_decls(void) {
+    O("CB_FN extern const CbModule cb_module%s;\n", private_name("module"));
+    O("CB_FN extern const char cb_code_hash[]%s, cb_source_hash[]%s, cb_from_hash[]%s;\n",
+      private_name("code_hash"), private_name("source_hash"), private_name("from_hash"));
+}
+
 /* Version strings, including the layout a live edit migrates from. In a large program
  * they can be compiled separately, leaving the library's tables alone.
  * Keep a function in each piece (the module getter here, the init wrapper
  * with the line numbers): clang can omit .su for a file of data alone. */
 static void emit_build_id(const char *code_hash, const char *source_hash, const char *from_hash) {
-    O("CB_FN extern const CbModule cb_module;\n");
+    build_decls();
     O("%sconst CbModule *cbang_module(void) { return &cb_module; }\n", dll_export());
     O("CB_FN const char cb_code_hash[] = \"%s\";\n", code_hash);
     O("CB_FN const char cb_source_hash[] = \"%s\";\n", source_hash);
@@ -2322,7 +2334,7 @@ static void emit_module(Program *p, const char *code_hash, const char *source_ha
         O(";\n%sconst CbPlaces cbang_places_v1 = { cb_text, cb_stays, cb_pinned };\n", dll_export());
         free(text);
     }
-    if (light && split_id) O("CB_FN int cb_init_entry(CbCtx *c);\n");
+    if (light && split_id) O("CB_FN int cb_init_entry(CbCtx *c)%s;\n", private_name("init_entry"));
     else O("static int cb_init_entry(CbCtx *c) { return fn_init(c); }\n");
     O("static int cb_tick_entry(CbCtx *c) { return fn_tick(c); }\n");
     /* Optional, outside CbModule so code still loads into older holders. */
@@ -2334,7 +2346,7 @@ static void emit_module(Program *p, const char *code_hash, const char *source_ha
             O(by_pair(f) ? "%sint cbang_restore_v1(CbCtx *c, uint8_t *done) { CbR_b r = fn_cbang_restore(c); *done = r.v; return r.e; }\n"
                          : "%sint cbang_restore_v1(CbCtx *c, uint8_t *done) { return fn_cbang_restore(c, done); }\n", dll_export());
     }
-    if (split_id) O("CB_FN extern const char cb_code_hash[], cb_source_hash[], cb_from_hash[];\n");
+    if (split_id) build_decls();
     O("%s const CbModule cb_module = {\n", split_id ? "CB_FN" : "static");
     if (p->migration_v2) from_hash = xfmt(CB_MIG_V2 "%s", from_hash);
     O("    %s%s%s%s, ", p->wide_schema ? "CB_ABI_WIDE" : "CB_ABI", p->uses_unsafe ? " | CB_ABI_UNSAFE" : "", p->more_kinds ? " | CB_ABI_KINDS" : "", p->pointers ? " | CB_ABI_POINTERS" : "");
@@ -2531,7 +2543,7 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
         if (!uses_line[i]) continue;
         const char *name = xfmt("cb_line_%s", line_name(func_at(p, i)));
         size_t at = b.n;
-        O("CB_FN extern const int32_t %s;\n", name);
+        O("CB_FN extern const int32_t %s%s;\n", name, private_name(name));
         decl(name, b.p + at);
     }
     emit_consts(0);
@@ -2879,6 +2891,7 @@ char **cb_emit_light(Program *p, const char *code_hash, const char *source_hash,
         out = &lines;
         O("%s", piece_head());
         O("CB_FN int fn_init(CbCtx *c);\n");
+        if (p->has_c) O("CB_FN int cb_init_entry(CbCtx *c)%s;\n", private_name("init_entry"));
         O("CB_FN int cb_init_entry(CbCtx *c) { return fn_init(c); }\n");
         light_lines(p, line_at);
         pieces[nout++] = lines.p;

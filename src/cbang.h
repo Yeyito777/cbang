@@ -412,6 +412,7 @@ struct Program {
     int view_pointers;         /* a view is made a pointer somewhere */
     int own_layout;            /* its memory is not laid out as on a fresh start */
     int64_t state_used;        /* pointers: the end of all globals it ever had */
+    int has_c;                  /* C files may define names that no C! file mentions */
     struct CInc **incs; int nincs;      /* files that know C's names */
     NameMap ctypes;             /* C's structs that they use, by key */
     int floor_needed;           /* the newest floor level any call needs */
