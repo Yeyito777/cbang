@@ -8,6 +8,7 @@ UNAME_S := $(shell uname -s)
 FEATURES =
 LIBS = -lm -ldl -lpthread
 ifeq ($(UNAME_S),Darwin)
+FEATURES += -DCB_SHA_COMMONCRYPTO
 LIBS += -framework Foundation -framework CoreFoundation -framework AudioToolbox -framework CoreAudio -framework VideoToolbox -framework CoreMedia -framework CoreVideo
 endif
 
@@ -27,6 +28,9 @@ endif
 endif
 ifeq ($(UNAME_S),Linux)
 FEATURES += -D_GNU_SOURCE
+ifneq ($(shell pkg-config --atleast-version=3.0 libcrypto 2>/dev/null && echo yes),)
+FEATURES += -DCB_SHA_OPENSSL $(shell pkg-config --cflags libcrypto)
+endif
 LIBS += -lutil
 # Sound that knows when it is heard. Only the headers here too: the library is loaded with the first sound.
 ifneq ($(shell pkg-config --exists libpulse 2>/dev/null && echo yes),)
@@ -83,7 +87,7 @@ HDR += src/movie.h
 LIBS += -framework AVFoundation -framework CoreMedia -framework CoreVideo
 FEATURES += -fblocks
 ifeq ($(METAL_STAGE_CACHE),1)
-FEATURES += -DCB_METAL_STAGE_CACHE -DCB_STAGE_COMMONCRYPTO
+FEATURES += -DCB_METAL_STAGE_CACHE
 endif
 LIBS += -framework Metal -framework QuartzCore -framework CoreGraphics
 else
@@ -91,9 +95,6 @@ SRC += src/gpu_vulkan.c
 HDR += src/gpu_prepare_vk.h src/gpu_present_vk.h src/movie_vk.h
 FEATURES += $(shell pkg-config --cflags vulkan)
 LIBS += -lvulkan
-ifneq ($(shell pkg-config --atleast-version=3.0 libcrypto 2>/dev/null && echo yes),)
-FEATURES += -DCB_STAGE_OPENSSL $(shell pkg-config --cflags libcrypto)
-endif
 endif
 else
 SRC += src/gpu.c

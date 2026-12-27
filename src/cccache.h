@@ -4,7 +4,25 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef struct { uint32_t h[8]; unsigned char part[64]; size_t n; uint64_t len; } CbSha;
+#ifdef CB_SHA_COMMONCRYPTO
+#include <CommonCrypto/CommonDigest.h>
+#elif defined(CB_SHA_OPENSSL)
+#include <openssl/sha.h>
+#if OPENSSL_VERSION_MAJOR != 3 || defined(OPENSSL_NO_DEPRECATED_3_0)
+#undef CB_SHA_OPENSSL
+#endif
+#endif
+
+/* A copy continues the same hash, so the compiler can hash the common
+ * header once and fork off one key per piece. No pointers into the state. */
+typedef union {
+    struct { uint32_t h[8]; unsigned char part[64]; size_t n; uint64_t len; };
+#ifdef CB_SHA_COMMONCRYPTO
+    CC_SHA256_CTX ctx;
+#elif defined(CB_SHA_OPENSSL)
+    SHA256_CTX ctx;
+#endif
+} CbSha;
 void cb_sha_begin(CbSha *s);
 void cb_sha_add(CbSha *s, const void *data, size_t n);     /* one part of a key: ("ab", "c") is not ("a", "bc") */
 void cb_sha_end(CbSha *s, char hex[65]);

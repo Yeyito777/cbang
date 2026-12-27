@@ -45,7 +45,38 @@ static void sha_block(uint32_t h[8], const unsigned char *p) {
     for (int i = 0; i < 8; i++) h[i] += s[i];
 }
 
+/* Rebuilding a light program reads tens of MB of generated C just to
+ * find what is already built. Use the system's streaming SHA-256 where
+ * available. Only fixed-size contexts can be copied along with CbSha. */
+#ifdef CB_SHA_OPENSSL
+#include <dlfcn.h>
+#include <pthread.h>
+static pthread_once_t once = PTHREAD_ONCE_INIT;
+static int (*system_begin)(SHA256_CTX *);
+static int (*system_add)(SHA256_CTX *, const void *, size_t);
+static int (*system_end)(unsigned char *, SHA256_CTX *);
+
+static void load_sha(void) {
+    void *so = dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL);
+    if (!so) return;
+    system_begin = dlsym(so, "SHA256_Init");
+    system_add = dlsym(so, "SHA256_Update");
+    system_end = dlsym(so, "SHA256_Final");
+    if (!system_begin || !system_add || !system_end) {
+        system_begin = NULL;
+        dlclose(so);
+    }
+}
+#endif
+
 void cb_sha_begin(CbSha *s) {
+#ifdef CB_SHA_COMMONCRYPTO
+    CC_SHA256_Init(&s->ctx);
+    return;
+#elif defined(CB_SHA_OPENSSL)
+    pthread_once(&once, load_sha);
+    if (system_begin) { system_begin(&s->ctx); return; }
+#endif
     static const uint32_t first[8] = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
     memset(s, 0, sizeof *s);
     memcpy(s->h, first, sizeof first);
@@ -53,6 +84,17 @@ void cb_sha_begin(CbSha *s) {
 
 static void sha_bytes(CbSha *s, const void *data, size_t n) {
     const unsigned char *p = data;
+#ifdef CB_SHA_COMMONCRYPTO
+    while (n) {
+        CC_LONG chunk = n > UINT32_MAX ? UINT32_MAX : (CC_LONG)n;
+        CC_SHA256_Update(&s->ctx, p, chunk);
+        p += chunk;
+        n -= chunk;
+    }
+    return;
+#elif defined(CB_SHA_OPENSSL)
+    if (system_begin) { if (n) system_add(&s->ctx, p, n); return; }
+#endif
     s->len += n;
     while (n) {
         if (!s->n && n >= 64) { sha_block(s->h, p); p += 64; n -= 64; continue; }
@@ -73,6 +115,26 @@ void cb_sha_add(CbSha *s, const void *data, size_t n) {
 }
 
 void cb_sha_end(CbSha *s, char hex[65]) {
+#if defined(CB_SHA_COMMONCRYPTO) || defined(CB_SHA_OPENSSL)
+#ifdef CB_SHA_OPENSSL
+    if (system_begin)
+#endif
+    {
+        unsigned char bytes[32];
+#ifdef CB_SHA_COMMONCRYPTO
+        CC_SHA256_Final(bytes, &s->ctx);
+#else
+        system_end(bytes, &s->ctx);
+#endif
+        static const char digits[] = "0123456789abcdef";
+        for (int i = 0; i < 32; i++) {
+            hex[2*i] = digits[bytes[i] >> 4];
+            hex[2*i+1] = digits[bytes[i] & 15];
+        }
+        hex[64] = 0;
+        return;
+    }
+#endif
     uint64_t bits = s->len * 8;
     unsigned char end[72] = { 0x80 };
     size_t pad = (s->n < 56 ? 56 : 120) - s->n;
