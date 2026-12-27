@@ -4,6 +4,9 @@
 set -eu
 cb=${CBANG:-"$PWD/cbang"}
 cc=${CBANG_WINDOWS_CC:-x86_64-w64-mingw32-gcc-posix}
+# Generated files normally suppress C diagnostics. GCC 15+ checks whether
+# the memmem declaration and definition agree on optimization attributes.
+"$cc" -std=gnu11 -O2 -Werror=attributes -x c -fsyntax-only src/rt_win.h
 d=$(mktemp -d "${TMPDIR:-/tmp}/cbang-dll.XXXXXX")
 trap 'rm -rf "$d"' EXIT
 mkdir "$d/changeable"

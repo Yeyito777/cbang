@@ -8,6 +8,11 @@
 #include <stddef.h>
 #include <string.h>
 
+/* Give rt.h's declaration internal linkage. Define memmem after its GCC
+ * optimization pragma so both declarations have the same options. */
+static inline void *memmem(const void *, size_t, const void *, size_t);
+#include "rt.h"
+
 /* The Windows CRT lacks memmem. Use the two-way string search: linear time
  * even for a slice full of one byte, and no scratch space to allocate.
  * Find the maximal suffix in each of the two orders on bytes. */
@@ -57,8 +62,6 @@ static inline void *memmem(const void *data, size_t len, const void *text, size_
     }
     return NULL;
 }
-
-#include "rt.h"
 
 /* One bit in an angle can change which way a procedurally generated river
  * flows. Match the float arithmetic used on x86-64 Linux (glibc 2.39).
