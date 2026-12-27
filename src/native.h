@@ -2,6 +2,17 @@
  * more part of holder.c. Its memory is C's own: it does not move and nothing
  * here looks into it. A swap gives the new library's functions to the stubs
  * that exist, and that is all of it. */
+#ifdef _WIN32
+/* C files need the ELF stubs and TLS layout. Refuse a library with C files
+ * even if it was somehow built without the compiler's platform check. */
+static const int cfiles_stay;
+static int cfiles_open(Lib *l) { return dlsym(l->dl, "cb_cfiles") != NULL; }
+static void cfiles_first(void) { }
+static void cfiles_prepare(const Lib *l) { (void)l; }
+static int cfiles_fits(const Lib *l) { (void)l; return 1; }
+static void cfiles_carry(const Lib *l, const CbModule *m, void *state, int out) { (void)l; (void)m; (void)state; (void)out; }
+static void cfiles_swap(const Lib *l) { (void)l; }
+#else
 #include "cfiles.h"
 #ifdef __linux__
 #include <link.h>
@@ -223,4 +234,5 @@ static void cfiles_begin(const char *dir) {
 }
 #else
 static void cfiles_begin(const char *dir) { (void)dir; }
+#endif
 #endif

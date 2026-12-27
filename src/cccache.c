@@ -79,6 +79,7 @@ void cb_sha_end(CbSha *s, char hex[65]) {
     for (int i = 0; i < 8; i++) snprintf(hex + 8 * i, 9, "%08x", s->h[i]);
 }
 
+#ifndef _WIN32      /* the shared object cache needs POSIX file locks */
 /* ---------- which compiler ---------- */
 static void add_file(CbSha *s, const char *path) {
     struct stat st;
@@ -362,3 +363,4 @@ void cb_cache_unlock(const char *key) {
     struct flock l = lock_at(key, F_UNLCK);
     fcntl(lock_fd, F_SETLK, &l);
 }
+#endif

@@ -3,8 +3,12 @@
 #include <unistd.h>
 #include <time.h>
 #include <fcntl.h>
+#ifdef _WIN32
+#include "winspawn.h"
+#else
 #include <sys/file.h>
 #include <sys/resource.h>
+#endif
 #ifdef __APPLE__
 #include <pthread/qos.h>
 #include <spawn.h>
@@ -16,7 +20,9 @@ static void usage(void) {
         "\n"
         "  cbang DIR [options]    compile DIR/changeable and run it\n"
         "      --headless         no window (the pixel buffer still exists)\n"
+#ifndef _WIN32
         "      --terminal         no window: the program has the terminal it is started in (term_read)\n"
+#endif
         "      --paused           tick only when told to with `cbang step`\n"
         "      --ticks N          stop after N ticks\n"
         "      --fps N            ticks per second (default 60; 0 = as fast as possible)\n"
@@ -24,23 +30,34 @@ static void usage(void) {
         "      --scale N          window pixels per buffer pixel (default 3)\n"
         "      --quiet            say nothing about starting and stopping\n"
         "      --many             start even if DIR is running already, as another copy of it\n"
+#ifdef _WIN32
+        "      --allow WHAT       clipboard, files, microphone or unsafe (comma separated)\n"
+#else
         "      --allow WHAT       let the program use what it cannot by itself: pty (start other\n"
         "                         programs), clipboard (read it), files (read any of yours),\n"
         "                         microphone (listen), unsafe (run its unsafe code and C, which can\n"
         "                         do anything you can); several with commas: pty,clipboard\n"
         "      --class NAME       the name window managers know the window's kind by (Linux);\n"
         "                         INSTANCE,CLASS for both of X11's\n"
+#endif
         "      --hidden           do not show the window until the program does (window_show)\n"
         "      --bare             an ordinary window that is all picture, for what is not a game\n"
+#ifndef _WIN32
         "      --spare            start by taking a copy that waits, all set up but for this; and\n"
         "                         leave another one waiting for next time (with --many)\n"
+#endif
         "      -- ARG ...         arguments for the program itself (arg_read)\n"
         "  cbang apply DIR        swap the running program to the current source, then report\n"
         "                         whether the new code is returning Errors (--quick: do not wait)\n"
+#ifndef _WIN32
         "  cbang upgrade DIR      hand running memory to this cbang (see UPGRADE.md)\n"
-        "  cbang check DIR        compile only, report errors\n"
         "  cbang --main FILE.c DIR [-- ARGS]\n"
         "                         run main() of a C file with DIR's code beside it (tests, tools)\n"
+#endif
+        "  cbang check DIR        compile only, report errors\n"
+#ifdef __linux__
+        "  cbang build-windows DIR  build a Windows DLL and its asset snapshot\n"
+#endif
         "  cbang build DIR        build what a fresh start of DIR runs, so that it starts without compiling\n"
         "  cbang status DIR       source and build ids, layout id and tick of the running program\n"
         "  cbang dump DIR [NAME ...]  print live memory or just the named globals\n"
@@ -80,6 +97,12 @@ static int key_code(const char *s) {
     long v = strtol(s, &end, 10);
     return *s && !*end && v >= 0 && v < CBK_COUNT ? (int)v : -1;
 }
+
+#ifdef _WIN32
+static int setenv(const char *name, const char *value, int replace) {
+    return !replace && getenv(name) ? 0 : _putenv_s(name, value);
+}
+#endif
 
 /* A program can opt into light checks and headless tests. Never take the
  * choice away from an explicit CBANG_LIGHT or a profiling run. Set it
@@ -185,9 +208,23 @@ static int build_fresh(const char *dir, int say) {
         return 0;
     }
     char *bin = xfmt("%s/binary", dir);
+#ifdef _WIN32
+    cb_mkdir(bin);
+    wchar_t *path = cb_wpath(xfmt("%s/build.lock", bin));
+    HANDLE lock = path ? CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                     NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL) : INVALID_HANDLE_VALUE;
+    free(path);
+    OVERLAPPED at = { 0 };
+    if (lock == INVALID_HANDLE_VALUE || !LockFileEx(lock, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &at)) {
+        if (lock != INVALID_HANDLE_VALUE) CloseHandle(lock);
+        if (say) fprintf(stderr, "cbang: cannot lock %s/build.lock\n", bin);
+        return 1;
+    }
+#else
     mkdir(bin, 0755);
     int lock = open(xfmt("%s/build.lock", bin), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (lock >= 0) flock(lock, LOCK_EX);
+#endif
     int rc = 0;
     if (!cb_compile_cached(dir, &res)) {
         if (say) printf("already built (version %s), by another build that finished %.1f s after this one began\n", res.code_hash, secs() - t0);
@@ -200,7 +237,11 @@ static int build_fresh(const char *dir, int say) {
     } else if (say) {
         printf("%s (version %s) in %.1f s\n", res.cached ? "already built" : "built", res.code_hash, secs() - t0);
     }
+#ifdef _WIN32
+    CloseHandle(lock);
+#else
     if (lock >= 0) close(lock);     /* lets go of the lock */
+#endif
     return rc;
 }
 
@@ -210,6 +251,14 @@ static int build_fresh(const char *dir, int say) {
  * not using), after the swap and its report, and with nothing tied to this
  * command's output, so nothing waits for it. */
 static void build_fresh_later(const char *dir) {
+#ifdef _WIN32
+    const char *args[] = { self_path(), "--cbang", "build", dir, NULL };
+    HANDLE child = cb_spawn(self_path(), args, NULL, NULL, NULL, NULL);
+    if (child) {
+        SetPriorityClass(child, IDLE_PRIORITY_CLASS);
+        CloseHandle(child);
+    }
+#else
     pid_t pid = fork();
     if (pid != 0) return;
     setsid();
@@ -221,6 +270,7 @@ static void build_fresh_later(const char *dir) {
     setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG);
 #endif
     _exit(build_fresh(dir, 0));
+#endif
 }
 
 /* a running copy of the program, as an apply goes along */
@@ -330,9 +380,15 @@ static int cmd_apply(const char *arg, int check_only, int quick) {
     if (used_migrate && !failed) {
         /* a migration runs once; keep a copy and clear the way for the next change */
         char *mdir = xfmt("%s/binary/migrations", dir);
-        mkdir(mdir, 0755);
         char *dest = xfmt("%s/%s.cbang", mdir, run[0].res.code_hash);
-        if (rename(migrate_path, dest) == 0) printf("migrate.cbang was used and moved to %s\n", dest);
+#ifdef _WIN32
+        cb_mkdir(mdir);
+        int moved = !cb_rename(migrate_path, dest);
+#else
+        mkdir(mdir, 0755);
+        int moved = !rename(migrate_path, dest);
+#endif
+        if (moved) printf("migrate.cbang was used and moved to %s\n", dest);
     } else if (used_migrate) {
         printf("note: migrate.cbang was left in place: not every copy has changed yet\n");
     } else if (file_exists(migrate_path)) {
@@ -392,7 +448,12 @@ static void own_start(int *argc, char ***argv) {
         return;
     }
     const char *self = self_path(), *slash = strrchr(self, '/');
+#ifdef _WIN32
+    if (cb_bundle()) return;
+    FILE *f = cb_fopen(xfmt("%s.start", self), "r");
+#else
     FILE *f = fopen(xfmt("%s.start", self), "r");
+#endif
 #ifdef __APPLE__
     if (!f && slash) f = fopen(xfmt("%.*s/../Resources/%s.start", (int)(slash - self), self, slash + 1), "r");
 #endif
@@ -444,6 +505,7 @@ static void be_an_app(int argc, char **argv) {
 #ifdef __linux__
 #include <sys/prctl.h>
 #endif
+#ifndef _WIN32
 #include <sys/wait.h>
 #include <signal.h>
 #include <errno.h>
@@ -514,6 +576,9 @@ static int cmd_main(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
+#else
+int cb_main(int argc, char **argv) {
+#endif
     struct timespec began;
     clock_gettime(CLOCK_MONOTONIC, &began);
     own_start(&argc, &argv);
@@ -569,19 +634,37 @@ int main(int argc, char **argv) {
         if (cb_client(argv[2], cmd, 0, NULL)) { fprintf(stderr, "cbang: %s is not running\n", argv[2]); return 1; }
         return 0;
     }
+#ifdef _WIN32
+    if (!strcmp(cmd, "--main") || !strcmp(cmd, "--run-main") || !strcmp(cmd, "upgrade") ||
+        !strcmp(cmd, "--receive-upgrade")) {
+        fprintf(stderr, "cbang: %s is unavailable on Windows\n", cmd);
+        return 1;
+    }
+#else
     if (!strcmp(cmd, "--main")) return cmd_main(argc, argv);
     if (!strcmp(cmd, "--run-main") && argc >= 5) return cb_run_main(argv[2], argv[3], argc - 4, argv + 4);
+#endif
     if (!strcmp(cmd, "apply") || !strcmp(cmd, "check")) {
         int quick = argc == 4 && !strcmp(argv[3], "--quick");
         if (argc != 3 && !quick) { usage(); return 1; }
         return cmd_apply(argv[2], !strcmp(cmd, "check"), quick);
     }
+#ifndef _WIN32
     if (!strcmp(cmd, "upgrade")) {
         if (argc != 3) { usage(); return 1; }
         return cb_upgrade(argv[2], -1);
     }
     if (!strcmp(cmd, "--receive-upgrade") && argc == 4 && atoi(argv[3]) >= 3)
         return cb_upgrade(argv[2], atoi(argv[3]));
+#endif
+#ifdef __linux__
+    if (!strcmp(cmd, "build-windows")) {
+        if (argc != 3) { usage(); return 1; }
+        if (!cb_build_windows(argv[2])) return 0;
+        fputs(cb_diag.p ? cb_diag.p : "cbang: Windows build failed\n", stderr);
+        return 1;
+    }
+#endif
     if (!strcmp(cmd, "build")) {
         if (argc != 3) { usage(); return 1; }
         return build_fresh(argv[2], 1);
@@ -606,6 +689,9 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "step") || !strcmp(cmd, "shot") || !strcmp(cmd, "wav") || !strcmp(cmd, "record")) {
         if (argc != 4) { usage(); return 1; }
         const char *arg = argv[3];
+#ifdef _WIN32
+        if (strcmp(cmd, "step") && !(arg = cb_abspath(arg))) return 1;
+#else
         char abs[4096];
         if (strcmp(cmd, "step") && arg[0] != '/') {
             char cwd[2048];
@@ -613,6 +699,7 @@ int main(int argc, char **argv) {
             snprintf(abs, sizeof abs, "%s/%s", cwd, arg);
             arg = abs;
         }
+#endif
         char *reply = NULL;
         if (cb_client(argv[2], xfmt("%s %s", cmd, arg), 0, &reply)) { fprintf(stderr, "cbang: %s is not running\n", argv[2]); return 1; }
         return strncmp(reply, "ok", 2) != 0;
@@ -692,6 +779,12 @@ int main(int argc, char **argv) {
         else { usage(); return 1; }
         for (; first <= i; first++) o.own[n++] = argv[first];
     }
+#ifdef _WIN32
+    if (o.terminal || o.spare || (o.allow & CB_ALLOW_PTY)) {
+        fputs("cbang: --terminal, --allow pty and --spare are unavailable on Windows\n", stderr);
+        return 1;
+    }
+#endif
     if (o.spare && (!o.many || o.terminal || o.paused || o.ticks)) { fprintf(stderr, "cbang: --spare goes with --many, and not with --terminal, --paused or --ticks\n"); return 1; }
     if (!dir) { usage(); return 1; }
     if (o.width < 1 || o.height < 1 || o.width > 8192 || o.height > 8192 || o.scale < 1 || o.scale > 32 || o.fps < 0) {
@@ -700,6 +793,9 @@ int main(int argc, char **argv) {
     }
 #ifdef __APPLE__
     if (!o.headless) be_an_app(argc, argv);
+#endif
+#ifdef _WIN32
+    if (!cb_bundle())
 #endif
     if (o.headless && !o.terminal) test_build(dir);
     return cb_run(dir, &o);

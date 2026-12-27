@@ -3,14 +3,23 @@
 #include "cbang.h"
 #include "rt.h"
 #include "floor.h"
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <winsock2.h>
+#include <windows.h>
+#include "winfs.h"
+#include "winspawn.h"
+#else
 #include <dirent.h>
 #include <dlfcn.h>
+#include <poll.h>
+#include <pwd.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
-#include <poll.h>
 #include <pthread.h>
-#include <pwd.h>
 #ifdef __APPLE__
 #include <pthread/qos.h>
 #include <mach/mach.h>
@@ -20,6 +29,7 @@
 #include <AudioToolbox/AudioWorkInterval.h>
 #endif
 #include <signal.h>
+#ifndef _WIN32
 #include <spawn.h>
 #include <sys/file.h>
 #include <sys/wait.h>
@@ -32,6 +42,7 @@
 #include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -81,7 +92,13 @@ static uint64_t ticks_per_frame[4];
  * tick_wait: the program would rather sleep until something happens than tick
  * on. Whoever has something for it says so with cb_notify, from any thread;
  * a byte in the pipe is only spent when the game's thread is in there. */
+#ifdef _WIN32
+static HANDLE wake_event, game_timer;
+static int wake_ready(void) { return wake_event != NULL; }
+#else
 static int wake_pipe[2] = { -1, -1 };
+static int wake_ready(void) { return wake_pipe[0] >= 0; }
+#endif
 static int news, dozing;                /* something happened that no tick has seen; the game's thread sleeps */
 static int wait_asked, wait_frame;      /* by the tick under way; the second: until the display's next refresh */
 static double wait_len;                 /* in ms; for ever if below 0 */
@@ -101,6 +118,35 @@ static double asleep_ms;                /* in all, and how many times, for `cban
 static uint64_t sleeps;
 static double slept_ms;                 /* without a window: what sleeping has added to the program's clock */
 
+#ifdef _WIN32
+static HANDLE tick_timer_new(void) {
+    /* High-resolution waitable timers arrived in Windows 10 1803. */
+    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    return timer ? timer : CreateWaitableTimerW(NULL, FALSE, NULL);
+}
+
+/* The caller leaves room for the timer at the end. The game and each
+ * island have their own, so they cannot change one another's deadlines. */
+static void wait_ms(HANDLE timer, double ms, HANDLE *events, DWORD n) {
+    if (ms <= 0) return;
+    if (ms > 3600000) ms = 3600000;
+    LARGE_INTEGER due = { .QuadPart = -(LONGLONG)ceil(ms * 10000) };
+    if (timer && SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
+        events[n++] = timer;
+        WaitForMultipleObjects(n, events, FALSE, INFINITE);
+    } else if (n) WaitForMultipleObjects(n, events, FALSE, (DWORD)ceil(ms));
+    else Sleep((DWORD)ceil(ms));
+}
+
+static void wake_open(void) {
+    wake_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    game_timer = tick_timer_new();
+}
+
+static void wake_poke(void) {
+    if (__atomic_load_n(&dozing, __ATOMIC_SEQ_CST)) SetEvent(wake_event);
+}
+#else
 static void wake_open(void) {
     if (pipe(wake_pipe)) { wake_pipe[0] = wake_pipe[1] = -1; return; }
     for (int i = 0; i < 2; i++) {
@@ -112,6 +158,8 @@ static void wake_open(void) {
 static void wake_poke(void) {           /* also from a signal handler */
     if (__atomic_load_n(&dozing, __ATOMIC_SEQ_CST) && write(wake_pipe[1], "", 1) < 0) { }
 }
+
+#endif
 
 void cb_notify(void) {
     if (!__atomic_exchange_n(&news, 1, __ATOMIC_SEQ_CST)) wake_poke();
@@ -562,9 +610,24 @@ static void *par_worker(void *arg) {
     return NULL;
 }
 
+static int game_stack(pthread_attr_t *attr) {
+#ifdef _WIN32
+    /* winpthreads passes the size as the initial commit to _beginthreadex.
+     * Prefer the executable's 64 MiB reserve, committed as the stack grows. */
+    IMAGE_DOS_HEADER *exe = (IMAGE_DOS_HEADER *)GetModuleHandleW(NULL);
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)((char *)exe + exe->e_lfanew);
+    if (nt->OptionalHeader.SizeOfStackReserve >= CB_THREAD_STACK) return 0;
+#endif
+    return pthread_attr_setstacksize(attr, CB_THREAD_STACK);
+}
+
 static void par_start(void) {
     if (par_threads < 0) {
+#ifdef _WIN32
+        long n = (long)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+#else
         long n = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
         const char *env = getenv("CBANG_THREADS");
         if (env && atoi(env) > 0) n = atoi(env);
         par_threads = n < 1 ? 1 : n > PAR_MAX ? PAR_MAX : (int)n;
@@ -573,7 +636,7 @@ static void par_start(void) {
     par_started = 1;
     pthread_attr_t attr;
     if (pthread_attr_init(&attr)) { par_threads = 1; return; }
-    if (pthread_attr_setstacksize(&attr, CB_THREAD_STACK) ||
+    if (game_stack(&attr) ||
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED)) {
         pthread_attr_destroy(&attr);
         par_threads = 1;
@@ -648,6 +711,44 @@ static int take_name(CbSlice name, char out[256]) {
     return cb_name_ok(out);
 }
 
+/* Keep the relative part separate on Windows, so the floor can pin its
+ * parents and refuse junctions before opening the file. */
+static const char *file_path(const char *sub, const char *rel) {
+#ifdef _WIN32
+    return xfmt_tmp("%s/%s", sub, rel);
+#else
+    return xfmt_tmp("%s/%s/%s", prog_dir, sub, rel);
+#endif
+}
+
+#ifdef _WIN32
+#include "winspawn.h"
+#include <io.h>
+
+static const char *file_root(const char *path) {
+    return cb_win_appdir() && !strncmp(path, "data/", 5) ? cb_win_appdir() : prog_dir;
+}
+
+static int game_read(CbCtx *c, const char *path, CbSlice *dst, int32_t *out) {
+    int64_t size;
+    int fd = cb_game_open(file_root(path), path, &size);
+    if (fd < 0) return errno == ENOENT ? CB_E_NOTFOUND : CB_E_IO;
+    int err = 0;
+    if (size > INT32_MAX || (dst && size > dst->n)) err = CB_E_TOOBIG;
+    else if (dst) {
+        if (size && _read(fd, dst->p, (unsigned)size) != size) err = CB_E_IO;
+        else c->budget -= size / 64 + 16;
+    }
+    _close(fd);
+    if (!err) *out = (int32_t)size;
+    return err;
+}
+
+static int size_of_file(const char *path, int32_t *out) { return game_read(NULL, path, NULL, out); }
+static int read_into(CbCtx *c, const char *path, CbSlice dst, int32_t *out) { return game_read(c, path, &dst, out); }
+static int remove_file(const char *path) { return cb_game_remove(file_root(path), path); }
+#else
+static int remove_file(const char *path) { return unlink(path); }
 static int size_of_file(const char *path, int32_t *out) {
     struct stat st;
     if (stat(path, &st)) return errno == ENOENT ? CB_E_NOTFOUND : CB_E_IO;
@@ -672,32 +773,47 @@ static int read_into(CbCtx *c, const char *path, CbSlice dst, int32_t *out) {
     return 0;
 }
 
+#endif
+
 static void later_settle(void);
 /* A snapshot of the bytes available to the caller on the volume used by
  * file_write. A new program need not have made its data directory yet. */
 static int h_file_space(CbCtx *c, int64_t *out) {
-    struct statvfs st;
     c->budget -= 100;
+#ifdef _WIN32
+    return cb_game_space(file_root("data/"), out) ? CB_E_IO : 0;
+#else
+    struct statvfs st;
     if (statvfs(xfmt_tmp("%s/data", prog_dir), &st) &&
         (errno != ENOENT || statvfs(prog_dir, &st))) return CB_E_IO;
     uint64_t blocks = st.f_bavail, unit = st.f_frsize ? st.f_frsize : st.f_bsize;
     if (!unit || blocks > st.f_blocks) return CB_E_IO;
     *out = blocks > INT64_MAX / unit ? INT64_MAX : (int64_t)(blocks * unit);
     return 0;
+#endif
 }
 
 static int h_file_read(CbCtx *c, CbSlice name, CbSlice dst, int32_t *out) {
     later_settle();
     char rel[256];
     if (!take_name(name, rel)) return CB_E_BADNAME;
-    return read_into(c, xfmt_tmp("%s/data/%s", prog_dir, rel), dst, out);
+    return read_into(c, file_path("data", rel), dst, out);
 }
 
 /* The names of the files in data/, one to a line. Returns the length of the whole list: more than dst
  * has room for means that it holds only the names that fit. */
 typedef struct { uint8_t *p; size_t room, n; int64_t cost; int cut; } Names;
 static void list_names(Names *l, const char *sub, int depth) {
-    DIR *d = opendir(xfmt_tmp("%s/data/%s", prog_dir, sub));
+#ifdef _WIN32
+    CbDir *d = cb_game_dir(file_root("data/"), file_path("data", sub));
+    const char *leaf;
+    while (d && (leaf = cb_readdir(d))) {
+        char rel[256];
+        if (leaf[0] == '.' || cb_dir_islink(d) || snprintf(rel, sizeof rel, "%s%s", sub, leaf) > 200 || !cb_name_ok(rel)) continue;
+        l->cost += 100;
+        if (cb_dir_isdir(d)) {
+#else
+    DIR *d = opendir(file_path("data", sub));
     struct dirent *e;
     while (d && (e = readdir(d))) {
         char rel[256], path[4096];
@@ -705,13 +821,15 @@ static void list_names(Names *l, const char *sub, int depth) {
         if (e->d_name[0] == '.' || snprintf(rel, sizeof rel, "%s%s", sub, e->d_name) > 200) continue;
         if (!cb_name_ok(rel) || snprintf(path, sizeof path, "%s/data/%s", prog_dir, rel) >= (int)sizeof path || stat(path, &st)) continue;
         l->cost += 100;
+        if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)) continue;
         if (S_ISDIR(st.st_mode)) {
+#endif
             strcat(rel, "/");
             if (depth < 8) list_names(l, rel, depth + 1);
             continue;
         }
         size_t len = strlen(rel);
-        if (!S_ISREG(st.st_mode) || (len > 4 && !strcmp(rel + len - 4, ".tmp"))) continue;     /* the latter: being written */
+        if (len > 4 && !strcmp(rel + len - 4, ".tmp")) continue;     /* the latter: being written */
         rel[len++] = '\n';
         if (!l->cut && l->n + len <= l->room) memcpy(l->p + l->n, rel, len);
         else {
@@ -720,7 +838,11 @@ static void list_names(Names *l, const char *sub, int depth) {
         }
         l->n += len;
     }
+#ifdef _WIN32
+    if (d) cb_closedir(d);
+#else
     if (d) closedir(d);
+#endif
 }
 
 static int32_t h_file_names(CbCtx *c, CbSlice dst) {
@@ -737,15 +859,24 @@ static int h_file_size(CbCtx *c, CbSlice name, int32_t *out) {
     later_settle();
     char rel[256];
     if (!take_name(name, rel)) return CB_E_BADNAME;
-    return size_of_file(xfmt_tmp("%s/data/%s", prog_dir, rel), out);
+    return size_of_file(file_path("data", rel), out);
 }
 
 /* The files of whoever started the program, if they said it may read them. Only plain files: anything else might
  * make the game wait, or do something by being opened. */
 static int files_allowed;
 
-static int open_disk(CbSlice name, struct stat *st) {
+static int open_disk(CbSlice name, int64_t *size) {
     if (!files_allowed) return -CB_E_NOTALLOWED;
+#ifdef _WIN32
+    int n = cb_textlen(name);
+    if (n <= 0 || n >= 32768 * 4) return -CB_E_BADNAME;
+    char *path = xstrndup(name.p, (size_t)n);
+    int fd = cb_disk_open(path, size);
+    int err = errno;
+    free(path);
+    if (fd < 0) return err == ENOENT ? -CB_E_NOTFOUND : err == EINVAL || err == EILSEQ ? -CB_E_BADNAME : -CB_E_IO;
+#else
     char path[4096];
     const uint8_t *p = name.p;
     int n = cb_textlen(name), home = n > 1 && p[0] == '~' && p[1] == '/';
@@ -759,30 +890,37 @@ static int open_disk(CbSlice name, struct stat *st) {
     if (snprintf(path, sizeof path, "%s%.*s", start, n - home, (const char *)p + home) >= (int)sizeof path) return -CB_E_BADNAME;
     int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
     if (fd < 0) return errno == ENOENT || errno == ENOTDIR ? -CB_E_NOTFOUND : -CB_E_IO;
-    if (fstat(fd, st) || !S_ISREG(st->st_mode)) { close(fd); return -CB_E_NOTFOUND; }
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) { close(fd); return -CB_E_NOTFOUND; }
+    *size = st.st_size;
+#endif
     return fd;
 }
 
 static int h_disk_size(CbCtx *c, CbSlice name, int64_t *out) {
-    struct stat st;
     c->budget -= 100;
-    int fd = open_disk(name, &st);
+    int fd = open_disk(name, out);
     if (fd < 0) return -fd;
     close(fd);
-    *out = st.st_size;
     return 0;
 }
 
 static int h_disk_read(CbCtx *c, CbSlice name, int64_t at, CbSlice dst, int32_t *out) {
-    struct stat st;
+    int64_t size;
     c->budget -= 100;
     if (at < 0) return CB_E_BOUNDS;
-    int fd = open_disk(name, &st);
+    int fd = open_disk(name, &size);
     if (fd < 0) return -fd;
     size_t want = dst.n > INT32_MAX ? INT32_MAX : dst.n, got = 0;
     ssize_t n = 0;
+#ifdef _WIN32
+    if (at >= size) want = 0;
+    if (want && _lseeki64(fd, at, SEEK_SET) < 0) { close(fd); return CB_E_IO; }
+    while (got < want && (n = _read(fd, (uint8_t *)dst.p + got, (unsigned)(want - got))) > 0) got += (size_t)n;
+#else
     while (got < want && ((n = pread(fd, (uint8_t *)dst.p + got, want - got, (off_t)at + (off_t)got)) > 0 || (n < 0 && errno == EINTR)))
         if (n > 0) got += (size_t)n;
+#endif
     close(fd);
     if (n < 0) return CB_E_IO;
     c->budget -= (int64_t)got / 64;
@@ -790,6 +928,12 @@ static int h_disk_read(CbCtx *c, CbSlice name, int64_t at, CbSlice dst, int32_t 
     return 0;
 }
 
+#ifdef _WIN32
+static int put_file(char *path, size_t root, const void *data, size_t n) {
+    (void)root;
+    return cb_game_put(file_root(path), path, data, n) ? CB_E_IO : 0;
+}
+#else
 /* The first `root` characters of the path are there already. */
 static void make_parents(char *path, size_t root) {
     for (char *p = path + root + 1; *p; p++) {
@@ -812,6 +956,8 @@ static int put_file(char *path, size_t root, const void *data, size_t n) {
     if (fclose(f) || put != n || rename(tmp, path)) { unlink(tmp); return CB_E_IO; }
     return 0;
 }
+
+#endif
 
 /* Files written beside the program (file_write_later): copies of what they are to hold, in the order they were asked for.
  * A disk that others keep busy can take tens of milliseconds over a file that takes a third of one otherwise. */
@@ -856,7 +1002,12 @@ static int write_name(const char *sub, CbSlice name, CbSlice src, int32_t n, cha
     if (!take_name(name, rel)) return CB_E_BADNAME;
     if (n < 0 || (uint32_t)n > src.n) return CB_E_BOUNDS;
     if (n > 64 * 1024 * 1024) return CB_E_TOOBIG;
+#ifdef _WIN32
+    if (cb_bundle() && strcmp(sub, "data")) return CB_E_NOTALLOWED;
+    snprintf(path, 2048, "%s/%s", sub, rel);
+#else
     snprintf(path, 2048, "%s/%s/%s", prog_dir, sub, rel);
+#endif
     return 0;
 }
 
@@ -916,7 +1067,7 @@ static int h_file_remove(CbCtx *c, CbSlice name) {
     char rel[256];
     if (!take_name(name, rel)) return CB_E_BADNAME;
     c->budget -= 100;
-    if (unlink(xfmt_tmp("%s/data/%s", prog_dir, rel))) return errno == ENOENT ? CB_E_NOTFOUND : CB_E_IO;
+    if (remove_file(file_path("data", rel))) return errno == ENOENT ? CB_E_NOTFOUND : CB_E_IO;
     return 0;
 }
 
@@ -938,6 +1089,16 @@ static int h_file_lock_at(CbCtx *c, int32_t slot, CbSlice name, int32_t *out) {
     c->budget -= 100;
     if (held_fd[slot] >= 0) { *out = !strcmp(rel, held_name[slot]); return 0; }
     if (held_fd[1 - slot] >= 0 && !strcmp(rel, held_name[1 - slot])) { *out = 0; return 0; }
+#ifdef _WIN32
+    snprintf(path, sizeof path, "data/%s", rel);
+    later_settle();
+    int fd = cb_game_lock(file_root(path), path);
+    if (fd < 0) {
+        *out = 0;
+        if (errno == EAGAIN) return 0;
+        return errno == ENOTSUP ? CB_E_NOTALLOWED : CB_E_IO;
+    }
+#else
     if (snprintf(path, sizeof path, "%s/data/%s", prog_dir, rel) >= (int)sizeof path) return CB_E_BADNAME;
     later_settle();
     make_parents(path, strlen(prog_dir));
@@ -958,6 +1119,7 @@ static int h_file_lock_at(CbCtx *c, int32_t slot, CbSlice name, int32_t *out) {
         if (err == ENOLCK || err == EOPNOTSUPP || err == ENOTSUP || err == ENOSYS) return CB_E_NOTALLOWED;
         return CB_E_IO;
     }
+#endif
     held_fd[slot] = fd;
     strcpy(held_name[slot], rel);
     *out = 1;
@@ -996,16 +1158,24 @@ static void h_exit_status(CbCtx *c, int32_t n) { (void)c; exit_code = n & 255; }
 
 /* whether copy N of this program is running (--many) */
 static void sock_name(const char *dir, int copy, char *out, size_t n);
+#ifdef _WIN32
+static int pipe_exists(const char *path);
+#else
 static int sock_connect(const char *path);
+#endif
 static int32_t h_copy_running(CbCtx *c, int32_t n) {
     char path[108];
     c->budget -= 200;
     if (n == copy_no) return 1;
     if (n < 1 || n > CB_MAX_COPIES) return 0;
     sock_name(prog_dir, n, path, sizeof path);
+#ifdef _WIN32
+    return pipe_exists(path);
+#else
     int fd = access(path, F_OK) ? -1 : sock_connect(path);
     if (fd >= 0) close(fd);
     return fd >= 0;
+#endif
 }
 
 /* the program asks to start again: done after the tick under way (do_restart) */
@@ -1024,56 +1194,99 @@ static int h_source_write(CbCtx *c, CbSlice name, CbSlice src, int32_t n) { retu
 static int h_source_read(CbCtx *c, CbSlice name, CbSlice dst, int32_t *out) {
     char rel[256];
     if (!take_name(name, rel)) return CB_E_BADNAME;
-    return read_into(c, xfmt_tmp("%s/changeable/%s", prog_dir, rel), dst, out);
+    return read_into(c, file_path("changeable", rel), dst, out);
 }
 
 static int h_source_size(CbCtx *c, CbSlice name, int32_t *out) {
     (void)c;
     char rel[256];
     if (!take_name(name, rel)) return CB_E_BADNAME;
-    return size_of_file(xfmt_tmp("%s/changeable/%s", prog_dir, rel), out);
+    return size_of_file(file_path("changeable", rel), out);
 }
 
 static int h_source_remove(CbCtx *c, CbSlice name) {
     if (cb_restoring()) return CB_E_BUSY;
+#ifdef _WIN32
+    if (cb_bundle()) return CB_E_NOTALLOWED;
+#endif
     char rel[256];
     if (!take_name(name, rel)) return CB_E_BADNAME;
     c->budget -= 100;
-    if (unlink(xfmt_tmp("%s/changeable/%s", prog_dir, rel))) return errno == ENOENT ? CB_E_NOTFOUND : CB_E_IO;
+    if (remove_file(file_path("changeable", rel))) return errno == ENOENT ? CB_E_NOTFOUND : CB_E_IO;
     return 0;
 }
 
+#ifdef _WIN32
+static HANDLE apply_process, apply_read, apply_job;
+#else
 static pid_t apply_pid;
-static int apply_fd = -1, apply_state;      /* 0 never asked, 1 under way, 2 applied, 3 refused */
+static int apply_fd = -1;
+#endif
+static int apply_state;      /* 0 never asked, 1 under way, 2 applied, 3 refused */
 static char apply_text[8192];
 static size_t apply_len;
 
 /* takes what the compiler has said so far, and notices when it is done */
 static void apply_poll(void) {
     if (apply_state != 1) return;
+#ifdef _WIN32
+    /* Check for exit first so we do not drop output written during the poll. */
+    DWORD wait = WaitForSingleObject(apply_process, 0);
+#endif
     for (;;) {
         char buf[1024];
+#ifdef _WIN32
+        DWORD n, ready;
+        if (!PeekNamedPipe(apply_read, NULL, 0, NULL, &ready, NULL) || !ready ||
+            !ReadFile(apply_read, buf, sizeof buf, &n, NULL) || !n) break;
+#else
         ssize_t n = read(apply_fd, buf, sizeof buf);
         if (n <= 0) break;
+#endif
         size_t room = sizeof apply_text - 1 - apply_len;
         if ((size_t)n > room) n = (ssize_t)room;
         memcpy(apply_text + apply_len, buf, (size_t)n);
         apply_len += (size_t)n;
         apply_text[apply_len] = 0;
     }
+#ifdef _WIN32
+    if (wait == WAIT_TIMEOUT) return;
+    DWORD code;
+    apply_state = wait == WAIT_OBJECT_0 && GetExitCodeProcess(apply_process, &code) && code == 0 ? 2 : 3;
+    CloseHandle(apply_read);
+    CloseHandle(apply_process);
+    CloseHandle(apply_job);
+#else
     int status = 0;
     if (waitpid(apply_pid, &status, WNOHANG) != apply_pid) return;
     close(apply_fd);
     apply_fd = -1;
     apply_state = WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 2 : 3;
+#endif
 }
 
+#ifndef _WIN32
 extern char **environ;
+#endif
 static int h_source_apply(CbCtx *c) {
     if (cb_restoring()) return CB_E_BUSY;
     apply_poll();
     if (apply_state == 1) return CB_E_BUSY;
     c->budget -= 5000;
+#ifdef _WIN32
+    if (cb_bundle()) return CB_E_NOTALLOWED;
+    HANDLE writer;
+    if (!CreatePipe(&apply_read, &writer, NULL, 0)) return CB_E_IO;
+    const char *argv[] = { self_path(), "--cbang", "apply", prog_dir, "--quick", NULL };
+    apply_job = cb_job();
+    apply_process = apply_job ? cb_spawn(self_path(), argv, NULL, writer, writer, apply_job) : NULL;
+    CloseHandle(writer);
+    if (!apply_process) {
+        CloseHandle(apply_read);
+        if (apply_job) CloseHandle(apply_job);
+        return CB_E_IO;
+    }
+#else
     int fds[2];
     if (pipe(fds)) return CB_E_IO;
     fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL, 0) | O_NONBLOCK);
@@ -1089,6 +1302,7 @@ static int h_source_apply(CbCtx *c) {
     close(fds[1]);
     if (rc) { close(fds[0]); return CB_E_IO; }
     apply_fd = fds[0];
+#endif
     apply_len = 0;
     apply_text[0] = 0;
     apply_state = 1;
@@ -1112,7 +1326,7 @@ static int h_asset_read(CbCtx *c, CbSlice name, CbSlice dst, int32_t *out) {
     if (!take_name(name, rel)) return CB_E_BADNAME;
     const Asset *a = cb_manifest_find(assets, rel);
     if (!a) return CB_E_NOTFOUND;
-    return read_into(c, xfmt_tmp("%s/binary/assets/%s", prog_dir, a->hash), dst, out);
+    return read_into(c, file_path("binary/assets", a->hash), dst, out);
 }
 
 static int h_asset_size(CbCtx *c, CbSlice name, int32_t *out) {
@@ -1138,11 +1352,19 @@ static int32_t h_assets_version(CbCtx *c) { (void)c; return assets ? assets->ver
 
 /* ---------- loading ---------- */
 static int unsafe_allowed;
+#ifdef _WIN32
+#define MODULE_SUFFIX ".dll"
+static void dlclose(void *dl) { FreeLibrary((HMODULE)dl); }
+static void *dlsym(void *dl, const char *name) { return (void *)GetProcAddress((HMODULE)dl, name); }
+#else
+#define MODULE_SUFFIX ".so"
+#endif
 
 /* said by the library's .meta, before loading it runs any of its code */
 static int built_unsafe(const char *path) {
     size_t n = strlen(path);
-    char *meta = n > 3 ? read_file(xfmt("%.*s.meta", (int)(n - 3), path), NULL) : NULL;
+    size_t suffix = sizeof MODULE_SUFFIX - 1;
+    char *meta = n > suffix ? read_file(xfmt("%.*s.meta", (int)(n - suffix), path), NULL) : NULL;
     int is = meta && strstr(meta, "\nunsafe=1\n");
     free(meta);
     return is;
@@ -1152,8 +1374,17 @@ static int cfiles_open(Lib *l);
 static int lib_open(const char *path, Lib *l, Buf *why) {
     static const char refused[] = "this program has unsafe code, which can do anything you can: start it with --allow unsafe if you trust it";
     if (!unsafe_allowed && built_unsafe(path)) { buf_puts(why, refused); return -1; }
+#ifdef _WIN32
+    wchar_t *absolute = cb_wpath(path);
+    if (!absolute) { buf_printf(why, "invalid library path %s", path); return -1; }
+    l->dl = LoadLibraryExW(absolute, NULL, LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    DWORD error = GetLastError();
+    free(absolute);
+    if (!l->dl) { buf_printf(why, "cannot load %s (Windows error %lu)", path, error); return -1; }
+#else
     l->dl = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!l->dl) { buf_printf(why, "cannot load %s: %s", path, dlerror()); return -1; }
+#endif
     const CbModule *(*get)(void) = (const CbModule *(*)(void))dlsym(l->dl, "cbang_module");
     if (!get) { buf_printf(why, "%s is not a cbang binary", path); dlclose(l->dl); return -1; }
     l->m = get();
@@ -1169,7 +1400,14 @@ static int lib_open(const char *path, Lib *l, Buf *why) {
     if (l->m->abi & CB_ABI_POINTERS) {
         l->places = dlsym(l->dl, "cbang_places_v1");
         /* what it says in memory may be text in the library: that stays, too */
-        if (!l->places || !dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE)) { buf_printf(why, "cannot keep %s loaded", path); dlclose(l->dl); return -1; }
+#ifdef _WIN32
+        HMODULE pinned;
+        int keep = l->places && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                                                   (LPCWSTR)l->dl, &pinned);
+#else
+        int keep = l->places && dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+#endif
+        if (!keep) { buf_printf(why, "cannot keep %s loaded", path); dlclose(l->dl); return -1; }
     }
     return 0;
 }
@@ -1180,14 +1418,27 @@ static int lib_open(const char *path, Lib *l, Buf *why) {
  * they grow, so all the address space they may need is theirs from the start. */
 static void *globals_new(const CbModule *m) {
     size_t size = m->types[m->state_type].size;
+#ifdef _WIN32
+    if (!size) size = 1;
+    if (!(m->abi & CB_ABI_POINTERS)) return VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    void *p = VirtualAlloc(NULL, CB_MAX_TYPE_BYTES, MEM_RESERVE, PAGE_READWRITE);
+    if (p && !VirtualAlloc(p, size, MEM_COMMIT, PAGE_READWRITE)) { VirtualFree(p, 0, MEM_RELEASE); return NULL; }
+    return p;
+#else
     if (!(m->abi & CB_ABI_POINTERS)) return calloc(1, size ? size : 1);
     void *p = mmap(NULL, CB_MAX_TYPE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     return p == MAP_FAILED ? NULL : p;
+#endif
 }
 
 static void globals_free(const CbModule *m, void *p) {
+#ifdef _WIN32
+    (void)m;
+    if (p) VirtualFree(p, 0, MEM_RELEASE);
+#else
     if (p && m->abi & CB_ABI_POINTERS) munmap(p, CB_MAX_TYPE_BYTES);
     else free(p);
+#endif
 }
 
 static void release_memory(const CbModule *m, CbCtx *c, size_t *used) {
@@ -1616,6 +1867,11 @@ static int migrate_memory(const Lib *nl, uint32_t *depth, void **out_state, CbPo
     uint8_t *state = g.np ? calloc(1, nst->size) : globals_new(nm);
     CbPool *pools = calloc((size_t)nm->ntypes, sizeof *pools);
     int ok = state && pools;
+#ifdef _WIN32
+    /* Committing an already committed page preserves all its data. A
+     * failed growth must be known before we change anything in place. */
+    if (ok && g.np && nst->size && !VirtualAlloc(ctx.state, nst->size, MEM_COMMIT, PAGE_READWRITE)) ok = 0;
+#endif
     if (!ok) buf_puts(why, "out of memory while migrating");
     for (int i = 0; ok && i < nm->ntypes; i++) pool_setup(&pools[i], nm->types[i].size);
     if (ok) {
@@ -1738,7 +1994,10 @@ static int swap_begin(char *arg, Buf *reply) {
     memset(&pend, 0, sizeof pend);
     pend.has_lib = code_changed;
     if (assets_changed) snprintf(pend.assets_id, sizeof pend.assets_id, "%s", aid);
-    snprintf(pend.path, sizeof pend.path, "%s/binary/%s.so", prog_dir, hash);
+    if (snprintf(pend.path, sizeof pend.path, "%s/binary/%s" MODULE_SUFFIX, prog_dir, hash) >= (int)sizeof pend.path) {
+        buf_puts(reply, "refused: program path too long\n");
+        return 0;
+    }
     buf_puts(&pend.why, "");
     pend.t0 = now_ms();
     pend.fd = -1;
@@ -1813,7 +2072,13 @@ static void swap_finish(Lib nl, double load_ms, Buf *reply) {
     r->migrated = migrated;
 }
 
+#ifdef _WIN32
+static void pipe_reply(int fd, const Buf *reply);
+#endif
 static void send_reply(int fd, Buf *reply) {
+#ifdef _WIN32
+    if (fd >= 0) pipe_reply(fd, reply);
+#else
     size_t off = 0;
     while (fd >= 0 && off < reply->n) {
         ssize_t w = write(fd, reply->p + off, reply->n - off);
@@ -1821,6 +2086,7 @@ static void send_reply(int fd, Buf *reply) {
         off += (size_t)w;
     }
     if (fd >= 0) close(fd);
+#endif
     free(reply->p);
     reply->p = NULL;
 }
@@ -1912,17 +2178,27 @@ static void do_errors(Buf *b) {
 
 /* ---------- control socket ---------- */
 static RunOpts *run_opts;
-static int srv = -1;
 static char sock_path[108];
+#ifdef _WIN32
+#include "wincontrol.h"
+#else
+static int srv = -1;
+static void server_close(void) { close(srv); }
+#endif
 
 /* One program can run several times at once (--many): the first copy answers
  * to its directory's name, the others to DIR@2, DIR@3 and so on. */
 static const char *copy_split(const char *dir, char out[4096], int *copy) {
     const char *at = strrchr(dir, '@');
-    struct stat st;
     *copy = 1;
     if (!at || at == dir || !at[1] || strlen(at + 1) > 3 || strspn(at + 1, "0123456789") != strlen(at + 1) ||
-        atoi(at + 1) < 1 || atoi(at + 1) > CB_MAX_COPIES || stat(dir, &st) == 0) return dir;
+        atoi(at + 1) < 1 || atoi(at + 1) > CB_MAX_COPIES) return dir;
+#ifdef _WIN32
+    if (cb_isdir(dir)) return dir;
+#else
+    struct stat st;
+    if (stat(dir, &st) == 0) return dir;
+#endif
     snprintf(out, 4096, "%.*s", (int)(at - dir), dir);
     *copy = atoi(at + 1);
     return out;
@@ -1937,6 +2213,7 @@ char *cb_plain_dir(const char *dir, int *copy) {
     return xstrdup(dir);
 }
 
+#ifndef _WIN32
 static void sock_name(const char *dir, int copy, char *out, size_t n) {
     char real[4096];
     if (!realpath(dir, real)) snprintf(real, sizeof real, "%s", dir);
@@ -1946,6 +2223,8 @@ static void sock_name(const char *dir, int copy, char *out, size_t n) {
     else snprintf(out, n, "/tmp/cbang-%s.sock", hex);
 }
 
+#endif
+
 void cb_sock_path(const char *dir, char *out, size_t n) {
     char plain[4096];
     int copy;
@@ -1953,6 +2232,7 @@ void cb_sock_path(const char *dir, char *out, size_t n) {
     sock_name(dir, copy, out, n);
 }
 
+#ifndef _WIN32
 static int sock_connect(const char *path) {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     struct sockaddr_un addr;
@@ -2022,6 +2302,19 @@ static int server_start(void) {
 static int prepare(const char *dir);
 #include "upgrade.h"
 #include "spare.h"
+#else
+static const int spare_waits, retired;
+static void spare_ready(void) { }
+static void spare_look(void) { }
+static void spare_ended(int status) { (void)status; }
+void cb_pictured(void) { }
+int cb_restoring(void) { return 0; }
+int cb_upgrade(const char *dir, int report) {
+    (void)dir; (void)report;
+    fprintf(stderr, "cbang: upgrade is not supported on Windows\n");
+    return 1;
+}
+#endif
 static int32_t h_spare(CbCtx *c) { (void)c; return spare_waits; }
 static int32_t h_process_id(CbCtx *c) { (void)c; return (int32_t)getpid(); }
 
@@ -2115,7 +2408,7 @@ static int handle_command(char *line, Buf *reply) {
 /* the program's clock where there is no window: it goes by ticks, and by what it slept */
 /* without a window or a terminal, time is counted in ticks, so that the same steps give the same result */
 static int counted_time(void) { return run_opts->headless && !run_opts->terminal; }
-static int64_t program_ms(void) { return tick_no * 1000 / (tick_hz > 0 ? tick_hz : 60) + (int64_t)slept_ms; }
+static int64_t program_ms(void) { return (int64_t)tick_no * 1000 / (tick_hz > 0 ? tick_hz : 60) + (int64_t)slept_ms; }
 
 static void run_tick(void) {
     /* what happened up to here, this tick sees; what happens from here on wakes it again */
@@ -2128,6 +2421,11 @@ static void run_tick(void) {
 
 static void server_poll(void) {
     for (;;) {
+#ifdef _WIN32
+        char *line;
+        int fd = pipe_command(&line);
+        if (fd < 0) return;
+#else
         int fd = accept(srv, NULL, NULL);
         if (fd < 0) return;
         fcntl(fd, F_SETFD, FD_CLOEXEC);         /* a program started in a pty must not keep a command waiting */
@@ -2143,6 +2441,7 @@ static void server_poll(void) {
             n++;
         }
         line[n] = 0;
+#endif
 #ifdef CB_NATIVE_GPU
         if (!strncmp(line, "record ", 7)) { movie_start(line + 7, fd, movie_reply); continue; }
         if (!strcmp(line, "record-stop")) { movie_stop(fd, movie_reply); continue; }
@@ -2164,6 +2463,10 @@ static void server_poll(void) {
         int stepping = !strncmp(line, "step ", 5);
         double c0 = now_ms();
         int deferred = 0;
+#ifdef _WIN32
+        if (!strncmp(line, "upgrade", 7) || !strncmp(line, "take ", 5)) {
+            buf_puts(&reply, "failed: upgrade and --spare are not supported on Windows\n");
+#else
         if (!strncmp(line, "upgrade", 7) && spare_waits) {
             buf_puts(&reply, "failed: it waits to be used (--spare); `cbang quit` ends it, and the next start makes a new one\n");
         } else if (!strcmp(line, "upgrade-info")) {
@@ -2178,6 +2481,7 @@ static void server_poll(void) {
             offer_upgrade(fd, line + 8, &reply);
             send_reply(fd, &reply);
             return;
+#endif
         } else deferred = handle_command(line, &reply);
         if (!stepping) stat_add(&st_command, now_ms() - c0, 2.0);
         if (deferred) {
@@ -2208,6 +2512,10 @@ static void server_poll(void) {
 int cb_client(const char *dir, const char *cmd, int quiet, char **reply) {
     char path[108];
     cb_sock_path(dir, path, sizeof path);
+#ifdef _WIN32
+    Buf b = { 0 };
+    if (pipe_request(path, cmd, &b)) { free(b.p); return -1; }
+#else
     int fd = sock_connect(path);
     if (fd < 0) return -1;
     char *msg = xfmt("%s\n", cmd);
@@ -2221,6 +2529,7 @@ int cb_client(const char *dir, const char *cmd, int quiet, char **reply) {
         buf_puts(&b, tmp);
     }
     close(fd);
+#endif
     if (!quiet) fputs(b.p, stdout);
     if (reply) *reply = b.p;
     else free(b.p);
@@ -2228,7 +2537,27 @@ int cb_client(const char *dir, const char *cmd, int quiet, char **reply) {
 }
 
 /* ---------- main loop ---------- */
+#ifdef _WIN32
+static HANDLE stopped;
+static BOOL WINAPI on_console(DWORD what) {
+    set_quit();
+    /* Windows ends a closing console's processes when their handler
+     * returns. Give the last tick and pending writes time to finish. */
+    if (what != CTRL_C_EVENT && what != CTRL_BREAK_EVENT && stopped)
+        WaitForSingleObject(stopped, 4000);
+    return TRUE;
+}
+
+/* On the window's thread, which the game's does not need for its last tick.
+ * A game that hangs is left for Windows to end, after asking the user. */
+static HANDLE game_thread;
+void cb_session_end(void) {
+    set_quit();
+    if (game_thread && floor_win_wait(game_thread, 30000)) later_settle();
+}
+#else
 static void on_signal(int sig) { (void)sig; set_quit(); }
+#endif
 
 #ifdef __APPLE__
 /* A game's thread does a little work every tick and must not be late with it.
@@ -2316,6 +2645,7 @@ void cb_leave_game_group(void) { }
  * change under way is seen through, without a tick. */
 enum { MAX_WAITS = 1100 };
 
+#ifndef _WIN32
 /* poll(), but for a time that is not in whole milliseconds. macOS lets a short one run up to half as long again while the
  * program is not in front, to wake for several things at once; not one that must be exact. */
 static int poll_ms(struct pollfd *p, int n, double ms, int exact) {
@@ -2367,6 +2697,8 @@ static int poll_ms(struct pollfd *p, int n, double ms, int exact) {
     return got;
 #endif
 }
+
+#endif
 
 /* The display is listened to while the program goes by its refreshes, and a little longer:
  * every refresh heard for nobody is a thread woken for nothing. */
@@ -2421,8 +2753,10 @@ static int doze(void) {
     __atomic_store_n(&frame_dozing, by_frame, __ATOMIC_SEQ_CST);
     __atomic_store_n(&dozing, 1, __ATOMIC_SEQ_CST);
     while (!quitting() && !__atomic_load_n(&want_restart, __ATOMIC_RELAXED)) {
+#ifndef _WIN32
         char drain[64];
         while (read(wake_pipe[0], drain, sizeof drain) > 0) { }
+#endif
         if (by_frame && floor_refresh_new()) {
             link_quiet = first_word = 0;
             refreshes = floor_wait_vblank(0);
@@ -2457,6 +2791,23 @@ static int doze(void) {
 #if defined(__APPLE__) && defined(CB_NATIVE_GPU)
         if (movie_recording()) left = fmin(left, 4);
 #endif
+#ifdef _WIN32
+        /* Reset the event before looking: a socket may have been ready
+         * already, or become ready between the poll and the wait. */
+        HANDLE network = net_event();
+        int held = 0, n = net_poll(p, MAX_WAITS, now < soonest ? &held : NULL);
+        if (held) left = fmin(left, soonest - now);
+        if (control.reading) left = fmin(left, control.deadline - now);
+        if (n && WSAPoll(p, (ULONG)n, 0) > 0) {
+            net_wakes(p, n);
+            came_early = 1;
+            stirred = now_ms();
+            break;
+        }
+        HANDLE events[4] = { wake_event, control.io.hEvent, network };
+        wait_ms(game_timer, left, events, network ? 3 : 2);
+        server_poll();
+#else
         p[0] = (struct pollfd){ .fd = srv, .events = POLLIN };
         p[1] = (struct pollfd){ .fd = wake_pipe[0], .events = POLLIN };
         p[2] = (struct pollfd){ .fd = watched, .events = POLLIN };
@@ -2474,6 +2825,7 @@ static int doze(void) {
             if (p[0].revents) server_poll();
             if (ready) { came_early = 1; stirred = now_ms(); break; }
         }
+#endif
 #if defined(__APPLE__) && defined(CB_NATIVE_GPU)
         movie_poll();
 #endif
@@ -2504,12 +2856,15 @@ static void *game_main(void *arg) {
     if (!counted_time()) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     cb_join_game_group();
 #endif
+#ifndef _WIN32
     if (report_fd >= 0) {
         if (receive_upgrade()) {
             fprintf(stderr, "cbang: handoff refused or incomplete\n");
             _exit(1);
         }
-    } else {
+    } else
+#endif
+    {
         cfiles_first();
         run_entry(cur.m->init, "init");
         floor_after_tick(0);
@@ -2596,7 +2951,7 @@ static void *game_main(void *arg) {
             tick_no++;
             if (o->ticks && tick_no >= o->ticks) break;
             if (__atomic_load_n(&want_restart, __ATOMIC_RELAXED)) break;      /* the rest of the ticks due belong to the program after it */
-            if (cb_waiting() && wake_pipe[0] >= 0) break;       /* it wants no more of them */
+            if (cb_waiting() && wake_ready()) break;       /* it wants no more of them */
         }
         if (due > 0 || stepped) {
             stepped = 0;
@@ -2604,7 +2959,7 @@ static void *game_main(void *arg) {
             floor_publish();
             if (due > 0) stat_add(&st_handover, handover + now_ms() - p0, 2.0);
         }
-        if (due > 0 && !paused && cb_waiting() && wake_pipe[0] >= 0) {
+        if (due > 0 && !paused && cb_waiting() && wake_ready()) {
             if (o->ticks && tick_no >= o->ticks) break;
             woken_by = doze();
             woken = 1;
@@ -2627,8 +2982,13 @@ static void *game_main(void *arg) {
 #endif
             if (grid > n) {
                 double want = grid - n;
+#ifdef _WIN32
+                HANDLE events[1];
+                wait_ms(game_timer, want, events, 0);
+#else
                 struct timespec d = { (time_t)(want / 1000.0), (long)(fmod(want, 1000.0) * 1e6) };
                 nanosleep(&d, NULL);
+#endif
             }
             stat_add(&st_oversleep, now_ms() - grid, 2.0);
         }
@@ -2743,6 +3103,11 @@ static void fill_host(void) {
 /* `cbang --main FILE.c DIR`: the program's code with the main() of a file beside it, and that is what runs,
  * on this thread. The program's globals are as before init. No window, no socket, no ticks. */
 int cb_run_main(const char *lib, const char *dir, int argc, char **argv) {
+#ifdef _WIN32
+    (void)lib; (void)dir; (void)argc; (void)argv;
+    fprintf(stderr, "cbang: --main is not supported on Windows\n");
+    return 126;
+#else
     cb_leaks_wanted = 1;
     Buf why = { 0 };
     buf_puts(&why, "");
@@ -2767,28 +3132,59 @@ int cb_run_main(const char *lib, const char *dir, int argc, char **argv) {
     if (!entry->nargs) return entry->fn.none();
     if (entry->nargs == 2) return entry->fn.args(argc, argv);
     return entry->fn.env(argc, argv, environ);
+#endif
 }
 
-/* compiles the program and loads it: before the window opens with no window, after it with one */
-static int prepare(const char *dir) {
-    CompileResult res;
-    int cached = !cb_compile_cached(dir, &res);
+static int prepare_code(const char *dir, CompileResult *res) {
+    int cached = !cb_compile_cached(dir, res);
     if (!cached) {                      /* by a process of its own: what the compiler takes, 60 MB and more, is not given back */
+#ifdef _WIN32
+        const char *argv[] = { self_path(), "--cbang", "compile", dir, NULL };
+        HANDLE job = cb_job();
+        HANDLE child = job ? cb_spawn(self_path(), argv, NULL, NULL, NULL, job) : NULL;
+        if (child) {
+            WaitForSingleObject(child, INFINITE);
+            CloseHandle(child);
+            cached = !cb_compile_cached(dir, res);
+        }
+        if (job) CloseHandle(job);
+#else
         char *argv[] = { (char *)self_path(), "--cbang", "compile", (char *)dir, NULL };
         pid_t pid;
         if (!posix_spawn(&pid, self_path(), NULL, NULL, argv, environ)) {
             while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) { }
-            cached = !cb_compile_cached(dir, &res);
+            cached = !cb_compile_cached(dir, res);
         }
+#endif
     }
-    if (!cached && cb_compile(dir, NULL, NULL, NULL, NULL, 0, &res)) {        /* here, where it says what is wrong */
+    if (!cached && cb_compile(dir, NULL, NULL, NULL, NULL, 0, res)) {        /* here, where it says what is wrong */
         fputs(cb_diag.p ? cb_diag.p : "", stderr);
         fprintf(stderr, "cbang: %s does not compile\n", dir);
         return 1;
     }
+    return 0;
+}
+
+/* Before opening a window when headless, otherwise after opening it.
+ * A standalone app comes with both the library and its asset snapshot. */
+static int prepare(const char *dir) {
+    CompileResult res;
     char assets_id[17];
-    if (cb_snapshot_assets(dir, assets_id) || !(assets = cb_manifest_load(dir, assets_id))) {
+    int failed;
+#ifdef _WIN32
+    if (cb_bundle()) failed = cb_load_bundle(dir, &res, assets_id);
+    else
+#endif
+    {
+        if (prepare_code(dir, &res)) return 1;
+        failed = cb_snapshot_assets(dir, assets_id);
+    }
+    if (failed || !(assets = cb_manifest_load(dir, assets_id))) {
         fputs(cb_diag.p ? cb_diag.p : "", stderr);
+#ifdef _WIN32
+        if (cb_bundle()) fprintf(stderr, "cbang: cannot load the bundle in %s\n", dir);
+        else
+#endif
         fprintf(stderr, "cbang: cannot snapshot %s/changeable/assets\n", dir);
         return 1;
     }
@@ -2811,9 +3207,13 @@ static int boot_state;          /* 0 compiling, 1 the program is running, 2 it c
 
 static void *boot_main(void *arg) {
     (void)arg;
+#ifndef _WIN32
     cb_cc_group = 1;
+#endif
     int failed = report_fd < 0 && prepare(prog_dir);
+#ifndef _WIN32
     cb_cc_group = 0;
+#endif
     pthread_mutex_lock(&boot_mu);
     int go = !failed && !quitting();
     boot_state = failed ? 2 : go ? 1 : 3;
@@ -2831,9 +3231,11 @@ static void *boot_main(void *arg) {
 static void boot_end(void) {
     pthread_mutex_lock(&boot_mu);
     if (boot_state != 0) { pthread_mutex_unlock(&boot_mu); return; }
+#ifndef _WIN32
     pid_t cc = __atomic_load_n(&cb_cc_pid, __ATOMIC_RELAXED);
     if (cc > 0) kill(-cc, SIGTERM);       /* its process group: the shell and the compiler under it */
     if (report_fd < 0 && !retired) unlink(sock_path);
+#endif
     fprintf(stderr, "cbang: closed before %s had started\n", prog_dir);
     _exit(0);
 }
@@ -2843,14 +3245,19 @@ static void boot_end(void) {
 static int start_game_thread(pthread_t *game, void *(*entry)(void *), void *arg) {
     pthread_attr_t attr;
     if (pthread_attr_init(&attr)) return -1;
-    int rc = pthread_attr_setstacksize(&attr, CB_THREAD_STACK);
+    int rc = game_stack(&attr);
     if (!rc) rc = pthread_create(game, &attr, entry, arg);
     pthread_attr_destroy(&attr);
     return rc;
 }
 
+static void server_unlink(void) {
+#ifndef _WIN32
+    if (report_fd < 0 && !retired) unlink(sock_path);
+#endif
+}
+
 int cb_run(const char *dir, RunOpts *o) {
-    int n;
     wake_open();
     pty_allow(o->allow & CB_ALLOW_PTY);
     files_allowed = o->allow & CB_ALLOW_FILES;
@@ -2860,6 +3267,10 @@ int cb_run(const char *dir, RunOpts *o) {
     desk_args(o->argc, o->argv);
     prog_dir = dir;
     run_opts = o;
+#ifdef _WIN32
+    if (o->spare) { fprintf(stderr, "cbang: --spare is not supported on Windows\n"); return 1; }
+#else
+    int n;
     if (report_fd < 0 && unsafe_allowed && cfb_any(xfmt("%s/changeable", dir))) cfiles_begin(dir);
     if (o->spare == 1 && !spare_shared()) o->spare = 0;
     if (report_fd < 0 && o->spare) {
@@ -2875,6 +3286,7 @@ int cb_run(const char *dir, RunOpts *o) {
         if (o->spare == 2 && slot_read(slot, &copy, &pid) && !kill(pid, 0)) return 0;       /* one waits already */
         if (o->spare == 2) { spare_waits = 1; if (getenv("HOME") && chdir(getenv("HOME"))) { } }
     }
+#endif
     if (report_fd < 0 && gpu_configure()) return 1;
     const char *env;
     if (report_fd < 0 && (env = getenv("CBANG_BUDGET")) && atoll(env) > 0) tick_budget = atoll(env);
@@ -2883,20 +3295,30 @@ int cb_run(const char *dir, RunOpts *o) {
     tick_hz = o->fps > 0 ? o->fps : 0;
     if (report_fd < 0 && o->headless && prepare(dir)) return 1;
 
+#ifdef _WIN32
+    stopped = CreateEventW(NULL, TRUE, FALSE, NULL);
+    SetConsoleCtrlHandler(on_console, TRUE);
+#else
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
-    if (report_fd < 0 && server_start()) return 1;
-    if (floor_init(o, dir) || (o->terminal && term_open(prog_dir))) { if (report_fd < 0 && !retired) unlink(sock_path); return 1; }
+#endif
+    if (report_fd < 0) {
+        int rc = server_start();
+        if (rc) return rc < 0;     /* positive: another launch showed its window */
+    }
+    if (floor_init(o, dir) || (o->terminal && term_open(prog_dir))) { server_unlink(); return 1; }
+#ifndef _WIN32
     if (o->terminal) signal(SIGHUP, on_signal);
+#endif
     if (o->headless) {
         if (counted_time()) floor_set_virtual_ms(0);
         if (!run_opts->quiet) fprintf(stderr, "cbang: running %s (code %s)%s\n", dir, cur.m->code_hash, paused ? ", paused: advance with `cbang step`" : "");
         pthread_t game;
         if (start_game_thread(&game, game_main, NULL)) {
             fprintf(stderr, "cbang: cannot start the game thread\n");
-            close(srv);
-            unlink(sock_path);
+            server_close();
+            server_unlink();
             floor_shutdown();
             return 1;
         }
@@ -2907,30 +3329,39 @@ int cb_run(const char *dir, RunOpts *o) {
 #ifdef __APPLE__
         if (o->fps > 0) game_group_make(1000.0 / o->fps);      /* before any of the threads that join it */
 #endif
-        if (start_game_thread(&game, boot_main, NULL)) { fprintf(stderr, "cbang: cannot start the game thread\n"); if (report_fd < 0 && !retired) unlink(sock_path); return 1; }
+        if (start_game_thread(&game, boot_main, NULL)) { fprintf(stderr, "cbang: cannot start the game thread\n"); server_unlink(); return 1; }
+#ifdef _WIN32
+        game_thread = pthread_gethandle(game);
+#endif
         floor_window_loop(&want_quit);
         set_quit();
         boot_end();
         pthread_join(game, NULL);
+#ifdef _WIN32
+        game_thread = NULL;
+#endif
         if (boot_state != 1) {
-            close(srv);
-            if (report_fd < 0 && !retired) unlink(sock_path);
+            server_close();
+            server_unlink();
             floor_shutdown();
             return boot_state == 2;
         }
     }
     swap_poll(1);
-    close(srv);
+    server_close();
     later_settle();
     release_file(0);
     release_file(1);
-    if (report_fd < 0 && !retired) unlink(sock_path);
+    server_unlink();
     net_shutdown();
     pty_shutdown();
     term_shutdown();
     decode_shutdown();
     floor_shutdown();
     if (!run_opts->quiet) fprintf(stderr, "cbang: stopped at tick %ld\n", tick_no);
+#ifdef _WIN32
+    if (stopped) SetEvent(stopped);
+#endif
     spare_ended(exit_code);
     return exit_code;
 }

@@ -6,12 +6,24 @@
 #include "cbang.h"
 #include "rt.h"
 #include "floor.h"
+#ifdef _WIN32
+/* No private POSIX cache directory. Always check and translate the source. */
+#include "gpu_shader.h"
+#define cb_stage_validate cb_shader_validate
+#define cb_stage_translate cb_shader_translate
+#define VK_USE_PLATFORM_WIN32_KHR
+#define VK_NO_PROTOTYPES
+#else
 #include "stage_cache.h"
 #if __has_include(<X11/Xlib.h>)
 #define VK_USE_PLATFORM_XLIB_KHR
 #endif
 #define VK_USE_PLATFORM_WAYLAND_KHR
+#endif
 #include <vulkan/vulkan.h>
+#ifdef _WIN32
+#include "gpu_win32.h"
+#endif
 #include <stdatomic.h>
 #include <math.h>
 #include <pthread.h>
@@ -632,6 +644,7 @@ static int open_device(VkPhysicalDevice candidate, int rank) {
     return 1;
 }
 
+#ifndef _WIN32
 /* Use only fixed-width properties. In particular, the pNext chains
  * and their padding are never part of the on-disk identity. */
 static void open_stage_cache(void) {
@@ -647,19 +660,31 @@ static void open_stage_cache(void) {
     memcpy(key + sizeof ids + 3 * VK_UUID_SIZE, &features, sizeof features);
     cb_stage_open(cb_program_dir(), CB_SPV, key, sizeof key);
 }
+#endif
 
 static int gpu_start(void) {
     if (state) return state == 1 && !lost;
     state = -1;
+#ifdef _WIN32
+    if (!load_vulkan()) {
+        fail(CB_E_NOGPU, "Vulkan 1.3 is unavailable. Install a current graphics driver.");
+        return 0;
+    }
+#endif
     VkExtensionProperties list[128];
     uint32_t n = 128, count = 0;
     const char *extensions[4];
     if (!vkEnumerateInstanceExtensionProperties(NULL, &n, list) && has_ext(list, n, "VK_KHR_surface")) {
         swapchain_ok = 1;
         extensions[count++] = "VK_KHR_surface";
+#ifdef _WIN32
+        swapchain_ok = has_ext(list, n, VK_KHR_WIN32_SURFACE_EXTENSION_NAME);
+        if (swapchain_ok) extensions[count++] = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
+#else
         if (has_ext(list, n, "VK_KHR_xlib_surface")) extensions[count++] = "VK_KHR_xlib_surface";
         if (has_ext(list, n, "VK_KHR_xcb_surface")) extensions[count++] = "VK_KHR_xcb_surface";
         if (has_ext(list, n, "VK_KHR_wayland_surface")) extensions[count++] = "VK_KHR_wayland_surface";
+#endif
     }
     VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "cbang", .apiVersion = VK_API_VERSION_1_3 };
     VkInstanceCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
@@ -671,7 +696,9 @@ static int gpu_start(void) {
             for (int rank = 0; rank < 3; rank++)
                 for (uint32_t i = 0; i < n; i++) if (open_device(gpus[i], rank)) {
                     if (make_canvas(canvas_w, canvas_h)) return 0;
+#ifndef _WIN32
                     open_stage_cache();
+#endif
                     state = 1;
                     return 1;
                 }
@@ -2095,6 +2122,9 @@ static void g_stats(Buf *b) {
         buf_printf(b, "  shown straight from the GPU: %llu frames, %llu skipped, window %dx%d pixels%s\n", (unsigned long long)shown, (unsigned long long)skipped,
                    __atomic_load_n(&window_w, __ATOMIC_RELAXED), __atomic_load_n(&window_h, __ATOMIC_RELAXED),
                    errors ? xfmt(", %llu display errors", (unsigned long long)errors) : "");
+#ifdef _WIN32
+        if (shown) buf_printf(b, "  presentation mode: %s\n", mailbox ? "mailbox" : "FIFO");
+#endif
     }
     pthread_mutex_lock(&recipe_mu);
     uint64_t ahead = warmed;
@@ -2123,7 +2153,9 @@ static void g_restart(void) {
 static void g_shutdown(void) {
     state = -1;
     pthread_mutex_lock(&warm_mu);
+#ifndef _WIN32
     cb_stage_close();
+#endif
     if (dev) {
         vkDeviceWaitIdle(dev);
         vk_present_shutdown();

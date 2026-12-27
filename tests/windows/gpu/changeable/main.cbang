@@ -1,0 +1,62 @@
+// The first picture is a clear. The second needs a successful compute
+// readback, a new canvas and a full-screen triangle with no vertex buffer.
+int storage;
+int pipeline;
+int frames;
+int vendor;
+int timed;
+int totalUs;
+int peakUs;
+byte message[1024];
+
+void init() {
+    if (!gpu_ok() || gpu_backend() != GPU_VULKAN) { gpu_message(message); fail NoGpu; }
+    vendor = gpu_vendor();
+    try gpu_resize(320, 180);
+    int cs = try gpu_shader("@group(0) @binding(0) var<storage,read_write> a:array<u32>; @compute @workgroup_size(8) fn cs_main(@builtin(global_invocation_id) id:vec3u) { let i = id.x; if (i < arrayLength(&a)) { a[i] = a[i]*3u+i; } }");
+    int compute = try gpu_compute(cs);
+    storage = try gpu_buffer(20, GPU_STORAGE);
+    int input[] = {1, 4, 9, 16, 25};
+    try gpu_write_ints(storage, 0, input);
+    int resources[] = {storage};
+    int bindings = try gpu_bind(compute, resources);
+    try gpu_run(compute, bindings, 1, 1, 1);
+    try gpu_read_request(storage);
+    try gpu_free(bindings);
+    try gpu_free(compute);
+    try gpu_free(cs);
+
+    int shader = try gpu_shader("@vertex fn vs_main(@builtin(vertex_index) i:u32) -> @builtin(position) vec4f { var p = array<vec2f,3>(vec2f(-1,-1),vec2f(-1,3),vec2f(3,-1)); return vec4f(p[i],0,1); } @fragment fn fs_main(@builtin(position) p:vec4f) -> @location(0) vec4f { return vec4f(select(32.,224.,p.x>=320.),select(64.,192.,p.y>=180.),128.,255.) / 255.; }");
+    int attrs[] = {0};
+    pipeline = try gpu_pipeline(shader, attrs, GPU_BLEND_NONE);
+    try gpu_free(shader);
+}
+
+void tick() {
+    if (frames == 0) {
+        try gpu_begin(GPU_SCREEN, 0xFF113355);
+        try gpu_end();
+    } else {
+        if (frames == 1) {
+            int result[5];
+            if (gpu_read_ints(storage, 0, result) != 5) { return; }
+            int expected[] = {3, 13, 29, 51, 79};
+            for (int i = 0; i < 5; i++) {
+                if (try result[i] != try expected[i]) { fail GpuError; }
+            }
+            try gpu_free(storage);
+            try gpu_resize(640, 360);
+        }
+        try gpu_begin(GPU_SCREEN, 0);
+        try gpu_draw(pipeline, 0, 0, 0, 3);
+        try gpu_end();
+    }
+    // Sample completed frames only, after the initial resize and warm-up.
+    int us = gpu_frame_us();
+    if (frames > 16 && us > 0) {
+        timed += 1;
+        totalUs += us;
+        if (us > peakUs) { peakUs = us; }
+    }
+    frames += 1;
+}

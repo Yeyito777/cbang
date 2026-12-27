@@ -4,16 +4,60 @@
 #include "cccache.h"
 #include "cinc.h"
 #include <ctype.h>
+#include <errno.h>
+#ifdef _WIN32
+#include "winspawn.h"
+#define unlink cb_unlink
+#define rename cb_rename
+#else
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <unistd.h>
-#include <errno.h>
 #include <spawn.h>
+#include <fcntl.h>
 #include <sys/wait.h>
+#endif
 
-extern const unsigned char cb_rt_h[], cb_scheduler[];
+extern const unsigned char cb_rt_h[], cb_rt_win_h[], cb_scheduler[];
 extern const unsigned int cb_rt_h_len;
+
+/* A release made by build-windows has one entry point: binary/windows.txt
+ * names both halves of the version. It is published after the DLL and assets. */
+static int packaging;
+int cb_target_windows(void) {
+#ifdef _WIN32
+    return 1;
+#else
+    return packaging;
+#endif
+}
+
+int cb_build_windows(const char *dir) {
+    CompileResult res;
+    char assets[17];
+#ifndef _WIN32
+    /* Avoid a leading '-' or '@' being interpreted by GCC. */
+    const char *abs = realpath(dir, NULL);
+    if (!abs) {
+        diag_reset();
+        diag((Loc){ 0 }, "cannot find %s", dir);
+        return -1;
+    }
+    dir = abs;
+#endif
+    packaging = 1;
+    int rc = cb_compile(dir, NULL, NULL, NULL, NULL, 0, &res);
+    packaging = 0;
+    if (rc || cb_snapshot_assets(dir, assets)) return -1;
+    char *path = xfmt("%s/binary/windows.txt", dir);
+    char *version = xfmt("%s %s\n", res.code_hash, assets);
+    if (write_file(path, version, strlen(version))) {
+        diag((Loc){ 0 }, "cannot write %s", path);
+        return -1;
+    }
+    return 0;
+}
 
 /* The old holder may still be running an 8 MiB game thread. Never send
  * it a cached build that needs one of the new, larger stacks. */
@@ -23,11 +67,22 @@ static long stack_limit(int holder_level) {
 
 static char **files;
 static int nfiles;
+static const char *unsupported_c;
 static CfBuild *cfiles;         /* the program's C files, or NULL */
 
 static int cmp_str(const void *a, const void *b) { return strcmp(*(char **)a, *(char **)b); }
 
 static void scan_dir(const char *dir, int depth) {
+    if (!depth) unsupported_c = NULL;
+#ifdef _WIN32
+    CbDir *d = cb_opendir(dir);
+    if (!d) { diag((Loc){ 0 }, "cannot read source directory %s", dir); return; }
+    const char *name;
+    while ((name = cb_readdir(d))) {
+        if (name[0] == '.' || cb_dir_islink(d)) continue;
+        char *path = xfmt("%s/%s", dir, name);
+        int directory = cb_dir_isdir(d);
+#else
     DIR *d = opendir(dir);
     if (!d) return;
     struct dirent *de;
@@ -36,13 +91,22 @@ static void scan_dir(const char *dir, int depth) {
         char *path = xfmt("%s/%s", dir, de->d_name);
         struct stat st;
         if (stat(path, &st)) continue;
-        if (S_ISDIR(st.st_mode)) { if (strcmp(de->d_name, "assets") || depth) scan_dir(path, depth + 1); }
+        const char *name = de->d_name;
+        int directory = S_ISDIR(st.st_mode);
+#endif
+        if (directory) { if (strcmp(name, "assets") || depth) scan_dir(path, depth + 1); }
         else {
             size_t n = strlen(path);
+            if (cb_target_windows() && n > 2 && !strcmp(path + n - 2, ".c")) unsupported_c = path;
             if (n > 6 && !strcmp(path + n - 6, ".cbang")) PUSH(files, nfiles, path);
         }
     }
+#ifdef _WIN32
+    if (errno) diag((Loc){ 0 }, "cannot finish reading source directory %s", dir);
+    cb_closedir(d);
+#else
     closedir(d);
+#endif
 }
 
 /* the C compiler while it runs, so a holder closed during its first compile can stop it (holder.c);
@@ -55,16 +119,117 @@ typedef struct {
     Buf text;                   /* what to compile: written to `c` when it is; empty if `c` is there already */
     char *c, *o, *su, *err;     /* its files; c is not deleted if there is no text */
     char *cmd;
+    const char **argv;          /* MinGW, native or cross: no shell */
     char key[65];               /* its place among what was compiled before (cccache.c); "" for none */
     enum { CC_WAITS, CC_RUNS, CC_DONE, CC_FAILED } state;
+#ifdef _WIN32
+    HANDLE process;
+#else
     pid_t pid;
+#endif
     int slot;
 } CcJob;
 
+/* MinGW tools do not all read Unicode paths. On Windows run them inside
+ * binary/ with only the generated ASCII file names. On a cross build they
+ * take the usual paths. */
+static const char *cc_path(const char *path) {
+#ifdef _WIN32
+    return strrchr(path, '/') + 1;
+#else
+    return path;
+#endif
+}
+
+static void mingw_args(CcJob *job, const char *cc, const char *flags, const char *input, const char *output) {
+    int n = 0;
+    PUSH(job->argv, n, cc);
+    char *save;
+    for (char *s = strtok_r(xstrdup(flags), " ", &save); s; s = strtok_r(NULL, " ", &save)) PUSH(job->argv, n, s);
+    PUSH(job->argv, n, input);
+    PUSH(job->argv, n, "-o");
+    PUSH(job->argv, n, cc_path(output));
+    PUSH(job->argv, n, NULL);
+    job->cmd = xfmt("%s %s %s -o %s", cc, flags, input, cc_path(output));
+}
+
+#ifdef _WIN32
+/* Use PATH explicitly: the program directory must not select gcc.exe. The
+ * override names an executable, so even a path with spaces needs no quotes. */
+static char *windows_cc(void) {
+    const wchar_t *name = _wgetenv(L"CBANG_CC"), *path = _wgetenv(L"PATH");
+    if (!name || !*name) name = L"gcc.exe";
+    if (wcspbrk(name, L"\\/:")) {
+        char *file = cb_utf8(name);
+        char *cc = file ? cb_abspath(file) : NULL;
+        free(file);
+        return cc;
+    }
+    if (!path || !*path) return NULL;
+    DWORD cap = SearchPathW(path, name, L".exe", 0, NULL, NULL);
+    if (!cap) return NULL;
+    wchar_t *found = xalloc(cap * sizeof *found);
+    DWORD n = SearchPathW(path, name, L".exe", cap, found, NULL);
+    char *cc = n && n < cap ? cb_utf8(found) : NULL;
+    free(found);
+    return cc;
+}
+
+/* Even with a long-path-aware manifest a child process cannot always
+ * start in a long current directory. Stage just the compiler's own files
+ * under TEMP then, leaving publication to write_file on the original drive. */
+static const char *cc_directory(const char *bin, const char *me) {
+    char *full = cb_abspath(bin);
+    if (!full) return NULL;
+    int fits = strlen(full) + 64 < MAX_PATH;   /* room for a generated file name */
+    free(full);
+    if (fits) return bin;
+    wchar_t path[MAX_PATH];
+    DWORD n = GetTempPathW(MAX_PATH, path);
+    if (!n || n >= MAX_PATH) return NULL;
+    char *temp = cb_utf8(path);
+    if (!temp) return NULL;
+    char *dir = xfmt("%scbang-%s", temp, me);
+    free(temp);
+    return cb_mkdir(dir) ? NULL : dir;
+}
+
+static int publish_dll(const char *dest, const char *from) {
+    size_t n;
+    char *bytes = read_file(from, &n);
+    int rc = bytes && n ? write_file(dest, bytes, n) : -1;
+    free(bytes);
+    return rc;
+}
+
+typedef struct { HANDLE job; char *cwd; } CcGroup;
+
+static void begin_cc(CcJob *job, CcGroup *group) {
+    job->state = CC_FAILED;
+    if (job->text.n && write_file(job->c, job->text.p, job->text.n)) return;
+    wchar_t *path = cb_wpath(job->err);
+    if (!path) return;
+    HANDLE err = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
+    free(path);
+    if (err == INVALID_HANDLE_VALUE) return;
+    job->process = cb_spawn(job->argv[0], job->argv, group->cwd, NULL, err, group->job);
+    CloseHandle(err);
+    if (job->process) job->state = CC_RUNS;
+}
+#else
 /* With cb_cc_group set, all that run at one time share a process group, the
  * first one's, which cb_cc_pid names while they run. */
 static pid_t start_cc(const CcJob *job, pid_t *group) {
     extern char **environ;
+    if (job->argv) {
+        posix_spawn_file_actions_t io;
+        pid_t pid;
+        if (posix_spawn_file_actions_init(&io)) return 0;
+        int failed = posix_spawn_file_actions_addopen(&io, STDERR_FILENO, job->err, O_WRONLY | O_CREAT | O_TRUNC, 0600)
+                  || posix_spawnp(&pid, job->argv[0], &io, NULL, (char *const *)job->argv, environ);
+        posix_spawn_file_actions_destroy(&io);
+        return failed ? 0 : pid;
+    }
     char *argv[] = { "sh", "-c", xfmt("%s 2> '%s'", job->cmd, job->err), NULL };
     pid_t pid = 0;
     for (int try = 0; try < 2 && !pid; try++) {
@@ -100,9 +265,21 @@ static void begin_cc(CcJob *job, pid_t *group) {
     if (!job->pid) { cb_cache_release(job->slot); job->state = CC_FAILED; if (job->key[0]) cb_cache_unlock(job->key); }
 }
 
+#endif
+
 /* Compiles all that is not compiled yet, `most` at once. */
-static int run_cc_jobs(CcJob *jobs, int n, int most) {
+static int run_cc_jobs(CcJob *jobs, int n, int most, const char *bin) {
+#ifdef _WIN32
+    CcGroup group = { cb_job(), cb_abspath(bin) };
+    if (!group.job || !group.cwd) {
+        if (group.job) CloseHandle(group.job);
+        diag((Loc){ 0 }, "cannot start a Windows compiler job");
+        return -1;
+    }
+#else
+    (void)bin;
     pid_t group = 0;
+#endif
     int running = 0, failed = -1;
     for (;;) {
         int waiting = 0, news = 0, full = 0;
@@ -115,6 +292,14 @@ static int run_cc_jobs(CcJob *jobs, int n, int most) {
                 if (job->state == CC_RUNS) running++;
                 if (job->state != CC_WAITS) news = 1;
             } else if (job->state == CC_RUNS) {
+#ifdef _WIN32
+                DWORD status = 0, ready = WaitForSingleObject(job->process, 0);
+                if (ready == WAIT_TIMEOUT) continue;
+                job->state = !ready && GetExitCodeProcess(job->process, &status) && !status ? CC_DONE : CC_FAILED;
+                CloseHandle(job->process);
+                running--;
+                news = 1;
+#else
                 int st = -1;
                 pid_t r = waitpid(job->pid, &st, WNOHANG);
                 if (!r || (r < 0 && errno == EINTR)) continue;
@@ -129,25 +314,45 @@ static int run_cc_jobs(CcJob *jobs, int n, int most) {
                     group = 0;
                     __atomic_store_n(&cb_cc_pid, 0, __ATOMIC_RELAXED);
                 }
+#endif
             }
             if (job->state == CC_FAILED && failed < 0) failed = i;
             if (job->state == CC_WAITS) waiting++;
         }
         if (!running && (!waiting || failed >= 0)) break;
+#ifdef _WIN32
+        if (!news) {
+            HANDLE wait[64];
+            int count = 0;
+            for (int i = 0; i < n; i++) if (jobs[i].state == CC_RUNS) wait[count++] = jobs[i].process;
+            WaitForMultipleObjects((DWORD)count, wait, FALSE, INFINITE);
+        }
+#else
         if (!news) usleep(running ? 3000 : 30000);
+#endif
     }
+#ifdef _WIN32
+    CloseHandle(group.job);
+    free(group.cwd);
+#endif
     if (failed >= 0) {
         char *err = read_file(jobs[failed].err, NULL);
         Loc none = { 0 };
+        if (jobs[failed].argv) {
+            diag(none, "Windows C compiler failed: %s\n%.2000s", jobs[failed].cmd,
+                 err && *err ? err : "check that x86-64 MinGW-w64 GCC is installed and on PATH");
+            return -1;
+        }
         diag(none, "the C compiler rejected the generated code (this is a cbang bug):\n%s\n%.2000s", jobs[failed].cmd, err ? err : "");
         return -1;
     }
     return 0;
 }
 
+#ifndef _WIN32
 static int run_cc(const char *cmd, const char *errfile) {
     CcJob job = { .cmd = (char *)cmd, .err = (char *)errfile };
-    return run_cc_jobs(&job, 1, 1);
+    return run_cc_jobs(&job, 1, 1, NULL);
 }
 
 static int run_cc_quiet(const char *cmd, const char *errfile, const char *outfile) {
@@ -195,13 +400,20 @@ static int say_static_libs(const char *trace) {
     return 0;
 }
 
+#endif
+
 /* How many pieces to compile at once: CBANG_JOBS, else one for each core,
  * none smaller than UNIT_MIN bytes of C, where starting another compiler costs
  * more than it saves. */
 #define UNIT_MIN (256 * 1024)
 static int cc_jobs(size_t *unit_min) {
     const char *env = getenv("CBANG_JOBS");
-    long n = env && atol(env) > 0 ? atol(env) : sysconf(_SC_NPROCESSORS_ONLN);
+    long n = env ? atol(env) : 0;
+#ifdef _WIN32
+    if (n < 1) n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+#else
+    if (n < 1) n = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
     *unit_min = env && atol(env) > 0 ? 0 : UNIT_MIN;
     return n < 1 ? 1 : n > 64 ? 64 : (int)n;
 }
@@ -235,7 +447,12 @@ int cb_light_build(void) {
     const char *env = getenv("CBANG_LIGHT");
     return env && *env && strcmp(env, "0");
 }
-static uint64_t build_kind(uint64_t h) { return cb_light_build() ? fnv1a("light", 5, h) : h; }
+static uint64_t build_kind(uint64_t h) {
+    if (cb_target_windows()) h = fnv1a("win64", 5, h);
+    return cb_light_build() ? fnv1a("light", 5, h) : h;
+}
+
+static const char *suffix(void) { return cb_target_windows() ? ".dll" : ".so"; }
 
 static const char *meta_get(const char *meta, const char *key, char *out, size_t n) {
     out[0] = 0;
@@ -258,6 +475,8 @@ static const char *meta_get(const char *meta, const char *key, char *out, size_t
 
 /* which kind of machine a built library is for: a program's directory may be copied to another */
 static const char *platform(void) {
+#ifndef _WIN32
+    if (cb_target_windows()) return "Windows-x86_64";
     static char name[160];
     struct utsname u;
     if (!name[0]) {
@@ -265,6 +484,9 @@ static const char *platform(void) {
         else snprintf(name, sizeof name, "%s-%s", u.sysname, u.machine);
     }
     return name;
+#else
+    return "Windows-x86_64";
+#endif
 }
 
 static char *const *mains;      /* cb_compile_main */
@@ -290,7 +512,9 @@ static uint64_t source_seed(void) {
     uint64_t h = fnv1a(CB_VERSION, strlen(CB_VERSION), FNV_SEED);
     h = fnv1a(CB_GEN_FLAGS, strlen(CB_GEN_FLAGS), h);
     h = fnv1a(cb_rt_h, cb_rt_h_len, h);
-    return fnv1a(cb_scheduler, strlen((const char *)cb_scheduler), h);
+    if (cb_target_windows()) h = fnv1a(cb_rt_win_h, strlen((const char *)cb_rt_win_h), h);
+    h = fnv1a(cb_scheduler, strlen((const char *)cb_scheduler), h);
+    return h;
 }
 
 static Program *load_program(const char *dir, const char *from_text, char **main_path, char **migrate_src, uint64_t *src_hash) {
@@ -322,10 +546,17 @@ static Program *load_program(const char *dir, const char *from_text, char **main
         cb_parse(p, name, src);
     }
     if (p->use_scheduler) cb_parse(p, "(scheduler)", (const char *)cb_scheduler);
-    cfiles = cfb_open(changeable, may || nmains);
+    if (cb_target_windows()) {
+        if (unsupported_c) diag(none, "C files are not supported on Windows: %s", unsupported_c);
+        if (p->nincs || nmains) diag(none, "C headers, exports and --main are not supported on Windows");
+        if (cb_nerrors) return NULL;
+    }
+#ifndef _WIN32
+    cfiles = cb_target_windows() ? NULL : cfb_open(changeable, may || nmains);
     if (cfiles) h ^= cfb_hash(cfiles);
     if (cfiles && !cfb_units(cfiles) && !p->nincs && !nmains) cfiles = NULL;
     if (cfiles) p->uses_unsafe = 1;
+#endif
     *src_hash = h;
     if (p->nmigrates || p->nrenames)
         diag(none, "put one-shot migrations in changeable/migrate.cbang");
@@ -357,7 +588,9 @@ int cb_compile_cached(const char *dir, CompileResult *res) {
     if (!file_exists(main_path)) return -1;
     files = NULL;
     nfiles = 0;
+    int before = cb_nerrors;
     scan_dir(changeable, 0);
+    if (cb_nerrors != before) return -1;
     if (nfiles > 1) qsort(files, (size_t)nfiles, sizeof *files, cmp_str);
     uint64_t h = source_seed();
     int may = 0;
@@ -371,8 +604,11 @@ int cb_compile_cached(const char *dir, CompileResult *res) {
         may |= knows_c(src);
         free(src);
     }
-    cfiles = cfb_open(changeable, may);
+    if (unsupported_c) return -1;
+#ifndef _WIN32
+    cfiles = cb_target_windows() ? NULL : cfb_open(changeable, may);
     if (cfiles) h ^= cfb_hash(cfiles);
+#endif
     char hash[17];
     hash_hex(h, res->source_hash);
     hash_hex(build_kind(h), hash);
@@ -382,7 +618,7 @@ int cb_compile_cached(const char *dir, CompileResult *res) {
     if (!meta || !meta_get(meta, "platform", built_for, sizeof built_for) || strcmp(built_for, platform()) || !meta_get(meta, "schema", schema, sizeof schema) ||
         strlen(schema) != 16 || (meta_get(meta, "from", from, sizeof from) && from[0]))
         return -1;
-    snprintf(res->lib_path, sizeof res->lib_path, "%s/%s.so", bin, hash);
+    if (snprintf(res->lib_path, sizeof res->lib_path, "%s/%s%s", bin, hash, suffix()) >= (int)sizeof res->lib_path) return -1;
     if (!file_exists(res->lib_path) || !file_exists(xfmt("%s/schema-%s.cbang", bin, schema))) return -1;
     memcpy(res->code_hash, hash, 17);
     memcpy(res->schema_hash, schema, 17);
@@ -444,6 +680,7 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
         int globals = p->nglobals, structs = p->nstructs, enums = p->nenums;
         p->migration_file = xfmt("%s/changeable/migrate.cbang", dir);
         cb_parse(p, p->migration_file, migrate_src);
+        if (cb_target_windows() && p->nincs) diag(none, "C headers and exports are not supported on Windows");
         if (globals != p->nglobals || structs != p->nstructs || enums != p->nenums)
             diag(none, "migrate.cbang cannot add globals or types: it is removed after the swap");
         if (cb_nerrors) return -1;
@@ -456,6 +693,10 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
         }
     }
     if (cb_nerrors) return -1;
+    if (packaging && p->uses_unsafe) {
+        diag(none, "build-windows cannot bundle unsafe code");
+        return -1;
+    }
     if (holder_level && p->floor_needed > holder_level) {
         diag(none, "%s needs a newer cbang than the one running this game, which was started before it existed. "
                    "Everything else can still be applied; use cbang upgrade with a compatible holder or restart the game", p->floor_needed_by);
@@ -487,11 +728,21 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
     }
 
     char *bin = xfmt("%s/binary", dir);
+#ifdef _WIN32
+    cb_mkdir(bin);
+#else
     mkdir(bin, 0755);
-    snprintf(res->lib_path, sizeof res->lib_path, "%s/%s.so", bin, res->code_hash);
+#endif
+    if (snprintf(res->lib_path, sizeof res->lib_path, "%s/%s%s", bin, res->code_hash, suffix()) >= (int)sizeof res->lib_path) {
+        diag(none, "program path too long: %s", dir);
+        return -1;
+    }
     char *meta_path = xfmt("%s/%s.meta", bin, res->code_hash);
     char *schema_path = xfmt("%s/schema-%s.cbang", bin, schema_hash);
-    if (!file_exists(schema_path)) write_file(schema_path, schema, strlen(schema));
+    if (!file_exists(schema_path) && write_file(schema_path, schema, strlen(schema)) && cb_target_windows()) {
+        diag(none, "cannot write %s", schema_path);
+        return -1;
+    }
 
     if (file_exists(res->lib_path) && file_exists(meta_path) && (!cfiles || file_exists(xfmt("%s/%s.cstate", bin, res->code_hash)))) {
         char *meta = read_file(meta_path, NULL);
@@ -511,7 +762,9 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
 
     size_t unit_min;
     int jobs = cc_jobs(&unit_min), retry_whole, light = cb_light_build() && !p->nincs;      /* C's headers are read once for a whole file */
+#ifndef _WIN32
     char *c_link = "", *notes = NULL;
+#endif
     /* Compiled in pieces, a function inlined in one file can be left out of line
      * (it is called from another piece), and the stack bound counts its frame
      * again; in a recursion, times its depth limit (AnyCraft, Nov 2026, Apple
@@ -520,7 +773,15 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
      * always built, so what built before still builds. */
 again:
     retry_whole = 0;
-    const char *cc = getenv("CBANG_CC");
+#ifdef _WIN32
+    const char *cc = windows_cc();
+    if (!cc) {
+        diag(none, "cannot find the C compiler: add x86-64 MinGW-w64 GCC to PATH or set CBANG_CC to its executable");
+        return -1;
+    }
+#else
+    const char *cc = getenv(cb_target_windows() ? "CBANG_WINDOWS_CC" : "CBANG_CC");
+    if (cb_target_windows() && (!cc || !*cc)) cc = "x86_64-w64-mingw32-gcc-posix";
     if (!cc) {
         /* A personal compiler wrapper can distribute generated C without
          * changing the compiler on other machines or in the program. */
@@ -528,15 +789,33 @@ again:
         cc = !cfiles && home && *home == '/' && !access(xfmt("%s/.config/cbang/cc", home), X_OK)
              ? "\"$HOME/.config/cbang/cc\"" : "cc";
     }
+#endif
     /* the compiler's own files are this process's: two builds of one version at once (a start and
      * `cbang build`) each make their own, and the library is moved into place whole */
     const char *me = process_name();
-    char *err_path = xfmt("%s/%s.%s.err", bin, res->code_hash, me);
-    char *tmp_lib = xfmt("%s/%s.so.tmp%s", bin, res->code_hash, me);
+    const char *work = bin;
+#ifdef _WIN32
+    work = cc_directory(bin, me);
+    if (!work) { diag(none, "cannot create a compiler directory for %s: check TEMP", bin); return -1; }
+#endif
+    char *err_path = xfmt("%s/%s.%s.err", work, res->code_hash, me);
+    char *tmp_lib = xfmt("%s/%s%s.tmp%s", work, res->code_hash, suffix(), me);
     char *rt_path = xfmt("%s/rt.h", bin);
-    char *head_path = xfmt("%s/%s.%s.h", bin, res->code_hash, me);
-    const char *flags = xfmt(" -std=gnu11 %s -falign-functions=64 -fPIC -w" CB_GEN_FLAGS "%s", light ? "-O1" : "-O2", cb_cc_no_crc(cc));
+    char *head_path = xfmt("%s/%s.%s.h", work, res->code_hash, me);
+    const char *target = "-D_WIN32_WINNT=0x0a00 -c", *extra = "";
+#ifndef _WIN32
+    if (!cb_target_windows()) { target = "-fPIC"; extra = cb_cc_no_crc(cc); }
+#endif
+    const char *flags = xfmt(" -std=gnu11 %s -falign-functions=64 %s -w" CB_GEN_FLAGS "%s",
+                             light ? "-O1" : "-O2", target, extra);
     int nobj = 1, bad = write_file(rt_path, (const char *)cb_rt_h, cb_rt_h_len);
+    if (cb_target_windows()) bad |= write_file(xfmt("%s/rt_win.h", bin), (const char *)cb_rt_win_h, strlen((const char *)cb_rt_win_h));
+#ifdef _WIN32
+    if (work != bin) {
+        bad |= write_file(xfmt("%s/rt.h", work), (const char *)cb_rt_h, cb_rt_h_len);
+        bad |= write_file(xfmt("%s/rt_win.h", work), (const char *)cb_rt_win_h, strlen((const char *)cb_rt_win_h));
+    }
+#endif
     CcJob *cj = NULL;
     Span head = { 0 };
     if (light) {
@@ -555,7 +834,8 @@ again:
         if (nobj < 2) nobj = 1;         /* one piece: the whole file is compiled as it is */
         cj = xalloc(sizeof *cj * (size_t)nobj);
         if (nobj == 1) {
-            cj[0].c = c_path;
+            if (work == bin) cj[0].c = c_path;
+            else cj[0].text = (Buf){ .p = c_src, .n = strlen(c_src) };
             head = (Span){ c_src, strlen(c_src) };
         } else {
             for (int k = 0; k < nobj; k++) {
@@ -573,6 +853,7 @@ again:
             if (!head.p) free(c_src);
         }
     }
+#ifndef _WIN32
     if (cfiles && !*c_link) {
         for (int i = 0; i < p->nincs; i++) if (p->incs[i]->text.n && cfb_add(cfiles, p->incs[i]->path, p->incs[i]->text.p, (Loc){ p->incs[i]->file, 1, 1 })) { unlink(head_path); return -1; }
         for (int i = 0; i < nfiles; i++) cfb_cbang(cfiles, files[i] + strlen(dir) + strlen("/changeable/"));
@@ -585,7 +866,7 @@ again:
         if (cb_nerrors || cfb_build(cfiles, bin, res->code_hash, from_code, jobs, &c_link, &notes)) { unlink(head_path); return -1; }
         if (notes && *notes) res->notes = notes;
     }
-    const char *identity = bad ? NULL : cb_cc_identity(cc, flags, rt_path);
+    const char *identity = bad || cb_target_windows() ? NULL : cb_cc_identity(cc, flags, rt_path);
     /* Every piece has the same key up through its shared header. */
     CbSha prefix;
     if (identity) {
@@ -595,32 +876,56 @@ again:
         cb_sha_add(&prefix, cb_rt_h, cb_rt_h_len);
         cb_sha_add(&prefix, head.p ? head.p : "", head.n);
     }
+#endif
     for (int k = 0; k < nobj; k++) {
         CcJob *u = &cj[k];
-        if (!u->c) u->c = xfmt("%s/%s.%s.u%d.c", bin, res->code_hash, me, k);
-        u->o = xfmt("%s/%s.%s.u%d.o", bin, res->code_hash, me, k);
-        u->su = xfmt("%s/%s.%s.u%d.su", bin, res->code_hash, me, k);
-        u->err = xfmt("%s/%s.%s.u%d.err", bin, res->code_hash, me, k);
+        if (!u->c) u->c = xfmt("%s/%s.%s.u%d.c", work, res->code_hash, me, k);
+        u->o = xfmt("%s/%s.%s.u%d.o", work, res->code_hash, me, k);
+        u->su = xfmt("%s/%s.%s.u%d.su", work, res->code_hash, me, k);
+        u->err = xfmt("%s/%s.%s.u%d.err", work, res->code_hash, me, k);
+        if (cb_target_windows()) {
+            mingw_args(u, cc, flags, cc_path(u->c), u->o);
+            continue;
+        }
+#ifndef _WIN32
         u->cmd = xfmt("%s%s -c '%s' -o '%s'", cc, flags, u->c, u->o);
         if (!identity) continue;
         CbSha sha = prefix;
         size_t first = head.n && u->text.n ? strcspn(u->text.p, "\n") : 0;     /* the line that names the head, by this process's number */
         cb_sha_add(&sha, u->text.p ? u->text.p + first : "", u->text.n - first);
         cb_sha_end(&sha, u->key);
+#endif
     }
     if (bad) diag(none, "cannot write into %s", bin);
     int parallel = jobs;
     if (light && !getenv("CBANG_JOBS") && jobs > 1) parallel = (jobs + 1) / 2;
-    if (!bad) bad = run_cc_jobs(cj, nobj, parallel);
+    if (!bad) bad = run_cc_jobs(cj, nobj, parallel, work);
     if (!bad) {
         Buf objs = { 0 };
         buf_puts(&objs, "");
-        for (int k = 0; k < nobj; k++) buf_printf(&objs, " '%s'", cj[k].o);
+        for (int k = 0; k < nobj; k++) {
+            /* GCC response files also quote backslashes and quote characters. */
+            if (!cb_target_windows()) { buf_printf(&objs, " '%s'", cj[k].o); continue; }
+            buf_puts(&objs, " \"");
+            for (const char *s = cc_path(cj[k].o); *s; s++) {
+                if (*s == '\\' || *s == '"') buf_puts(&objs, "\\");
+                buf_putn(&objs, s, 1);
+            }
+            buf_puts(&objs, "\"");
+        }
         for (int k = 0; k < p->nlinks; k++) buf_printf(&objs, " -l%s", p->links[k]);
         /* in a file: one argument of a command, as sh has them all, is limited to 128 KB on Linux */
-        const char *list = xfmt("%s/%s.%s.objs", bin, res->code_hash, me);
+        const char *list = xfmt("%s/%s.%s.objs", work, res->code_hash, me);
+#ifndef _WIN32
         const char *from_list = xfmt(" '@%s'", list);
+#endif
         if (write_file(list, objs.p, objs.n)) { diag(none, "cannot write into %s", bin); bad = 1; }
+        else if (cb_target_windows()) {
+            CcJob link = { .err = err_path };
+            mingw_args(&link, cc, "-shared -static-libgcc -lm", xfmt("@%s", cc_path(list)), tmp_lib);
+            bad = run_cc_jobs(&link, 1, 1, work);
+        }
+#ifndef _WIN32
         else if (cfiles) {
             const char *own = getenv("CBANG_LDFLAGS");      /* where this machine has its libraries */
             const char *trace = xfmt("%s.trace", err_path);
@@ -629,6 +934,7 @@ again:
             else bad = say_static_libs(trace);
             unlink(trace);
         } else bad = run_cc(xfmt("%s -shared -o '%s'%s -lm", cc, tmp_lib, from_list), err_path);
+#endif
         unlink(list);
         free(objs.p);
     }
@@ -642,7 +948,9 @@ again:
             else have_su = 0;
             free(one);
         }
+#ifndef _WIN32
         if (cfiles) buf_puts(&su, cfb_stack(cfiles));
+#endif
         res->stack_bound = have_su ? cb_stack_bound(p, su.p) : -1;
         free(su.p);
         if (nobj > 1 && (!have_su || !su.n)) {
@@ -660,9 +968,13 @@ again:
             diag(none, "this program can need up to %ld KB of stack, more than the %ld KB available: lower a `depth(...)` limit or move large locals into globals or pooled structs",
                  res->stack_bound / 1024, stack_limit(holder_level) / 1024);
             bad = 1;
-        } else if (rename(tmp_lib, res->lib_path)) {
-            diag(none, "cannot write %s", res->lib_path);
-            bad = 1;
+        } else {
+#ifdef _WIN32
+            if (work != bin) bad = publish_dll(res->lib_path, tmp_lib);
+            else
+#endif
+            bad = rename(tmp_lib, res->lib_path);
+            if (bad) diag(none, "cannot write %s", res->lib_path);
         }
     }
     for (int k = 0; k < nobj; k++) {
@@ -675,6 +987,15 @@ again:
     unlink(head_path);
     unlink(err_path);
     unlink(tmp_lib);
+#ifdef _WIN32
+    if (work != bin) {
+        unlink(xfmt("%s/rt.h", work));
+        unlink(xfmt("%s/rt_win.h", work));
+        wchar_t *dir = cb_wpath(work);
+        if (dir) RemoveDirectoryW(dir);
+        free(dir);
+    }
+#endif
     if (retry_whole && (light || jobs > 1)) {
         if (!light) jobs = 1;
         light = 0;
@@ -682,14 +1003,19 @@ again:
     }
     if (bad) return -1;
     char *of_c = "";
+#ifndef _WIN32
     if (cfiles) {
         res->tls = cfb_tls(res->lib_path);
         of_c = xfmt("cfiles=1\ntls=%ld\n", res->tls);
         if (nmains) { res->has_c = res->ok = 1; return 0; }
         if (cfb_built(cfiles, bin, res->code_hash)) { diag(none, "cannot write into %s", bin); return -1; }
     }
+#endif
     char *meta = xfmt("schema=%s\nfrom=%s\nstack=%ld\nplatform=%s\n%s%s", schema_hash, changed ? from_schema : "", res->stack_bound, platform(), p->uses_unsafe ? "unsafe=1\n" : "", of_c);
-    write_file(meta_path, meta, strlen(meta));
+    if (write_file(meta_path, meta, strlen(meta)) && cb_target_windows()) {
+        diag(none, "cannot write %s", meta_path);
+        return -1;
+    }
     res->ok = 1;
     return 0;
 }

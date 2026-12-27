@@ -430,6 +430,7 @@ long cb_stack_bound(Program *p, const char *su_text);
 
 /* ---------- driver ---------- */
 int cb_light_build(void);
+int cb_target_windows(void);    /* native or cross-compiling for x86-64 Windows */
 typedef struct {
     int ok;
     char code_hash[17];
@@ -521,5 +522,12 @@ char *cb_plain_dir(const char *dir, int *copy);     /* DIR of DIR@N, and N (0: n
 int cb_copies(const char *dir, int *numbers, int max);
 int cb_client(const char *dir, const char *cmd, int quiet, char **reply);
 void cb_sock_path(const char *dir, char *out, size_t n);
+
+/* Windows distribution. A bundle loads a prebuilt library and its asset snapshot. */
+int cb_build_windows(const char *dir);
+#ifdef _WIN32
+const char *cb_bundle(void);      /* application name, or NULL for an ordinary launch */
+int cb_load_bundle(const char *dir, CompileResult *res, char assets_id[17]);
+#endif
 
 #endif

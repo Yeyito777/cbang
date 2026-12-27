@@ -1438,6 +1438,10 @@ uint32_t decode_serial(uint32_t set) {
 }
 
 void decode_stats(Buf *b) {
+#if defined(_WIN32) && !defined(CB_AVCODEC)
+    buf_puts(b, "decoders: H.264 and AAC unavailable in this build\n");
+    return;
+#endif
     buf_printf(b, "decoders: %d open, %llu opened in all\n", decode_live(), (unsigned long long)opened);
     for (int i = 1; i <= MAX_DEC; i++) {
         Decoder *d = decs[i];

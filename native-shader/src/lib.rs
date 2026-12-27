@@ -1,5 +1,5 @@
 //! Cbang's WGSL front end for the two native graphics devices. See src/gpu_shader.h.
-#![cfg(any(test, target_os = "linux", target_os = "macos"))]
+#![cfg(any(test, target_os = "linux", target_os = "windows", target_os = "macos"))]
 
 use naga::{
     proc::{BoundsCheckPolicies, BoundsCheckPolicy},
@@ -111,7 +111,7 @@ fn bounds() -> BoundsCheckPolicies {
     }
 }
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
 fn spirv(module: &Module, info: &ModuleInfo, points: bool) -> Result<Vec<u32>> {
     use naga::back::spv;
 
@@ -155,7 +155,7 @@ fn spirv(module: &Module, info: &ModuleInfo, points: bool) -> Result<Vec<u32>> {
 // vecNu upper bound it emits for textureLoad with unsigned coordinates.
 // SPIR-V requires the component type to match exactly. Fix just that
 // declaration, keeping the bounds check and all instruction uses intact.
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
 fn unsigned_image_bounds(words: &mut Vec<u32>) {
     use spirv::Op;
     let (mut sint, mut uint) = (0, 0);
@@ -487,7 +487,7 @@ fn translate(source: &str, target: c_int, stage: c_int, out: &mut CbShader) -> R
     }
     let points = stage == POINT_VERTEX;
     match target {
-        #[cfg(any(test, target_os = "linux"))]
+        #[cfg(any(test, target_os = "linux", target_os = "windows"))]
         SPV => {
             resources(&module, &info, SPV, out)?;
             let words = spirv(&module, &info, points)?;

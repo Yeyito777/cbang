@@ -13,6 +13,56 @@
 #include "cbang.h"
 #include "rt.h"
 #include "floor.h"
+#ifdef _WIN32
+
+static int allowed;
+void pty_allow(int on) { allowed = on; }
+int pty_live(void) { return 0; }
+void pty_shutdown(void) { }
+void pty_stats(Buf *b) { buf_puts(b, "ptys: unavailable on Windows\n"); }
+
+int pty_generations(uint32_t gen[64], int load) {
+    static uint32_t saved[64];
+    for (int i = 0; i < 64; i++) if (gen[i] >= (1u << 19)) return -1;
+    if (load) memcpy(saved, gen, sizeof saved);
+    else memcpy(gen, saved, sizeof saved);
+    return 0;
+}
+
+static int p_open(CbCtx *c, CbSlice args, int32_t nargs, CbSlice env, int32_t nenv, CbSlice dir, int32_t cols, int32_t rows, int32_t *out) {
+    (void)c; (void)args; (void)nargs; (void)env; (void)nenv; (void)dir; (void)cols; (void)rows; (void)out;
+    return allowed ? CB_E_NOTFOUND : CB_E_NOTALLOWED;
+}
+
+static int p_read(CbCtx *c, int32_t h, CbSlice dst, int32_t *out) {
+    (void)c; (void)h; (void)dst; (void)out;
+    return CB_E_BADHANDLE;
+}
+
+static int p_write(CbCtx *c, int32_t h, CbSlice data, int32_t n, int32_t *out) {
+    (void)c; (void)h; (void)data; (void)n; (void)out;
+    return CB_E_BADHANDLE;
+}
+
+static int p_resize(CbCtx *c, int32_t h, int32_t cols, int32_t rows, int32_t xp, int32_t yp) {
+    (void)c; (void)h; (void)cols; (void)rows; (void)xp; (void)yp;
+    return CB_E_BADHANDLE;
+}
+
+static int32_t p_queued(CbCtx *c, int32_t h) { (void)c; (void)h; return 0; }
+static int32_t p_state(CbCtx *c, int32_t h) { (void)c; (void)h; return 0; }
+static int32_t p_status(CbCtx *c, int32_t h) { (void)c; (void)h; return -1; }
+static int32_t p_pid(CbCtx *c, int32_t h) { (void)c; (void)h; return 0; }
+
+static int32_t p_dir(CbCtx *c, int32_t h, CbSlice dst) {
+    (void)c; (void)h;
+    if (dst.n) memset(dst.p, 0, dst.n);
+    return 0;
+}
+
+static int p_close(CbCtx *c, int32_t h) { (void)c; (void)h; return CB_E_BADHANDLE; }
+
+#else
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -587,6 +637,8 @@ void pty_shutdown(void) {
     for (int i = 1; i < MAX_PTY; i++)
         if (ptys[i].live) drop(&ptys[i]);
 }
+
+#endif
 
 void pty_fill_host(CbHost *h) {
     h->pty_queued = p_queued;

@@ -7,7 +7,11 @@
 #include "cbang.h"
 #include "rt.h"
 #include "floor.h"
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #ifdef __APPLE__
 #include <AudioToolbox/AudioToolbox.h>
 #endif
@@ -81,11 +85,18 @@ static int lib_load(void) {
     if (want && !strcmp(want, "system")) return 0;
     void *so = dlopen("/opt/homebrew/lib/libopus.0.dylib", RTLD_NOW | RTLD_LOCAL);
     if (!so) so = dlopen("/usr/local/lib/libopus.0.dylib", RTLD_NOW | RTLD_LOCAL);
+#elif defined(_WIN32)
+    /* The optional codec goes beside cbang.exe. Never look in a game's working directory. */
+    HMODULE so = LoadLibraryExW(L"libopus-0.dll", NULL, LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
 #else
     void *so = dlopen("libopus.so.0", RTLD_NOW | RTLD_LOCAL);
 #endif
     if (!so) return 0;
+#ifdef _WIN32
+#define GET(f) if (!(lib.f = (__typeof__(lib.f))(void *)GetProcAddress(so, #f))) { FreeLibrary(so); return 0; }
+#else
 #define GET(f) if (!(lib.f = (__typeof__(lib.f))dlsym(so, #f))) return 0
+#endif
     GET(opus_decoder_create); GET(opus_decode_float); GET(opus_decoder_ctl); GET(opus_decoder_destroy);
     GET(opus_encoder_create); GET(opus_encode_float); GET(opus_encoder_ctl); GET(opus_encoder_destroy);
 #undef GET

@@ -4,11 +4,16 @@
  * be done at once and says so. Sockets and addresses are integer handles,
  * checked on every use; a program never sees an IP address except as text it
  * asked for. What travels in the packets is the program's business. */
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#endif
 #include "cbang.h"
 #include "rt.h"
 #include "floor.h"
-#include <arpa/inet.h>
 #include <errno.h>
+#ifndef _WIN32
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -21,6 +26,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#endif
 
 #define MAX_SOCK 1024
 #define MAX_ADDR 4096
@@ -30,8 +36,40 @@
 enum { S_FREE, S_UDP, S_LISTEN, S_CONN };
 enum { C_CONNECTING, C_OPEN, C_CLOSED };
 
+#ifdef _WIN32
+typedef SOCKET NetFd;
+static WSAEVENT activity;
+
+/* The holder resets this before polling. Work already there shows in the
+ * poll, and anything arriving after it signals the same event. */
+void *net_event(void) {
+    if (activity) WSAResetEvent(activity);
+    return activity;
+}
+
+static int socket_error(void) {
+    switch (WSAGetLastError()) {
+    case WSAEWOULDBLOCK: return EWOULDBLOCK;
+    case WSAENOBUFS: return ENOBUFS;
+    case WSAEMSGSIZE: return EMSGSIZE;
+    case WSAEINTR: return EINTR;
+    case WSAECONNREFUSED: return ECONNREFUSED;
+    case WSAECONNRESET: return ECONNRESET;
+    case WSAEMFILE: return EMFILE;
+    default: return EIO;
+    }
+}
+#else
+typedef int NetFd;
+#define INVALID_SOCKET (-1)
+#define closesocket close
+static int socket_error(void) { return errno; }
+#endif
+
 typedef struct {
-    int kind, fd, state;
+    int kind;
+    NetFd fd;
+    int state;
     uint32_t gen;
     int v4;                 /* the machine gave us no IPv6: an IPv4-only socket */
     char *local;            /* a listener on this path, not on a port */
@@ -66,9 +104,16 @@ static pthread_mutex_t lookup_mu = PTHREAD_MUTEX_INITIALIZER;
 
 unsigned long long cb_files_before;     /* the limit it had, for the programs it starts; 0: as it is */
 
-static void net_start(void) {
-    if (started) return;
-    started = 1;
+static int net_start(void) {
+    if (started) return 1;
+#ifdef _WIN32
+    /* Name lookups may still be running at a restart. Keep Winsock and
+     * the one wake event for the life of the process. */
+    WSADATA data;
+    if (WSAStartup(MAKEWORD(2, 2), &data)) return 0;
+    activity = WSACreateEvent();
+    if (!activity) { WSACleanup(); return 0; }
+#else
     signal(SIGPIPE, SIG_IGN);       /* writing to a connection the other end closed is an Error, not a signal */
     struct rlimit rl;               /* a server holds many connections */
     if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < 4096) {
@@ -76,6 +121,9 @@ static void net_start(void) {
         rl.rlim_cur = rl.rlim_max < 4096 ? rl.rlim_max : 4096;
         setrlimit(RLIMIT_NOFILE, &rl);
     }
+#endif
+    started = 1;
+    return 1;
 }
 
 /* ---- handles ---- */
@@ -86,7 +134,7 @@ static Sock *get_sock(int32_t h, int kind) {
     return &socks[idx];
 }
 
-static int take_sock(int kind, int fd, Sock **out, int32_t *handle) {
+static int take_sock(int kind, NetFd fd, Sock **out, int32_t *handle) {
     for (uint32_t i = 1; i < MAX_SOCK; i++) {
         if (socks[i].kind != S_FREE) continue;
         uint32_t gen = socks[i].gen + 1;
@@ -103,13 +151,15 @@ static int take_sock(int kind, int fd, Sock **out, int32_t *handle) {
 }
 
 static void drop_sock(Sock *s) {
-    if (s->fd >= 0) close(s->fd);
+    if (s->fd != INVALID_SOCKET) closesocket(s->fd);
+#ifndef _WIN32
     if (s->kind == S_LISTEN && s->local) {
         unlink(s->local);
         char *slash = strrchr(s->local, '/');
         if (s->made && slash) { *slash = 0; rmdir(s->local); }
         free(s->local);
     }
+#endif
     uint32_t gen = s->gen;
     memset(s, 0, sizeof *s);
     s->gen = gen;
@@ -187,28 +237,44 @@ static int for_socket(const Sock *s, const struct sockaddr_in6 *a, struct sockad
     return 1;
 }
 
+static int nonblocking(NetFd fd, int kind) {
+#ifdef _WIN32
+    /* Selecting events also makes the socket nonblocking. An accepted
+     * socket inherits its listener's events, so set its own here too. */
+    long mask = kind == S_LISTEN ? FD_ACCEPT : kind == S_UDP ? FD_READ : FD_READ | FD_CONNECT | FD_CLOSE;
+    return SetHandleInformation((HANDLE)fd, HANDLE_FLAG_INHERIT, 0) && !WSAEventSelect(fd, activity, mask);
+#else
+    (void)kind;
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return 1;
+#endif
+}
+
+static void option(NetFd fd, int level, int name, int value) {
+    setsockopt(fd, level, name, (const char *)&value, sizeof value);
+}
+
 /* a socket that takes both IPv4 and IPv6 where the machine has IPv6 */
-static int open_fd(int type, int *v4) {
-    int fd = socket(AF_INET6, type, 0);
+static NetFd open_fd(int kind, int *v4) {
+    int type = kind == S_UDP ? SOCK_DGRAM : SOCK_STREAM;
+    NetFd fd = socket(AF_INET6, type, 0);
     *v4 = 0;
-    if (fd >= 0) {
-        int off = 0;
-        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off);
+    if (fd != INVALID_SOCKET) {
+        option(fd, IPPROTO_IPV6, IPV6_V6ONLY, 0);
     } else {
         fd = socket(AF_INET, type, 0);
         *v4 = 1;
     }
-    if (fd < 0) return -1;
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    if (fd == INVALID_SOCKET) return INVALID_SOCKET;
+    if (!nonblocking(fd, kind)) { closesocket(fd); return INVALID_SOCKET; }
 #ifdef SO_NOSIGPIPE
-    int on = 1;
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+    option(fd, SOL_SOCKET, SO_NOSIGPIPE, 1);
 #endif
     return fd;
 }
 
-static int bind_any(int fd, int v4, int port) {
+static int bind_any(NetFd fd, int v4, int port) {
     if (v4) {
         struct sockaddr_in a = { 0 };
         a.sin_family = AF_INET;
@@ -257,7 +323,7 @@ static void *lookup_main(void *arg) {
  * Busy until the answer is in, then the address, or NotFound. */
 static int n_resolve(CbCtx *c, CbSlice name, int32_t port, int32_t *out) {
     if (cb_restoring()) return CB_E_BUSY;
-    net_start();
+    if (!net_start()) return CB_E_IO;
     int n = cb_textlen(name);
     if (n <= 0 || n > 255) return CB_E_BADNAME;
     if (port < 0 || port > 65535) return CB_E_BOUNDS;
@@ -351,18 +417,18 @@ static int n_close(CbCtx *c, int32_t sock) {
 /* ---- UDP ---- */
 static int u_open(CbCtx *c, int32_t port, int32_t *out) {
     if (cb_restoring()) return CB_E_BUSY;
-    net_start();
+    if (!net_start()) return CB_E_IO;
     if (port < 0 || port > 65535) return CB_E_BOUNDS;
     c->budget -= 1000;
-    int v4, fd = open_fd(SOCK_DGRAM, &v4);
-    if (fd < 0) return CB_E_IO;
-    int big = 1 << 20;
-    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &big, sizeof big);
-    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &big, sizeof big);
-    if (bind_any(fd, v4, port)) { close(fd); return CB_E_IO; }
+    int v4;
+    NetFd fd = open_fd(S_UDP, &v4);
+    if (fd == INVALID_SOCKET) return CB_E_IO;
+    option(fd, SOL_SOCKET, SO_RCVBUF, 1 << 20);
+    option(fd, SOL_SOCKET, SO_SNDBUF, 1 << 20);
+    if (bind_any(fd, v4, port)) { closesocket(fd); return CB_E_IO; }
     Sock *s;
     int e = take_sock(S_UDP, fd, &s, out);
-    if (e) { close(fd); return e; }
+    if (e) { closesocket(fd); return e; }
     s->v4 = v4;
     return 0;
 }
@@ -380,8 +446,9 @@ static int u_send(CbCtx *c, int32_t sock, int32_t addr, CbSlice data, int32_t n)
     if (!for_socket(s, &a->a, &ss, &len)) return CB_E_IO;
     ssize_t put = sendto(s->fd, data.p, (size_t)n, SEND_FLAGS, (struct sockaddr *)&ss, len);
     if (put < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) { refused_busy++; return CB_E_BUSY; }
-        return errno == EMSGSIZE ? CB_E_TOOBIG : CB_E_IO;
+        int e = socket_error();
+        if (e == EAGAIN || e == EWOULDBLOCK || e == ENOBUFS) { refused_busy++; return CB_E_BUSY; }
+        return e == EMSGSIZE ? CB_E_TOOBIG : CB_E_IO;
     }
     sent_packets++;
     sent_bytes += (uint64_t)put;
@@ -398,9 +465,15 @@ static int u_recv(CbCtx *c, int32_t sock, CbSlice dst, int32_t *out) {
         socklen_t len = sizeof ss;
         ssize_t got = recvfrom(s->fd, dst.p, dst.n, 0, (struct sockaddr *)&ss, &len);
         if (got < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) { *out = -1; return 0; }
-            if (errno == EINTR || errno == ECONNREFUSED || errno == ECONNRESET) continue;   /* news about an earlier send, not a packet */
+            int e = socket_error();
+            if (e == EAGAIN || e == EWOULDBLOCK) { *out = -1; return 0; }
+            if (e == EINTR || e == ECONNREFUSED || e == ECONNRESET) continue;   /* news about an earlier send, not a packet */
+#ifdef _WIN32
+            if (e != EMSGSIZE) return CB_E_IO;
+            got = dst.n;      /* Winsock filled the buffer, then discarded the tail */
+#else
             return CB_E_IO;
+#endif
         }
         struct sockaddr_in6 from;
         to_v6((struct sockaddr *)&ss, &from);
@@ -426,28 +499,30 @@ static int32_t u_from(CbCtx *c, int32_t sock) {
 /* ---- TCP ---- */
 static int t_listen(CbCtx *c, int32_t port, int32_t *out) {
     if (cb_restoring()) return CB_E_BUSY;
-    net_start();
+    if (!net_start()) return CB_E_IO;
     if (port < 0 || port > 65535) return CB_E_BOUNDS;
     c->budget -= 1000;
-    int v4, fd = open_fd(SOCK_STREAM, &v4);
-    if (fd < 0) return CB_E_IO;
-    int on = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);       /* a server started again takes its port back at once */
-    if (bind_any(fd, v4, port) || listen(fd, 128)) { close(fd); return CB_E_IO; }
+    int v4;
+    NetFd fd = open_fd(S_LISTEN, &v4);
+    if (fd == INVALID_SOCKET) return CB_E_IO;
+#ifdef _WIN32
+    /* SO_REUSEADDR would let a second listener take a port still in use. */
+    option(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
+#else
+    option(fd, SOL_SOCKET, SO_REUSEADDR, 1);       /* a server started again takes its port back at once */
+#endif
+    if (bind_any(fd, v4, port) || listen(fd, 128)) { closesocket(fd); return CB_E_IO; }
     Sock *s;
     int e = take_sock(S_LISTEN, fd, &s, out);
-    if (e) { close(fd); return e; }
+    if (e) { closesocket(fd); return e; }
     s->v4 = v4;
     return 0;
 }
 
-static void tune_conn(int fd) {
-    int on = 1;
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);       /* what is written goes out now */
+static void tune_conn(NetFd fd) {
+    option(fd, IPPROTO_TCP, TCP_NODELAY, 1);       /* what is written goes out now */
 #ifdef SO_NOSIGPIPE
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+    option(fd, SOL_SOCKET, SO_NOSIGPIPE, 1);
 #endif
 }
 
@@ -458,19 +533,18 @@ static int t_accept(CbCtx *c, int32_t listener, int32_t *out) {
     c->budget -= 200;
     struct sockaddr_storage ss;
     socklen_t len = sizeof ss;
-    int fd = accept(l->fd, (struct sockaddr *)&ss, &len);
-    if (fd < 0) {
+    NetFd fd = accept(l->fd, (struct sockaddr *)&ss, &len);
+    if (fd == INVALID_SOCKET) {
         *out = 0;
-        return errno == EMFILE || errno == ENFILE ? CB_E_TOOMANY : 0;
+        int e = socket_error();
+        return e == EMFILE || e == ENFILE ? CB_E_TOOMANY : 0;
     }
     l->left = 0;
-    if (l->local) {
-        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-        fcntl(fd, F_SETFD, FD_CLOEXEC);
-    } else tune_conn(fd);
+    if (!nonblocking(fd, S_CONN)) { closesocket(fd); return CB_E_IO; }
+    if (!l->local) tune_conn(fd);
     Sock *s;
     int e = take_sock(S_CONN, fd, &s, out);
-    if (e) { close(fd); return e; }
+    if (e) { closesocket(fd); return e; }
     if (!l->local) {
         struct sockaddr_in6 from;
         to_v6((struct sockaddr *)&ss, &from);
@@ -484,31 +558,52 @@ static int t_accept(CbCtx *c, int32_t listener, int32_t *out) {
 /* starts connecting and returns at once; tcp_state says when it is open */
 static int t_connect(CbCtx *c, int32_t addr, int32_t *out) {
     if (cb_restoring()) return CB_E_BUSY;
-    net_start();
+    if (!net_start()) return CB_E_IO;
     Addr *a = get_addr(addr);
     if (!a) return CB_E_BADHANDLE;
     c->budget -= 1000;
-    int v4, fd = open_fd(SOCK_STREAM, &v4);
-    if (fd < 0) return CB_E_IO;
+    int v4;
+    NetFd fd = open_fd(S_CONN, &v4);
+    if (fd == INVALID_SOCKET) return CB_E_IO;
     tune_conn(fd);
     Sock probe = { .v4 = v4 };
     struct sockaddr_storage ss;
     socklen_t len;
-    if (!for_socket(&probe, &a->a, &ss, &len)) { close(fd); return CB_E_IO; }
+    if (!for_socket(&probe, &a->a, &ss, &len)) { closesocket(fd); return CB_E_IO; }
     int rc = connect(fd, (struct sockaddr *)&ss, len);
-    if (rc && errno != EINPROGRESS) { close(fd); return CB_E_IO; }
+#ifdef _WIN32
+    if (rc && WSAGetLastError() != WSAEWOULDBLOCK) { closesocket(fd); return CB_E_IO; }
+#else
+    if (rc && errno != EINPROGRESS) { closesocket(fd); return CB_E_IO; }
+#endif
     Sock *s;
     int e = take_sock(S_CONN, fd, &s, out);
-    if (e) { close(fd); return e; }
+    if (e) { closesocket(fd); return e; }
     s->v4 = v4;
     s->from = addr;
     s->state = rc == 0 ? C_OPEN : C_CONNECTING;
     return 0;
 }
 
+#ifdef _WIN32
+/* WSAPoll can miss failed connects on older Windows 10 releases. */
+static int connection_state(NetFd fd) {
+    fd_set wrote = { 0 }, failed;
+    FD_SET(fd, &wrote);
+    failed = wrote;
+    struct timeval now = { 0 };
+    if (select(0, NULL, &wrote, &failed, &now) <= 0) return C_CONNECTING;
+    return FD_ISSET(fd, &failed) ? C_CLOSED : C_OPEN;
+}
+#endif
+
 /* finds out whether a connection in the making has been made */
 static void settle(Sock *s) {
     if (s->state != C_CONNECTING) return;
+#ifdef _WIN32
+    s->state = connection_state(s->fd);
+    if (s->state != C_CONNECTING) s->left = 0;
+#else
     struct pollfd p = { .fd = s->fd, .events = POLLOUT };
     if (poll(&p, 1, 0) <= 0) return;
     s->left = 0;
@@ -516,6 +611,7 @@ static void settle(Sock *s) {
     socklen_t len = sizeof err;
     if (getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &err, &len) || err || (p.revents & (POLLERR | POLLHUP))) s->state = C_CLOSED;
     else s->state = C_OPEN;
+#endif
 }
 
 /* NET_CONNECTING, NET_OPEN or NET_CLOSED; a handle that is not a connection counts as closed */
@@ -539,7 +635,8 @@ static int t_send(CbCtx *c, int32_t conn, CbSlice data, int32_t n, int32_t *out)
     c->budget -= n / 64 + 50;
     ssize_t put = send(s->fd, data.p, (size_t)n, SEND_FLAGS);
     if (put < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
+        int e = socket_error();
+        if (e == EAGAIN || e == EWOULDBLOCK || e == EINTR) return 0;
         s->state = C_CLOSED;
         return CB_E_IO;
     }
@@ -559,7 +656,8 @@ static int t_recv(CbCtx *c, int32_t conn, CbSlice dst, int32_t *out) {
     if (s->state == C_CONNECTING || dst.n == 0) return 0;
     ssize_t got = recv(s->fd, dst.p, dst.n, 0);
     if (got < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
+        int e = socket_error();
+        if (e == EAGAIN || e == EWOULDBLOCK || e == EINTR) return 0;
         s->state = C_CLOSED;
         *out = -1;
         return 0;
@@ -575,6 +673,16 @@ static int t_recv(CbCtx *c, int32_t conn, CbSlice dst, int32_t *out) {
 /* ---- local sockets: other programs on this machine, named by a path ----
  * The same byte streams as TCP: what comes back from these is a listener or a
  * connection, used with tcp_accept, tcp_state, tcp_send, tcp_recv, net_close. */
+#ifdef _WIN32
+/* A listener must be private to this user. There is no Unix-mode path
+ * protection here, and a TCP port on loopback would not be private. */
+static int l_connect(CbCtx *c, CbSlice path, int32_t *out) {
+    (void)c; (void)path; (void)out;
+    return cb_restoring() ? CB_E_BUSY : CB_E_NOTFOUND;
+}
+
+static int l_listen(CbCtx *c, CbSlice path, int32_t *out) { return l_connect(c, path, out); }
+#else
 static int local_addr(CbSlice path, struct sockaddr_un *a) {
     int n = cb_textlen(path);
     memset(a, 0, sizeof *a);
@@ -598,7 +706,7 @@ static int local_fd(void) {
 
 static int l_connect(CbCtx *c, CbSlice path, int32_t *out) {
     if (cb_restoring()) return CB_E_BUSY;
-    net_start();
+    if (!net_start()) return CB_E_IO;
     struct sockaddr_un a;
     if (!local_addr(path, &a)) return CB_E_BADNAME;
     c->budget -= 1000;
@@ -619,7 +727,7 @@ static int l_connect(CbCtx *c, CbSlice path, int32_t *out) {
 
 static int l_listen(CbCtx *c, CbSlice path, int32_t *out) {
     if (cb_restoring()) return CB_E_BUSY;
-    net_start();
+    if (!net_start()) return CB_E_IO;
     struct sockaddr_un a;
     if (!local_addr(path, &a)) return CB_E_BADNAME;
     c->budget -= 1000;
@@ -658,20 +766,53 @@ static int l_listen(CbCtx *c, CbSlice path, int32_t *out) {
     return 0;
 }
 
+#endif
+
+#ifdef _WIN32
+/* The CRT's copy may use the active code page. Fetch the wide value from
+ * the system and convert it before truncating to the caller's byte count. */
+static char *environment(const char *key) {
+    wchar_t name[256];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, key, -1, name, 256)) return NULL;
+    DWORD cap = GetEnvironmentVariableW(name, NULL, 0);
+    if (!cap || cap > 32768) return NULL;
+    wchar_t *wide = malloc(cap * sizeof *wide);
+    if (!wide) return NULL;
+    DWORD n = GetEnvironmentVariableW(name, wide, cap);
+    char *value = NULL;
+    if (n && n < cap) {
+        value = malloc(3 * cap);
+        if (value && !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, value, (int)(3 * cap), NULL, NULL)) {
+            free(value);
+            value = NULL;
+        }
+    }
+    free(wide);
+    return value;
+}
+#endif
+
 /* the value of an environment variable, as text; returns its length, 0 if it is not set */
 static int32_t n_env(CbCtx *c, CbSlice name, CbSlice dst) {
     (void)c;
     char key[256];
     int n = cb_textlen(name);
-    const char *v = NULL;
+    char *v = NULL;
     if (n > 0 && n < (int)sizeof key) {
         memcpy(key, name.p, (size_t)n);
         key[n] = 0;
+#ifdef _WIN32
+        v = environment(key);
+#else
         v = getenv(key);
+#endif
     }
     size_t len = v ? strlen(v) : 0;
     if (len > dst.n) len = dst.n;
     if (len) memcpy(dst.p, v, len);
+#ifdef _WIN32
+    free(v);
+#endif
     if (len < dst.n) memset((uint8_t *)dst.p + len, 0, dst.n - len);
     return (int32_t)len;
 }
@@ -688,9 +829,16 @@ static int32_t t_peer(CbCtx *c, int32_t conn) {
 int net_poll(struct pollfd *p, int max, int *held) {
     int n = 0;
     for (int i = 1; started && i < MAX_SOCK && n < max; i++) {
-        const Sock *s = &socks[i];
+        Sock *s = &socks[i];
         if (s->kind == S_FREE || (s->kind == S_CONN && s->state == C_CLOSED)) continue;
         if (held && s->left) { *held = 1; continue; }
+#ifdef _WIN32
+        if (s->kind == S_CONN && s->state == C_CONNECTING && connection_state(s->fd) == C_CLOSED) {
+            s->state = C_CLOSED;
+            cb_notify();       /* the holder must wake even when WSAPoll sees nothing */
+            continue;
+        }
+#endif
         p[n++] = (struct pollfd){ .fd = s->fd, .events = s->kind == S_CONN && s->state == C_CONNECTING ? POLLOUT : POLLIN };
     }
     return n;
