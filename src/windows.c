@@ -51,13 +51,17 @@ static int bundled(int argc, char **argv) {
     }
     /* Explorer supplies no standard error stream. Leave a launch log
      * beside the data directory, never in the installation. */
+    char *dir = xstrndup(path, slash - path);
     HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
-    if (!err || err == INVALID_HANDLE_VALUE) {
+    /* A second launch just raises the existing window. Opening its log
+     * for writing would truncate the original process's diagnostics. */
+    int copy;
+    if ((!err || err == INVALID_HANDLE_VALUE) && !cb_copies(dir, &copy, 1)) {
         wchar_t *log = cb_wpath(xfmt("%s/last.log", cb_win_appdir()));
         if (log && _wfreopen(log, L"w", stderr)) setvbuf(stderr, NULL, _IONBF, 0);
         free(log);
     }
-    if (cb_app_start(xstrndup(path, slash - path), &argc, &argv)) return 1;
+    if (cb_app_start(dir, &argc, &argv)) return 1;
     return cb_main(argc, argv);
 }
 #endif
