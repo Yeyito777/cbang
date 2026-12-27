@@ -20,8 +20,9 @@ adapt() {
         cuda) sed '/^cc=/,/^# Frustum/d; /^if .*uname -s/,/^fi$/c\
 check_result -1' ;;
         crc) sed '/^# a program.s C files/,$d' ;;
-        # One kind of the generated cases has a C file beside it.
-        prove) sed '/SIZE=50/d; s/CC_plain=${CBANG_CC:-cc}/CC_plain=${CBANG_CC:-gcc.exe}/; s/:O0/:plain/g' ;;
+        # One kind of the generated cases has a C file beside it; and under Wine whoever
+        # reads a holder's output through a pipe waits for the desktop that came with it.
+        prove) sed '/SIZE=50/d; /prove_live/d; s/CC_plain=${CBANG_CC:-cc}/CC_plain=${CBANG_CC:-gcc.exe}/; s/:O0/:plain/g' ;;
         minmax) sed '/^# a program.s C files/,$d; s/^for cc in .* clang; do/for cc in "${CBANG_CC:-}"; do/' ;;
         pointers) sed "s/its memory holds pointers/upgrade is unavailable on Windows/" ;;
         gpu-backends) sed '/^    # Resume with/,$d'; echo done ;;
