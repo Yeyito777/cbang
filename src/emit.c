@@ -32,16 +32,23 @@ static void note_call(Func *fn) {
     PUSH(call_edges, ncall_edges, fn->index);
 }
 
-/* What a piece of a light build may need at file scope, by the name its C has
+/* What a separately compiled piece may need at file scope, by the name its C has
  * for it: a piece gets those whose names occur in it, and what they name. */
 typedef struct { const char *name, *text; int *needs, nneeds, scanned, piece; } Decl;
 static Decl *decls;
-static int ndecls;
+static int ndecls, local_headers;
+static char *uses_line;
 static NameMap decl_at;     /* name -> its index + 1 */
 static unsigned char decl_prefix[256][256];     /* most names in a body are locals, temporaries or C's own */
 
+static void begin_decls(void) {
+    ndecls = 0;
+    nmap_clear(&decl_at);
+    memset(decl_prefix, 0, sizeof decl_prefix);
+}
+
 static void decl(const char *name, const char *text) {
-    if (!light) return;
+    if (!light && !local_headers) return;
     Decl d = { .name = name, .text = xstrdup(text), .piece = -1 };
     PUSH(decls, ndecls, d);
     nmap_put(&decl_at, name, (void *)(intptr_t)ndecls);
@@ -60,10 +67,12 @@ static void named_in(const char *s, int **list, int *n) {
         const char *b = s;
         while (isalnum((unsigned char)*s) || *s == '_') s++;
         size_t len = (size_t)(s - b);
-        if (!decl_prefix[(unsigned char)b[0]][len > 1 ? (unsigned char)b[1] : 0] || len >= sizeof name) continue;
-        memcpy(name, b, len);
-        name[len] = 0;
-        int d = (int)(intptr_t)nmap_get(&decl_at, name) - 1;
+        if (!decl_prefix[(unsigned char)b[0]][len > 1 ? (unsigned char)b[1] : 0]) continue;
+        char *key = len < sizeof name ? name : xalloc(len + 1);
+        memcpy(key, b, len);
+        key[len] = 0;
+        int d = (int)(intptr_t)nmap_get(&decl_at, key) - 1;
+        if (key != name) free(key);
         if (d >= 0) PUSH(*list, *n, d);
     }
 }
@@ -156,6 +165,9 @@ static const char *fname(void) { return F->name; }
  * places, numbers and lines are names that the linker fills in, so that the C
  * of a function that did not change does not change either. */
 static const char *own_name(Func *f) { return f->is_migrate ? xfmt("mig_%s", cb_cname(f->mig_type)) : cb_cname(f->name); }
+/* A function named mig_T can coexist with a migration of T. cb_cname
+ * reserves cbm_ followed by a non-digit for names generated here. */
+static const char *line_name(Func *f) { return f->is_migrate ? xfmt("cbm_mig_%s", cb_cname(f->mig_type)) : cb_cname(f->name); }
 static const char *pool_of(StructDecl *sd) { return light ? xfmt("%s_%s", sd->is_old ? "po" : "pi", cb_cname(sd->name)) : xfmt("%d", sd->index); }
 static const char *vec_of(Type *t) {
     int i = t->storage - P->nstructs - 1;
@@ -172,7 +184,11 @@ static const char *state_decl(void) {
 }
 /* the statement that says where an Error was raised */
 static const char *raised(const char *code, int line) {
-    if (light) return xfmt("cb_raise_at(c, %s, &ln_%s, %d);", code, own_name(F), line - F->loc.line);
+    if (light) return xfmt("cb_raise_at(c, %s, &ln_%s, %d);", code, line_name(F), line - F->loc.line);
+    if (local_headers && calls_from >= 0) {
+        uses_line[calls_from] = 1;
+        return xfmt("cb_raise(c, %s, \"%s\", cb_line_%s + %d);", code, fname(), line_name(F), line - F->loc.line);
+    }
     return xfmt("cb_raise(c, %s, \"%s\", %d);", code, fname(), line);
 }
 
@@ -1314,6 +1330,9 @@ static void emit_struct(StructDecl *sd) {
     O("_Static_assert(sizeof(%s) <= %lldu, \"%s is larger than the checker counted\");\n", sname(sd), (long long)CB_MAX_TYPE_BYTES, sd->name);
     const char *pre = sd->is_old ? "O" : "S";
     decl(sname(sd) + strlen("struct "), one.p);
+    /* Struct initializers have separate scopes. A fresh build forked
+     * after a swap must not inherit the last function's label numbers. */
+    label = 0;
     size_t init_at = one.n;
     O("static void init_%s_%s(%s *p) {\n    memset(p, 0, sizeof *p);\n", pre, cb_cname(sd->name), sname(sd));
     for (int i = 0; i < sd->nfields; i++) {
@@ -1437,7 +1456,11 @@ static void emit_table(ConstDecl *cd, int whole) {
 static void emit_consts(int last) {
     for (int i = 0; i < P->nconsts; i++) {
         ConstDecl *cd = P->consts[i];
-        if (cd->table && (is_large(cd) || !last)) emit_table(cd, last || !is_large(cd));
+        if (cd->table && (is_large(cd) || !last)) {
+            size_t at = out->n;
+            emit_table(cd, last || !is_large(cd));
+            if (local_headers && !last) decl(xfmt("cbk_%s", cb_cname(cd->name)), out->p + at);
+        }
     }
 }
 
@@ -1456,9 +1479,11 @@ static void emit_schema(void) {
         if (P->nincs) tell(xfmt("cb_enum_%s", cb_cname(ed->name)), at);
         free(one.p);
     }
+    size_t enums_at = out->n;
     O("static const CbEnum cb_enums[] = {\n");
     for (int i = 0; i < P->nenums; i++) O("    { \"%s\", %d, cb_enum_%s },\n", P->enums[i]->name, P->enums[i]->n, cb_cname(P->enums[i]->name));
     O("    { 0, 0, 0 }\n};\n");
+    if (local_headers) decl("cb_enums", out->p + enums_at);
 }
 
 static void emit_tables(void) {
@@ -1757,6 +1782,28 @@ static void assign_units(Program *p, Buf *texts, int n, int units, int *unit_of)
         PUSH(runs, nruns, r);
         i = j;
     }
+    /* With many files, assigning by size makes a small edit reshuffle
+     * every piece. Hash the relative path, independent of checkout and
+     * order. A file larger than a piece still gets several pieces. */
+    if (local_headers && nruns >= 4 * units) {
+        int *used = xalloc((size_t)units * sizeof *used);
+        int part = 0;
+        for (int r = 0; r < nruns; r++) {
+            const char *file = loc_of(runs[r].from).file;
+            if (!file) file = "";
+            const char *rel = file, *next;
+            while ((next = strstr(rel, "/changeable/"))) rel = next + strlen("/changeable/");
+            const char *prev = r ? loc_of(runs[r - 1].from).file : NULL;
+            part = prev && !strcmp(prev, file) ? part + 1 : 0;
+            int k = (int)((fnv1a(rel, strlen(rel), FNV_SEED) + part) % (uint64_t)units);
+            if (runs[r].size) used[k] = 1;
+            for (int i = runs[r].from; i < runs[r].to; i++) unit_of[i] = k;
+        }
+        int filled = 0;
+        for (int k = 0; k < units; k++) if (used[k]) filled++;
+        free(used);
+        if (filled == units) { free(runs); return; }
+    }
     if (nruns > 1) qsort(runs, (size_t)nruns, sizeof *runs, cmp_run_size);
     size_t *fill = xalloc(sizeof *fill * (size_t)units);
     for (int r = 0; r < nruns; r++) {
@@ -1905,21 +1952,22 @@ static int can_split_id(Program *p) {
         Func *f = p->funcs[i];
         if (!f->is_extern && !f->is_export) continue;
         const char *name = f->c_name ? f->c_name : cinc_short(f->name);
-        if (!strcmp(name, "cb_module") || !strcmp(name, "cb_code_hash") ||
-            !strcmp(name, "cb_source_hash") || !strcmp(name, "cb_init_entry")) return 0;
+        if (!strncmp(name, "cb_line_", 8) || !strcmp(name, "cb_module") || !strcmp(name, "cb_code_hash") ||
+            !strcmp(name, "cb_source_hash") || !strcmp(name, "cb_from_hash") || !strcmp(name, "cb_init_entry")) return 0;
     }
     return 1;
 }
 
-/* The only two strings that change on every edit. In a large program
+/* Version strings, including the layout a live edit migrates from. In a large program
  * they can be compiled separately, leaving the library's tables alone.
  * Keep a function in each piece (the module getter here, the init wrapper
  * with the line numbers): clang can omit .su for a file of data alone. */
-static void emit_build_id(const char *code_hash, const char *source_hash) {
+static void emit_build_id(const char *code_hash, const char *source_hash, const char *from_hash) {
     O("CB_FN extern const CbModule cb_module;\n");
     O("const CbModule *cbang_module(void) { return &cb_module; }\n");
     O("CB_FN const char cb_code_hash[] = \"%s\";\n", code_hash);
     O("CB_FN const char cb_source_hash[] = \"%s\";\n", source_hash);
+    O("CB_FN const char cb_from_hash[] = \"%s%s\";\n", P->migration_v2 ? CB_MIG_V2 : "", from_hash ? from_hash : "");
 }
 
 /* the library's tables, and what the holder finds it by */
@@ -1978,13 +2026,14 @@ static void emit_module(Program *p, const char *code_hash, const char *source_ha
             O(by_pair(f) ? "int cbang_restore_v1(CbCtx *c, uint8_t *done) { CbR_b r = fn_cbang_restore(c); *done = r.v; return r.e; }\n"
                          : "int cbang_restore_v1(CbCtx *c, uint8_t *done) { return fn_cbang_restore(c, done); }\n");
     }
-    if (split_id) O("CB_FN extern const char cb_code_hash[], cb_source_hash[];\n");
+    if (split_id) O("CB_FN extern const char cb_code_hash[], cb_source_hash[], cb_from_hash[];\n");
     O("%s const CbModule cb_module = {\n", split_id ? "CB_FN" : "static");
     if (p->migration_v2) from_hash = xfmt(CB_MIG_V2 "%s", from_hash);
     O("    %s%s%s%s, ", p->wide_schema ? "CB_ABI_WIDE" : "CB_ABI", p->uses_unsafe ? " | CB_ABI_UNSAFE" : "", p->more_kinds ? " | CB_ABI_KINDS" : "", p->pointers ? " | CB_ABI_POINTERS" : "");
     if (split_id) O("cb_code_hash, cb_source_hash, ");
     else O("\"%s\", \"%s\", ", code_hash, source_hash);
-    O("\"%s\", \"%s\",\n", schema_hash, from_hash ? from_hash : "");
+    if (split_id) O("\"%s\", cb_from_hash,\n", schema_hash);
+    else O("\"%s\", \"%s\",\n", schema_hash, from_hash ? from_hash : "");
     O("    %d, cb_types, %d,\n", p->nstructs + 1 + p->nstorage, p->nstructs);
     O("    %d, cb_enums,\n", p->nenums);
     O("    %d,\n", p->ndepth);
@@ -2001,9 +2050,12 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     out = &b;
     P = p;
     light = 0;
+    local_headers = max_units > 1 && !p->nincs && p->nfuncs >= 1024 && can_split_id(p);
+    if (local_headers) begin_decls();
     emit_types(p);
     int n = p->nfuncs + p->nmigrates;
     size_t *sig_at = xalloc(sizeof *sig_at * (size_t)(n + 1)), *plain_at = xalloc(sizeof *plain_at * (size_t)(n + 1)), total = 0;
+    if (local_headers) uses_line = xalloc((size_t)(n + 1));
     Buf *plain = xalloc(sizeof *plain * (size_t)(n + 1)), *texts = emit_texts(p, sig_at, plain, plain_at);
     int *ncallees, **callees = list_callees(n, &ncallees);
 
@@ -2064,15 +2116,31 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
             if (used[call_edges[e]] && in[(size_t)k * (size_t)n + (size_t)call_edges[e]] && !small[call_edges[e + 1]] && unit_of[call_edges[e + 1]] != k)
                 external[call_edges[e + 1]] = 1;
 
+    /* A helper copied into many files must keep the same text when lines
+     * move above it. Only the error path needs the function's first line. */
+    if (local_headers) for (int i = 0; i < n; i++) {
+        if (!used[i]) uses_line[i] = 0;
+        if (!uses_line[i]) continue;
+        const char *name = xfmt("cb_line_%s", line_name(func_at(p, i)));
+        size_t at = b.n;
+        O("CB_FN extern const int32_t %s;\n", name);
+        decl(name, b.p + at);
+    }
     emit_consts(0);
     for (int i = 0; i < p->nfuncs; i++)
         if (p->funcs[i]->is_extern) {
             size_t at = b.n;
             emit_extern(p->funcs[i]);
+            if (local_headers && b.n > at) decl(extern_name(p->funcs[i]), b.p + at);
             if (p->nincs && b.n > at) tell(extern_name(p->funcs[i]), at);
         }
     for (int i = 0; i < n; i++)
-        if (external[i] && !(i < p->nfuncs && p->funcs[i]->is_extern)) { O("CB_FN "); emit_sig(i < p->nfuncs ? p->funcs[i] : p->migrates[i - p->nfuncs]); O(";\n"); }
+        if (external[i] && !func_at(p, i)->is_extern) {
+            Func *f = func_at(p, i);
+            size_t at = b.n;
+            O("CB_FN "); emit_sig(f); O(";\n");
+            if (local_headers) decl(f->is_migrate ? own_name(f) : xfmt("fn_%s", own_name(f)), b.p + at);
+        }
     for (int k = 0; k < units; k++) {
         char *ink = in + (size_t)k * (size_t)n;
         Buf piece = { 0 };
@@ -2119,7 +2187,14 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     emit_module(p, code_hash, source_hash, schema_hash, from_hash, split_id);
     if (split_id) {
         O("%s", CB_UNIT_MARK);
-        emit_build_id(code_hash, source_hash);
+        emit_build_id(code_hash, source_hash, from_hash);
+    }
+    if (local_headers) {
+        for (int i = 0; i < n; i++) if (uses_line[i]) {
+            Func *f = func_at(p, i);
+            O("CB_FN const int32_t cb_line_%s = %d;\n", line_name(f), f->loc.line);
+        }
+        free(uses_line);
     }
     return b.p;
 }
@@ -2173,7 +2248,7 @@ static void light_decls(Program *p, const char *small, int *line_at) {
             free(one.p);
             continue;
         }
-        const char *name = xfmt("ln_%s", own_name(f));
+        const char *name = xfmt("ln_%s", line_name(f));
         line_at[i] = ndecls;
         decl(name, xfmt("CB_FN extern const CbAt %s;\n", name));
         if (f->recursive && !f->is_migrate) {
@@ -2225,7 +2300,7 @@ static int cmp_func_place(const void *a, const void *b) {
 static const char *light_head = "#include \"rt.h\"\n\n#define CB_FN __attribute__((visibility(\"hidden\")))\n\n";
 
 /* C as a file of its own, with the declarations it needs */
-static char *light_file(Buf *body, int piece) {
+static char *piece_file(Buf *body, int piece) {
     Buf t = { 0 };
     buf_puts(&t, light_head);
     int *needs = NULL, nneeds = 0;
@@ -2237,15 +2312,24 @@ static char *light_file(Buf *body, int piece) {
     return t.p;
 }
 
+/* Keep the whole C on disk for inspection. When compiling it apart, use
+ * only the declarations the piece names. A new external function in one
+ * file then leaves the object files of unrelated callers alone. */
+char *cb_piece_file(const char *src, size_t n, int piece) {
+    if (!local_headers) return NULL;
+    Buf body = { 0 };
+    buf_putn(&body, src, n);
+    return piece_file(&body, piece);
+}
+
 /* The program's pieces, each a file of its own; the last has the library's tables. */
 char **cb_emit_light(Program *p, const char *code_hash, const char *source_hash, const char *schema_hash, const char *from_hash, int *npieces) {
     Buf b = { 0 };
     out = &b;
     P = p;
     light = 1;
-    ndecls = 0;
-    nmap_clear(&decl_at);
-    memset(decl_prefix, 0, sizeof decl_prefix);
+    local_headers = 0;
+    begin_decls();
     emit_types(p);
     int n = p->nfuncs + p->nmigrates;
     size_t *sig_at = xalloc(sizeof *sig_at * (size_t)(n + 1));
@@ -2309,7 +2393,7 @@ char **cb_emit_light(Program *p, const char *code_hash, const char *source_hash,
             O("%s", small[i] ? "static " : "CB_FN ");
             buf_putn(&body, texts[i].p + sig_at[i], texts[i].n - sig_at[i]);
         }
-        by_piece[k] = light_file(&body, k);
+        by_piece[k] = piece_file(&body, k);
     }
     out = &b;
     for (int k = 0; k < np; k++)
@@ -2323,7 +2407,7 @@ char **cb_emit_light(Program *p, const char *code_hash, const char *source_hash,
         out = &body;
         emit_table(p->consts[i], 1);
         out = &b;
-        pieces[nout++] = light_file(&body, np + i);
+        pieces[nout++] = piece_file(&body, np + i);
     }
     /* In a large program the layout, line numbers and build id change
      * independently. A small one saves more by starting just one compiler. */
@@ -2332,7 +2416,7 @@ char **cb_emit_light(Program *p, const char *code_hash, const char *source_hash,
         Buf id = { 0 }, lines = { 0 };
         out = &id;
         O("%s", light_head);
-        emit_build_id(code_hash, source_hash);
+        emit_build_id(code_hash, source_hash, from_hash);
         pieces[nout++] = id.p;
         out = &lines;
         O("%s", light_head);

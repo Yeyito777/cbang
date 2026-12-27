@@ -417,6 +417,9 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
 /* The same program as many small files of C of its own, the last of them with
  * the library's tables: a light build's (compile.c). */
 char **cb_emit_light(Program *p, const char *code_hash, const char *source_hash, const char *schema_hash, const char *from_hash, int *npieces);
+/* A standalone translation unit with only the declarations it needs,
+ * or NULL for a build using the shared header. */
+char *cb_piece_file(const char *src, size_t n, int piece);
 #define CB_UNIT_MARK "\n/*@cbang-unit@*/\n"
 Type *ty_prim(int kind);
 int cb_number_name(const char *name);  /* the kind of a number type that is not a keyword (long, uint...), or 0 */
@@ -425,6 +428,7 @@ const char *type_str(Type *t);
 long cb_stack_bound(Program *p, const char *su_text);
 
 /* ---------- driver ---------- */
+int cb_light_build(void);
 typedef struct {
     int ok;
     char code_hash[17];

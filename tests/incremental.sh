@@ -1,0 +1,125 @@
+#!/bin/sh
+# Project defaults, shared compiler capacity and cache stability on large builds.
+set -eu
+CB=${CBANG:-"$PWD/cbang"}
+t=$(mktemp -d "${TMPDIR:-/tmp}/cbang-incremental.XXXXXX")
+d=$t/game
+trap '"$CB" quit "$d" >/dev/null 2>&1 || :; rm -rf "$t"' EXIT
+fail() { echo "incremental: $*" >&2; exit 1; }
+wait_for_start() {
+    i=0
+    until "$CB" status "$d" >"$t/status" 2>/dev/null; do
+        i=$((i + 1))
+        if [ "$i" -gt 400 ] || ! kill -0 "$pid" 2>/dev/null; then cat "$t/out"; fail 'start'; fi
+        sleep .025
+    done
+}
+unset CBANG_LIGHT CBANG_PROFILE_CLOCK
+export CBANG_CACHE=$t/cache CBANG_NO_BACKGROUND_BUILD=1 CBANG_JOBS=4
+export REAL_CC=${CBANG_CC:-cc} CBANG_CC=$t/cc TRACK=$t
+cat > "$t/cc" <<'X'
+#!/bin/sh
+for arg do
+    if [ "$arg" = -c ]; then
+        if [ "${CBANG_TOTAL_JOBS:-}" = 1 ]; then
+            mkdir "$TRACK/busy" || exit 1
+            trap 'rmdir "$TRACK/busy"' EXIT
+        fi
+        echo "$*" >> "$TRACK/jobs"
+        break
+    fi
+done
+$REAL_CC "$@"
+X
+chmod +x "$t/cc"
+mkdir -p "$d/changeable"
+touch "$d/changeable/.cbang-light-tests"
+cat > "$d/changeable/main.cbang" <<'X'
+int n;
+void init() {}
+void tick() { n++; }
+X
+"$CB" check "$d" >/dev/null
+grep -q -- ' -O1 ' "$t/jobs" || fail 'check ignored marker'
+: > "$t/jobs"
+"$CB" "$d" --headless --paused >"$t/out" 2>&1 &
+pid=$!
+wait_for_start
+[ ! -s "$t/jobs" ] && grep -q 'light-edits=1' "$t/status" || fail 'start did not reuse check'
+sed 's/n++/n += 2/' "$d/changeable/main.cbang" > "$t/edit"
+mv "$t/edit" "$d/changeable/main.cbang"
+"$CB" apply "$d" --quick >/dev/null
+grep -q -- ' -O1 ' "$t/jobs" || fail 'apply lost the running choice'
+"$CB" quit "$d" >/dev/null
+wait "$pid"
+: > "$t/jobs"
+CBANG_PROFILE_CLOCK=1 "$CB" "$d" --headless --ticks 1 >/dev/null
+grep -q -- ' -O2 ' "$t/jobs" || fail 'profile was light'
+: > "$t/jobs"
+CBANG_LIGHT=0 "$CB" check "$d" >/dev/null
+"$CB" build "$d" >/dev/null
+[ ! -s "$t/jobs" ] || fail 'build or explicit choice disagrees with profile'
+
+# More than 1024 functions across many files, but only a few reachable.
+# An earlier line moves a helper copied into other pieces. Check its error.
+rm "$d/changeable/.cbang-light-tests"
+awk 'BEGIN { for (i=0; i<1024; i++) print "int unused_" i "() { return " i "; }" }' > "$d/changeable/unused.cbang"
+cat > "$d/changeable/data.cbang" <<'X'
+struct Leaf { int n = 8; }
+struct Node { Leaf leaves[4]; }
+Node nodes[4];
+int read_leaf(int i) { return try nodes[0].leaves[i].n; }
+X
+echo 'void init() {} void tick() { int n = 0;' > "$d/changeable/main.cbang"
+for i in $(seq 1 32); do
+    # Keep a real function in each piece. Clang drops stack reports
+    # for a file of nothing but unused copies of small static functions.
+    {
+        echo "int part$i(int x) { int y = 0;"
+        awk 'BEGIN { for (j = 0; j < 32; j++) print "y = try read_leaf(x);" }'
+        echo "return y + $i; }"
+    } > "$d/changeable/p$i.cbang"
+    echo "n += try part$i(1);" >> "$d/changeable/main.cbang"
+done
+echo 'print("total", n); try read_leaf(7); }' >> "$d/changeable/main.cbang"
+run() { "$CB" "$d" --headless --ticks 1 >"$t/log" 2>&1 || :; grep -q 'total 784' "$t/log" && grep 'OutOfBounds' "$t/log" || { cat "$t/log" >&2; fail 'bad output'; }; }
+: > "$t/jobs"
+first=$(run)
+[ "$(wc -l < "$t/jobs")" -eq 4 ] || fail 'expected four optimized pieces'
+: > "$t/jobs"
+{ echo; cat "$d/changeable/data.cbang"; } > "$t/edit"
+mv "$t/edit" "$d/changeable/data.cbang"
+second=$(run)
+[ "$first" != "$second" ] || fail 'stale error line'
+[ "$(wc -l < "$t/jobs")" -eq 1 ] || fail 'moving a helper recompiled its callers'
+
+# A migration and an ordinary function called mig_Leaf each need an error line.
+"$CB" "$d" --headless --paused >"$t/out" 2>&1 &
+pid=$!
+wait_for_start
+sed 's/int n = 8;/int n = 8; int extra;/' "$d/changeable/data.cbang" > "$t/edit"
+mv "$t/edit" "$d/changeable/data.cbang"
+sed 's/try read_leaf(7)/try mig_Leaf()/' "$d/changeable/main.cbang" > "$t/edit"
+mv "$t/edit" "$d/changeable/main.cbang"
+echo 'int mig_Leaf() { int i = 7; return try nodes[i].leaves[0].n; }' >> "$d/changeable/main.cbang"
+echo 'migrate Leaf(old, new) { new.extra = try 16 / old.n; }' > "$d/changeable/migrate.cbang"
+"$CB" apply "$d" --quick >/dev/null
+"$CB" step "$d" 1 >/dev/null
+"$CB" errors "$d" | grep -q 'in mig_Leaf at line' || fail 'lost ordinary function location'
+"$CB" quit "$d" >/dev/null
+wait "$pid"
+
+# No overlap even with different compilations and a four-way split.
+export CBANG_TOTAL_JOBS=1
+for i in 1 2; do
+    mkdir "$t/g$i"
+    cp -R "$d/changeable" "$t/g$i/"
+    echo "int extra$i;" >> "$t/g$i/changeable/main.cbang"
+done
+"$CB" build "$t/g1" >"$t/first" 2>&1 &
+one=$!
+"$CB" build "$t/g2" >"$t/second" 2>&1 &
+two=$!
+wait "$one" || { cat "$t/first"; fail 'first shared build'; }
+wait "$two" || { cat "$t/second"; fail 'second shared build'; }
+echo 'incremental builds passed'

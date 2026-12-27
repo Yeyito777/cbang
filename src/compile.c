@@ -58,6 +58,7 @@ typedef struct {
     char key[65];               /* its place among what was compiled before (cccache.c); "" for none */
     enum { CC_WAITS, CC_RUNS, CC_DONE, CC_FAILED } state;
     pid_t pid;
+    int slot;
 } CcJob;
 
 /* With cb_cc_group set, all that run at one time share a process group, the
@@ -90,9 +91,13 @@ static void begin_cc(CcJob *job, pid_t *group) {
         if (cb_cache_lock(job->key)) return;
         if (!cb_cache_get(job->key, job->o, job->su)) { cb_cache_unlock(job->key); job->state = CC_DONE; return; }
     }
+    if (job->o && (job->slot = cb_cache_slot()) < 0) {
+        if (job->key[0]) cb_cache_unlock(job->key);
+        return;
+    }
     job->state = CC_RUNS;
     if (!job->text.n || !write_file(job->c, job->text.p, job->text.n)) job->pid = start_cc(job, group);
-    if (!job->pid) { job->state = CC_FAILED; if (job->key[0]) cb_cache_unlock(job->key); }
+    if (!job->pid) { cb_cache_release(job->slot); job->state = CC_FAILED; if (job->key[0]) cb_cache_unlock(job->key); }
 }
 
 /* Compiles all that is not compiled yet, `most` at once. */
@@ -100,11 +105,13 @@ static int run_cc_jobs(CcJob *jobs, int n, int most) {
     pid_t group = 0;
     int running = 0, failed = -1;
     for (;;) {
-        int waiting = 0, news = 0;
+        int waiting = 0, news = 0, full = 0;
         for (int i = 0; i < n; i++) {
             CcJob *job = &jobs[i];
-            if (job->state == CC_WAITS && failed < 0 && running < most) {
+            if (job->state == CC_WAITS && failed < 0 && !full && running < most) {
+                job->slot = 0;
                 begin_cc(job, &group);
+                full = job->slot < 0;
                 if (job->state == CC_RUNS) running++;
                 if (job->state != CC_WAITS) news = 1;
             } else if (job->state == CC_RUNS) {
@@ -112,6 +119,7 @@ static int run_cc_jobs(CcJob *jobs, int n, int most) {
                 pid_t r = waitpid(job->pid, &st, WNOHANG);
                 if (!r || (r < 0 && errno == EINTR)) continue;
                 news = 1;
+                cb_cache_release(job->slot);
                 job->state = r > 0 && WIFEXITED(st) && !WEXITSTATUS(st) ? CC_DONE : CC_FAILED;
                 if (job->key[0]) {
                     if (job->state == CC_DONE) cb_cache_put(job->key, job->o, job->su);
@@ -223,11 +231,11 @@ static int split_units(const char *src, Span *head, Span **out) {
  * Its C is in many small pieces that name only what they use (cb_emit_light),
  * so that most are found compiled already, and is compiled with -O1. It does
  * the same as any build, more slowly, and has a hash of its own. */
-static int light_build(void) {
+int cb_light_build(void) {
     const char *env = getenv("CBANG_LIGHT");
     return env && *env && strcmp(env, "0");
 }
-static uint64_t build_kind(uint64_t h) { return light_build() ? fnv1a("light", 5, h) : h; }
+static uint64_t build_kind(uint64_t h) { return cb_light_build() ? fnv1a("light", 5, h) : h; }
 
 static const char *meta_get(const char *meta, const char *key, char *out, size_t n) {
     out[0] = 0;
@@ -499,7 +507,7 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
     }
 
     size_t unit_min;
-    int jobs = cc_jobs(&unit_min), retry_whole, light = light_build() && !p->nincs;      /* C's headers are read once for a whole file */
+    int jobs = cc_jobs(&unit_min), retry_whole, light = cb_light_build() && !p->nincs;      /* C's headers are read once for a whole file */
     char *c_link = "", *notes = NULL;
     /* Compiled in pieces, a function inlined in one file can be left out of line
      * (it is called from another piece), and the stack bound counts its frame
@@ -510,7 +518,13 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
 again:
     retry_whole = 0;
     const char *cc = getenv("CBANG_CC");
-    if (!cc) cc = "cc";
+    if (!cc) {
+        /* A personal compiler wrapper can distribute generated C without
+         * changing the compiler on other machines or in the program. */
+        const char *home = getenv("HOME");
+        cc = !cfiles && home && *home == '/' && !access(xfmt("%s/.config/cbang/cc", home), X_OK)
+             ? "\"$HOME/.config/cbang/cc\"" : "cc";
+    }
     /* the compiler's own files are this process's: two builds of one version at once (a start and
      * `cbang build`) each make their own, and the library is moved into place whole */
     const char *me = process_name();
@@ -541,11 +555,19 @@ again:
             cj[0].c = c_path;
             head = (Span){ c_src, strlen(c_src) };
         } else {
-            bad |= write_file(head_path, head.p, head.n);
             for (int k = 0; k < nobj; k++) {
-                buf_printf(&cj[k].text, "#include \"%s.%s.h\"\n", res->code_hash, me);
-                buf_putn(&cj[k].text, pcs[k].p, pcs[k].n);
+                char *piece = cb_piece_file(pcs[k].p, pcs[k].n, k);
+                if (piece) {
+                    cj[k].text = (Buf){ .p = piece, .n = strlen(piece) };
+                    head = (Span){ 0 };
+                } else {
+                    if (!k) bad |= write_file(head_path, head.p, head.n);
+                    buf_printf(&cj[k].text, "#include \"%s.%s.h\"\n", res->code_hash, me);
+                    buf_putn(&cj[k].text, pcs[k].p, pcs[k].n);
+                }
             }
+            free(pcs);
+            if (!head.p) free(c_src);
         }
     }
     if (cfiles && !*c_link) {
@@ -584,7 +606,9 @@ again:
         cb_sha_end(&sha, u->key);
     }
     if (bad) diag(none, "cannot write into %s", bin);
-    if (!bad) bad = run_cc_jobs(cj, nobj, jobs);
+    int parallel = jobs;
+    if (light && !getenv("CBANG_JOBS") && jobs > 1) parallel = (jobs + 1) / 2;
+    if (!bad) bad = run_cc_jobs(cj, nobj, parallel);
     if (!bad) {
         Buf objs = { 0 };
         buf_puts(&objs, "");

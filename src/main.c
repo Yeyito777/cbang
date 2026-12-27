@@ -81,7 +81,16 @@ static int key_code(const char *s) {
     return *s && !*end && v >= 0 && v < CBK_COUNT ? (int)v : -1;
 }
 
-static int running_migration_v2, running_same, running_prewarm;
+/* A program can opt into light checks and headless tests. Never take the
+ * choice away from an explicit CBANG_LIGHT or a profiling run. Set it
+ * before spawning the compiler so startup and its cache agree. */
+static void test_build(const char *dir) {
+    if (!getenv("CBANG_LIGHT") && !getenv("CBANG_PROFILE_CLOCK") &&
+        file_exists(xfmt("%s/changeable/.cbang-light-tests", dir)))
+        setenv("CBANG_LIGHT", "1", 0);
+}
+
+static int running_migration_v2, running_same, running_prewarm, running_light;
 static int running_floor = 5;       /* what the running game's holder offers; holders older than level 6 do not say */
 
 static int running_version(const char *dir, char lib[17], char source[17], char schema[17], char assets[17]) {
@@ -90,6 +99,7 @@ static int running_version(const char *dir, char lib[17], char source[17], char 
     char *l = strstr(reply, "code="), *c = strstr(reply, "source="), *s = strstr(reply, "schema="), *a = strstr(reply, "assets="), *f = strstr(reply, "floor=");
     if (!l || !c || !s || !a) return 0;
     snprintf(lib, 17, "%.16s", l + 5);
+    running_light = strstr(reply, " light-edits=1") != NULL;
     running_prewarm = strstr(reply, " prewarm=1") != NULL;
     running_migration_v2 = strstr(reply, " migration=2") != NULL;
     running_same = strstr(reply, " migrates-same=1") != NULL;
@@ -229,18 +239,22 @@ static int cmd_apply(const char *arg, int check_only, int quick) {
     int numbers[CB_MAX_COPIES], number, n = 0, failed = 0;
     const char *dir = cb_plain_dir(arg, &number);
     int copies = number ? 1 : cb_copies(dir, numbers, CB_MAX_COPIES);
+    int all_light = 1;
     if (number) numbers[0] = number;
     for (int i = 0; i < copies; i++) {
         Running *r = &run[n];
         r->dir = numbers[i] == 1 ? dir : xfmt("%s@%d", dir, numbers[i]);
         r->who = copies > 1 ? xfmt("%s@%d: ", dir, numbers[i]) : "";
         if (!running_version(r->dir, r->lib, r->code, r->schema, r->assets) || cb_client(r->dir, "schema", 1, &r->layout)) continue;
+        all_light &= running_light;
         r->floor = running_floor;
         r->migration = running_migration_v2;
         r->migrates_same = running_same;
         r->prewarm = running_prewarm;
         r->built_as = n++;
     }
+    if (check_only || !n) test_build(dir);
+    else if (all_light) setenv("CBANG_LIGHT", "1", 0);
     if (check_only || !n) {
         Running *r = n ? &run[0] : NULL;
         CompileResult res;
@@ -687,5 +701,6 @@ int main(int argc, char **argv) {
 #ifdef __APPLE__
     if (!o.headless) be_an_app(argc, argv);
 #endif
+    if (o.headless && !o.terminal) test_build(dir);
     return cb_run(dir, &o);
 }
