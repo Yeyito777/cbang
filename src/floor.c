@@ -3139,7 +3139,14 @@ void floor_after_tick(int patient) {
     desk_after_tick();
 }
 
-void floor_shutdown(void) {
+void floor_shutdown(int exiting) {
+    /* The game and its pending writes have finished. The driver may
+     * still be compiling, but the window no longer answers input. */
+#ifdef CB_SDL
+    if (exiting && !headless && win) SDL_HideWindow(win);
+#else
+    (void)exiting;
+#endif
     desk_shutdown();
 #ifdef CB_NATIVE_GPU
     movie_shutdown();

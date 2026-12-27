@@ -2908,7 +2908,7 @@ int cb_run(const char *dir, RunOpts *o) {
             fprintf(stderr, "cbang: cannot start the game thread\n");
             close(srv);
             unlink(sock_path);
-            floor_shutdown();
+            floor_shutdown(0);
             return 1;
         }
         pthread_join(game, NULL);
@@ -2926,7 +2926,7 @@ int cb_run(const char *dir, RunOpts *o) {
         if (boot_state != 1) {
             close(srv);
             if (report_fd < 0 && !retired) unlink(sock_path);
-            floor_shutdown();
+            floor_shutdown(0);
             return boot_state == 2;
         }
     }
@@ -2940,7 +2940,7 @@ int cb_run(const char *dir, RunOpts *o) {
     pty_shutdown();
     term_shutdown();
     decode_shutdown();
-    floor_shutdown();
+    floor_shutdown(!retired && report_fd < 0);
     if (!run_opts->quiet) fprintf(stderr, "cbang: stopped at tick %ld\n", tick_no);
     spare_ended(exit_code);
     return exit_code;

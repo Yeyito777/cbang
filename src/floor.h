@@ -35,7 +35,7 @@ void cb_refreshed(void);                /* the display refreshed (holder.c) */
 void cb_pictured(void);                 /* a picture of the program's own is on the window (holder.c) */
 void floor_window_stats(Buf *b, double frame);
 void floor_window_stats_reset(void);
-void floor_shutdown(void);
+void floor_shutdown(int exiting);
 void floor_restart(void);
 void floor_set_key(int code, int down);
 void floor_set_mouse(float x, float y);
