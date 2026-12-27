@@ -578,6 +578,7 @@ char *cf_memory(CUnit *unit, const CEmit *opt) {
     }
     for (int i = 0; i < nneed; i++) if (need[i]->fnbody < 0) edit_decl(need[i], 1);
     Buf b = { 0 };
+    if (u->neon) buf_puts(&b, "#pragma " CF_NEON "\n");
     buf_puts(&b, "#pragma GCC visibility push(hidden)\n");
     int pack = 0;
     for (int i = 0; i < nneed; i++) {
@@ -646,6 +647,7 @@ static void sig(Buf *b, CTy *t, int in) {
     case K_UINT128: buf_puts(b, "u16"); return;
     case K_F16: buf_puts(b, "f2"); return;
     case K_BF16: buf_puts(b, "b2"); return;
+    case K_MFP8: buf_puts(b, "f1"); return;
     case K_FLOAT: buf_puts(b, "f4"); return;
     case K_DOUBLE: buf_puts(b, "f8"); return;
     case K_LDOUBLE: buf_puts(b, sizeof(long double) == 8 ? "f8" : "f16"); return;

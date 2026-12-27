@@ -816,4 +816,41 @@ same "5 0 -1 237
 -896199
 5 8" "$("$CB" --main "$d/s.c" "$d" 2>"$d/err" || cat "$d/err")"
 
+# arm_neon.h declares groups of vectors by pragma with gcc, as structs
+# with clang. A C file needs the same types in its separate memory file.
+if [ "$(uname -m)" = aarch64 ]; then
+    clear
+    echo 'int update(unsigned char x);' > "$src/neon.h"
+    cat > "$src/neon.c" <<'C'
+#include <arm_neon.h>
+#include "neon.h"
+static uint8x16x2_t state;
+int update(unsigned char x) {
+    state.val[1] = vdupq_n_u8(x);
+    state.val[0] = vqaddq_u8(state.val[0], state.val[1]);
+    return vmaxvq_u8(state.val[0]);
+}
+C
+    cat > "$src/main.cbang" <<'C'
+include "neon.h";
+include "arm_neon.h";
+unsafe uint8x16_t mix(uint8x16_t a, uint8x16_t b) { return vqaddq_u8(vaddq_u8(a, b), b); }
+unsafe void sample(byte* dst, byte a, byte b) {
+    uint8x16x2_t pair;
+    pair.val[0] = vdupq_n_u8(a);
+    pair.val[1] = vdupq_n_u8(b);
+    vst1q_u8(dst, mix(pair.val[0], pair.val[1]));
+}
+void init() {
+    byte data[34];
+    unsafe { sample(&data[1], 145, 90); sample(&data[17], 221, 62); }
+    print(data[0], data[16], data[17], data[32], data[33]);
+}
+void tick() { unsafe { print(update(141), sizeof(uint8x16x2_t)); } }
+C
+    "$CB" "$d" --headless --allow unsafe --ticks 2 >"$d/out" 2>"$d/err" || { cat "$d/err"; exit 1; }
+    same "0 255 89 89 0
+141 32
+255 32" "$(cat "$d/out")"
+fi
 echo 'C headers passed'

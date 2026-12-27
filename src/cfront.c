@@ -160,7 +160,8 @@ static void lex(void) {
             if (!strncmp(q, "pragma", 6)) {
                 q += 6;
                 while (q < e && *q == ' ') q++;
-                if (!strncmp(q, "weak ", 5)) {
+                if (!strncmp(q, CF_NEON, sizeof CF_NEON - 1)) u->neon = 1;
+                else if (!strncmp(q, "weak ", 5)) {
                     q += 5;
                     while (q < e && *q == ' ') q++;
                     const char *w = q;
@@ -302,7 +303,7 @@ static int ty_const(const CTy *t) { while (t->kind == K_ARRAY) t = t->base; retu
 
 static const char *kind_words[] = { "?", "void", "bool", "char", "signed char", "unsigned char", "short", "unsigned short", "int", "unsigned", "long",
     "unsigned long", "long long", "unsigned long long", "__int128", "unsigned __int128", "enum", "float", "double", "long double", "_Float16", "__bf16", "_Float128",
-    "_Complex", "*", "[]", "()", "struct", "union", "vector", "va_list" };
+    "__mfp8", "_Complex", "*", "[]", "()", "struct", "union", "vector", "va_list" };
 const char *cf_type(const CTy *t) {
     const char *q = t->qual & Q_CONST ? "const " : "";
     if (is_rec(t) || t->kind == K_ENUM) {
@@ -324,7 +325,7 @@ const char *cf_type(const CTy *t) {
 int cf_alignof(CTy *t);
 static int nat_align(CTy *t) {
     switch (t->kind) {
-    case K_VOID: case K_FUNC: case K_BOOL: case K_CHAR: case K_SCHAR: case K_UCHAR: return 1;
+    case K_VOID: case K_FUNC: case K_BOOL: case K_CHAR: case K_SCHAR: case K_UCHAR: case K_MFP8: return 1;
     case K_SHORT: case K_USHORT: case K_F16: case K_BF16: return 2;
     case K_INT: case K_UINT: case K_FLOAT: return 4;
     case K_LONG: case K_ULONG: case K_LLONG: case K_ULLONG: case K_DOUBLE: case K_PTR: return 8;
@@ -345,7 +346,7 @@ int64_t cf_sizeof(CTy *t) {
     int64_t n;
     switch (t->kind) {
     case K_VOID: case K_FUNC: return 1;
-    case K_BOOL: case K_CHAR: case K_SCHAR: case K_UCHAR: return 1;
+    case K_BOOL: case K_CHAR: case K_SCHAR: case K_UCHAR: case K_MFP8: return 1;
     case K_SHORT: case K_USHORT: case K_F16: case K_BF16: return 2;
     case K_INT: case K_UINT: case K_FLOAT: return 4;
     case K_LONG: case K_ULONG: case K_LLONG: case K_ULLONG: case K_DOUBLE: case K_PTR: return 8;
@@ -2670,18 +2671,59 @@ CId *cf_id(const char *s) { return intern(cf_fmt("%s", s), (int)strlen(s)); }
 CTy *cf_bytes(int64_t n) { CTy *t = mk(K_ARRAY, B(K_UCHAR)); t->len = n; return t; }
 
 #ifdef __aarch64__
+/* GCC's arm_neon.h has a pragma that declares the groups of vectors
+ * without putting them in the preprocessed C. clang writes the structs. */
+static void arm_group(const char *name, CTy *v, int count) {
+    CTag *g = new_tag(K_STRUCT, NULL, 0);
+    g->complete = g->sys = 1;
+    g->tydef = declare(cf_id(name), S_TYPEDEF, ST_TYPEDEF, tag_type(g), 0);
+    CTy *a = mk(K_ARRAY, v);
+    a->len = count;
+    CField f = { .name = cf_id("val"), .ty = a, .width = -1 };
+    PUSH(g->f, g->nf, f);
+    g->index = u->ntags;
+    PUSH(u->tags, u->ntags, g);
+}
+
 /* glibc's math.h declares vector functions even for a file that only uses
  * ordinary arithmetic. gcc knows these NEON types without a typedef. The
  * SVE types have no size and only occur in prototypes here. */
 static void arm_types(void) {
-    CTy *f = mk(K_VECTOR, B(K_FLOAT)), *d = mk(K_VECTOR, B(K_DOUBLE));
-    f->len = 4;
-    d->len = 2;
-    declare(cf_id("__Float32x4_t"), S_TYPEDEF, ST_TYPEDEF, f, 0);
-    declare(cf_id("__Float64x2_t"), S_TYPEDEF, ST_TYPEDEF, d, 0);
     declare(cf_id("__SVFloat32_t"), S_TYPEDEF, ST_TYPEDEF, B(K_UNK), 0);
     declare(cf_id("__SVFloat64_t"), S_TYPEDEF, ST_TYPEDEF, B(K_UNK), 0);
     declare(cf_id("__SVBool_t"), S_TYPEDEF, ST_TYPEDEF, B(K_UNK), 0);
+    declare(cf_id("__fp16"), S_TYPEDEF, ST_TYPEDEF, B(K_F16), 0);
+    declare(cf_id("__mfp8"), S_TYPEDEF, ST_TYPEDEF, B(K_MFP8), 0);
+
+    if (!u->neon) {
+        CTy *f = mk(K_VECTOR, B(K_FLOAT)), *d = mk(K_VECTOR, B(K_DOUBLE));
+        f->len = 4;
+        d->len = 2;
+        declare(cf_id("__Float32x4_t"), S_TYPEDEF, ST_TYPEDEF, f, 0);
+        declare(cf_id("__Float64x2_t"), S_TYPEDEF, ST_TYPEDEF, d, 0);
+        return;
+    }
+    static const struct { const char *name; int kind; const char *mode; } types[] = {
+        { "Int8", K_SCHAR, "qi" }, { "Int16", K_SHORT, "hi" }, { "Int32", K_INT, "si" }, { "Int64", K_LONG, "di" },
+        { "Uint8", K_UCHAR }, { "Uint16", K_USHORT }, { "Uint32", K_UINT }, { "Uint64", K_ULONG },
+        { "Float16", K_F16, "hf" }, { "Float32", K_FLOAT, "sf" }, { "Float64", K_DOUBLE, "df" }, { "Bfloat16", K_BF16, "bf" },
+        { "Poly8", K_UCHAR }, { "Poly16", K_USHORT }, { "Poly64", K_ULONG }, { "Mfloat8", K_MFP8 }
+    };
+    declare(cf_id("__Poly128_t"), S_TYPEDEF, ST_TYPEDEF, B(K_UINT128), 0);
+    for (size_t i = 0; i < sizeof types / sizeof *types; i++) {
+        const char *name = types[i].name;
+        CTy *base = B(types[i].kind);
+        if (types[i].mode) declare(cf_id(cf_fmt("__builtin_aarch64_simd_%s", types[i].mode)), S_TYPEDEF, ST_TYPEDEF, base, 0);
+        if (*name == 'P') declare(cf_id(cf_fmt("__%s_t", name)), S_TYPEDEF, ST_TYPEDEF, base, 0);
+        for (int bytes = 8; bytes <= 16; bytes += 8) {
+            int lanes = bytes / cf_sizeof(base);
+            CTy *v = mk(K_VECTOR, base);
+            v->len = lanes;
+            declare(cf_id(cf_fmt("__%sx%d_t", name, lanes)), S_TYPEDEF, ST_TYPEDEF, v, 0);
+            for (int count = 2; count <= 4; count++)
+                arm_group(cf_fmt("%c%sx%dx%d_t", tolower(*name), name + 1, lanes, count), v, count);
+        }
+    }
 }
 #endif
 
