@@ -2279,7 +2279,7 @@ start "$d" && {
         # Halfway gives 127.5 in each channel. Vulkan drivers round either way.
         has "a 3D texture: blended between slices" "$(pixel "$d/s.ppm" 40 8)" "12[78] 0 12[78]"
         has "a 3D texture of bytes, filled whole" "$(pixel "$d/s.ppm" 8 24)" "170 0 0"
-        has "a 3D texture of floats" "$(pixel "$d/s.ppm" 24 24)" "128 255 0"
+        has "a 3D texture of floats" "$(pixel "$d/s.ppm" 24 24)" "^12[78] 255 0$"
     else
         echo "    (no GPU: 3D texture checks skipped)"
     fi
@@ -2473,7 +2473,7 @@ start "$d" && {
         out=$("$CB" apply "$d" 2>&1)
         "$CB" step "$d" 3 >/dev/null
         "$CB" shot "$d" "$d/c.ppm" >/dev/null
-        has "a new shader file is in use" "$(pixel "$d/c.ppm" 400 300)" "128 0 0"
+        has "a new shader file is in use" "$(pixel "$d/c.ppm" 400 300)" "^12[78] 0 0$"
         has "and was compiled ahead too" "$("$CB" gpu "$d")" "2 changed shader files were compiled ahead"
         # a shader that does not compile is not counted, and changes nothing
         echo "this is not a shader" > "$d/changeable/assets/fill.wgsl"
