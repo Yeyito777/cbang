@@ -385,6 +385,8 @@ static const Builtin builtins[] = {
     { "file_space", "l", NULL, "file_space", 1, 37 },
     { "window_fullscreen", "vb", NULL, "window_fullscreen", 0, 37 },
     { "window_is_fullscreen", "b", NULL, "window_is_fullscreen", 0, 37 },
+    { "file_lock_at", "bis", NULL, "file_lock_at", 1, 38 },
+    { "file_unlock_at", "vi", NULL, "file_unlock_at", 1, 38 },
     { NULL, NULL, NULL }
 };
 

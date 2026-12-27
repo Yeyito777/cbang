@@ -920,22 +920,24 @@ static int h_file_remove(CbCtx *c, CbSlice name) {
     return 0;
 }
 
-/* A program can hold one advisory lock. Keep its descriptor here across
- * code changes. The file stays in place even after its owner has gone. */
-static int held_fd = -1;
-static char held_name[256];
+/* Independent advisory locks, kept across code changes. The original
+ * file_lock and file_unlock always use slot zero. */
+static int held_fd[2] = { -1, -1 };
+static char held_name[2][256];
 
-static void release_file(void) {
-    if (held_fd >= 0) close(held_fd);
-    held_fd = -1;
+static void release_file(int slot) {
+    if (held_fd[slot] >= 0) close(held_fd[slot]);
+    held_fd[slot] = -1;
 }
 
-static int h_file_lock(CbCtx *c, CbSlice name, int32_t *out) {
+static int h_file_lock_at(CbCtx *c, int32_t slot, CbSlice name, int32_t *out) {
     if (cb_restoring()) return CB_E_BUSY;
+    if (slot < 0 || slot > 1) return CB_E_BOUNDS;
     char rel[256], path[2048];
     if (!take_name(name, rel)) return CB_E_BADNAME;
     c->budget -= 100;
-    if (held_fd >= 0) { *out = !strcmp(rel, held_name); return 0; }
+    if (held_fd[slot] >= 0) { *out = !strcmp(rel, held_name[slot]); return 0; }
+    if (held_fd[1 - slot] >= 0 && !strcmp(rel, held_name[1 - slot])) { *out = 0; return 0; }
     if (snprintf(path, sizeof path, "%s/data/%s", prog_dir, rel) >= (int)sizeof path) return CB_E_BADNAME;
     later_settle();
     make_parents(path, strlen(prog_dir));
@@ -956,19 +958,26 @@ static int h_file_lock(CbCtx *c, CbSlice name, int32_t *out) {
         if (err == ENOLCK || err == EOPNOTSUPP || err == ENOTSUP || err == ENOSYS) return CB_E_NOTALLOWED;
         return CB_E_IO;
     }
-    held_fd = fd;
-    strcpy(held_name, rel);
+    held_fd[slot] = fd;
+    strcpy(held_name[slot], rel);
     *out = 1;
     return 0;
 }
 
-static int h_file_unlock(CbCtx *c) {
+static int h_file_unlock_at(CbCtx *c, int32_t slot) {
     if (cb_restoring()) return CB_E_BUSY;
+    if (slot < 0 || slot > 1) return CB_E_BOUNDS;
     c->budget -= 100;
     later_settle();
-    release_file();
+    release_file(slot);
     return 0;
 }
+
+static int h_file_lock(CbCtx *c, CbSlice name, int32_t *out) {
+    return h_file_lock_at(c, 0, name, out);
+}
+
+static int h_file_unlock(CbCtx *c) { return h_file_unlock_at(c, 0); }
 
 /* ticks per second this program is run at; 0 if it runs as fast as it can */
 static int tick_hz;
@@ -2650,7 +2659,8 @@ static void do_restart(void) {
     __atomic_store_n(&want_restart, 0, __ATOMIC_RELAXED);
     if (cfiles_stay) { fprintf(stderr, "cbang: restart() does nothing in a program with C files: their memory cannot be made new\n"); return; }
     if (fresh_memory()) { fprintf(stderr, "cbang: no memory to restart %s in; it carries on as it was\n", prog_dir); return; }
-    release_file();
+    release_file(0);
+    release_file(1);
     islands_reset(NULL);
     net_restart();
     pty_shutdown();
@@ -2680,6 +2690,8 @@ static void fill_host(void) {
     host.file_space = h_file_space;
     host.file_lock = h_file_lock;
     host.file_unlock = h_file_unlock;
+    host.file_lock_at = h_file_lock_at;
+    host.file_unlock_at = h_file_unlock_at;
     host.tick_rate = h_tick_rate;
     host.source_write = h_source_write;
     host.source_read = h_source_read;
@@ -2910,7 +2922,8 @@ int cb_run(const char *dir, RunOpts *o) {
     swap_poll(1);
     close(srv);
     later_settle();
-    release_file();
+    release_file(0);
+    release_file(1);
     if (report_fd < 0 && !retired) unlink(sock_path);
     net_shutdown();
     pty_shutdown();

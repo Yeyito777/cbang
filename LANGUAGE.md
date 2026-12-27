@@ -1096,8 +1096,10 @@ void tick() {
 | `file_remove(name)` | *can fail.* Delete the file; `NotFound` if there is none |
 | `file_size(name)` | *can fail.* |
 | `file_space()` | *can fail.* Bytes available to this user on the volume holding `data/`, as a `long`. Before the directory exists this checks the program directory. This number can change immediately. A write can still fail. |
-| `file_lock(name)` | *can fail.* Try to hold an exclusive advisory lock on a plain file in a writable directory. Creates the file if needed. Returns `false` immediately if another process holds it or this program holds a different lock. Repeating the same name returns `true`. A filesystem without locking reports `NotAllowed`. Read-only paths and permission failures report `IoError`. Use a dedicated file and never replace or remove it. The lock survives live changes and ends on restart or process exit, including a crash. |
-| `file_unlock()` | *can fail.* Drop the lock after pending writes finish. Safe if no lock is held. |
+| `file_lock(name)` | *can fail.* Try to hold an exclusive advisory lock on a plain file in a writable directory. Creates the file if needed. Returns `false` immediately if another process holds it or this program holds a different lock in slot 0. Repeating the same name returns `true`. A filesystem without locking reports `NotAllowed`. Read-only paths and permission failures report `IoError`. Use a dedicated file and never replace or remove it. The lock survives live changes and ends on restart or process exit, including a crash. |
+| `file_unlock()` | *can fail.* Drop the lock in slot 0 after pending writes finish. Safe if no lock is held. |
+| `file_lock_at(slot, name)` | *can fail.* As `file_lock` in slot 0 or 1. Each can hold one file. A name held in the other slot returns `false`. Use dedicated lock files. Other slot numbers give `OutOfBounds`. Requires floor 38. |
+| `file_unlock_at(slot)` | *can fail.* As `file_unlock` for the given slot. The other lock stays held. Requires floor 38. |
 | `file_names(dst)` | the names of all there are, in subdirectories too, one on each line and in no order. Returns the length of the whole list: if that is more than `dst` holds, only the names that fit are in it |
 
 Names use letters, digits, `.`, `_`, `-` and `/` for subdirectories; anything

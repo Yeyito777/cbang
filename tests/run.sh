@@ -349,6 +349,12 @@ X
 par_reject "parallel: drawing is shared" "writes the screen" <<'X'
 void tick() { parallel for (Body@ b in Body) { rect(0, 0, 1, 1, 0); } }
 X
+par_reject "parallel: lock slots are shared" "writes the data files" <<'X'
+void tick() { parallel for (Body@ b in Body) { try file_lock_at(1, "x"); } }
+X
+par_reject "parallel: unlocking a slot is shared" "writes the data files" <<'X'
+void tick() { parallel for (Body@ b in Body) { try file_unlock_at(1); } }
+X
 par_reject "parallel: new changes the pool" "the set of live Body objects" <<'X'
 void tick() { parallel for (Body@ b in Body) { Body@ c = try new Body; } }
 X
@@ -1137,6 +1143,73 @@ start "$d" && {
     has "lock released on restart" "$("$CB" "$other" --headless --ticks 1)" "held true true"
     "$CB" quit "$d" >/dev/null
 }
+
+# A short second lock does not release the first. Holders share data here,
+# so we can probe the operating system lock after each change.
+d=$(mkprog slots)
+other=$(mkprog slots-try)
+mkdir "$d/data"
+ln -s "$d/data" "$other/data"
+cat > "$d/changeable/main.cbang" <<'X'
+int ticks;
+void init() {}
+void tick() {
+    ticks += 1;
+    if (ticks == 1) {
+        file_lock_at(-1, "a") catch (e) { print("low", e); }
+        file_unlock_at(2) catch (e) { print("high", e); }
+        print("primary", try file_lock("a"), try file_lock_at(0, "a"), try file_lock_at(0, "b"));
+        print("secondary", try file_lock_at(1, "a"), try file_lock_at(1, "b"), try file_lock_at(1, "b"));
+    } else if (ticks == 2) {
+        try file_unlock_at(1);
+        try file_unlock_at(1);
+    } else if (ticks == 3) {
+        try file_lock_at(1, "b");
+        try file_unlock();
+    } else {
+        try file_lock_at(0, "a");
+        restart();
+    }
+}
+X
+cat > "$other/changeable/main.cbang" <<'X'
+void init() {}
+void tick() { print("probe", try file_lock("a"), try file_lock_at(1, "b")); }
+X
+start "$d" && {
+    "$CB" step "$d" 1 >/dev/null
+    out=$(cat "$d/out.txt")
+    has "negative slot" "$out" "low OutOfBounds"
+    has "absent slot" "$out" "high OutOfBounds"
+    has "slot 0 aliases file_lock" "$out" "primary true true false"
+    has "distinct files in two slots" "$out" "secondary false true true"
+    echo 'int more;' >> "$d/changeable/main.cbang"
+    "$CB" apply "$d" >/dev/null || bad "change with two slots held"
+    has "both locks survive apply" "$("$CB" "$other" --headless --ticks 1)" "probe false false"
+    "$CB" step "$d" 1 >/dev/null
+    has "release slot 1 alone" "$("$CB" "$other" --headless --ticks 1)" "probe false true"
+    "$CB" step "$d" 1 >/dev/null
+    has "release slot 0 alone" "$("$CB" "$other" --headless --ticks 1)" "probe true false"
+    has "slot 1 prevents upgrade" "$("$CB" upgrade "$d" 2>&1)" "refused: it holds a file lock"
+    "$CB" step "$d" 1 >/dev/null
+    has "restart releases both slots" "$("$CB" "$other" --headless --ticks 1)" "probe true true"
+    has "exit releases both slots" "$("$CB" "$other" --headless --ticks 1)" "probe true true"
+    "$CB" quit "$d" >/dev/null
+}
+
+d=$(mkprog slotsfloor)
+printf 'void init() {} void tick() {}\n' > "$d/changeable/main.cbang"
+export CBANG_TEST_FLOOR=37
+start "$d" && {
+    unset CBANG_TEST_FLOOR
+    for use in 'try file_lock_at(1,"x");' 'try file_unlock_at(1);'; do
+        printf 'void init() {} void tick() { %s }\n' "$use" > "$d/changeable/main.cbang"
+        out=$("$CB" apply "$d" --quick 2>&1)
+        has "a floor-37 holder refuses $use" "$out" "needs a newer cbang"
+    done
+    "$CB" quit "$d" >/dev/null
+}
+unset CBANG_TEST_FLOOR
 
 # restart(): after the tick, the same code starts again with new memory, and what it held is let go
 d=$(mkprog restart)
