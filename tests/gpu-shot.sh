@@ -16,6 +16,7 @@ void init() {
 }
 void tick() {
     if (gpu_backend() != 3 || !gpu_ok()) { return; }
+    if (frame == 3) { try gpu_resize(48, 64); frame++; return; }
     int colours[] = { 0xFFFF0000, 0xFF00FF00, 0xFF0000FF };
     try gpu_begin(GPU_SCREEN, try colours[frame % 3]);
     try gpu_end();
@@ -59,6 +60,10 @@ sleep 2.5
 : >"$d/release"
 wait "$shot" || fail 'a slow screenshot failed'
 is "$d/blue.ppm" 0000ff || fail 'a slow screenshot has the wrong picture'
+# After a resize the new canvas has no frame yet.
+"$cb" step "$d" 1 >/dev/null
+if "$cb" shot "$d" "$d/empty.ppm" >"$d/reply"; then fail 'captured an undrawn canvas'; fi
+[ ! -e "$d/empty.ppm" ] || fail 'wrote an undrawn canvas'
 "$cb" quit "$d" >/dev/null 2>&1 || :
 wait "$pid" || { cat "$d/log"; exit 1; }
 pid=

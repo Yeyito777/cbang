@@ -2324,7 +2324,9 @@ void gpu_tick_end(int patient) {
 }
 
 const uint8_t *gpu_capture(int *w, int *h, int wait_ms, int *again) {
-    if (state != 1 || lost || in_pass || !frames_sent) return NULL;
+    /* A resize replaces the canvas. Older frames count, but none of
+     * them is a picture of this image. */
+    if (state != 1 || lost || in_pass || !picture_ready) return NULL;
     pump();
     if (!capture_state) {
         if (!start_batch()) return NULL;
@@ -2335,7 +2337,7 @@ const uint8_t *gpu_capture(int *w, int *h, int wait_ms, int *again) {
             readback_w = canvas_w;
             readback_h = canvas_h;
         }
-        VkImage latest = picture_ready && front.image ? front.image : canvas.image;
+        VkImage latest = front.image ? front.image : canvas.image;
         VkBufferImageCopy region = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { canvas_w, canvas_h, 1 } };
         barrier(active->cmd);
         vkCmdCopyImageToBuffer(active->cmd, latest, VK_IMAGE_LAYOUT_GENERAL, readback.buffer, 1, &region);
