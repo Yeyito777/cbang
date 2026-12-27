@@ -844,11 +844,12 @@ entry. A tick can reuse a prepared pipeline once when all source bytes
 and the layout match. `cbang gpu DIR` reports the reuse count.
 
 On Vulkan, the holder records the recipes before `init`, discards the
-private memory and builds them in order on up to four background threads
+private memory and builds them in order on up to sixteen background threads
 once the device is open. Printed messages from this private run are
 discarded. An ordinary pipeline call waits for an exact build in progress
-or builds immediately if that recipe has yet to start. The CPU Vulkan
-driver defaults to one worker. `CBANG_GPU_JOBS=1` through `4` overrides
+or promotes the matching queued build. The default reserves one logical
+CPU for the game. Software Vulkan on four or fewer logical CPUs uses one
+worker. `CBANG_GPU_JOBS=1` through `16` overrides
 the worker count, and `0` disables startup preparation.
 
 With older Metal holders, `apply` runs the entry over all assets to

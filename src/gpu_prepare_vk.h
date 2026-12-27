@@ -14,15 +14,16 @@ static int nprepared, reused;
 static size_t source_bytes;
 static pthread_mutex_t prepare_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t prepare_ready = PTHREAD_COND_INITIALIZER;
-static pthread_t builders[4];
+enum { MAX_BUILDERS = 16 };
+static pthread_t builders[MAX_BUILDERS];
 static int nbuilders, stopping, remaining;
+static Prepared *requested;
 
 int gpu_prepare_pipeline(const char *text, size_t len, const CbSlice *options) {
     PipeDesc desc = { .ntargets = -1 };
     if (options && (read_options(*options, &desc) || desc_problem(&desc))) return CB_E_BOUNDS;
     if (!len || len > 1024 * 1024) return CB_E_BOUNDS;
-    for (int i = 0; i < nprepared; i++)
-        if (!memcmp(&prepared[i].desc, &desc, sizeof desc) && !strcmp(prepared[i].source, text)) return 0;
+    /* Equal recipes are distinct requests (for example, menu and HUD). */
     if (nprepared == MAX_RECIPES || source_bytes + len > 32 * 1024 * 1024) return CB_E_TOOMANY;
     char *copy = strdup(text);
     if (!copy) return CB_E_NOMEM;
@@ -35,12 +36,19 @@ static void *prepare_worker(void *unused) {
     (void)unused;
 #ifdef __linux__
     /* nice applies to this thread on Linux. Leave the game responsive. */
-    (void)nice(5);
+    int priority = nice(5);
+    (void)priority;
 #endif
     pthread_mutex_lock(&prepare_mu);
-    for (int i = 0; !stopping && !lost && i < nprepared; i++) {
-        Prepared *job = &prepared[i];
-        if (job->started) continue;
+    int i = 0;
+    while (!stopping && !lost) {
+        Prepared *job = requested;
+        requested = NULL;
+        if (!job) {
+            while (i < nprepared && prepared[i].started) i++;
+            if (i == nprepared) break;
+            job = &prepared[i++];
+        }
         job->started = 1;
         pthread_mutex_unlock(&prepare_mu);
 
@@ -77,20 +85,23 @@ void gpu_prepare_begin(void) {
 #endif
     const char *limit = getenv("CBANG_THREADS");
     if (limit && atoi(limit) > 0 && atoi(limit) < cores) cores = atoi(limit);
-    int n = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU || cores < 2 ? 1 : cores - 1;
+    /* Reserve a CPU for the game and presenter. A software Vulkan
+     * device also needs room for rasterization on a small machine. */
+    int n = cores < 2 ? 1 : cores - 1;
+    if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU && cores <= 4) n = 1;
     const char *jobs = getenv("CBANG_GPU_JOBS");
     if (jobs && *jobs) n = atoi(jobs);
     remaining = nprepared;
-    while (nbuilders < n && nbuilders < nprepared && nbuilders < 4) {
+    while (nbuilders < n && nbuilders < nprepared && nbuilders < MAX_BUILDERS) {
         if (pthread_create(&builders[nbuilders], NULL, prepare_worker, NULL)) break;
         nbuilders++;
     }
     if (!nbuilders) remaining = 0;
 }
 
-/* A requested recipe takes priority. If nobody has started it yet, claim
- * it here and build normally. Wait only for an exact in-flight match. A
- * failed speculative build gets the same retry and errors as a cache miss. */
+/* The game thread requests one at a time. A queued match goes to the
+ * next available worker. An in-flight match waits for just that build.
+ * Speculative failure still gets the ordinary retry and diagnostics. */
 static int take_prepared(Pipeline *out, const char *source) {
     if (!nbuilders) return 0;
     pthread_mutex_lock(&prepare_mu);
@@ -98,17 +109,14 @@ static int take_prepared(Pipeline *out, const char *source) {
     for (int i = 0; i < nprepared; i++) {
         Prepared *job = &prepared[i];
         if (!job->source || memcmp(&job->desc, &out->desc, sizeof job->desc) || strcmp(job->source, source)) continue;
-        if (!job->started) {
-            job->started = 1;
-            remaining--;
-        } else {
-            while (!job->done) pthread_cond_wait(&prepare_ready, &prepare_mu);
-            if (job->ok) {
-                *out = job->pipe;
-                job->ok = 0;
-                reused++;
-                got = 1;
-            }
+        if (!job->started) requested = job;
+        while (!job->done && !lost) pthread_cond_wait(&prepare_ready, &prepare_mu);
+        if (!job->done) break;
+        if (job->ok) {
+            *out = job->pipe;
+            job->ok = 0;
+            reused++;
+            got = 1;
         }
         free(job->source);
         job->source = NULL;
