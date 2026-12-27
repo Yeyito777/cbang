@@ -98,7 +98,18 @@ if [ "$(uname -s)" = Linux ]; then
     mkdir -p "$d/sync/changeable" "$d/sync/data/sub"
     cat >"$d/sync/changeable/main.cbang" <<'GAME'
 byte got[4];
-void init() { try file_write_later("sub/a", "new", 3); }
+void init() {
+    byte mode[8];
+    env_read("SLOW_SYNC", mode);
+    try file_write_later("sub/a", "new", 3);
+    if (mode[0] == '1') {
+        file_size("other") catch { }
+        file_read("other", got) catch { }
+        print("still writing", try file_writes_left());
+        file_size("SUB/A") catch { }
+        print("settled", try file_writes_left());
+    }
+}
 void tick() {
     int left = file_writes_left() catch (e) {
         if (e != IoError) { fail e; }
@@ -119,7 +130,9 @@ GAME
 #include <unistd.h>
 int fsync(int fd) {
     struct stat st;
-    if (!fstat(fd, &st) && S_ISDIR(st.st_mode) == (getenv("FAIL_DIR") != NULL)) {
+    if (getenv("SLOW_SYNC")) {
+        if (!fstat(fd, &st) && S_ISREG(st.st_mode)) usleep(250000);
+    } else if (!fstat(fd, &st) && S_ISDIR(st.st_mode) == (getenv("FAIL_DIR") != NULL)) {
         errno = getenv("UNSUPPORTED") ? atoi(getenv("UNSUPPORTED")) : ENOSPC;
         return -1;
     }
@@ -134,6 +147,8 @@ C
     grep -q "^sync failed true 0" "$d/log" || { cat "$d/log"; exit 1; }
     FAIL_DIR=1 LD_PRELOAD="$asan$d/fail.so" "$cb" "$d/sync" --headless --ticks 60 >"$d/log" 2>&1
     grep -q "^sync failed false 0" "$d/log" || { cat "$d/log"; exit 1; }
+    SLOW_SYNC=1 LD_PRELOAD="$asan$d/fail.so" "$cb" "$d/sync" --headless --ticks 60 >"$d/log" 2>&1
+    grep -q "^still writing 1" "$d/log" && grep -q "^settled 0" "$d/log" || { cat "$d/log"; exit 1; }
     chmod 300 "$d/sync/data/sub"
     "$cb" "$d/sync" --headless --ticks 60 >"$d/log" 2>&1
     chmod 700 "$d/sync/data/sub"

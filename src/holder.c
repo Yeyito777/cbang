@@ -13,6 +13,7 @@
 #include "winspawn.h"
 #else
 #include <dirent.h>
+#include <strings.h>
 #ifdef __linux__
 #include <sys/vfs.h>
 #include <linux/magic.h>
@@ -794,7 +795,8 @@ static int read_into(CbCtx *c, const char *path, CbSlice dst, int32_t *out) {
 
 #endif
 
-static void later_settle(void);
+static void later_wait(const char *path);
+static void later_settle(void) { later_wait(NULL); }
 /* A snapshot of the bytes available to the caller on the volume used by
  * file_write. A new program need not have made its data directory yet. */
 static int h_file_space(CbCtx *c, int64_t *out) {
@@ -813,10 +815,11 @@ static int h_file_space(CbCtx *c, int64_t *out) {
 }
 
 static int h_file_read(CbCtx *c, CbSlice name, CbSlice dst, int32_t *out) {
-    later_settle();
     char rel[256];
     if (!take_name(name, rel)) return CB_E_BADNAME;
-    return read_into(c, file_path("data", rel), dst, out);
+    const char *path = file_path("data", rel);
+    later_wait(path);
+    return read_into(c, path, dst, out);
 }
 
 /* The names of the files in data/, one to a line. Returns the length of the whole list: more than dst
@@ -875,10 +878,11 @@ static int32_t h_file_names(CbCtx *c, CbSlice dst) {
 
 static int h_file_size(CbCtx *c, CbSlice name, int32_t *out) {
     (void)c;
-    later_settle();
     char rel[256];
     if (!take_name(name, rel)) return CB_E_BADNAME;
-    return size_of_file(file_path("data", rel), out);
+    const char *path = file_path("data", rel);
+    later_wait(path);
+    return size_of_file(path, out);
 }
 
 /* The files of whoever started the program, if they said it may read them. Only plain files: anything else might
@@ -983,7 +987,7 @@ static int put_file(char *path, size_t root, const void *data, size_t n) {
 typedef struct Later { struct Later *next; size_t n; char path[2048]; uint8_t data[]; } Later;
 enum { LATER_BYTES = 256 * 1024 * 1024 };
 static pthread_mutex_t later_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t later_more = PTHREAD_COND_INITIALIZER, later_none = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t later_more = PTHREAD_COND_INITIALIZER, later_done = PTHREAD_COND_INITIALIZER;
 static Later *later_first, **later_end = &later_first;
 static size_t later_bytes;
 static int later_left, later_failed, later_running;
@@ -1115,16 +1119,30 @@ static void *later_main(void *arg) {
             free(l);
         }
         if (!later_first) later_end = &later_first;
-        if (!__atomic_sub_fetch(&later_left, count, __ATOMIC_RELEASE)) pthread_cond_broadcast(&later_none);
+        __atomic_sub_fetch(&later_left, count, __ATOMIC_RELEASE);
+        pthread_cond_broadcast(&later_done);
     }
     return NULL;
 }
 
-/* Waits for them: before the program's files are looked at in any other way, and before it ends. */
-static void later_settle(void) {
+/* A read of one file need not wait for an unrelated save. Names from
+ * the program are ASCII, even on filesystems that ignore their case.
+ * A list, mutation, restart or exit still waits for the entire queue. */
+static void later_wait(const char *path) {
     if (!__atomic_load_n(&later_left, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&later_mu);
-    while (later_left) pthread_cond_wait(&later_none, &later_mu);
+    while (later_first) {
+        if (path) {
+            Later *l = later_first;
+#ifdef _WIN32
+            while (l && _stricmp(l->path, path)) l = l->next;
+#else
+            while (l && strcasecmp(l->path, path)) l = l->next;
+#endif
+            if (!l) break;
+        }
+        pthread_cond_wait(&later_done, &later_mu);
+    }
     pthread_mutex_unlock(&later_mu);
 }
 
