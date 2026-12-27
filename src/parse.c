@@ -17,7 +17,7 @@ static Token *peekn(int k) { return &toks[pos + k < ntoks ? pos + k : ntoks - 1]
 static Token *advance(void) { Token *t = &toks[pos]; if (pos < ntoks - 1) pos++; return t; }
 
 static int is_tok(Token *t, const char *s) {
-    return (t->kind == T_PUNCT || t->kind == T_KW) && !strcmp(t->text, s);
+    return (t->kind == T_PUNCT || t->kind == T_KW) && t->text[0] == s[0] && !strcmp(t->text, s);
 }
 static int at(const char *s) { return is_tok(peek(), s); }
 static int accept(const char *s) { if (at(s)) { advance(); return 1; } return 0; }
@@ -63,15 +63,31 @@ static void remember_type(const char **name, Loc loc) {
     PUSH(prog->trefs, prog->ntrefs, ref);
 }
 
+/* Syntax nodes live as long as the compiler. Allocate them in batches
+ * so walking a function touches fewer pages. */
 static Expr *new_expr(int kind, Loc loc) {
-    Expr *e = xalloc(sizeof *e);
+    static Expr *next;
+    static int left;
+    if (!left) {
+        left = 256;
+        next = xalloc(sizeof *next * (size_t)left);
+    }
+    Expr *e = next++;
+    left--;
     e->kind = kind;
     e->loc = loc;
     return e;
 }
 
 static Stmt *new_stmt(int kind, Loc loc) {
-    Stmt *s = xalloc(sizeof *s);
+    static Stmt *next;
+    static int left;
+    if (!left) {
+        left = 128;
+        next = xalloc(sizeof *next * (size_t)left);
+    }
+    Stmt *s = next++;
+    left--;
     s->kind = kind;
     s->loc = loc;
     return s;
@@ -244,13 +260,16 @@ static int starts_decl(void) {
     return 0;
 }
 
+/* Decimal magnitudes allowed only after unary minus. The int magnitude
+ * fits in a token's int64_t, and hex tokens already hold their signed value. */
+static int min_magnitude(Token *t) {
+    return t->kind == T_LONG_MIN_MAG || (t->kind == T_INT && t->ival > INT32_MAX);
+}
+
 static Expr *parse_primary(void) {
     Token *t = peek();
     Expr *e;
     switch (t->kind) {
-    case T_LONG_MIN_MAG:
-        diag(t->loc, "integer literal %s does not fit in long", t->text);
-        /* fall through */
     case T_UINT: case T_ULONG:
         advance();
         e = new_expr(EX_CAST, t->loc);
@@ -258,7 +277,8 @@ static Expr *parse_primary(void) {
         e->a = new_expr(EX_LONG, t->loc);
         e->a->ival = t->ival;
         return e;
-    case T_LONG: case T_INT:
+    case T_LONG_MIN_MAG: case T_LONG: case T_INT:
+        if (min_magnitude(t)) diag(t->loc, "integer literal %s does not fit in %s", t->text, t->kind == T_INT ? "int" : "long");
         advance();
         e = new_expr(t->kind == T_INT ? EX_INT : EX_LONG, t->loc);
         e->hex = t->kind == T_INT && t->text[0] == '0' && (t->text[1] == 'x' || t->text[1] == 'X');
@@ -397,11 +417,11 @@ static Expr *parse_unary(void) {
         e->a = parse_unary();
         return e;
     }
-    if (at("-") && peekn(1)->kind == T_LONG_MIN_MAG) {
+    if (at("-") && min_magnitude(peekn(1))) {
         advance();
-        advance();
-        Expr *e = new_expr(EX_LONG, t->loc);
-        e->ival = INT64_MIN;
+        int wide = advance()->kind == T_LONG_MIN_MAG;
+        Expr *e = new_expr(wide ? EX_LONG : EX_INT, t->loc);
+        e->ival = wide ? INT64_MIN : INT32_MIN;
         return e;
     }
     if (at("-") || at("!") || at("~")) {
@@ -415,7 +435,9 @@ static Expr *parse_unary(void) {
         advance();
         Expr *e = new_expr(EX_CAST, t->loc);
         e->cast_to = parse_type();
-        if (e->cast_to->kind == TY_NAMED)
+        /* A type argument can be a struct named long, or even long@.
+         * Resolve (T) when all concrete declarations are known. */
+        if (e->cast_to->kind == TY_NAMED && !type_param(t + 1))
             e->cast_to->kind = cb_number_name(e->cast_to->name);
         expect(")");
         e->a = parse_unary();
@@ -469,14 +491,21 @@ static Expr *parse_unary(void) {
 
 static int binary_prec(Token *t) {
     if (t->kind != T_PUNCT) return -1;
-    static const struct { const char *op; int prec; } table[] = {
-        { "||", 1 }, { "&&", 2 }, { "|", 3 }, { "^", 4 }, { "&", 5 },
-        { "==", 6 }, { "!=", 6 }, { "<", 7 }, { "<=", 7 }, { ">", 7 }, { ">=", 7 },
-        { "<<", 8 }, { ">>", 8 }, { "+", 9 }, { "-", 9 }, { "*", 10 }, { "/", 10 }, { "%", 10 },
-        { NULL, 0 }
+    /* Most punctuation here is a single operator or ends the expression. */
+    static const unsigned char single[256] = {
+        ['|'] = 3, ['^'] = 4, ['&'] = 5, ['<'] = 7, ['>'] = 7,
+        ['+'] = 9, ['-'] = 9, ['*'] = 10, ['/'] = 10, ['%'] = 10
     };
-    for (int i = 0; table[i].op; i++)
-        if (!strcmp(t->text, table[i].op)) return table[i].prec;
+    const char *op = t->text;
+    if (!op[1]) {
+        int prec = single[(unsigned char)*op];
+        return prec ? prec : -1;
+    }
+    if (!strcmp(op, "||")) return 1;
+    if (!strcmp(op, "&&")) return 2;
+    if (!strcmp(op, "==") || !strcmp(op, "!=")) return 6;
+    if (!strcmp(op, "<=") || !strcmp(op, ">=")) return 7;
+    if (!strcmp(op, "<<") || !strcmp(op, ">>")) return 8;
     return -1;
 }
 
@@ -1345,9 +1374,9 @@ static void unpack_storage(Program *p) {
 }
 
 void cb_parse(Program *p, const char *file, const char *src) {
-    int before = cb_nerrors;
+    int before = cb_nerrors, generics = p->generics.n;
     toks = cb_lex(file, src, &ntoks);
-    if (cb_nerrors != before) return;
+    if (cb_nerrors != before) { free(toks); return; }
     if (p->is_old) {
         int n = 0;
         for (int i = 0; i < ntoks; i++) {
@@ -1395,4 +1424,7 @@ void cb_parse(Program *p, const char *file, const char *src) {
         }
         nmap_clear(&seen);
     }
+    /* Only generic declarations replay tokens later. The rest of the
+     * tree keeps the separately allocated text and copies locations. */
+    if (p->generics.n == generics) free(toks);
 }

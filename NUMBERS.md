@@ -26,6 +26,13 @@ void advance(double speed) {
 
 ## Choosing the width
 
+- Unsuffixed decimal integers range from `-2147483648` to `2147483647`.
+  Write `2147483648L` or `2147483648u` for the positive value. Hexadecimal
+  literals without a suffix supply up to eight digits of bits, so `0x80000000`
+  is `-2147483648`. An unsuffixed hex literal widened implicitly to `ulong`
+  supplies its 32 bits with zeros above them. The same literal widens to
+  `long` as a signed `int`, so `ulong u = 0xFFFFFFFF;` gives 4294967295 and
+  `long n = 0xFFFFFFFF;` gives -1.
 - Decimal integer literals with an uppercase `L` range from
   `-9223372036854775808L` to `9223372036854775807L`. Hexadecimal literals
   with `L` supply up to 16 digits of bits. `0xFFFFFFFFL` is 4294967295,

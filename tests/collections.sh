@@ -35,6 +35,50 @@ reject 'every job shares' 'int x[5][5]; void init() {} void tick() { parallel fo
 reject 'outside the job' 'int x[*]; void init() {} void tick() { parallel for (int i=0; i<5; i++) { try x[i] = x[i+1]; } }'
 reject 'const' 'void edit(const int[] a) { try a[0] = 1; } void init() {} void tick() {}'
 
+# Partial copy evaluates its offset before selecting the source row.
+cat >"$main" <<'CB'
+int rows[2][1];
+int cursor;
+int next() { cursor++; return cursor - 1; }
+void init() {
+    rows[1][0] = 7;
+    int n = try copy(rows[0], next(), rows[next()], 0, 1);
+    print(n, rows[0][0], cursor);
+}
+void tick() {}
+CB
+"$CB" "$d" --headless --ticks 1 >"$d/result" 2>&1
+grep -Fqx '1 7 2' "$d/result" || { cat "$d/result"; exit 1; }
+
+# Elements of computed views still have storage, with the original permissions.
+reject 'view is const' 'void set(int& x) { x = 9; } void f(const int[] v) { try set((v[:] catch v)[0]); } void init() {} void tick() {}'
+cat >"$main" <<'CB'
+int a[2];
+const int rows[2][3] = { { 1, 2, 3 }, { 4, 5, 6 } };
+void bump(int& x) { x++; }
+void init() {
+    try copy(a, (try rows[:])[1][1:]);
+    try bump((a[1:] catch a)[0]);
+    print(a[0], a[1]);
+}
+void tick() {}
+CB
+"$CB" "$d" --headless --ticks 1 >"$d/result" 2>&1
+grep -Fqx '5 7' "$d/result" || { cat "$d/result"; exit 1; }
+
+# A slice of a grid starts a whole number of rows into the grid.
+cat >"$main" <<'CB'
+byte grid[3][2][4];
+void init() {
+    grid[1][0][0] = 7;
+    try (try grid[1:])[1][1][2] = 9;
+    print(try (try grid[1:])[0][0][0], grid[2][1][2]);
+}
+void tick() {}
+CB
+"$CB" "$d" --headless --ticks 1 >"$d/result" 2>&1
+grep -Fqx '7 9' "$d/result" || { cat "$d/result"; exit 1; }
+
 # Indexing a computed view must select the row just once, for reads and writes.
 cat >"$main" <<'CB'
 int rows[*][2];

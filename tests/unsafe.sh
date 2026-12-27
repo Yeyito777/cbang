@@ -40,6 +40,11 @@ accept() {
 # pointers are followed and made in unsafe code only
 reject '' 'int a; int* p = &a;' 'belongs in unsafe code'
 reject '' 'int a = 1; print((long)&a);' 'belongs in unsafe code'
+reject 'int* p;' 'p++;' 'pointer arithmetic belongs in unsafe code'
+reject 'int* p;' 'p -= 2;' 'pointer arithmetic belongs in unsafe code'
+reject 'int* p;' 'p = p + 1;' 'pointer arithmetic belongs in unsafe code'
+reject 'int* p; int* q;' 'print(p - q);' 'pointer arithmetic belongs in unsafe code'
+accept 'int* p; int* q;' 'int a[3]; unsafe { q = a; } p = q; print(p == q, p != null); unsafe { p++; p -= 1; p = q + 1; print(p - q); }'
 reject 'int* p;' 'print(p[0]);' 'belongs in unsafe code'
 reject 'struct A { int n; A* next; } A* first;' 'print(first.next.n);' 'belongs in unsafe code'
 reject 'struct A { int n; } A* first;' 'free first;' 'belongs in unsafe code'
@@ -170,6 +175,13 @@ void init() {
         m[0] = 7; m[1] = 8;
         int** pp; int* one = &numbers[4]; pp = &one; **pp = 77;
         print("indirect", numbers[4], sizeof(int**));
+        print("address", (void*)4294967297L);
+        int* absent = (try ordinary(1)) == 1 ? null : null;
+        int* fallback = ((ordinary(5) == 1) ? null : null) catch one;
+        print("nulls", absent == (true ? null : null), (int*)(try null) == absent, fallback == one);
+        int grid[3][4];
+        (*(grid + 1))[2] = 47;
+        print("rows", (grid + 2) - grid, (grid + 2)[-1][2], grid[1][2]);
     }
     unsafe { int* e = numbers + 9; print("array", *e, e - numbers, *(e - 2), e > numbers, numbers == &numbers[0]); }
     print("mixed", try mixed(0), mixed(997) catch -5, mixed(500) catch -6);
@@ -203,6 +215,9 @@ for cc in cc clang; do
     has "$out" 'raw 52 97'
     has "$out" 'c 2 true 3'
     has "$out" 'indirect 77 8'
+    has "$out" 'address 4294967297'
+    has "$out" 'nulls true true true'
+    has "$out" 'rows 2 47 47'
     has "$out" 'array 9 9 7 true true'
     has "$out" 'mixed 5 -5 -6'
     has "$out" 'tick 2 9 8'

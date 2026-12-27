@@ -109,6 +109,56 @@ wait "$pid"
 pid=
 rm "$src"
 
+# Pointer arguments keep the pointed-to type and each layer of const.
+cat >"$main" <<'GAME'
+generic(T) struct Box { T item; }
+instantiate Box(int*) as IntBox;
+generic(T) unsafe int read(T p) { return **p; }
+instantiate read(const int**) as read_int;
+void init() {} void tick() {}
+GAME
+"$CB" check "$d"
+reject "this pointer is const" <<'GAME'
+generic(T) unsafe void store(T p) { *p = 1; }
+instantiate store(const int*) as put;
+void init() {} void tick() {}
+GAME
+
+# Two leading identifiers can start a function with a named return type.
+cat >"$main" <<'GAME'
+generic(T) unsafe T identity(T x) { return x; }
+module M { pub struct Point { int n; } }
+instantiate identity(M::Point) as copy_point;
+void init() {} void tick() {}
+GAME
+"$CB" check "$d"
+reject "generic requires a function or struct" <<'GAME'
+generic(T) module M { void f() {} }
+GAME
+reject "generic requires a function or struct" <<'GAME'
+generic(T) task A { step b {} }
+GAME
+
+# A cast to T follows the type argument, including names that shadow numbers.
+cat >"$main" <<'GAME'
+generic(T) struct Scale { T factor = (T)3; }
+instantiate Scale(long) as Wide;
+void init() {} void tick() {}
+GAME
+"$CB" check "$d"
+reject "cannot cast int to long@" <<'GAME'
+struct long { int v; }
+generic(T) int bad(int n) { return (int)(T)n; }
+instantiate bad(long@) as f;
+void init() {} void tick() {}
+GAME
+reject "cannot cast int to M::S" <<'GAME'
+module M { pub struct S { int v; } }
+generic(T) T bad(int n) { return (T)n; }
+instantiate bad(M::S) as f;
+void init() {} void tick() {}
+GAME
+
 reject "needs numbers" <<'GAME'
 generic(T) T least(T a, T b) { return a < b ? a : b; }
 instantiate least(int) as good;

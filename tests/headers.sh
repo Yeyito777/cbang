@@ -155,7 +155,7 @@ refuse "writing a struct of C's belongs in unsafe code" 'void w(Buf[] b) { try b
 refuse "writing a struct of C's belongs in unsafe code" 'void w(Buf& b) { Buf o; b = o; }'
 refuse "writing a struct of C's belongs in unsafe code" 'void z(int& n) { n = 1; } void w(Buf& b) { try z(b.kind); }'
 refuse "cannot be passed where it would be written to" 'void z(int[] n) { } void w(Buf& b) { try z(b.rows); }'
-refuse "0.10000000000000001 is a float here, which cuts it to 0.10000000149011612" 'const double TENTH = 0.1;'
+refuse "0.1 is a float here, which cuts it to 0.10000000149011612" 'const double TENTH = 0.1;'
 refuse "is a float here" 'double w(double x) { return x > 1.0 ? -0.1 : x; }'
 refuse "is a float here" 'double w(double x) { return x * 0.1; }'
 refuse "is a float here" 'const double W[2] = { 0.5, 0.3 };'

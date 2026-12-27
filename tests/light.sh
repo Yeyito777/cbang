@@ -104,6 +104,32 @@ n=$(compiled)
 [ "$n" -eq 1 ] || fail "$n pieces were compiled where only lines moved"
 [ "$(run "$t/two" | grep OutOfBounds)" != "$(echo "$plain" | grep OutOfBounds)" ] || fail "an error says an old line ($before)"
 
+# With large tables the build id changes by itself. An edit that moves
+# an error also rewrites its location, leaving the layout and code alone.
+make_program "$t/big"
+awk 'BEGIN { for (i = 0; i < 1000; i++) print "int extra_global_" i ";" }' > "$t/big/changeable/globals.cbang"
+build "$t/big"
+compiled >/dev/null
+echo '// new version' >> "$t/big/changeable/main.cbang"
+build "$t/big"
+[ "$(compiled)" -eq 1 ] || fail "a comment recompiled more than the build id"
+before=$(run "$t/big" | grep OutOfBounds)
+{ echo; cat "$t/big/changeable/part/lib.cbang"; } > "$t/new"
+cp "$t/new" "$t/big/changeable/part/lib.cbang"
+build "$t/big"
+[ "$(compiled)" -eq 2 ] || fail "expected just the build id and line table"
+after=$(run "$t/big" | grep OutOfBounds)
+[ "$after" != "$before" ] || fail "the separate line table is stale"
+
+# A C name, even behind an alias, must not be bound to a hidden table.
+echo 'extern int other() = "cb_source_hash";' >> "$t/big/changeable/main.cbang"
+build "$t/big"
+compiled >/dev/null
+{ echo; cat "$t/big/changeable/part/lib.cbang"; } > "$t/new"
+cp "$t/new" "$t/big/changeable/part/lib.cbang"
+build "$t/big"
+[ "$(compiled)" -eq 1 ] || fail "the tables were split despite a conflicting extern"
+
 # Another compiler, other flags: nothing is taken.
 with CBANG_CC="$t/cc -DSOMETHING=1" build "$t/one"        # built already, whatever the compiler
 rm -rf "$t/one/binary"

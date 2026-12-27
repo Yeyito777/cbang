@@ -385,6 +385,7 @@ struct Program {
     ErrorDecl **errors; int nerrors;
     ConstDecl **consts; int nconsts;
     Func **funcs; int nfuncs;
+    const char *migration_file;   /* source identity for one-shot declarations */
     Func **migrates; int nmigrates;
     Rename **renames; int nrenames;
     int migration_v2;        /* renames, graph access or recursive helpers */
@@ -439,8 +440,9 @@ Field *cb_find_field(StructDecl *sd, const char *name);
 int cb_has_default(Type *t);
 int cb_extern_known(Func *f);   /* emit.c: compiled in place, not declared */
 char *cb_emit(Program *p, const char *code_hash, const char *source_hash, const char *schema_hash, const char *from_hash);
-/* The same C laid out in up to max_units pieces of at least unit_min bytes (0:
- * any size), each after a CB_UNIT_MARK: everything before the first mark,
+/* The same C laid out in up to max_units groups of functions (unit_min
+ * bytes each as a target; 0 for any size), plus a build id in large builds.
+ * Each piece follows a CB_UNIT_MARK: everything before the first mark,
  * followed by one piece, is a translation unit of its own. */
 char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, const char *schema_hash, const char *from_hash,
                     int max_units, size_t unit_min);

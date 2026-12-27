@@ -460,7 +460,8 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
         p = load_program(dir, from_text, &main_path, &migrate_src, &h);
         if (!p || !migrate_src) { diag(none, "migration source changed during compilation; retry"); return -1; }
         int globals = p->nglobals, structs = p->nstructs, enums = p->nenums;
-        cb_parse(p, xfmt("%s/changeable/migrate.cbang", dir), migrate_src);
+        p->migration_file = xfmt("%s/changeable/migrate.cbang", dir);
+        cb_parse(p, p->migration_file, migrate_src);
         if (globals != p->nglobals || structs != p->nstructs || enums != p->nenums)
             diag(none, "migrate.cbang cannot add globals or types: it is removed after the swap");
         if (cb_nerrors) return -1;
@@ -590,6 +591,15 @@ again:
         if (notes && *notes) res->notes = notes;
     }
     const char *identity = bad ? NULL : cb_cc_identity(cc, flags, rt_path);
+    /* Every piece has the same key up through its shared header. */
+    CbSha prefix;
+    if (identity) {
+        cb_sha_begin(&prefix);
+        cb_sha_add(&prefix, identity, strlen(identity));
+        cb_sha_add(&prefix, flags, strlen(flags));
+        cb_sha_add(&prefix, cb_rt_h, cb_rt_h_len);
+        cb_sha_add(&prefix, head.p ? head.p : "", head.n);
+    }
     for (int k = 0; k < nobj; k++) {
         CcJob *u = &cj[k];
         if (!u->c) u->c = xfmt("%s/%s.%s.u%d.c", bin, res->code_hash, me, k);
@@ -598,12 +608,7 @@ again:
         u->err = xfmt("%s/%s.%s.u%d.err", bin, res->code_hash, me, k);
         u->cmd = xfmt("%s%s -c '%s' -o '%s'", cc, flags, u->c, u->o);
         if (!identity) continue;
-        CbSha sha;
-        cb_sha_begin(&sha);
-        cb_sha_add(&sha, identity, strlen(identity));
-        cb_sha_add(&sha, flags, strlen(flags));
-        cb_sha_add(&sha, cb_rt_h, cb_rt_h_len);
-        cb_sha_add(&sha, head.p ? head.p : "", head.n);
+        CbSha sha = prefix;
         size_t first = head.n && u->text.n ? strcspn(u->text.p, "\n") : 0;     /* the line that names the head, by this process's number */
         cb_sha_add(&sha, u->text.p ? u->text.p + first : "", u->text.n - first);
         cb_sha_end(&sha, u->key);

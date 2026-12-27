@@ -68,8 +68,9 @@ first frame came. With `--headless` there is no window and no boot picture;
 | `T grid[H][W]` | fixed array of rows |
 | `T items[*]` | growable global array |
 
-There are no function values, and pointers only in
-[unsafe code](#unsafe-code). See [arrays with dimensions and
+There are no function values. Ordinary code can hold and compare pointers.
+Following a pointer or doing pointer arithmetic, including `p++` and `p -= n`,
+requires [unsafe code](#unsafe-code). See [arrays with dimensions and
 growth](COLLECTIONS.md) for indexing, row views, `push`, `resize` and swaps.
 Text is bytes, described below.
 
@@ -92,8 +93,15 @@ Monster@ boss;
 int cells[240][W];
 ```
 
-See [Numbers](NUMBERS.md) for literals, mixed arithmetic, casts,
-precision and live changes.
+An unsuffixed decimal integer must fit in `int`, from `-2147483648` through
+`2147483647`. Write `2147483648L` or `2147483648u` for the positive value.
+An unsuffixed decimal fraction rounds directly to `float` precision.
+
+Constants and field defaults follow the same cast rules as function bodies.
+For example, `(float)true` is invalid, and both operands of a shift must be
+integers. A `uint` widens to `long` or `ulong`. Converting `ulong` to `long`
+requires an explicit cast. See [Numbers](NUMBERS.md) for literals, mixed
+arithmetic, casts, precision and live changes.
 
 Everything starts zeroed unless it has a default. Only number, `bool`,
 enum and `Error` fields can have defaults; locals can use
@@ -401,6 +409,10 @@ switch (kind) {                     // int, long or enum; no fall-through, no br
 }
 ```
 
+A local declared in the step of a `for` loop is visible only in that step,
+including its error handler. To share it with the loop body, declare it in
+the initializer or before the loop.
+
 Operators are C's: `+ - * / %`, `& | ^ ~ << >>`, comparisons, `&& || !`,
 `?:`, and the assignment forms `= += -= *= /= %= &= |= ^= <<= >>= ++ --`.
 Assignment is a statement, not an expression. `int` converts to `float`
@@ -438,7 +450,8 @@ writing it. The message names what is shared. The rules it applies:
   `x`**, and its own locals. Calling `move(x)` is fine if `move` writes only
   through its parameter.
 - In `parallel for (int i ...)`, a job may write only **its own elements of
-  global arrays** and its own locals. For example, each job may write
+  global arrays** and its own locals. Both bounds are evaluated once before
+  jobs start, so the upper bound cannot use `i`. Each job may write
   `a[2*i]` and `a[2*i+1]`. See [Parallel array indexes](PARALLEL.md) for the
   proof, the limits on wrapping arithmetic and how to use helpers.
 - A job may read anything that no job writes. It may not read other objects'
@@ -449,8 +462,10 @@ writing it. The message names what is shared. The rules it applies:
 - A loop job cannot write a shared global, create or free objects, call
   `rand`, draw, or capture or hide the pointer. These affect resources
   shared by every job. `print` is allowed.
-- A parallel body cannot assign to locals declared outside it (it gets a copy),
-  and cannot `break` or `return`. `continue` and `fail` work.
+- A parallel body gets a copy of each captured local. It cannot write to
+  that local, even through a view of an array inside a captured struct.
+- A job cannot `return` or `break` out of a parallel loop. It can `break`
+  out of an ordinary loop inside the job. `continue` and `fail` work.
 
 To combine results, write them into the job's own object or array element and
 add them up afterwards in an ordinary loop.
@@ -1429,7 +1444,9 @@ migrate state(old, new) {               // the globals
 
 `old` is the value in the running layout and is read-only; `new` already holds
 everything that carried over by name. A migration can use checked pure
-helpers and follow handles in the read-only old graph. An explicit rename
+helpers and follow handles in the read-only old graph. A migration cannot
+use `unsafe` code or call a `tick` that has phases. Helpers and constants
+defined in `migrate.cbang` are visible only in that file. An explicit rename
 such as `migrate state.points to score;` preserves a compatible value.
 [MIGRATIONS.md](MIGRATIONS.md) covers renaming whole pools, changing edges
 and converting embedded values. If any conversion fails, the swap is refused

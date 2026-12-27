@@ -17,7 +17,7 @@ enum { DEV_SCREEN, DEV_RNG, DEV_AUDIO, DEV_GPU, DEV_FILES, DEV_WINDOW, DEV_NET, 
 static const char *dev_names[NDEV] = { "the screen", "the random number generator", "the sound queue", "the GPU", "the data files", "the window", "the network", "the program's source", "an island queue", "a growable array's length", "a pty", "the input queue", "the clipboard", "the terminal", "a decoder", "an Opus coder", "the microphone" };
 
 typedef struct { uint64_t *w; } Set;
-struct Effects { Set r, w; Set *pr, *pw; int has_parallel; };
+struct Effects { Set r, w; Set *pr, *pw; int has_parallel; Func *next_in_scc; };
 
 static Program *P;
 static Func *F;
@@ -218,6 +218,13 @@ static void fx_path(Expr *e, int access, Expr *index, Loc loc) {
             region = reg_view;
             index = NULL;
             if (v->is_param && v->is_param <= F->nparams && F->params[v->is_param - 1] == v) o = (Origin){ O_PARAM, v->is_param - 1, NULL };
+        } else if (report && npars && (access & FX_WRITE) && e->ident_kind == ID_VAR) {
+            /* A view of a captured struct's array is a view of the copy.
+             * All jobs in a chunk would see changes made by earlier jobs. */
+            Stmt *s = pars[npars - 1]->s;
+            for (int i = 0; i < s->ncaps; i++)
+                if (s->caps[i] == e->var)
+                    diag(loc, "a parallel body cannot write to '%s' through a view: it is declared outside the job", e->var->name);
         }
         break;
     case EX_FIELD:
@@ -343,7 +350,8 @@ static void fx_call(Expr *e) {
         return;
     }
     if (e->special == SP_LEN) {
-        if (e->args[0]->type->kind == TY_VECTOR) touch(e->args[0], 0);
+        /* The length is shared, but writing an element never changes it. */
+        if (e->args[0]->type->kind == TY_VECTOR) record(reg_dev0 + DEV_RESIZE, 0, ABS, NULL, e->loc);
         else fx_path(e->args[0], 0, NULL, e->loc);
         return;
     }
@@ -582,21 +590,38 @@ void cb_effects(Program *p) {
         f->fx->w = set_new();
         f->fx->pr = xalloc(sizeof(Set) * (size_t)(f->nparams + 1));
         f->fx->pw = xalloc(sizeof(Set) * (size_t)(f->nparams + 1));
-        for (int k = 0; k < f->nparams; k++) { f->fx->pr[k] = set_new(); f->fx->pw[k] = set_new(); }
-    }
-    /* effects only grow, so repeat until a whole pass adds nothing (recursion needs this) */
-    report = 0;
-    do {
-        changed = 0;
-        for (int i = 0; i < p->nfuncs; i++) {
-            F = p->funcs[i];
-            npars = 0;
-            fx_stmt(F->body);
+        /* Only handles and views can carry effects through a parameter. */
+        for (int k = 0; k < f->nparams; k++) {
+            int kind = f->params[k]->type->kind;
+            if (kind != TY_HANDLE && kind != TY_SLICE) continue;
+            f->fx->pr[k] = set_new();
+            f->fx->pw[k] = set_new();
         }
-    } while (changed);
+    }
+    /* Tarjan numbers callees before their callers (check.c). Only calls
+     * within a recursive component can therefore see unfinished effects.
+     * These sets only grow, so repeat just that component until stable. */
+    Func **heads = xalloc(sizeof *heads * (size_t)p->nscc);
+    for (int i = p->nfuncs - 1; i >= 0; i--) {
+        Func *f = p->funcs[i];
+        f->fx->next_in_scc = heads[f->scc];
+        heads[f->scc] = f;
+    }
+    report = 0;
+    for (int i = 0; i < p->nscc; i++) {
+        do {
+            changed = 0;
+            for (F = heads[i]; F; F = F->fx->next_in_scc) {
+                npars = 0;
+                fx_stmt(F->body);
+            }
+        } while (changed && heads[i]->recursive);
+    }
+    free(heads);
     report = 1;
     for (int i = 0; i < p->nfuncs; i++) {
         F = p->funcs[i];
+        if (!F->fx->has_parallel) continue;
         npars = 0;
         fx_stmt(F->body);
     }

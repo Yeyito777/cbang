@@ -2,19 +2,28 @@
 #include <ctype.h>
 #include <errno.h>
 
-static const char *keywords[] = {
-    "struct", "enum", "error", "const", "migrate", "depth", "if", "else", "while", "for", "in",
-    "switch", "case", "default", "break", "continue", "return", "fail", "free", "try", "catch", "parallel",
-    "new", "true", "false", "null", "int", "float", "bool", "byte", "void", "Error", NULL
+/* Group by first byte. Each row ends with a null pointer. */
+static const char *const keywords[256][6] = {
+    ['E'] = { "Error" }, ['b'] = { "bool", "byte", "break" },
+    ['c'] = { "const", "case", "continue", "catch" },
+    ['d'] = { "default", "depth" }, ['e'] = { "else", "enum", "error" },
+    ['f'] = { "float", "for", "false", "fail", "free" },
+    ['i'] = { "int", "if", "in" }, ['m'] = { "migrate" },
+    ['n'] = { "new", "null" }, ['p'] = { "parallel" }, ['r'] = { "return" },
+    ['s'] = { "struct", "switch" }, ['t'] = { "try", "true" },
+    ['v'] = { "void" }, ['w'] = { "while" }
 };
 
-/* longest first */
-static const char *puncts[] = {
-    "<<=", ">>=", "::",
-    "==", "!=", "<=", ">=", "&&", "||", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=",
-    "^=", "++", "--",
-    "+", "-", "*", "/", "%", "&", "|", "^", "~", "!", "<", ">", "=", "?", ":", ".", ",", ";",
-    "(", ")", "{", "}", "[", "]", "@", NULL
+/* Longest first, with the single character last. */
+static const char *const puncts[256][5] = {
+    ['<'] = { "<<=", "<<", "<=", "<" }, ['>'] = { ">>=", ">>", ">=", ">" },
+    ['+'] = { "++", "+=", "+" }, ['-'] = { "--", "-=", "-" },
+    ['&'] = { "&&", "&=", "&" }, ['|'] = { "||", "|=", "|" },
+    ['='] = { "==", "=" }, ['!'] = { "!=", "!" }, [':'] = { "::", ":" },
+    ['*'] = { "*=", "*" }, ['/'] = { "/=", "/" }, ['%'] = { "%=", "%" }, ['^'] = { "^=", "^" },
+    ['~'] = { "~" }, ['?'] = { "?" }, ['.'] = { "." }, [','] = { "," }, [';'] = { ";" },
+    ['('] = { "(" }, [')'] = { ")" }, ['{'] = { "{" }, ['}'] = { "}" },
+    ['['] = { "[" }, [']'] = { "]" }, ['@'] = { "@" }
 };
 
 Token *cb_lex(const char *file, const char *src, int *ntok) {
@@ -49,8 +58,9 @@ Token *cb_lex(const char *file, const char *src, int *ntok) {
             while (isalnum((unsigned char)*p) || *p == '_') p++;
             t.text = xstrndup(s, (size_t)(p - s));
             t.kind = T_IDENT;
-            for (int i = 0; keywords[i]; i++)
-                if (!strcmp(keywords[i], t.text)) { t.kind = T_KW; break; }
+            const char *const *kw = keywords[(unsigned char)*s];
+            for (; *kw; kw++)
+                if (!strcmp(*kw, t.text)) { t.kind = T_KW; break; }
             PUSH(toks, n, t);
             continue;
         }
@@ -85,7 +95,12 @@ Token *cb_lex(const char *file, const char *src, int *ntok) {
                 }
                 char *txt = xstrndup(s, (size_t)(p - s));
                 if (*p == 'd' || *p == 'D') { p++; t.kind = T_DOUBLE; t.fval = strtod(txt, NULL); }
-                else if (is_float) { if (*p == 'f') { p++; t.ival = 1; } t.kind = T_FLOAT; t.fval = strtod(txt, NULL); }
+                else if (is_float) {
+                    t.kind = T_FLOAT;
+                    t.fval = strtof(txt, NULL);
+                    if (*p == 'f') p++;
+                    else t.ival = strtod(txt, NULL) != t.fval;      /* rounded, and nothing says that it is meant */
+                }
                 else {
                     int uns = *p == 'u';
                     if (uns) p++;
@@ -153,18 +168,17 @@ Token *cb_lex(const char *file, const char *src, int *ntok) {
             PUSH(toks, n, t);
             continue;
         }
-        int matched = 0;
-        for (int i = 0; puncts[i]; i++) {
-            size_t len = strlen(puncts[i]);
-            if (!strncmp(p, puncts[i], len)) {
-                t.kind = T_PUNCT;
-                t.text = puncts[i];
-                p += len;
-                matched = 1;
-                break;
-            }
+        const char *const *op = puncts[(unsigned char)*p];
+        for (; *op; op++) {
+            const char *s = *op;
+            size_t len = strlen(s);
+            if (strncmp(p, s, len)) continue;
+            t.kind = T_PUNCT;
+            t.text = s;
+            p += len;
+            break;
         }
-        if (!matched) {
+        if (!*op) {
             diag(t.loc, "unexpected character '%c'", *p);
             p++;
             continue;

@@ -37,6 +37,9 @@ reject 'long z = 0; long v = 3L / z;' 'integer division can fail'
 reject 'long z = 0; long v = 3; v %= z;' 'integer remainder can fail'
 reject 'int v = 0; v += 3L;' 'cannot store long into int'
 reject 'float f = 0.1d;' 'double'
+reject 'long x = 2147483648;' 'does not fit in int'
+reject 'int x = 0 - 2147483648;' 'does not fit in int'
+reject 'int x = -2147483649;' 'does not fit in int'
 reject 'long x = 9223372036854775808L;' 'does not fit in long'
 reject 'long x = -9223372036854775809L;' 'does not fit in long'
 reject 'long x = 0x10000000000000000L;' '1 to 16 digits'
@@ -44,16 +47,22 @@ reject 'long x = 4294967296;' 'does not fit in int'
 reject 'int a[2]; print(a[(int)4294967298L]);' 'outside the array'
 
 cat > "$main" <<'X'
+const int MIN32 = -2147483648;
 const long MIN = -9223372036854775808L;
 const long MAX = (1L << 63) - 1;
 const long MASK = 0xFFFFFFFFFFFFFFFFL;
 const double EXACT = 16777216.0d + 1;
+const float NEXT = 16777217.000001 + 0.0;
+const float LARGEST = 3.40282347e38;
 struct Pair { byte tag; double f = EXACT + 0.25d; long n = MAX; }
 long read(const long[] a) { return try a[1]; }
 void init() {
     int long = 5;
     int double = 7;
+    print("limits", MIN32, -2147483648, (int)0x80000000, 2147483647, 2147483648u, 2147483648L);
     print("names", (long) - 1, double, 0xFFFFFFFF, (int)16777217.0);
+    // Round once to float, even next to a midpoint or at the largest finite value.
+    print("literals", (int)NEXT, (int)16777217.000001, float_bits(LARGEST), float_bits(3.40282347e38));
     Pair local;
     Pair@ obj = try new Pair;
     print("defaults", local.f, local.n, try obj.f, try obj.n);
@@ -78,7 +87,9 @@ void init() {
 void tick() {}
 X
 out=$("$CB" "$d" --headless --ticks 1)
+has "$out" 'limits -2147483648 -2147483648 -2147483648 2147483647 2147483648 2147483648'
 has "$out" 'names 4 7 -1 16777216'
+has "$out" 'literals 16777218 16777218 2139095039 2139095039'
 has "$out" 'defaults 16777217.25 9223372036854775807 16777217.25 9223372036854775807'
 has "$out" 'wrap -9223372036854775808 -9223372036854775808 -9223372036854775808 0 -9223372036854775808 -2 0'
 has "$out" 'shift 1 -9223372036854775808 -1 -9223372036854775808 1'
@@ -162,6 +173,11 @@ has "$("$CB" dump "$d")" 'n = 41'
 stop
 
 # uint, ulong, short, ushort and sbyte
+for decl in 'const long N = 1uL;' 'long n = 0xFFFFFFFFFFFFFFFFuL;' 'const long L[] = { 1uL };'; do
+    printf '%s void init() {} void tick() {}\n' "$decl" > "$main"
+    if out=$("$CB" check "$d" 2>&1); then echo "unexpectedly accepted: $decl"; exit 1; fi
+    has "$out" 'long'
+done
 reject 'uint u = 1; int i = 1; print(u + i);' 'no common type'
 reject 'uint u = 1; int i = u;' 'uint'
 reject 'int i = 1; uint u = i;' 'int'
@@ -177,6 +193,10 @@ cat > "$main" <<'X'
 const uint BASIS = 2166136261u;
 const ulong TOP = 0x8000000000000000uL;
 const uint ALL = 0xFFFFFFFF;
+const ulong LOW = 0xFFFFFFFF;
+const ulong WIDE = ALL;
+const ulong VALUES[] = { ALL };
+ulong wideDefault = ALL;
 const long COUNT = ALL + 1L;
 const long DELTA = 1L - ALL;
 struct Small { sbyte a = -5; short b = -300; ushort c = 65535; uint d = 4000000000u; ulong e = 18446744073709551615uL; short row[3]; }
@@ -192,7 +212,10 @@ long total(const ushort[] v) { long t = 0; for (int i = 0; i < len(v); i++) { t 
 void init() {
     short = 3;
     print("defaults", one.a, one.b, one.c, one.d, one.e, many[2].b);
+    ulong low = 0xFFFFFFFF;
+    print("hex", LOW, low, TOP & 0xFFFFFFFF, 0x80000000 == 2147483648uL, (ulong)0xFFFFFFFF);
     print("hash", try hash("hello"), BASIS, TOP, ALL);
+    switch (WIDE) { case ALL: print("widened", WIDE, VALUES[0], wideDefault, (long)ALL); }
     print("mixed", COUNT, ALL + 1L, DELTA, 1L - ALL);
     uint u = 1; u -= 2; print("wrap", u, u + 2, u * 2, -5u, ~0u, u / 2, u % 10, u >> 28, u << 4, 1u << 33);
     ulong w = 0; w -= 1; print("wide", w, w / 3, w >> 60, w % 10, (long)w, TOP > 1, TOP / 2 > 1uL);
@@ -215,7 +238,9 @@ X
 start
 out=$(cat "$d/out" "$d/err")
 has "$out" 'defaults -5 -300 65535 4000000000 18446744073709551615 -300'
+has "$out" 'hex 4294967295 4294967295 0 true 18446744073709551615'
 has "$out" 'hash 1335831723 2166136261 9223372036854775808 4294967295'
+has "$out" 'widened 4294967295 4294967295 4294967295 4294967295'
 has "$out" 'mixed 4294967296 4294967296 -4294967294 -4294967294'
 has "$out" 'wrap 4294967295 1 4294967294 4294967291 4294967295 2147483647 5 15 4294967280 2'
 has "$out" 'wide 18446744073709551615 6148914691236517205 15 5 -1 true true'

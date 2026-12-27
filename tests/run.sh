@@ -254,6 +254,12 @@ void init() { }
 void tick() { try f(fs); }
 X
 
+reject "a repeated parameter reports once" "1 error" <<'X'
+void f(int x, int x) { }
+void init() { }
+void tick() { }
+X
+
 reject "a loop variable may not hide a parameter" "'k' is already a parameter here" <<'X'
 int kinds[4];
 void drop(int k) { for (int k = 0; k < 4; k++) { kinds[k] = k; } }
@@ -270,6 +276,21 @@ reject "a caught Error may not hide a variable" "'e' is already a variable here"
 int a[4];
 void init() { }
 void tick() { int e = 3; a[e] = 1 catch (e) { } }
+X
+
+reject "a for step local does not exist in the loop body" "unknown name 'next'" <<'X'
+void init() {}
+void tick() { for (int i = 0; i < 3; int next = i) { print(next); i++; } }
+X
+
+accept "a for step and the body have separate local scopes" <<'X'
+void init() {}
+void tick() {
+    for (int i = 0; i < 3; int n = 4 / i catch { n = 1; }) {
+        int n = i;
+        i = n + 1;
+    }
+}
 X
 
 reject "a local may not hide a global" "'score' is a global; a local with the same name would hide it" <<'X'
@@ -340,6 +361,12 @@ X
 par_reject "parallel: break" "cannot be left with 'break'" <<'X'
 void tick() { parallel for (Body@ b in Body) { break; } }
 X
+par_reject "parallel: an inner job's loop does not allow breaking the outer parallel loop" "cannot be left with 'break'" <<'X'
+void tick() { parallel for (Body@ b in Body) { parallel { while (false) {} } break; } }
+X
+par_accept "parallel: an inner parallel loop leaves an ordinary outer break alone" <<'X'
+void tick() { while (true) { parallel { parallel for (Body@ b in Body) {} } break; } }
+X
 par_reject "parallel: return" "cannot 'return'" <<'X'
 void tick() { parallel for (Body@ b in Body) { return; } }
 X
@@ -364,6 +391,10 @@ void tick() { parallel for (int i = 1; i < 64; i++) { try grid[i] = grid[i - 1];
 X
 par_reject "parallel range: only the plain loop shape" "must have the form" <<'X'
 void tick() { parallel for (int i = 0; i < 64; i += 2) { try grid[i] = 1; } }
+X
+par_reject "parallel range: bound depends on the job" "cannot use its own index 'i'" <<'X'
+int end(int k) { return k + 2; }
+void tick() { parallel for (int i = 0; i < try end(i + 1); i++) {} }
 X
 par_reject "parallel block: two jobs writing one global" "jobs 1 and 2 of this parallel block both use the global 'shared'" <<'X'
 void a() { shared += 1; }
@@ -402,6 +433,16 @@ par_reject "parallel: a local array from outside" "cannot use the local array" <
 void tick() { int tmp[4]; parallel for (Body@ b in Body) { try b.n = tmp[0]; } }
 X
 
+par_reject "parallel: fill a captured struct's array" "cannot write to 'v' through a view" <<'X'
+void tick() { Body v; parallel for (int i = 0; i < 64; i++) { fill(v.hist, i); } }
+X
+par_reject "parallel: passing a slice of a captured field to a writer" "cannot write to 'v' through a view" <<'X'
+void put(int[] dst) { try dst[0] = 1; }
+void tick() { Body v; parallel { try put(v.hist[1:]); } }
+X
+par_accept "parallel: copy from a captured struct into a job's own array" <<'X'
+void tick() { Body v; parallel for (Body@ b in Body) { try copy(b.hist, v.hist); } }
+X
 par_accept "parallel: own object, callee through the job's handle, shared reads" <<'X'
 void move(Body@ p, float g) { try p.vx -= g; try p.x += p.vx; try p.n += 1; }
 void tick() {
@@ -412,6 +453,15 @@ void tick() {
         try b.hist[b.n % 4] += grid[3];
         print("job", try b.n);
     }
+}
+X
+par_accept "parallel: the length stays fixed while the jobs write elements" <<'X'
+int values[*];
+int size() { return len(values); }
+void tick() {
+    try resize(values, 64);
+    parallel for (int i = 0; i < len(values); i++) { try values[i] = len(values) - i; }
+    parallel { try values[0] = 1; try shared = size(); }
 }
 X
 par_accept "parallel range: double buffering" <<'X'
@@ -598,6 +648,33 @@ CBANG_MEM_MB=1 CBANG_BUDGET=300000 start "$d" && {
     has "still running" "$out" "tick=5"
     "$CB" quit "$d" >/dev/null
 }
+
+reject "fail still needs a handler for a fallible operand" "the call to choose can fail" <<'X'
+Error choose() { return OutOfBounds; }
+void init() {}
+void tick() { fail choose(); }
+X
+
+d=$(mkprog fail_operand)
+cat > "$d/changeable/main.cbang" <<'X'
+error Found, Missing;
+Error choose(bool ok) { if (ok) { return Found; } fail Missing; }
+void fire(bool ok) { try fail choose(ok); }
+void recover(bool ok) { fail choose(ok) catch (e) { print("caught", e); } }
+void init() {
+    fire(true) catch (e) { print("first", e); }
+    fire(false) catch (e) { print("second", e); }
+    recover(true) catch (e) { print("third", e); }
+    recover(false) catch (e) { print("unexpected", e); }
+}
+void tick() {}
+X
+out=$("$CB" "$d" --headless --ticks 1 2>&1)
+has "try fail raises the computed Error" "$out" "^first Found$"
+has "try fail propagates an Error computing the operand" "$out" "^second Missing$"
+has "the handler leaves a successful fail operand alone" "$out" "^third Found$"
+has "fail catches an Error computing its operand" "$out" "^caught Missing$"
+hasnt "the caught Error stays local" "$out" "^unexpected"
 
 d=$(mkprog hang)
 cat > "$d/changeable/main.cbang" <<'X'

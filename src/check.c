@@ -453,9 +453,9 @@ static Func *F;
 /* parallel bodies being checked, outermost first */
 static Stmt *par_stack[16];
 static int par_level;
-static int loop_par[128];       /* for each enclosing loop: is it a parallel one */
+static Stmt *enclosing_loop;    /* break and continue target in this job */
 static void capture(Var *v, Loc loc);
-static int loop_depth, for_header_depth;
+static int for_header_depth;
 static int unsafe_level;        /* inside unsafe code: a check nobody asked for with try or catch is not made */
 static Var **scope;
 static int nscope;
@@ -488,15 +488,22 @@ static void idx_reset(void) {
         all[i]->n = all[i]->total = 0;
     }
 }
+/* One-shot helpers and constants must not change what a name means in
+ * the game. Every token from one cb_parse shares the same file pointer. */
+static int migration_only(Loc def, Loc use) {
+    return P->migration_file && def.file == P->migration_file && use.file != P->migration_file;
+}
 static Func *find_func(const char *name) {
     if (func_idx.p != P || func_idx.n > P->nfuncs) { nmap_clear(&func_idx.m); func_idx.p = P; func_idx.n = 0; }
     for (; func_idx.n < P->nfuncs; func_idx.n++) nmap_put(&func_idx.m, P->funcs[func_idx.n]->name, P->funcs[func_idx.n]);
-    return nmap_get(&func_idx.m, name);
+    Func *f = nmap_get(&func_idx.m, name);
+    return f && F && migration_only(f->loc, F->loc) ? NULL : f;
 }
-static ConstDecl *find_const(const char *name) {
+static ConstDecl *find_const(const char *name, Loc use) {
     if (const_idx.p != P || const_idx.n > P->nconsts) { nmap_clear(&const_idx.m); const_idx.p = P; const_idx.n = 0; }
     for (; const_idx.n < P->nconsts; const_idx.n++) nmap_put(&const_idx.m, P->consts[const_idx.n]->name, P->consts[const_idx.n]);
-    return nmap_get(&const_idx.m, name);
+    ConstDecl *cd = nmap_get(&const_idx.m, name);
+    return cd && migration_only(cd->loc, use) ? NULL : cd;
 }
 static Field *find_field(StructDecl *sd, const char *name) {
     if (sd->nfields < 8) {
@@ -605,8 +612,16 @@ static void not_short(const Expr *e) {
         if (e->kind == EX_CAST && e->cast_to->kind != TY_DOUBLE) return;
         e = e->a;
     }
-    if (e->kind != EX_FLOAT || e->hex || e->fval - cb_d2f(e->fval) == 0 || e->fval != e->fval || !cinc_at(P, e->loc)) return;
-    diag(e->loc, "%.17g is a float here, which cuts it to %.17g before it becomes a double: write it with a d (or an f, if that is meant)", e->fval, (double)cb_d2f(e->fval));
+    if (e->kind != EX_FLOAT || !e->hex || !cinc_at(P, e->loc)) return;
+    diag(e->loc, "%.7g is a float here, which cuts it to %.17g before it becomes a double: write it with a d (or an f, if that is meant)", e->fval, e->fval);
+}
+
+/* Initializers are folded before function bodies are checked. Casts obey the same rules in both. */
+static int scalar_cast(int from, int to) {
+    if (integral(to)) return numeric(from) || from == TY_BOOL || from == TY_ENUM || from == TY_ERR || small(from);
+    if (real(to)) return numeric(from) || small(from);
+    if (to == TY_BOOL || small(to)) return integral(from) || from == TY_BOOL || small(from);
+    return 0;
 }
 
 static double as_double(CV v) {
@@ -624,11 +639,18 @@ static int unsigned_const(int kind, Expr *e, CV *cv) {
     return 1;
 }
 
+/* A constant can widen wherever a variable can, including uint to either 64-bit type. */
+static int integer_const(int kind, Expr *e, CV *cv) {
+    if (integral(kind) && integral(cv->kind) && common_kind(kind, cv->kind) == kind) return 1;
+    return unsigned_const(kind, e, cv);
+}
+
 static int const_eval(Expr *e, CV *out, int quiet);
+static Type *resolve_type(Program *p, Type *t, int allow_void);
 
 static void resolve_const(Program *p, ConstDecl *cd);
 static int const_ident(Expr *e, CV *out, int quiet) {
-    ConstDecl *cd = find_const(e->name);
+    ConstDecl *cd = find_const(e->name, e->loc);
     int v;
     EnumDecl *ed;
     if (cd && cd->table) return 0;
@@ -672,9 +694,15 @@ static int const_eval(Expr *e, CV *out, int quiet) {
         if (const_ident(e, out, quiet)) return 1;
         break;
     case EX_CAST:
+        if (e->cast_to->kind == TY_NAMED) resolve_type(P, e->cast_to, 0);
         if (!const_eval(e->a, &a, quiet)) return 0;
         out->kind = e->cast_to->kind;
-        if (out->kind == TY_DOUBLE && numeric(a.kind)) { out->f = as_double(a); return 1; }
+        if (!scalar_cast(a.kind, out->kind)) {
+            if (!quiet) diag(e->loc, "cannot cast %s to %s", a.ed ? a.ed->name : type_str(ty_prim(a.kind)), type_str(e->cast_to));
+            return 0;
+        }
+        if (out->kind == TY_BOOL) { out->i = a.i != 0; return 1; }
+        if (out->kind == TY_DOUBLE) { out->f = as_double(a); return 1; }
         if (out->kind == TY_FLOAT) {
             out->f = a.kind == TY_LONG ? (float)a.i : a.kind == TY_ULONG ? (float)(uint64_t)a.i : cb_d2f(as_double(a));
             return 1;
@@ -689,7 +717,7 @@ static int const_eval(Expr *e, CV *out, int quiet) {
             out->i = real(a.kind) ? cb_f2i(as_double(a)) : (int32_t)a.i;
             return 1;
         }
-        if (small(out->kind) && !real(a.kind)) {
+        if (small(out->kind)) {
             out->i = truncated(out->kind, a.i);
             out->kind = TY_INT;
             return 1;
@@ -710,8 +738,12 @@ static int const_eval(Expr *e, CV *out, int quiet) {
     case EX_BINARY: {
         if (!const_eval(e->a, &a, quiet) || !const_eval(e->b, &b, quiet)) return 0;
         const char *op = e->op;
-        if (!numeric(a.kind) || !numeric(b.kind)) break;
         int shift = !strcmp(op, "<<") || !strcmp(op, ">>");
+        if (shift && (!integral(a.kind) || !integral(b.kind))) {
+            if (!quiet) diag(e->loc, "'%s' needs integers on both sides", op);
+            return 0;
+        }
+        if (!numeric(a.kind) || !numeric(b.kind)) break;
         out->kind = shift && (unsign(a.kind) || unsign(b.kind)) ? a.kind : common_kind(a.kind, b.kind);
         /* As in common_number, a fitting constant only decides the type if there is no common one. */
         if (out->kind == TY_BAD) {
@@ -1057,6 +1089,19 @@ static const char *old_name(StructDecl *sd) {
     return sd->renamed_from ? sd->renamed_from->name : sd->name;
 }
 
+/* Until it has a type, null is emitted as a handle. A pointer context
+ * must reach the literals too, without losing a condition or a catch. */
+static void type_null(Expr *e, Type *t) {
+    e->type = t;
+    if (e->kind == EX_COND) {
+        type_null(e->b, t);
+        type_null(e->c, t);
+    } else if (e->kind == EX_CATCH || e->kind == EX_TRY) {
+        type_null(e->a, t);
+        if (e->kind == EX_CATCH) type_null(e->b, t);
+    }
+}
+
 /* make *pe usable where `want` is expected; returns 0 on mismatch */
 static int coerce(Expr **pe, Type *want) {
     Expr *e = *pe;
@@ -1072,7 +1117,12 @@ static int coerce(Expr **pe, Type *want) {
         CV cv;
         Type *from = have->kind == TY_INT && e->kind == EX_CAST ? e->a->type : have;     /* a byte or ushort, also once promoted */
         if (from && (from->kind == TY_BYTE || from->kind == TY_USHORT)) { *pe = wrap_cast(e, want); return 1; }
-        if (integral(have->kind) && const_eval(e, &cv, 1) && unsigned_const(want->kind, e, &cv)) { *pe = wrap_cast(e, want); return 1; }
+        if (integral(have->kind) && const_eval(e, &cv, 1) && unsigned_const(want->kind, e, &cv)) {
+            /* An unsuffixed hex literal supplies 32 bits, even beside a ulong. */
+            if (want->kind == TY_ULONG && e->kind == EX_INT && e->hex) e = wrap_cast(e, &t_uint);
+            *pe = wrap_cast(e, want);
+            return 1;
+        }
         return 0;
     }
     if (numeric(want->kind) && small(have->kind)) {
@@ -1086,9 +1136,8 @@ static int coerce(Expr **pe, Type *want) {
         return 0;
     }
     if (want->kind == TY_SLICE) return coerce_view(pe, want, 1);
-    if ((want->kind == TY_HANDLE || want->kind == TY_CFUNC) && have->kind == TY_NULL) { e->type = want; return 1; }
+    if ((want->kind == TY_HANDLE || want->kind == TY_CFUNC || want->kind == TY_PTR) && have->kind == TY_NULL) { type_null(e, want); return 1; }
     if (want->kind == TY_PTR) {
-        if (have->kind == TY_NULL) { e->type = want; return 1; }
         if (have->kind == TY_PTR) {
             if (have->readonly && !want->readonly) return 0;
             if (want->elem->kind != TY_VOID && !type_eq(want->elem, have->elem)) return 0;
@@ -1146,7 +1195,10 @@ static int is_lvalue_path(Expr *e) {
     case EX_IDENT: return e->ident_kind == ID_GLOBAL || e->ident_kind == ID_VAR || e->ident_kind == ID_TABLE || (e->ident_kind == ID_C && e->cn->lvalue);
     case EX_FIELD: if (e->field && e->field->how == CH_FIRST) return 0;
         return e->via_handle || e->via_ptr || is_lvalue_path(e->a);
-    case EX_INDEX: return (e->a->type && e->a->type->kind == TY_PTR) || is_lvalue_path(e->a);
+    case EX_INDEX:
+        /* Even a computed view refers to storage owned by the caller. */
+        if (e->a->type && (e->a->type->kind == TY_PTR || e->a->type->kind == TY_SLICE)) return 1;
+        return is_lvalue_path(e->a);
     case EX_DEREF: return 1;
     default: return 0;
     }
@@ -1616,12 +1668,12 @@ static Type *check_call(Expr *e, int cov) {
         }
         return &t_int;
     }
-    for (int i = 0; builtins[i].name; i++) {
+    Func *fn = find_func(e->name);   /* a user function with the same name wins */
+    for (int i = 0; !fn && builtins[i].name; i++) {
         if (strcmp(builtins[i].name, e->name)) continue;
         const Builtin *b = &builtins[i];
         int np = (int)strlen(b->sig) - 1;
         e->bi = b;
-        if (find_func(e->name)) break;   /* a user function with the same name wins */
         if (b->host || strstr(b->cfmt, "c->")) context(2);
         if (!b->pure) {
             impure(b->name);
@@ -1673,7 +1725,6 @@ static Type *check_call(Expr *e, int cov) {
         return wide ? wide : sig_type(b->sig[0]);
     }
     e->bi = NULL;
-    Func *fn = find_func(e->name);
     CName *n = fn ? NULL : cinc_name(P, e->loc, e->name);
     if (n && n->kind == CN_FUNC) { fn = n->fn; e->cn = n; }
     else if (n && n->kind == CN_MACRO) {
@@ -1729,13 +1780,14 @@ static Type *pointer_binary(Expr *e, Type *ta, Type *tb) {
     const char *op = e->op;
     int compares = !strcmp(op, "==") || !strcmp(op, "!=") || !strcmp(op, "<") || !strcmp(op, "<=") || !strcmp(op, ">") || !strcmp(op, ">=");
     if (compares) {
-        if (ta->kind == TY_NULL) { e->a->type = tb; return &t_bool; }
-        if (tb->kind == TY_NULL) { e->b->type = ta; return &t_bool; }
+        if (ta->kind == TY_NULL) { type_null(e->a, tb); return &t_bool; }
+        if (tb->kind == TY_NULL) { type_null(e->b, ta); return &t_bool; }
         if (ta->kind == TY_PTR && tb->kind == TY_PTR &&
             (type_eq(ta->elem, tb->elem) || ta->elem->kind == TY_VOID || tb->elem->kind == TY_VOID)) return &t_bool;
         diag(e->loc, "cannot compare %s with %s", type_str(ta), type_str(tb));
         return &t_bool;
     }
+    only_unsafe(e->loc, "pointer arithmetic");
     if (ta->kind == TY_PTR && tb->kind == TY_PTR && !strcmp(op, "-") && type_eq(ta->elem, tb->elem) && ta->elem->kind != TY_VOID) return &t_long;
     if (ta->kind == TY_PTR && integral(tb->kind) && (!strcmp(op, "+") || !strcmp(op, "-"))) {
         if (ta->elem->kind == TY_VOID) diag(e->loc, "a void* has no elements to step over; cast it first");
@@ -1828,7 +1880,7 @@ static Type *cx(Expr *e, int cov) {
             if (t->kind == TY_SLICE && t->one) t = what_it_is(e);
             break;
         }
-        if ((cd = find_const(e->name)) && cd->table) {
+        if ((cd = find_const(e->name, e->loc)) && cd->table) {
             e->ident_kind = ID_TABLE;
             e->table = cd;
             t = cd->type;
@@ -1993,18 +2045,18 @@ static Type *cx(Expr *e, int cov) {
         t = check_binary(e, cov);
         break;
     case EX_CAST: {
+        if (e->cast_to->kind == TY_NAMED) resolve_type(P, e->cast_to, 0);
         Type *ta = cx(e->a, cov);
         Type *to = e->cast_to;
         t = to;
         if (ta->kind == TY_BAD) break;
         if (to->kind == TY_DOUBLE) not_short(e->a);
-        int ok = 0;
         if (e->a->special == SP_MACRO) { resolve_type(P, to, 0); break; }
         if (to->kind == TY_PTR) {
             resolve_type(P, to, 0);
             if (to->kind == TY_BAD || to->elem->kind == TY_BAD) break;
             only_unsafe(e->loc, "a pointer");
-            if (ta->kind == TY_NULL) { e->a->type = to; break; }
+            if (ta->kind == TY_NULL) { type_null(e->a, to); break; }
             if (ta->kind == TY_CFUNC && to->elem->kind == TY_VOID) break;
             if (ta->kind == TY_HANDLE && to->elem->kind == TY_STRUCT && to->elem->sd == ta->sd) { pool_schema(); break; }
             if (ta->kind == TY_ARRAY || ta->kind == TY_SLICE) {
@@ -2020,10 +2072,7 @@ static Type *cx(Expr *e, int cov) {
         }
         if (ta->kind == TY_PTR && to->kind == TY_LONG) break;
         if (unsafe_level && !cov && integral(to->kind) && real(ta->kind)) e->unchecked = 1;
-        if (integral(to->kind)) ok = is_numeric(ta) || ta->kind == TY_BOOL || ta->kind == TY_ENUM || ta->kind == TY_ERR || small(ta->kind);
-        else if (real(to->kind)) ok = is_numeric(ta) || small(ta->kind);
-        else if (to->kind == TY_BOOL || small(to->kind)) ok = integral(ta->kind) || ta->kind == TY_BOOL || small(ta->kind);
-        if (!ok) diag(e->loc, "cannot cast %s to %s", type_str(ta), type_str(to));
+        if (!scalar_cast(ta->kind, to->kind)) diag(e->loc, "cannot cast %s to %s", type_str(ta), type_str(to));
         break;
     }
     case EX_NEW: {
@@ -2093,7 +2142,7 @@ static Type *cx(Expr *e, int cov) {
         if (ta->kind == TY_BAD || tb->kind == TY_BAD) break;
         if (ta->kind == TY_VECTOR || ta->kind == TY_ARRAY) { diag(e->loc, "a whole array cannot be used as a value"); break; }
         if (ta->kind == TY_VOID) { diag(e->loc, "this has no value, so 'catch' needs a { block } instead of a fallback value"); break; }
-        if (ta->kind == TY_NULL && tb->kind == TY_HANDLE) { e->a->type = tb; t = tb; break; }
+        if (ta->kind == TY_NULL && (tb->kind == TY_HANDLE || tb->kind == TY_PTR || tb->kind == TY_CFUNC)) { type_null(e->a, tb); t = tb; break; }
         if (small(ta->kind) && !type_eq(ta, tb) && is_numeric(tb)) {
             CV cv;
             if (!const_eval(e->b, &cv, 1) || cv.kind != TY_INT || !in_range(ta->kind, cv.i)) t = ta = promote(&e->a);
@@ -2109,7 +2158,7 @@ static Type *cx(Expr *e, int cov) {
         t = ta;
         if (ta->kind == TY_BAD || tb->kind == TY_BAD) break;
         if (ta->kind == TY_VECTOR) { diag(e->loc, "a whole array cannot be used as a value"); break; }
-        if (ta->kind == TY_NULL && (tb->kind == TY_HANDLE || tb->kind == TY_PTR || tb->kind == TY_CFUNC)) { e->b->type = tb; t = tb; break; }
+        if (ta->kind == TY_NULL && (tb->kind == TY_HANDLE || tb->kind == TY_PTR || tb->kind == TY_CFUNC)) { type_null(e->b, tb); t = tb; break; }
         if (!type_eq(ta, tb) && (small(ta->kind) || small(tb->kind))) { ta = promote(&e->b); tb = promote(&e->c); t = ta; }     /* a byte beside an int is one */
         if (is_numeric(ta) && is_numeric(tb)) { t = common_number(&e->b, &e->c); break; }
         if (!coerce(&e->c, ta)) diag(e->loc, "both branches must have one type, not %s and %s", type_str(ta), type_str(tb));
@@ -2142,14 +2191,16 @@ static void declare_local(Var *v, Loc loc) {
     Var *other = find_var(v->name);
     int unused;
     EnumDecl *ed;
-    if (other) {
+    if (other && v->is_param) {
+        diag(loc, "parameter '%s' is defined twice", v->name);
+    } else if (other) {
         diag(loc, "'%s' is already %s here (line %d); a second '%s' would hide it, so give this one another name", v->name,
              other->is_param ? "a parameter" : "a variable", other->loc.line, v->name);
     } else if (F && F->module && nmap_get(&F->module->values, v->name)) {
         diag(loc, "'%s' would hide a member of module %s", v->name, F->module->name);
     } else if (P->state && find_field(P->state, v->name)) {
         diag(loc, "'%s' is a global; a %s with the same name would hide it, so give this one another name", v->name, v->is_param ? "parameter" : "local");
-    } else if (find_const(v->name) || find_enum_member(v->name, &ed, &unused)) {
+    } else if (find_const(v->name, loc) || find_enum_member(v->name, &ed, &unused)) {
         diag(loc, "'%s' is already a constant; give this variable another name", v->name);
     }
     push_var(v);
@@ -2204,10 +2255,26 @@ static void check_body(Stmt **body, int n) {
     nscope = mark;
 }
 
+/* Both bounds are evaluated before any job has its index. */
+static int mentions_var(Expr *e, Var *v) {
+    if (!e) return 0;
+    if (e->kind == EX_IDENT && e->ident_kind == ID_VAR && e->var == v) return 1;
+    for (int i = 0; i < e->nargs; i++)
+        if (mentions_var(e->args[i], v)) return 1;
+    return mentions_var(e->a, v) || mentions_var(e->b, v) || mentions_var(e->c, v);
+}
+
+static void check_loop_body(Stmt *s) {
+    Stmt *saved = enclosing_loop;
+    enclosing_loop = s;
+    check_body(&s->then, 1);
+    enclosing_loop = saved;
+}
+
 static int64_t cb_type_bytes(Type *t);
 
 static void check_phase(Stmt *s) {
-    if (strcmp(F->name, "tick") || F->is_migrate || par_level || loop_depth || for_header_depth)
+    if (strcmp(F->name, "tick") || F->is_migrate || par_level || enclosing_loop || for_header_depth)
         diag(s->loc, "a phase belongs in tick, outside loops and parallel jobs");
     game_only(s->loc, "a tick phase");
     warm_forbid("a tick phase");
@@ -2253,14 +2320,19 @@ static void cs(Stmt *s) {
             /* each statement is a job; the jobs run at the same time */
             if (s->nbody < 1) diag(s->loc, "a parallel block needs at least one job");
             enter_parallel(s);
-            int saved_depth = loop_depth;
-            loop_depth = 0;
+            Stmt *saved = enclosing_loop;
+            enclosing_loop = NULL;
             for (int i = 0; i < s->nbody; i++) check_body(&s->body[i], 1);
-            loop_depth = saved_depth;
+            enclosing_loop = saved;
             par_level--;
             break;
         }
-        if (s->is_unsafe) { unsafe_level++; impure("unsafe code"); warm_forbid("unsafe code"); }
+        if (s->is_unsafe) {
+            if (F && F->is_migrate) diag(s->loc, "migrate cannot use unsafe code");
+            unsafe_level++;
+            impure("unsafe code");
+            warm_forbid("unsafe code");
+        }
         check_body(s->body, s->nbody);
         if (s->is_unsafe) unsafe_level--;
         if (s->is_unsafe) P->uses_unsafe = 1;
@@ -2320,6 +2392,7 @@ static void cs(Stmt *s) {
         char op = s->op[0];
         tr = promote(&s->e);
         if (tl->kind == TY_PTR) {
+            only_unsafe(s->loc, "pointer arithmetic");
             if ((op != '+' && op != '-') || !integral(tr->kind) || tl->elem->kind == TY_VOID) diag(s->loc, "'%s' cannot be applied to %s and %s", s->op, type_str(tl), type_str(tr));
             break;
         }
@@ -2351,9 +2424,7 @@ static void cs(Stmt *s) {
     case ST_WHILE:
         s->is_unsafe = unsafe_level > 0;
         check_cond(s->e);
-        loop_par[loop_depth++ & 127] = 0;
-        check_body(&s->then, 1);
-        loop_depth--;
+        check_loop_body(s);
         break;
     case ST_FOR: {
         int mark = nscope;
@@ -2361,7 +2432,7 @@ static void cs(Stmt *s) {
         for_header_depth++;  /* a step can have a catch block of its own */
         if (s->init) cs(s->init);
         if (s->e) check_cond(s->e);
-        if (s->step) cs(s->step);
+        if (s->step) check_body(&s->step, 1);  /* step locals are not in scope in the loop body */
         for_header_depth--;
         if (s->is_parallel) {
             /* only the plainest shape: for (int i = a; i < b; i++) */
@@ -2376,15 +2447,15 @@ static void cs(Stmt *s) {
                 nscope = mark;
                 break;
             }
+            if (mentions_var(c->b, v))
+                diag(c->b->loc, "the upper bound of a parallel for cannot use its own index '%s'", v->name);
             s->range_end = c->b;
             v->assigned = 0;
             v->readonly = 1;
             enter_parallel(s);
             v->par_level = par_level;       /* each job has its own i */
         }
-        loop_par[loop_depth++ & 127] = s->is_parallel;
-        check_body(&s->then, 1);
-        loop_depth--;
+        check_loop_body(s);
         if (s->is_parallel) par_level--;
         nscope = mark;
         break;
@@ -2406,17 +2477,15 @@ static void cs(Stmt *s) {
             enter_parallel(s);
             s->var->par_level = par_level;  /* each job has its own object */
         }
-        loop_par[loop_depth++ & 127] = s->is_parallel;
-        check_body(&s->then, 1);
-        loop_depth--;
+        check_loop_body(s);
         if (s->is_parallel) par_level--;
         nscope = mark;
         break;
     }
     case ST_BREAK:
     case ST_CONTINUE:
-        if (!loop_depth) diag(s->loc, "'%s' outside a loop", s->kind == ST_BREAK ? "break" : "continue");
-        else if (s->kind == ST_BREAK && loop_par[(loop_depth - 1) & 127])
+        if (!enclosing_loop) diag(s->loc, "'%s' outside a loop", s->kind == ST_BREAK ? "break" : "continue");
+        else if (s->kind == ST_BREAK && enclosing_loop->is_parallel)
             diag(s->loc, "a parallel for cannot be left with 'break': its iterations run at the same time");
         break;
     case ST_RETURN:
@@ -2432,7 +2501,7 @@ static void cs(Stmt *s) {
         break;
     case ST_FAIL: {
         if (F->is_unsafe) diag(s->loc, "an unsafe function cannot fail: return something its callers can tell");
-        Type *t = cx(s->e, 0);
+        Type *t = cx(s->e, cov);
         if (t->kind != TY_ERR && t->kind != TY_BAD) diag(s->loc, "'fail' takes an Error, not %s", type_str(t));
         break;
     }
@@ -2459,7 +2528,7 @@ static void cs(Stmt *s) {
                 CV cv;
                 Type *lt = cx(c->labels[k], 1);
                 if (!const_eval(c->labels[k], &cv, 0)) continue;
-                if (t->kind != TY_BAD && lt->kind != TY_BAD && !type_eq(lt, t) && !(t->kind == TY_LONG && lt->kind == TY_INT) && !unsigned_const(t->kind, c->labels[k], &cv)) diag(c->labels[k]->loc, "case label is %s but the switch is on %s", type_str(lt), type_str(t));
+                if (t->kind != TY_BAD && lt->kind != TY_BAD && !type_eq(lt, t) && !integer_const(t->kind, c->labels[k], &cv)) diag(c->labels[k]->loc, "case label is %s but the switch is on %s", type_str(lt), type_str(t));
                 for (int q = 0; q < nseen; q++)
                     if (seen[q] == cv.i) diag(c->labels[k]->loc, "duplicate case label");
                 PUSH(seen, nseen, cv.i);
@@ -2531,9 +2600,9 @@ static void resolve_const(Program *p, ConstDecl *cd) {
     }
     if (const_eval(cd->value, &cv, 0)) {
         if (cd->type->kind == TY_DOUBLE && numeric(cv.kind)) { not_short(cd->value); cd->f = as_double(cv); }
-        else if (cd->type->kind == TY_LONG && integral(cv.kind)) cd->i = cv.i;
+        else if (integer_const(cd->type->kind, cd->value, &cv)) cd->i = cv.i;
         else if (cd->type->kind == TY_FLOAT && (cv.kind == TY_FLOAT || cv.kind == TY_INT)) cd->f = cb_d2f(as_double(cv));
-        else if (unsigned_const(cd->type->kind, cd->value, &cv) || cd->type->kind == cv.kind) cd->i = cv.i;
+        else if (cd->type->kind == cv.kind) cd->i = cv.i;
         else diag(cd->loc, "constant %s must be %s", cd->name, type_str(cd->type));
     }
     if (cd->task_count && cd->i < 0) diag(cd->loc, "a task count cannot be negative");
@@ -2542,10 +2611,9 @@ static void resolve_const(Program *p, ConstDecl *cd) {
 
 static int const_as(Type *t, Expr *e, CV v, int64_t *i, double *f) {
     if (t->kind == TY_DOUBLE && numeric(v.kind)) { not_short(e); *f = as_double(v); }
-    else if (t->kind == TY_LONG && integral(v.kind)) *i = v.i;
+    else if (integer_const(t->kind, e, &v)) *i = v.i;
     else if (t->kind == TY_FLOAT && (v.kind == TY_FLOAT || v.kind == TY_INT)) *f = cb_d2f(as_double(v));
     else if (small(t->kind) && v.kind == TY_INT && in_range(t->kind, v.i)) *i = (int32_t)v.i;
-    else if (unsigned_const(t->kind, e, &v) || (unsign(t->kind) && v.kind == t->kind)) *i = v.i;
     else if (t->kind == v.kind && (t->kind != TY_ENUM || t->ed == v.ed)) *i = (int32_t)v.i;
     else return 0;
     return 1;
@@ -2595,6 +2663,7 @@ static void check_init(ConstDecl *cd, Type *t, Init *in) {
     for (int i = 0; i < in->n; i++) {
         Init *item = in->items[i];
         if (t->kind == TY_STRUCT) {
+            if (!t->sd->nfields) { diag(item->loc, "%s has no fields to initialise", t->sd->name); return; }
             if (item->at) { diag(item->loc, "%s is a struct: name a field, as in .%s =", type_str(t), t->sd->fields[0]->name); return; }
             if (item->field) {
                 for (next = 0; next < t->sd->nfields && strcmp(t->sd->fields[next]->name, item->field); next++) { }
@@ -2717,7 +2786,7 @@ static void declare_types(Program *p) {
 
     for (int i = 0; i < p->nconsts; i++) {
         ConstDecl *cd = p->consts[i];
-        if (find_const(cd->name) != cd) diag(cd->loc, "constant %s is defined twice", cd->name);
+        if (find_const(cd->name, cd->loc) != cd) diag(cd->loc, "constant %s is defined twice", cd->name);
         if (!cd->table) resolve_const(p, cd);       /* tables: once the structs are known */
     }
 
@@ -2742,8 +2811,9 @@ static void declare_types(Program *p) {
     p->state = NULL;    /* not visible as a type name while resolving */
     for (int k = 0; k < st->nfields; k++) {
         Field *f = st->fields[k];
-        for (int j = 0; j < k; j++)
-            if (!strcmp(st->fields[j]->name, f->name)) diag(f->loc, "global '%s' is defined twice", f->name);
+        /* Globals are sorted by name. Only the adjacent run can match. */
+        for (int j = k - 1; j >= 0 && !strcmp(st->fields[j]->name, f->name); j--)
+            diag(f->loc, "global '%s' is defined twice", f->name);
         resolve_type(p, f->type, 0);
         p->pointers |= holds_pointer(f->type);
         not_c(f);
@@ -2972,11 +3042,9 @@ static void check_func(Func *f) {
     F = f;
     unsafe_level = f->is_unsafe;
     nscope = 0;
-    loop_depth = 0;
+    enclosing_loop = NULL;
     par_level = 0;
     for (int i = 0; i < f->nparams; i++) {
-        for (int j = 0; j < i; j++)
-            if (!strcmp(f->params[j]->name, f->params[i]->name)) diag(f->params[i]->loc, "parameter '%s' is defined twice", f->params[i]->name);
         if (f->params[i]->type->kind == TY_SLICE && !f->params[i]->type->readonly) impure("a mutable view parameter");
         f->params[i]->is_param = i + 1;
         declare_local(f->params[i], f->params[i]->loc);
@@ -3113,7 +3181,7 @@ void cb_check(Program *p, const char *entry_file) {
         if (!f->mig_sd) continue;
         F = f;
         nscope = 0;
-        loop_depth = 0;
+        enclosing_loop = NULL;
         Type *ot = xalloc(sizeof *ot), *nt = xalloc(sizeof *nt);
         ot->kind = TY_STRUCT; ot->sd = f->mig_old_sd;
         nt->kind = TY_STRUCT; nt->sd = f->mig_sd;
@@ -3160,10 +3228,12 @@ void cb_check(Program *p, const char *entry_file) {
     /* A phase reports directly to the holder. Keep it on the game thread
      * even when a parallel job calls an ordinary helper indirectly. */
     if (tick->has_phase) {
-        for (int i = 0; i < p->nfuncs; i++)
-            for (int j = 0; j < p->funcs[i]->ncallees; j++)
-                if (p->funcs[i]->callees[j] == tick)
-                    diag(p->funcs[i]->loc, "tick with phases can only be called by the holder");
+        for (int i = 0; i < p->nfuncs + p->nmigrates; i++) {
+            Func *caller = i < p->nfuncs ? p->funcs[i] : p->migrates[i - p->nfuncs];
+            for (int j = 0; j < caller->ncallees; j++)
+                if (caller->callees[j] == tick)
+                    diag(caller->loc, "tick with phases can only be called by the holder");
+        }
         if (cb_nerrors) return;
     }
 
@@ -3234,16 +3304,15 @@ char *cb_schema_text(Program *p) {
 }
 
 /* ---------- worst-case stack, from the compiler's per-function frame sizes ---------- */
-static long *scc_total;
-static int *scc_done;
+typedef struct {
+    int first;
+    long total;
+} StackGroup;
 
-static long scc_bound(Program *p, int id) {
-    if (scc_done[id]) return scc_total[id];
-    scc_done[id] = 1;
+static long scc_bound(Program *p, int id, const StackGroup *groups, const int *next) {
     long self = 0, out = 0;
-    for (int i = 0; i < p->nfuncs; i++) {
+    for (int i = groups[id].first; i >= 0; i = next[i]) {
         Func *f = p->funcs[i];
-        if (f->scc != id) continue;
         /* Some .su reports exclude by-value arguments placed on the
          * caller's stack. In recursion each live frame may require a
          * separate copy, even when the compiler optimized this test case. */
@@ -3257,16 +3326,15 @@ static long scc_bound(Program *p, int id) {
             if (args > frame) frame = args;
         }
         long depth = f->recursive ? f->depth_limit : 1;
-        if (frame > (CB_THREAD_STACK - self) / depth) return scc_total[id] = CB_THREAD_STACK;
+        if (frame > (CB_THREAD_STACK - self) / depth) return CB_THREAD_STACK;
         self += frame * depth;
         for (int k = 0; k < f->ncallees; k++) {
             if (f->callees[k]->scc == id) continue;
-            long b = scc_bound(p, f->callees[k]->scc);
+            long b = groups[f->callees[k]->scc].total;
             if (b > out) out = b;
         }
     }
-    scc_total[id] = self + out > CB_THREAD_STACK ? CB_THREAD_STACK : self + out;
-    return scc_total[id];
+    return self + out > CB_THREAD_STACK ? CB_THREAD_STACK : self + out;
 }
 
 long cb_stack_bound(Program *p, const char *su_text) {
@@ -3300,12 +3368,22 @@ long cb_stack_bound(Program *p, const char *su_text) {
     }
     nmap_clear(&by_name);
     if (!p->nscc) return other;
-    scc_total = xalloc(sizeof(long) * (size_t)p->nscc);
-    scc_done = xalloc(sizeof(int) * (size_t)p->nscc);
-    long worst = 0;
-    for (int i = 0; i < p->nfuncs; i++) {
-        long b = scc_bound(p, p->funcs[i]->scc);
-        if (b > worst) worst = b;
+    /* Tarjan numbers each group when it finishes, so the groups called
+     * from it already have smaller numbers. Visit each function just once. */
+    StackGroup *groups = xalloc(sizeof *groups * (size_t)p->nscc);
+    int *next = xalloc(sizeof *next * (size_t)p->nfuncs);
+    for (int id = 0; id < p->nscc; id++) groups[id].first = -1;
+    for (int i = p->nfuncs - 1; i >= 0; i--) {
+        StackGroup *group = &groups[p->funcs[i]->scc];
+        next[i] = group->first;
+        group->first = i;
     }
+    long worst = 0;
+    for (int id = 0; id < p->nscc; id++) {
+        groups[id].total = scc_bound(p, id, groups, next);
+        if (groups[id].total > worst) worst = groups[id].total;
+    }
+    free(next);
+    free(groups);
     return worst + other;
 }

@@ -34,6 +34,11 @@ reject 'in order' 'const int T[4] = { [2] = 3, [1] = 3 };'
 reject 'in order' 'const int T[4] = { 1, 2, [1] = 3 };'
 reject 'is empty' 'const int T[] = { };'
 reject 'constant int' 'const int T[] = { 1.5 };'
+reject 'cannot cast bool to float' 'const float F = (float)true;'
+reject 'cannot cast K to byte' 'enum K { A } const byte T[] = { (byte)A };'
+reject 'cannot cast Error to short' 'struct S { short n = (short)OutOfBounds; }'
+reject "'<<' needs integers on both sides" 'const uint MASK = 1u << 1.5;'
+reject "'>>' needs integers on both sides" 'const ulong T[] = { 9uL >> 2d };'
 reject 'constant byte' 'const byte T[] = { 256 };'
 reject 'wants a list' 'const int T[] = 4;'
 reject 'wants a list' 'const int T[2][2] = { 1, 2 };'
@@ -44,6 +49,7 @@ reject 'has no field' "$E const S T[1] = { { .b = 3 } };"
 reject 'given twice' "$E const S T[1] = { { 1, .a = 3 } };"
 reject 'has only 3 fields' "$E const S T[1] = { { 1, \"\", A, 4 } };"
 reject 'name a field' "$E const S T[1] = { { [0] = 4 } };"
+reject 'Empty has no fields' 'struct Empty {} const Empty T[] = { { [0] = 1 } };'
 reject 'name an element' 'const int T[1] = { .a = 4 };'
 reject 'constant K' "$E const S T[1] = { { .k = 1 } };"
 reject 'holds numbers' "$E const H T[1] = { { null } };"
@@ -70,7 +76,7 @@ const Entry TABLE[6] = { { "one", 1, Gif, { 1, 2 }, 1.5, { 10, 20 } }, [2] = { .
 const uint BIG[] = { 0xFFFFFFFFu, 1, 0x80000000 };
 const ulong HUGE[2] = { 18446744073709551615uL, 3uL };
 const long LOW[] = { -9223372036854775808L };
-const bool FLAGS[3] = { true, [2] = true };
+const bool FLAGS[3] = { (bool)2, (bool)0L, [2] = true };
 const Error ERRS[2] = { OutOfBounds, NotFound };
 const byte TEXT[] = "h\"\\\nllo";
 const double D[2] = { 0.1d, -0.0 };

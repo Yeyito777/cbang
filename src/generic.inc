@@ -31,9 +31,19 @@ static void bind_type(Type *ty) {
         Type *arg = binding->args[i];
         if (ty->is_handle && (arg->kind != TY_NAMED || arg->is_handle))
             diag(ty->loc, "%s@ needs a struct type in '%s'", ty->name, binding->name);
-        ty->kind = arg->kind;
-        ty->name = arg->name;
-        ty->is_handle |= arg->is_handle;
+        /* Each use needs its own pointer chain: const qualification and
+         * type resolution both change nodes in place. */
+        Loc loc = ty->loc;
+        int handle = ty->is_handle;
+        for (;;) {
+            *ty = *arg;
+            ty->loc = loc;
+            if (arg->kind != TY_PTR) break;
+            ty->elem = xalloc(sizeof *ty);
+            ty = ty->elem;
+            arg = arg->elem;
+        }
+        ty->is_handle |= handle;
     } else if (pattern->is_struct && !strcmp(ty->name, pattern->name)) {
         ty->name = binding->name;  /* Node@ next inside Node */
     }
@@ -109,24 +119,19 @@ static int parse_generic(void) {
     g->start = pos;
     Program scratch = {0}, *save = prog;
     prog = &scratch;
-    /* Only a struct or a function signature may follow. In particular a
-     * container of declarations must never be replayed as one instance. */
-    if (peek()->kind == T_IDENT && peekn(1)->kind == T_IDENT && !is_tok(peekn(2), "(")) {
-        diag(t->loc, "generic requires a function or struct");
-        panic_stop = 1;
-    }
     if (!panic_stop) parse_toplevel();
     prog = save;
     pattern = NULL;
     if (panic_stop) return 1;
     g->end = pos;
-    g->is_struct = scratch.nstructs != 0;
-    if (g->is_struct) g->name = scratch.structs[0]->name;
-    else if (scratch.nfuncs) g->name = scratch.funcs[0]->name;
-    else {
+    /* Inspect declarations, not the first two words: unsafe T f(...) is
+     * a function too. Never replay a module or task as one instance. */
+    if (scratch.nmodules || scratch.nstructs + scratch.nfuncs != 1) {
         diag(t->loc, "generic requires a function or struct");
         return 1;
     }
+    g->is_struct = scratch.nstructs != 0;
+    g->name = g->is_struct ? scratch.structs[0]->name : scratch.funcs[0]->name;
     for (int i = 0; i < g->nparams; i++)
         if (!strcmp(g->name, g->params[i]))
             diag(t->loc, "generic '%s' shares its name with a type parameter", g->name);
