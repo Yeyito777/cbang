@@ -119,6 +119,7 @@ int cb_cc_group;
 typedef struct {
     Buf text;                   /* what to compile: written to `c` when it is; empty if `c` is there already */
     char *c, *o, *su, *err;     /* its files; c is not deleted if there is no text */
+    char *cached_su;            /* a hit needs only its object on disk; check its stack report in memory */
     char *cmd;
     const char **argv;          /* MinGW, native or cross: no shell */
     char key[65];               /* its place among what was compiled before (cccache.c); "" for none */
@@ -254,9 +255,9 @@ static pid_t start_cc(const CcJob *job, pid_t *group) {
 /* Is it compiled already? Else starts it, unless another process is compiling the same just now. */
 static void begin_cc(CcJob *job, pid_t *group) {
     if (job->key[0]) {
-        if (!cb_cache_get(job->key, job->o, job->su)) { job->state = CC_DONE; return; }
+        if ((job->cached_su = cb_cache_get(job->key, job->o))) { job->state = CC_DONE; return; }
         if (cb_cache_lock(job->key)) return;
-        if (!cb_cache_get(job->key, job->o, job->su)) { cb_cache_unlock(job->key); job->state = CC_DONE; return; }
+        if ((job->cached_su = cb_cache_get(job->key, job->o))) { cb_cache_unlock(job->key); job->state = CC_DONE; return; }
     }
     if (job->o && (job->slot = cb_cache_slot()) < 0) {
         if (job->key[0]) cb_cache_unlock(job->key);
@@ -1096,10 +1097,10 @@ again:
         int have_su = 1;
         buf_puts(&su, "");
         for (int k = 0; k < nobj && have_su; k++) {
-            char *one = read_file(cj[k].su, NULL);
+            char *one = cj[k].cached_su ? cj[k].cached_su : read_file(cj[k].su, NULL);
             if (one) buf_puts(&su, one);
             else have_su = 0;
-            free(one);
+            if (!cj[k].cached_su) free(one);
         }
 #ifndef _WIN32
         if (cfiles) buf_puts(&su, cfb_stack(cfiles));
@@ -1131,11 +1132,14 @@ again:
         }
     }
     for (int k = 0; k < nobj; k++) {
-        if (cj[k].text.n) unlink(cj[k].c);
+        if (!cj[k].cached_su) {
+            if (cj[k].text.n) unlink(cj[k].c);
+            unlink(cj[k].su);
+            unlink(cj[k].err);
+        }
+        free(cj[k].cached_su);
         free(cj[k].text.p);
         unlink(cj[k].o);
-        unlink(cj[k].su);
-        unlink(cj[k].err);
     }
     unlink(head_path);
     unlink(err_path);

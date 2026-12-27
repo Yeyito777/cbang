@@ -366,23 +366,23 @@ static int whole_read(int fd, void *to, size_t n) {
     return 0;
 }
 
-int cb_cache_get(const char *key, const char *o_path, const char *su_path) {
-    if (!is_open()) return -1;
-    char *path = entry_path(key), *data = NULL;
-    int fd = open(path, O_RDONLY | O_CLOEXEC), rc = -1;
+char *cb_cache_get(const char *key, const char *o_path) {
+    if (!is_open()) return NULL;
+    char *path = entry_path(key), *data = NULL, *su = NULL;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
     struct stat st;
     Head h;
     if (fd >= 0 && !fstat(fd, &st) && !whole_read(fd, &h, sizeof h) && !memcmp(h.magic, MAGIC, sizeof MAGIC) && !memcmp(h.key, key, 64) &&
         h.on < (uint64_t)st.st_size && h.sun < (uint64_t)st.st_size && sizeof h + h.on + h.sun == (uint64_t)st.st_size) {
         data = malloc((size_t)(h.on + h.sun) + 1);
         if (data && !whole_read(fd, data, (size_t)(h.on + h.sun)) && fnv1a(data, (size_t)(h.on + h.sun), FNV_SEED) == h.sum &&
-            !write_file(o_path, data, (size_t)h.on) && (!su_path || !write_file(su_path, data + h.on, (size_t)h.sun))) rc = 0;
-        if (!rc && time(NULL) - st.st_mtime > 3600) utimensat(AT_FDCWD, path, NULL, 0);     /* what was used last stays longest */
+            !write_file(o_path, data, (size_t)h.on)) su = xstrndup(data + h.on, (size_t)h.sun);
+        if (su && time(NULL) - st.st_mtime > 3600) utimensat(AT_FDCWD, path, NULL, 0);     /* what was used last stays longest */
     }
     if (fd >= 0) close(fd);
     free(data);
     free(path);
-    return rc;
+    return su;
 }
 
 typedef struct { char *path; off_t size; time_t at; } Entry;

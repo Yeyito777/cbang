@@ -88,6 +88,9 @@ light=$(run "$t/one")
 make_program "$t/two"
 build "$t/two"
 [ "$(compiled)" -eq 0 ] || fail "the same program was compiled again"
+for meta in "$t/two/binary/"*.meta; do
+    cmp "$meta" "$t/one/binary/${meta##*/}" || fail "a fully cached build changed its stack bound"
+done
 # A line more, a global, a struct and a function that come first: what did not change is not compiled again.
 { printf '\n\nint a_first;\nstruct Aaa { int x; }\nvoid aaa_touch() { a_first++; Aaa@ n = try new Aaa; try free n; }\n'; cat "$t/two/changeable/main.cbang"; } > "$t/new"
 sed 's/turns++;/turns++; try aaa_touch();/' "$t/new" > "$t/two/changeable/main.cbang"
@@ -113,6 +116,7 @@ compiled >/dev/null
 echo '// new version' >> "$t/big/changeable/main.cbang"
 build "$t/big"
 [ "$(compiled)" -eq 1 ] || fail "a comment recompiled more than the build id"
+[ "$(sed -n '/^stack=/p' "$t/big/binary/"*.meta | sort -u | wc -l)" -eq 1 ] || fail "a partially cached build changed its stack bound"
 before=$(run "$t/big" | grep OutOfBounds)
 { echo; cat "$t/big/changeable/part/lib.cbang"; } > "$t/new"
 cp "$t/new" "$t/big/changeable/part/lib.cbang"

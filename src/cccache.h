@@ -34,7 +34,7 @@ const char *cb_cc_identity(const char *cc, const char *flags, const char *rt_pat
 const char *cb_cc_no_crc(const char *cc);
 
 /* key: from cb_sha_end. su_path may be NULL. */
-int cb_cache_get(const char *key, const char *o_path, const char *su_path);     /* 0: there, and both are written */
+char *cb_cache_get(const char *key, const char *o_path);     /* writes the object and returns its stack report, NULL on a miss */
 void cb_cache_put(const char *key, const char *o_path, const char *su_path);
 int cb_cache_lock(const char *key);         /* -1: another process is making it now */
 void cb_cache_unlock(const char *key);
