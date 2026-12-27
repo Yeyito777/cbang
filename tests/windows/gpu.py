@@ -17,8 +17,7 @@ def check(game, opts):
     prefix = [opts.wine] if opts.wine else []
     cbang = [*prefix, str(opts.cbang.resolve())]
     if opts.bundle:
-        for name in ("fixture.exe", "SDL2.dll"):
-            shutil.copy2(opts.bundle / name, game)
+        shutil.copy2(opts.bundle / "fixture.exe", game)
         shutil.copytree(opts.bundle / "binary", game / "binary")
         start = [*prefix, str(game / "fixture.exe")]
     else:

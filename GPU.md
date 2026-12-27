@@ -142,7 +142,7 @@ make windows WIN_APP=tests/windows/app.c WIN_EXE=build/windows/fixture.exe
 mkdir -p build/windows/gpu
 cp -R tests/windows/gpu/changeable build/windows/gpu/
 ./cbang build-windows build/windows/gpu
-cp build/windows/fixture.exe build/windows/SDL2.dll build/windows/gpu/
+cp build/windows/fixture.exe build/windows/gpu/
 ```
 
 Take `tests/windows/gpu.py` and the `gpu` directory, `cbang.exe` and

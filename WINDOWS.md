@@ -69,7 +69,7 @@ dir=$(mktemp -d)
 mkdir "$dir/Dodge"
 cp -R examples/dodge/changeable "$dir/"
 ./cbang build-windows "$dir"
-cp build/windows/{Dodge.exe,SDL2.dll} "$dir/Dodge/"
+cp build/windows/Dodge.exe "$dir/Dodge/"
 mkdir "$dir/Dodge/binary"
 cd "$dir/binary"
 read -r code assets < windows.txt
@@ -86,7 +86,7 @@ test results and saves out of the archive.
 `WIN_APP` is a C file defining `cb_app_start`. The [example](tests/windows/app.c)
 makes the directory of the EXE its first argument. A game can also set
 window dimensions and tick rate there. `WIN_RESOURCE` can name an object
-built with windres for the app icon. The GUI entry point looks up the
+built with windres for the app icon. The GUI executable links SDL2 statically and looks up the
 packaged DLL and asset snapshot in `binary/windows.txt` beside the EXE,
 independent of the working directory. Each ID is sixteen lowercase hex
 digits. Build-windows writes the index last. These are version identifiers.
