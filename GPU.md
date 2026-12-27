@@ -60,13 +60,22 @@ Media Foundation with H.264 and AAC encoders. CUDA is unavailable.
 
 ## Reusing WGSL stages
 
-Vulkan builds keep successful validation results and translated stages
+Linux Vulkan builds keep successful validation results and translated stages
 between launches. A background worker also stores the driver's pipeline
 cache after startup preparation. On clean exit the holder saves changes
 since then. Vulkan keeps this cache in `pipelines@1` (one file, up to 64 MiB plus a checksum).
+=======
 The checksum covers the payload and the device and driver identity.
 The driver gets a cache only if its Vulkan header matches the current
 device too. CUDA kernels use their own compiler.
+
+Windows checks and translates the WGSL afresh. Packaged applications
+can keep one pipeline cache in `%LOCALAPPDATA%\<app>\cache\pipelines@1`.
+Windows Data Protection binds it to the user and the device key. The
+holder checks the checksum and the driver header before reuse. A missing
+or incompatible file, or a driver that supplies no data, is a cache miss.
+Windows currently skips disk reuse for development builds and when
+either cache environment variable below has a nonempty value.
 
 Metal builds use the original translator path by default. The adapter
 is untested on macOS. To include it for testing, build with

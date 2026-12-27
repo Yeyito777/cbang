@@ -11,17 +11,17 @@
     X(CmdSetScissor) X(CmdSetViewport) X(CmdUpdateBuffer) X(CmdWriteTimestamp) X(CreateBuffer) \
     X(CreateCommandPool) X(CreateComputePipelines) X(CreateDescriptorPool) X(CreateDescriptorSetLayout) \
     X(CreateDevice) X(CreateFence) X(CreateGraphicsPipelines) X(CreateImage) X(CreateImageView) \
-    X(CreateInstance) X(CreatePipelineLayout) X(CreateQueryPool) X(CreateSampler) X(CreateSemaphore) \
+    X(CreateInstance) X(CreatePipelineCache) X(CreatePipelineLayout) X(CreateQueryPool) X(CreateSampler) X(CreateSemaphore) \
     X(CreateShaderModule) X(CreateSwapchainKHR) X(CreateWin32SurfaceKHR) X(DestroyBuffer) \
     X(DestroyCommandPool) X(DestroyDescriptorPool) X(DestroyDescriptorSetLayout) X(DestroyDevice) \
     X(DestroyFence) X(DestroyImage) X(DestroyImageView) X(DestroyInstance) X(DestroyPipeline) \
-    X(DestroyPipelineLayout) X(DestroyQueryPool) X(DestroySampler) X(DestroySemaphore) X(DestroyShaderModule) \
+    X(DestroyPipelineCache) X(DestroyPipelineLayout) X(DestroyQueryPool) X(DestroySampler) X(DestroySemaphore) X(DestroyShaderModule) \
     X(DestroySurfaceKHR) X(DestroySwapchainKHR) X(DeviceWaitIdle) X(EndCommandBuffer) \
     X(EnumerateDeviceExtensionProperties) X(EnumerateInstanceExtensionProperties) X(EnumeratePhysicalDevices) \
     X(FreeMemory) X(GetBufferMemoryRequirements) X(GetDeviceQueue) X(GetFenceStatus) \
     X(GetImageMemoryRequirements) X(GetPhysicalDeviceFeatures2) X(GetPhysicalDeviceFormatProperties) \
     X(GetPhysicalDeviceImageFormatProperties) X(GetPhysicalDeviceMemoryProperties) \
-    X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceQueueFamilyProperties) \
+    X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceProperties2) X(GetPipelineCacheData) X(GetPhysicalDeviceQueueFamilyProperties) \
     X(GetPhysicalDeviceSurfaceCapabilitiesKHR) X(GetPhysicalDeviceSurfaceFormatsKHR) \
     X(GetPhysicalDeviceSurfacePresentModesKHR) X(GetPhysicalDeviceSurfaceSupportKHR) \
     X(GetQueryPoolResults) X(GetSwapchainImagesKHR) X(MapMemory) \
