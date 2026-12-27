@@ -23,8 +23,32 @@ int mic_shutdown(void) { return 1; }
 void buf_printf(Buf *b, const char *fmt, ...) { (void)b; (void)fmt; }
 void buf_puts(Buf *b, const char *s) { (void)b; (void)s; }
 char *xstrdup(const char *s) { return strdup(s); }
-char *xfmt(const char *s, ...) { return strdup(s); }
-char *read_file(const char *path, size_t *n) { (void)path; *n = 0; return NULL; }
+int cb_load_bundle(const char *dir, CompileResult *res, char id[17]) {
+    (void)dir; (void)res; strcpy(id, "0000000000000000"); return 0;
+}
+Manifest *cb_manifest_load(const char *dir, const char *id) {
+    static Manifest m;
+    (void)dir; assert(!strcmp(id, "0000000000000000")); return &m;
+}
+void cb_manifest_free(Manifest *m) { (void)m; }
+const Asset *cb_manifest_find(const Manifest *m, const char *name) {
+    static Asset boot = { .hash = "123456789abcdef0123456789abcdef0" };
+    assert(m && !strcmp(name, "boot.ppm")); return &boot;
+}
+char *xfmt(const char *s, ...) {
+    va_list args;
+    char buf[128];
+    va_start(args, s);
+    vsnprintf(buf, sizeof buf, s, args);
+    va_end(args);
+    return strdup(buf);
+}
+char *read_file(const char *path, size_t *n) {
+    assert(!strcmp(path, "./binary/assets/123456789abcdef0123456789abcdef0"));
+    char *ppm = strdup("P6\n1 1\n255\nABC");
+    *n = strlen(ppm);
+    return ppm;
+}
 FILE *cb_fopen(const char *path, const char *mode) { (void)path; (void)mode; return NULL; }
 void gpu_set_default_size(int w, int h) { (void)w; (void)h; }
 void gpu_fill_host(CbHost *h) { (void)h; }
@@ -119,6 +143,7 @@ int main(void) {
     SDL_setenv("SDL_AUDIODRIVER", "dummy", 1);
     RunOpts o = { .width = 320, .height = 200, .scale = 2, .fps = 120 };
     assert(!floor_init(&o, ".") && window);
+    assert(boot_w == 1 && boot_h == 1 && boot_px[0] == 0xff414243u);
     pthread_t th;
     assert(!pthread_create(&th, NULL, game, NULL));
     floor_window_loop(&quit);

@@ -1279,11 +1279,28 @@ static int ppm_number(const unsigned char *d, size_t n, size_t *at) {
     return digits && (*at >= n || !(d[*at] >= '0' && d[*at] <= '9')) ? (int)v : -1;
 }
 
+static char *boot_path(const char *dir) {
+#ifdef _WIN32
+    if (cb_bundle()) {
+        CompileResult res = { 0 };
+        char id[17];
+        if (cb_load_bundle(dir, &res, id)) return NULL;
+        Manifest *m = cb_manifest_load(dir, id);
+        const Asset *a = cb_manifest_find(m, "boot.ppm");
+        char *path = a && strspn(a->hash, "0123456789abcdef") == 32 ? xfmt("%s/binary/assets/%s", dir, a->hash) : NULL;
+        cb_manifest_free(m);
+        return path;
+    }
+#endif
+    return xfmt("%s/changeable/assets/boot.ppm", dir);
+}
+
 static void boot_load(const char *dir) {
-    char *path = xfmt("%s/changeable/assets/boot.ppm", dir);
+    char *path = boot_path(dir);
+    if (!path) return;
     size_t n = 0;
     unsigned char *d = (unsigned char *)read_file(path, &n);
-    if (!d) return;
+    if (!d) { free(path); return; }
     size_t at = 2;
     int w = -1, h = -1, max = -1;
     if (n > 2 && d[0] == 'P' && d[1] == '6') {
@@ -1294,9 +1311,11 @@ static void boot_load(const char *dir) {
     at++;                               /* the one whitespace character before the pixels */
     if (w < 1 || h < 1 || w > 8192 || h > 8192 || max != 255 || at > n || n - at < (size_t)w * (size_t)h * 3) {
         fprintf(stderr, "cbang: %s is not a binary 8-bit PPM (P6, 255) of at most 8192x8192; the window stays black until the first frame\n", path);
+        free(path);
         free(d);
         return;
     }
+    free(path);
     boot_px = malloc((size_t)w * (size_t)h * sizeof *boot_px);
     if (boot_px) {
         const unsigned char *p = d + at;
