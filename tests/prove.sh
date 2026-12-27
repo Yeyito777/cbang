@@ -383,6 +383,24 @@ refused 'inline void tick() { }' "does nothing for it"
 refused 'inline int n; void tick() { n = 1; }' "is for functions"
 refused 'extern inline int abs(int x); void tick() { }' "no body"
 
+# ---------- a call in a loop that gets neither a view nor a handle ----------
+mkdir -p "$d/plain/changeable"
+cat > "$d/plain/changeable/main.cbang" <<'X'
+struct Row { int n; int k; }
+int total;
+int twice(int x) { return x * 2; }
+int sums(Row& r, const byte[] d) {
+    int s = 0;
+    if (r.n > len(d)) { return -1; }
+    for (int i = 0; i < r.n; i++) { s += try d[i] + try twice(r.k); }
+    return s;
+}
+void init() { Row r; r.n = 3; r.k = 1; byte d[4]; total = try sums(r, d); print("sums", total); }
+void tick() { }
+X
+"$CB" "$d/plain" --headless --ticks 1 > "$d/out" 2> "$d/err" || bad "a plain call in a loop does not compile"
+says "sums 6"
+
 # ---------- random programs, with and without ----------
 if command -v python3 > /dev/null; then python3 tests/prove_fuzz.py "$CB" 1 "${FUZZ:-6}" || bad "a random program differs"; fi
 echo "proofs passed"

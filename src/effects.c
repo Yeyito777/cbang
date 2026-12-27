@@ -565,7 +565,7 @@ static void any_thread(Func *f) {
 int cb_writes_global(Func *f, const void *global) { return !f->fx || set_has(f->fx->w, global_region((Field *)global)); }
 int cb_writes(Func *f) {
     if (!f->fx || set_any(f->fx->w)) return 1;
-    for (int i = 0; i < f->nparams; i++) if (set_any(f->fx->pw[i])) return 1;
+    for (int i = 0; i < f->nparams; i++) if (f->fx->pw[i].w && set_any(f->fx->pw[i])) return 1;     /* only handles and views have one */
     return 0;
 }
 
