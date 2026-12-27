@@ -15,6 +15,7 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 #include <spawn.h>
+#include <signal.h>
 #include <fcntl.h>
 #include <sys/wait.h>
 #endif
@@ -126,6 +127,7 @@ typedef struct {
     HANDLE process;
 #else
     pid_t pid;
+    int retried;
 #endif
     int slot;
 } CcJob;
@@ -261,10 +263,85 @@ static void begin_cc(CcJob *job, pid_t *group) {
         return;
     }
     job->state = CC_RUNS;
+    job->pid = 0;
     if (!job->text.n || !write_file(job->c, job->text.p, job->text.n)) job->pid = start_cc(job, group);
     if (!job->pid) { cb_cache_release(job->slot); job->state = CC_FAILED; if (job->key[0]) cb_cache_unlock(job->key); }
 }
 
+#endif
+
+#ifdef __linux__
+static int memory_value(const char *dir, const char *file, unsigned long long *out) {
+    char path[4160];
+    snprintf(path, sizeof path, "/sys/fs/cgroup%s/memory.%s", dir, file);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    int ok = fscanf(f, "%llu", out) == 1;  /* "max" means no limit */
+    fclose(f);
+    return ok;
+}
+
+/* memory.current charges cached files too. The kernel can reclaim both
+ * file lists when compiler processes need those pages. */
+static unsigned long long memory_cache(const char *dir) {
+    char path[4160], line[256];
+    snprintf(path, sizeof path, "/sys/fs/cgroup%s/memory.stat", dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    unsigned long long bytes, cached = 0;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "inactive_file %llu", &bytes) == 1 ||
+            sscanf(line, "active_file %llu", &bytes) == 1) cached += bytes;
+    }
+    fclose(f);
+    return cached;
+}
+
+/* The host can have plenty of room while this build is in a smaller
+ * cgroup. Check its ancestors too (a slice may have the limit). */
+static uint64_t memory_room(void) {
+    unsigned long long kb, limit, used;
+    uint64_t room = UINT64_MAX;
+    char line[4096];
+    FILE *fp = fopen("/proc/meminfo", "r");
+    if (fp) {
+        while (fgets(line, sizeof line, fp))
+            if (sscanf(line, "MemAvailable: %llu", &kb) == 1) { room = kb * 1024; break; }
+        fclose(fp);
+    }
+    fp = fopen("/proc/self/cgroup", "r");
+    if (!fp) return room;
+    while (fgets(line, sizeof line, fp)) {
+        if (strncmp(line, "0::/", 4) || !strchr(line, '\n')) continue;
+        line[strcspn(line, "\n")] = 0;
+        char *dir = line + 3;
+        if (strstr(dir, "/..")) break;
+        while (*dir) {
+            if (memory_value(dir, "max", &limit) && memory_value(dir, "current", &used)) {
+                unsigned long long cache = memory_cache(dir);
+                used = used > cache ? used - cache : 0;
+                uint64_t left = used < limit ? limit - used : 0;
+                if (left < room) room = left;
+            }
+            *strrchr(dir, '/') = 0;
+        }
+        break;
+    }
+    fclose(fp);
+    return room;
+}
+
+/* The shell can report 128 + SIGKILL, or GCC can survive its own
+ * compiler child and return an ordinary error with the cause on stderr. */
+static int cc_killed(int st, const char *path) {
+    if (WIFSIGNALED(st)) return WTERMSIG(st) == SIGKILL;
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 128 + SIGKILL) return 1;
+    char *err = read_file(path, NULL);
+    int killed = err && (strstr(err, "fatal error: Killed signal terminated program") ||
+                         strstr(err, "unable to execute command: Killed"));
+    free(err);
+    return killed;
+}
 #endif
 
 /* Compiles all that is not compiled yet, `most` at once. */
@@ -280,7 +357,7 @@ static int run_cc_jobs(CcJob *jobs, int n, int most, const char *bin) {
     (void)bin;
     pid_t group = 0;
 #endif
-    int running = 0, failed = -1;
+    int running = 0, failed = -1, killed = -1;
     for (;;) {
         int waiting = 0, news = 0, full = 0;
         for (int i = 0; i < n; i++) {
@@ -310,6 +387,15 @@ static int run_cc_jobs(CcJob *jobs, int n, int most, const char *bin) {
                     if (job->state == CC_DONE) cb_cache_put(job->key, job->o, job->su);
                     cb_cache_unlock(job->key);
                 }
+#ifdef __linux__
+                if (r > 0 && job->state == CC_FAILED && !job->argv && job->o && cc_killed(st, job->err)) {
+                    if (!job->retried) {
+                        job->retried = 1;
+                        job->state = CC_WAITS;
+                        most = 1;  /* drain the others, then retry alone */
+                    } else if (failed < 0) killed = i;
+                }
+#endif
                 if (!--running) {       /* the group ends with its last process */
                     group = 0;
                     __atomic_store_n(&cb_cc_pid, 0, __ATOMIC_RELAXED);
@@ -338,6 +424,10 @@ static int run_cc_jobs(CcJob *jobs, int n, int most, const char *bin) {
     if (failed >= 0) {
         char *err = read_file(jobs[failed].err, NULL);
         Loc none = { 0 };
+        if (failed == killed) {
+            diag(none, "the C compiler was killed twice, likely out of memory. Free some memory and try again.\n%.2000s", err ? err : "");
+            return -CB_CC_KILLED;
+        }
         if (jobs[failed].argv) {
             diag(none, "Windows C compiler failed: %s\n%.2000s", jobs[failed].cmd,
                  err && *err ? err : "check that x86-64 MinGW-w64 GCC is installed and on PATH");
@@ -947,6 +1037,17 @@ again:
     if (bad) diag(none, "cannot write into %s", bin);
     int parallel = jobs;
     if (light && !getenv("CBANG_JOBS") && jobs > 1) parallel = (jobs + 1) / 2;
+#ifdef __linux__
+    /* Change only how many compilers run together, not how the code is
+     * split or cached. GCC -O2 took up to ~75 bytes per byte of generated
+     * C on large game units. Allow for the compiler itself as well. */
+    if (!bad && nobj > 1 && parallel > 1 && unit_min && !cb_target_windows()) {
+        size_t largest = 0;
+        for (int k = 0; k < nobj; k++) if (cj[k].text.n > largest) largest = cj[k].text.n;
+        uint64_t fit = memory_room() / (32 * 1024 * 1024 + 80ULL * (largest + head.n));
+        if (fit < (unsigned)parallel) parallel = fit ? (int)fit : 1;
+    }
+#endif
     if (!bad) bad = run_cc_jobs(cj, nobj, parallel, work);
     if (!bad) {
         Buf objs = { 0 };
@@ -1055,7 +1156,7 @@ again:
         light = 0;
         goto again;
     }
-    if (bad) return -1;
+    if (bad) return bad == -CB_CC_KILLED ? bad : -1;
     char *of_c = "";
 #ifndef _WIN32
     if (cfiles) {

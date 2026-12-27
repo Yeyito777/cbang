@@ -2512,6 +2512,29 @@ static int x_native, x_press;
 static KeySym x_sym;                    /* SDL forwards the X11 key right before its own event */
 static int x_altgr;                     /* which of SDL's Alt bits are really level switches */
 
+/* On leaving fullscreen a window manager can restore the old position
+ * on a removed monitor. SDL2 may still list it or already have dropped
+ * it. Only move a window wholly beyond the X desktop. */
+static void check_x_display(int changed) {
+    int x, y;
+    SDL_GetWindowPosition(win, &x, &y);
+    if (!changed) {
+        /* Avoid a round trip on ordinary resizes. */
+        SDL_Rect r;
+        if (SDL_GetDisplayBounds(SDL_GetWindowDisplayIndex(win), &r) == 0 && x < r.x + r.w && y < r.y + r.h) return;
+    }
+    SDL_SysWMinfo wm;
+    SDL_VERSION(&wm.version);
+    if (!SDL_GetWindowWMInfo(win, &wm) || wm.subsystem != SDL_SYSWM_X11) return;
+    Display *d = wm.info.x11.display;
+    XWindowAttributes root;
+    if (!XGetWindowAttributes(d, DefaultRootWindow(d), &root)) return;
+    if (x >= root.width || y >= root.height) {
+        XMoveWindow(d, wm.info.x11.window, 0, 0);
+        XFlush(d);
+    }
+}
+
 static int keysym_char(KeySym k) {
     /* Latin-1 and the legacy EuroSign have their Unicode values directly. */
     if ((k >= 0x20 && k < 0x7F) || (k >= 0xA0 && k <= 0xFF) || k == XK_EuroSign) return (int)k;
@@ -2780,6 +2803,10 @@ static void handle_event(SDL_Event *ev, int *quit) {
         show_again();
     }
 #ifdef CB_X11
+    if (ev->type == SDL_WINDOWEVENT && ev->window.event == SDL_WINDOWEVENT_SIZE_CHANGED) check_x_display(0);
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+    if (ev->type == SDL_WINDOWEVENT && ev->window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED) check_x_display(1);
+#endif
     if (ev->type == SDL_SYSWMEVENT) { see_x_event(ev); return; }
     if (ev->type == SDL_KEYDOWN || ev->type == SDL_KEYUP) x_keymods(&ev->key.keysym);
 #endif

@@ -494,6 +494,7 @@ int cb_run_main(const char *lib, int fd, const char *dir, int argc, char **argv)
  * NULL for a fresh build.
  * Diagnostics are left in cb_diag. */
 int cb_compile(const char *dir, const char *from_code, const char *from_source, const char *from_schema, const char *from_text, int holder_level, CompileResult *out);
+enum { CB_CC_KILLED = 2 };  /* -CB_CC_KILLED from cb_compile, CB_CC_KILLED from its subprocess */
 int cb_compile_cached(const char *dir, CompileResult *out);   /* a fresh start's library if already built, without parsing; 0 if found */
 extern volatile pid_t cb_cc_pid;      /* the C compiler while cb_compile runs it, else 0 */
 extern int cb_cc_group;               /* run it in a process group of its own (whose id is cb_cc_pid) */

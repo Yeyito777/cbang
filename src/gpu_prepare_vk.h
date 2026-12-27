@@ -2,6 +2,10 @@
  * records it before init. Workers get owned source bytes and plain options,
  * never a program, asset snapshot, game handle, error buffer or command pool.
  * A swap or restart can still take an exact match from this list. */
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+
 typedef struct {
     char *source;
     PipeDesc desc;
@@ -72,6 +76,11 @@ static void *prepare_worker(void *unused) {
         if (!remaining && !stopping && !cb_quitting()) {
             pthread_mutex_unlock(&prepare_mu);
             save_pipeline_cache();
+#ifdef __GLIBC__
+            /* A cold shader build can leave hundreds of MiB free in the
+             * driver's malloc arenas. Return idle pages once, off the tick. */
+            malloc_trim(0);
+#endif
             return NULL;
         }
     }

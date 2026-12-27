@@ -50,9 +50,20 @@ cat >"$d/driver.c" <<'C'
 #include <stdlib.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
+#ifdef __GLIBC__
+static _Thread_local int built;
+int malloc_trim(size_t pad) {
+    int (*next)(size_t) = dlsym(RTLD_NEXT, "malloc_trim");
+    if (built) fprintf(stderr, "trim on builder\n");
+    return next(pad);
+}
+#endif
 VkResult vkCreateComputePipelines(VkDevice d, VkPipelineCache cache, uint32_t count,
     const VkComputePipelineCreateInfo *info, const VkAllocationCallbacks *alloc, VkPipeline *out) {
     PFN_vkCreateComputePipelines next = dlsym(RTLD_NEXT, "vkCreateComputePipelines");
+#ifdef __GLIBC__
+    built = 1;
+#endif
     fprintf(stderr, "driver entered\n");
     for (int i = 0; access(getenv("ALLOW"), F_OK); i++) {
         if (i == 3000) _exit(41);
@@ -101,4 +112,16 @@ for mode in request quit; do
     [ "$mode" != quit ] || both || { cat "$d/log"; exit 1; }
     if grep -q 'private' "$d/log"; then cat "$d/log"; exit 1; fi
 done
+if [ -z "$asan" ] && getconf GNU_LIBC_VERSION >/dev/null 2>&1; then
+    # All recipes finish while the game is paused. The final worker trims once.
+    CBANG_GPU_JOBS=2 ALLOW="$d/allow" LD_PRELOAD="$d/driver.so" \
+        "$cb" "$d" --headless --paused >"$d/log" 2>&1 &
+    pid=$!
+    wait_for grep -q '^trim on builder' "$d/log"
+    "$cb" quit "$d" >/dev/null
+    wait "$pid"
+    pid=
+    [ "$(grep -c '^driver entered' "$d/log")" = 8 ]
+    [ "$(grep -c '^trim on builder' "$d/log")" = 1 ]
+fi
 echo 'Vulkan preparation, handoff and cancellation passed'

@@ -122,4 +122,38 @@ one=$!
 two=$!
 wait "$one" || { cat "$t/first"; fail 'first shared build'; }
 wait "$two" || { cat "$t/second"; fail 'second shared build'; }
+if [ "$(uname -s)" = Linux ]; then
+    # A killed compiler is retried alone, without redoing successful pieces.
+    unset CBANG_TOTAL_JOBS
+    export CBANG_CACHE=off
+    cat > "$t/cc" <<'X'
+#!/bin/sh
+case "$*" in
+    *.u0.c*)
+        echo try >> "$TRACK/tries"
+        if [ "$FAULT" = gcc ]; then
+            echo "cc: fatal error: Killed signal terminated program cc1" >&2
+            exit 1
+        fi
+        if mkdir "$TRACK/first-try" 2>/dev/null; then
+            for i in $(seq 1 200); do [ -s "$TRACK/other" ] && break; sleep .02; done
+            [ -s "$TRACK/other" ] || exit 1
+            kill -KILL "$$"
+        fi
+        [ -e "$TRACK/done" ] || exit 1 ;;
+    *.u1.c*)
+        echo other >> "$TRACK/other"
+        sleep .15
+        touch "$TRACK/done" ;;
+esac
+exec $REAL_CC "$@"
+X
+    mkdir "$t/retry"
+    cp -R "$d/changeable" "$t/retry/"
+    FAULT=signal "$CB" build "$t/retry" >/dev/null || fail 'retry killed compiler'
+    [ "$(wc -l < "$t/tries")" = 2 ] && [ "$(wc -l < "$t/other")" = 1 ] || fail 'wrong retry count'
+    rm -rf "$t/retry/binary" "$t/tries"
+    if FAULT=gcc "$CB" "$t/retry" --headless --ticks 1 >"$t/out" 2>&1; then fail 'ignored repeated kill'; fi
+    [ "$(wc -l < "$t/tries")" = 2 ] && grep -q 'out of memory' "$t/out" || { cat "$t/out"; fail 'repeated kill'; }
+fi
 echo 'incremental builds passed'
