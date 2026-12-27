@@ -32,3 +32,24 @@ VkResult vkWaitForFences(VkDevice dev, uint32_t count, const VkFence *fences,
     PFN_vkWaitForFences next = dlsym(RTLD_NEXT, "vkWaitForFences");
     return next(dev, count, fences, all, timeout);
 }
+
+/* The upload test uses just a few MiB of resources. Let it queue enough
+ * writes to reach half of one small heap, or lose an allocation well
+ * before that point, while the first two frames are still in flight. */
+void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice gpu, VkPhysicalDeviceMemoryProperties *props) {
+    PFN_vkGetPhysicalDeviceMemoryProperties next = dlsym(RTLD_NEXT, "vkGetPhysicalDeviceMemoryProperties");
+    next(gpu, props);
+    if (getenv("CB_SMALL_HEAP"))
+        for (uint32_t i = 0; i < props->memoryHeapCount; ++i) props->memoryHeaps[i].size = 48 * 1024 * 1024;
+}
+
+VkResult vkAllocateMemory(VkDevice dev, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *callbacks,
+                          VkDeviceMemory *memory) {
+    static int chunks;
+    if (getenv("CB_REFUSE_UPLOAD") && !released && info->allocationSize == 262144 && ++chunks >= 3) {
+        fprintf(stderr, "staging allocation refused\n");
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    PFN_vkAllocateMemory next = dlsym(RTLD_NEXT, "vkAllocateMemory");
+    return next(dev, info, callbacks, memory);
+}

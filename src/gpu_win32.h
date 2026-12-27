@@ -20,7 +20,7 @@
     X(EnumerateDeviceExtensionProperties) X(EnumerateInstanceExtensionProperties) X(EnumeratePhysicalDevices) \
     X(FreeMemory) X(GetBufferMemoryRequirements) X(GetDeviceQueue) X(GetFenceStatus) \
     X(GetImageMemoryRequirements) X(GetPhysicalDeviceFeatures2) X(GetPhysicalDeviceFormatProperties) \
-    X(GetPhysicalDeviceImageFormatProperties) X(GetPhysicalDeviceMemoryProperties) \
+    X(GetPhysicalDeviceImageFormatProperties) X(GetPhysicalDeviceMemoryProperties) X(GetPhysicalDeviceMemoryProperties2) \
     X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceProperties2) X(GetPipelineCacheData) X(GetPhysicalDeviceQueueFamilyProperties) \
     X(GetPhysicalDeviceSurfaceCapabilitiesKHR) X(GetPhysicalDeviceSurfaceFormatsKHR) \
     X(GetPhysicalDeviceSurfacePresentModesKHR) X(GetPhysicalDeviceSurfaceSupportKHR) \

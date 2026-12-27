@@ -131,13 +131,19 @@ static void built(int kind, double t0) {
     if (took > build_max[kind]) build_max[kind] = took;
 }
 
-typedef struct { VkBuffer buffer; VkDeviceMemory mem; void *map; } Buffer;
-typedef struct { VkImage image; VkDeviceMemory mem; VkImageView view, target; } Image;
+typedef struct { VkDeviceMemory handle; VkDeviceSize size; uint32_t heap; } Allocation;
+typedef struct { VkBuffer buffer; Allocation mem; void *map; } Buffer;
+typedef struct { VkImage image; Allocation mem; VkImageView view, target; } Image;
 static Image canvas, front, canvas_depth, canvas_smooth;
 
+/* Count actual allocations until retirement, including the canvas and the
+ * presenter's and recorder's buffers. Host-visible memory can have its own
+ * heap on a discrete GPU or share the game's heap on an integrated one. */
+static _Atomic VkDeviceSize heap_used[VK_MAX_MEMORY_HEAPS];
+static int has_budget;
 static _Atomic uint32_t allocations;
 static uint32_t samplers;
-static int allocate(VkDeviceMemory *mem, VkMemoryRequirements req, int host) {
+static int allocate(Allocation *mem, VkMemoryRequirements req, int host) {
     VkMemoryPropertyFlags need = host ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT : 0;
     VkMemoryPropertyFlags prefer = host ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     uint32_t type = UINT32_MAX;
@@ -150,10 +156,22 @@ static int allocate(VkDeviceMemory *mem, VkMemoryRequirements req, int host) {
     }
     if (type == UINT32_MAX) return 0;
     VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = type };
-    if (atomic_fetch_add(&allocations, 1) < props.limits.maxMemoryAllocationCount && !vkAllocateMemory(dev, &ai, NULL, mem)) return 1;
-    *mem = VK_NULL_HANDLE;
+    if (atomic_fetch_add(&allocations, 1) < props.limits.maxMemoryAllocationCount && !vkAllocateMemory(dev, &ai, NULL, &mem->handle)) {
+        mem->heap = memory.memoryTypes[type].heapIndex;
+        mem->size = req.size;
+        heap_used[mem->heap] += req.size;
+        return 1;
+    }
+    mem->handle = VK_NULL_HANDLE;
     allocations--;
     return 0;
+}
+
+static void free_allocation(Allocation mem) {
+    if (!mem.handle) return;
+    vkFreeMemory(dev, mem.handle, NULL);
+    heap_used[mem.heap] -= mem.size;
+    allocations--;
 }
 
 static int make_buffer(Buffer *b, VkDeviceSize size, VkBufferUsageFlags usage, int host) {
@@ -161,8 +179,8 @@ static int make_buffer(Buffer *b, VkDeviceSize size, VkBufferUsageFlags usage, i
     if (vkCreateBuffer(dev, &ci, NULL, &b->buffer)) { b->buffer = VK_NULL_HANDLE; return 0; }
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(dev, b->buffer, &req);
-    if (!allocate(&b->mem, req, host) || vkBindBufferMemory(dev, b->buffer, b->mem, 0)) return 0;
-    if (host && vkMapMemory(dev, b->mem, 0, VK_WHOLE_SIZE, 0, &b->map)) { b->map = NULL; return 0; }
+    if (!allocate(&b->mem, req, host) || vkBindBufferMemory(dev, b->buffer, b->mem.handle, 0)) return 0;
+    if (host && vkMapMemory(dev, b->mem.handle, 0, VK_WHOLE_SIZE, 0, &b->map)) { b->map = NULL; return 0; }
     return 1;
 }
 
@@ -174,7 +192,7 @@ static int alloc_image(Image *im, const VkImageCreateInfo *ci) {
     if (vkCreateImage(dev, ci, NULL, &im->image)) { im->image = VK_NULL_HANDLE; return 0; }
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(dev, im->image, &req);
-    return allocate(&im->mem, req, 0) && !vkBindImageMemory(dev, im->image, im->mem, 0);
+    return allocate(&im->mem, req, 0) && !vkBindImageMemory(dev, im->image, im->mem.handle, 0);
 }
 
 static void free_image(Image *im) {
@@ -182,15 +200,15 @@ static void free_image(Image *im) {
     if (im->target != im->view) vkDestroyImageView(dev, im->target, NULL);
     vkDestroyImageView(dev, im->view, NULL);
     vkDestroyImage(dev, im->image, NULL);
-    if (im->mem) { vkFreeMemory(dev, im->mem, NULL); allocations--; }
+    free_allocation(im->mem);
     *im = (Image){0};
 }
 
 static void free_buffer(Buffer *b) {
     if (!dev) return;
-    if (b->map) vkUnmapMemory(dev, b->mem);
+    if (b->map) vkUnmapMemory(dev, b->mem.handle);
     vkDestroyBuffer(dev, b->buffer, NULL);
-    if (b->mem) { vkFreeMemory(dev, b->mem, NULL); allocations--; }
+    free_allocation(b->mem);
     *b = (Buffer){0};
 }
 
@@ -450,8 +468,48 @@ static void pump(void) {
     }
 }
 
+/* Normally the queue stays below 16 MiB and needs no budget queries.
+ * Beyond that, let uploads use up to half the room left by other resources
+ * on the heap they actually use. The driver may also see other processes.
+ * This limits joining ticks and starting batches, never an individual write. */
+static uint32_t upload_heap;
+static int uploads_full(void) {
+    if (staged < 16 * 1024 * 1024) return 0;
+    if (staged >= UPLOAD_BUDGET) return 1;
+    VkDeviceSize size = memory.memoryHeaps[upload_heap].size;
+    VkDeviceSize used = heap_used[upload_heap];
+    if (has_budget) {
+        static VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT };
+        static double next;
+        double now = ms_now();
+        if (now >= next) {
+            VkPhysicalDeviceMemoryProperties2 info = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &budget };
+            vkGetPhysicalDeviceMemoryProperties2(phys, &info);
+            next = now + 250;
+        }
+        VkDeviceSize limit = budget.heapBudget[upload_heap];
+        if (limit && limit < size) size = limit;
+        if (budget.heapUsage[upload_heap] > used) used = budget.heapUsage[upload_heap];
+    }
+    /* used already includes staged. Stop when the free space is no
+     * larger than the queued uploads, leaving room for the next tick. */
+    return used >= size || staged >= size - used;
+}
+
 static int full(void) {
-    return pending == MAX_BATCHES || staged >= UPLOAD_BUDGET;
+    return pending == MAX_BATCHES || uploads_full();
+}
+
+static int wait_oldest(double until) {
+    if (lost || !pending) return 0;
+    Batch *first = &batches[head];
+    if (first->timed_out) return 0;   /* not another minute for every write */
+    double left = until - ms_now();
+    VkResult result = left > 0 ? vkWaitForFences(dev, 1, &first->fence, VK_TRUE, (uint64_t)(left * 1e6)) : VK_TIMEOUT;
+    if (result == VK_TIMEOUT) { first->timed_out = 1; return 0; }
+    if (result) { lost = 1; return 0; }
+    pump();
+    return !lost;
 }
 
 /* Even combined uploads can fill the queue on a very slow device. A
@@ -461,15 +519,7 @@ static int full(void) {
 static void make_room(void) {
     pump();
     double until = ms_now() + 60000;
-    while (!lost && full()) {
-        Batch *first = &batches[head];
-        if (first->timed_out) return;   /* not another minute for every write */
-        double left = until - ms_now();
-        VkResult result = left > 0 ? vkWaitForFences(dev, 1, &first->fence, VK_TRUE, (uint64_t)(left * 1e6)) : VK_TIMEOUT;
-        if (result == VK_TIMEOUT) { first->timed_out = 1; return; }
-        if (result) { lost = 1; return; }
-        pump();
-    }
+    while (full() && wait_oldest(until)) { }
 }
 
 static int start_batch(void) {
@@ -542,6 +592,20 @@ static void barrier(VkCommandBuffer cmd) {
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
 }
 
+/* Only detached chunks are cached. Even the per-slot reserves can
+ * otherwise strand the last few MiB behind an allocation failure. */
+static int trim_uploads(void) {
+    int freed = spares != NULL;
+    rest_spares(0);
+    for (int i = 0; i < MAX_BATCHES; i++) {
+        if (!batches[i].kept) continue;
+        free_chunk(batches[i].kept);
+        batches[i].kept = NULL;
+        freed = 1;
+    }
+    return freed;
+}
+
 static int stage(const void *src, size_t n, VkBuffer *buffer, VkDeviceSize *offset) {
     if (!start_batch()) {
         if (lost) return fail(CB_E_GPU, "Vulkan device lost during upload");
@@ -560,13 +624,25 @@ static int stage(const void *src, size_t n, VkBuffer *buffer, VkDeviceSize *offs
              * on simultaneous memory allocations before it runs out of bytes. */
             size_t minimum = active->stage_bytes >= 16 * 1024 * 1024 ? 4 * CHUNK : CHUNK;
             k->size = n < minimum ? minimum : (n + 15) & ~(size_t)15;
-            if (!make_buffer(&k->staging, k->size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1)) {
-                free_chunk(k);
-                return fail(CB_E_GPU, "could not allocate or map a Vulkan staging buffer");
+            double until = 0;
+            while (!make_buffer(&k->staging, k->size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1)) {
+                free_buffer(&k->staging);
+                /* A heap can fill before its estimate says so. Give back
+                 * cached memory, then retire older work and retry without
+                 * submitting the open pass or reordering this write. */
+                if (!until) until = ms_now() + 60000;
+                if (trim_uploads()) continue;
+                if (n <= CHUNK && k->size > CHUNK) { k->size = CHUNK; continue; }
+                if (!wait_oldest(until)) {
+                    free(k);
+                    return fail(CB_E_GPU, "could not allocate or map a Vulkan staging buffer");
+                }
+                trim_uploads();
             }
         }
         k->next = active->chunks;
         active->chunks = k;
+        upload_heap = k->staging.mem.heap;
         active->stage_bytes += k->size;
         staged += k->size;
     }
@@ -711,6 +787,7 @@ static int open_device(VkPhysicalDevice candidate, int rank) {
     VkExtensionProperties ext[512];
     n = 512;
     VkResult err = vkEnumerateDeviceExtensionProperties(candidate, NULL, &n, ext);
+    has_budget = !err && has_ext(ext, n, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     int sw = swapchain_ok && !err && has_ext(ext, n, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     const char *name = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     VkDeviceCreateInfo di = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &dynamic,
@@ -2200,7 +2277,7 @@ void gpu_tick_end(int patient) {
          * ticks. Until a frame retires there is no new one to draw. Keep
          * its uploads together by size regardless of the tick rate. */
         int behind = frames_sent - frames_finished >= 2;
-        if (pending >= 2 && active && staged < UPLOAD_BUDGET &&
+        if (pending >= 2 && active && !uploads_full() &&
             (behind || (active->stage_bytes < 16 * 1024 * 1024 && active->joined_ticks < 32)) &&
             (!patient || wait_last_batch() == VK_TIMEOUT)) {
             active->joined_ticks++;

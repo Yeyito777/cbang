@@ -82,3 +82,39 @@ CB_RELEASE="$d/data/release" LD_PRELOAD="$asan$d/fences.so" \
 [ "$(grep -c 'full queue wait' "$d/log")" = 1 ] && grep -q 'retry refused' "$d/log" &&
     grep -q 'GpuError Vulkan upload queue full' "$d/log" || { cat "$d/log"; exit 1; }
 echo 'Vulkan catch-up, stepped uploads and full-queue waits passed'
+
+# Two pending frames, then 40 MiB of uploads. The small heap must drain
+# early. An unexpected allocation failure must also wait and retry in
+# place. Read back every tick's word to catch lost or reordered writes.
+cat >"$d/changeable/main.cbang" <<'GAME'
+int buf; int written;
+int words[65536]; int result[65696];
+void init() { buf = try gpu_buffer(65696 * 4, GPU_STORAGE); }
+void tick() {
+    if (written < 160) {
+        words[0] = written + 1;
+        try gpu_write_ints(buf, written * 4, words);
+        if (written < 2) { try gpu_begin(GPU_SCREEN, 0); try gpu_end(); }
+        written++;
+        if (written == 160) {
+            byte marker[] = { 1 };
+            try file_write("release", marker, 1);
+            try gpu_read_request(buf);
+        }
+        return;
+    }
+    if (gpu_read_ints(buf, 0, result) != 65696) { return; }
+    for (int i = 0; i < 160; i++) { if (try result[i] != i + 1) { fail GpuError; } }
+    print("all words arrived"); quit();
+}
+GAME
+"$cb" build "$d"
+for condition in CB_SMALL_HEAP CB_REFUSE_UPLOAD; do
+    rm -f "$d/data/release"
+    env "$condition=1" CB_RELEASE="$d/data/release" CB_UNBLOCK=1 LD_PRELOAD="$asan$d/fences.so" \
+        "$cb" "$d" --headless --size 32x32 --ticks 1000 >"$d/log" 2>&1 || { cat "$d/log"; exit 1; }
+    [ "$(grep -c 'full queue wait' "$d/log")" = 1 ] && grep -q 'all words arrived' "$d/log" &&
+        ! grep -q 'returned Error' "$d/log" || { cat "$d/log"; exit 1; }
+done
+grep -q 'staging allocation refused' "$d/log" || { cat "$d/log"; exit 1; }
+echo 'Vulkan upload budget and staging allocation recovery passed'
