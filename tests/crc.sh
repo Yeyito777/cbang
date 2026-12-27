@@ -86,14 +86,13 @@ done
 
 # a program's C files, and its C! files beside them
 [ "$(uname -s)" = Linux ] || { echo "crc: ok"; exit 0; }
-case ${CBANG_CC:-} in *clang*) echo "crc: ok"; exit 0;; esac      # clang does not take what cfiles.c gives it
 p=$d/prog
 mkdir -p "$p/changeable"
 cat > "$p/changeable/crc.h" <<'C'
 #include <stdint.h>
 extern uint32_t from_memory;
 uint32_t in_c(uint32_t c), in_c16(uint32_t c), want(uint32_t c, int rounds);
-int in_cbang(int c), in_cbang16(int c), in_block(int c);
+int in_cbang(int c), in_cbang16(int c), in_block(int c), rounds(int x);
 C
 cat > "$p/changeable/crc.c" <<'C'
 #include "crc.h"
@@ -107,6 +106,14 @@ include "crc.h";
 export int in_cbang(int c) else -1 { for (int k = 0; k < 8; k++) { c = ((c >> 1) & 0x7FFFFFFF) ^ ((c & 1) != 0 ? 0xEDB88320 : 0); } return c; }
 export int in_cbang16(int c) else -1 { for (int k = 0; k < 16; k++) { c = ((c >> 1) & 0x7FFFFFFF) ^ ((c & 1) != 0 ? 0xEDB88320 : 0); } return c; }
 export int in_block(int c) else -1 { unsafe { for (int k = 0; k < 8; k++) { c = ((c >> 1) & 0x7FFFFFFF) ^ ((c & 1) != 0 ? 0xEDB88320 : 0); } } return c; }
+uint held;
+main export int rounds(int x) else -1 {
+    uint c = (uint)x;
+    int k = 0;
+    unsafe { for (;;) { if (!(k < 8)) { break; } c = (c & 1u) != 0u ? (c >> 1u) ^ 0xEDB88320u : c >> 1u; k++; } }
+    held = c;
+    return k;
+}
 void init() { }
 void tick() { }
 CB
@@ -117,6 +124,7 @@ int main(void) {
     int wrong = 0;
     for (uint32_t i = 0; i < 1000; i++) {
         uint32_t x = i * 0x9E3779B1u, w = want(x, 8), w16 = want(x, 16);
+        wrong += rounds((int)x) != 8;
         wrong += (in_c(x) != w) + (in_c16(x) != w16) + ((uint32_t)in_cbang((int)x) != w) + ((uint32_t)in_cbang16((int)x) != w16) + ((uint32_t)in_block((int)x) != w);
     }
     printf("%d wrong\n", wrong);

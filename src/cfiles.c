@@ -14,6 +14,7 @@
 #include "cfront.h"
 #include "clayout.h"
 #include "cfiles.h"
+#include "cccache.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -64,6 +65,7 @@ struct CfBuild {
     const char **clearing; int nclearing;       /* functions c.flags says return cleared memory */
     FlagLine *fl; int nfl, flags_read;
     const char *cache, *tmp;
+    const char *gen_flags;  /* the same arithmetic and loop options as for a C! file without headers */
 };
 
 static Loc nowhere;
@@ -530,7 +532,7 @@ static int compile(CfBuild *b, const Unit *u, int i, const char *text, const cha
     text = xfmt(NO_CRC "%s", text);
     if (u->gen) text = xfmt("%s\nstatic __attribute__((used)) void cbang_unit(void) { }\n", text);     /* clang says nothing of the stack in a file without functions */
     if (write_file(c, text, strlen(text))) { fail(b, i, xfmt("cannot write %s", c)); return 1; }
-    if (sh(xfmt("%s %s " CG "%s -c '%s' -o '%s' 2> '%s/%d.err'", cc_name(), cg_flags(u->flags), u->gen ? CB_GEN_FLAGS : "", c, tmp, b->tmp, i))) return 1;
+    if (sh(xfmt("%s %s " CG "%s -c '%s' -o '%s' 2> '%s/%d.err'", cc_name(), cg_flags(u->flags), u->gen ? b->gen_flags : "", c, tmp, b->tmp, i))) return 1;
     if (!getenv("CBANG_KEEP_C")) unlink(c);
     if (u->gen && o == u->code_o && rename(xfmt("%s/%d.su", b->tmp, i), u->su)) { fail(b, i, xfmt("cannot write %s", u->su)); return 1; }
     if (u->extra) not_weak(tmp, xfmt("\n%s", u->plan));
@@ -599,7 +601,7 @@ static void plan_unit(CfBuild *b, Unit *u) {
     u->mem_plan = mem.p;
     uint64_t h = fnv1a(&u->pp, sizeof u->pp, unit_key(b, u));
     h = fnv1a(NO_CRC CG, strlen(NO_CRC CG), fnv1a(code.p, code.n, h));
-    if (u->gen) h = fnv1a(CB_GEN_FLAGS, strlen(CB_GEN_FLAGS), h);
+    if (u->gen) h = fnv1a(b->gen_flags, strlen(b->gen_flags), h);
     u->code_o = xfmt("%s/%s.o", b->cache, hex(h));
     u->su = u->gen ? xfmt("%s/%s.su", b->cache, hex(h)) : NULL;
     u->need_code = !file_exists(u->code_o) || (u->su && !file_exists(u->su));
@@ -835,6 +837,7 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
     char root[4096];
     if (!realpath(bin, root)) { diag(nowhere, "cannot find %s", bin); return -1; }
     if (make_cache(b, bin)) return -1;
+    b->gen_flags = xfmt(CB_GEN_FLAGS "%s", cb_cc_no_crc(cc_name()));
     int bad = -1;
 
     /* read what changed */
