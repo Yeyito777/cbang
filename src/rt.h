@@ -490,6 +490,13 @@ typedef struct CbPlaces { const char *text; const uint8_t *stays, *pinned; } CbP
 /* ---- helpers used by generated code; all have defined behaviour ---- */
 
 #define CB_RARE(x) __builtin_expect(!!(x), 0)
+/* The hint helps the ARM mixer. On older Xeons it slows the same
+ * handle-heavy loop, so leave the branch layout to the C compiler. */
+#ifdef __aarch64__
+#define CB_STALE(p) CB_RARE(!(p))
+#else
+#define CB_STALE(p) (!(p))
+#endif
 #ifdef __APPLE__
 #define CB_C_NAME(n) "_" n
 #else

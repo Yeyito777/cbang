@@ -87,9 +87,8 @@ got=$("$CB" --headless --quiet --allow unsafe "$d" | tr '\n' ' ')
 "$CB" emit "$d" > "$d/out.c"
 grep -Eq 'fn_next\(CbCtx \*c, CbSlice [^,]+, void \* *[^,]+\)' "$d/out.c" || { echo "expected one view and one pointer"; exit 1; }
 
-# Keep the checked handle lookup unhinted. Hinting this jump slows
-# AnyCraft's mixer on older Xeons. The stale-handle cases above must still fire.
-grep -Eq 'cb_object\(c, [^;]*; if \(!__p[0-9]+\)' "$d/out.c" || { echo "expected plain handle check"; exit 1; }
+# Only arm64 hints this branch. The stale-handle cases above must fire either way.
+grep -Eq 'cb_object\(c, [^;]*; if \(CB_STALE\(__p[0-9]+\)\)' "$d/out.c" || { echo "expected target-specific handle check"; exit 1; }
 
 # References can alias each other and the view, also in a light build.
 cat >"$main" <<'CB'
