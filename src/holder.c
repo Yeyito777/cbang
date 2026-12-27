@@ -2557,6 +2557,14 @@ static BOOL WINAPI on_console(DWORD what) {
         WaitForSingleObject(stopped, 4000);
     return TRUE;
 }
+
+/* On the window's thread, which the game's does not need for its last tick.
+ * A game that hangs is left for Windows to end, after asking the user. */
+static HANDLE game_thread;
+void cb_session_end(void) {
+    set_quit();
+    if (game_thread && floor_win_wait(game_thread, 30000)) later_settle();
+}
 #else
 static void on_signal(int sig) { (void)sig; set_quit(); }
 #endif
@@ -3345,10 +3353,16 @@ int cb_run(const char *dir, RunOpts *o) {
         if (o->fps > 0) game_group_make(1000.0 / o->fps);      /* before any of the threads that join it */
 #endif
         if (start_game_thread(&game, boot_main, NULL)) { fprintf(stderr, "cbang: cannot start the game thread\n"); server_unlink(); return 1; }
+#ifdef _WIN32
+        game_thread = pthread_gethandle(game);
+#endif
         floor_window_loop(&want_quit);
         set_quit();
         boot_end();
         pthread_join(game, NULL);
+#ifdef _WIN32
+        game_thread = NULL;
+#endif
         if (boot_state != 1) {
             server_close();
             server_unlink();

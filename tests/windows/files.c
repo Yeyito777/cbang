@@ -7,6 +7,7 @@
 #include "winspawn.h"
 #include <errno.h>
 #include <io.h>
+#include <pthread.h>
 #include <shlobj.h>
 
 #define check(e) do { if (!(e)) { fprintf(stderr, "line %d: %s (errno %d, Win32 %lu)\n", \
@@ -108,6 +109,12 @@ static void sharing(const char *dir) {
     free(path);
 }
 
+static void *let_go(void *file) {
+    Sleep(300);
+    CloseHandle(file);
+    return NULL;
+}
+
 static void paths(const char *dir) {
     check(!cb_wide("\xff") && !cb_wide("\xc0\x80"));
     const char *bad[] = { "../out", "a/./b", "d/COM1.txt", "lPt9", "aux.a", "a/Prn", "Nul", "con/lock",
@@ -129,6 +136,28 @@ static void paths(const char *dir) {
     check(deny != INVALID_HANDLE_VALUE);
     check(cb_game_put(dir, save, "different", 9) < 0);
     CloseHandle(deny);
+    /* As a virus scanner does: it has the save open for a moment, or for
+     * longer but with others free to delete it (NTFS on Windows 10). */
+    pthread_t scanner;
+    deny = CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    check(deny != INVALID_HANDLE_VALUE && !pthread_create(&scanner, NULL, let_go, deny));
+    check(!cb_game_put(dir, save, "held", 4));
+    pthread_join(scanner, NULL);
+    deny = CreateFileW(wide, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    check(deny != INVALID_HANDLE_VALUE && !pthread_create(&scanner, NULL, let_go, deny));
+    int held = cb_game_open(dir, save, &size);
+    check(held >= 0 && size == 4);
+    _close(held);
+    pthread_join(scanner, NULL);
+    deny = CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    check(deny != INVALID_HANDLE_VALUE);
+    if (cb_game_put(dir, save, "new", 3)) puts("a save others read cannot be replaced here");
+    CloseHandle(deny);
+    /* A save made read-only is refused at once, not waited for. */
+    check(!cb_game_put(dir, save, "new", 3) && SetFileAttributesW(wide, FILE_ATTRIBUTE_READONLY));
+    ULONGLONG began = GetTickCount64();
+    check(cb_game_put(dir, save, "different", 9) < 0 && GetTickCount64() - began < 500);
+    check(SetFileAttributesW(wide, FILE_ATTRIBUTE_NORMAL));
     char bytes[4] = { 0 };
     int fd = cb_disk_open(path, &size);
     check(fd >= 0 && size == 3 && _read(fd, bytes, 3) == 3 && !strcmp(bytes, "new"));

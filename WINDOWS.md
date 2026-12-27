@@ -101,6 +101,10 @@ For `Dodge.exe`, saves go in `%LOCALAPPDATA%\Dodge\data` and an Explorer
 launch writes diagnostics to `%LOCALAPPDATA%\Dodge\last.log`. Use a simple
 ASCII basename of letters, digits, underscores and hyphens and keep it stable
 across versions. Paths to the folder may contain spaces and Unicode.
+A save replaces the old file whole. If a virus scanner has it open, the
+write waits up to a second, then reports an Error and leaves the old file.
+Signing out or shutting Windows down gives the program its last tick
+(`closing()`) and finishes its writes, as closing the window does.
 Launching it twice brings back the first window. Alt+Enter toggles borderless
 fullscreen in packaged apps. `Dodge.exe --cbang` accepts control commands
 like the console compiler.
@@ -121,5 +125,5 @@ like the console compiler.
   `python tests/windows/compiler.py --native build/windows/cbang.exe` and
   `python tests/windows/holder.py build/windows/cbang.exe`. See
   [GPU.md](GPU.md#check-vulkan-on-windows-and-linux) for a pixel comparison.
-  The files, floor, devices and movie probes in `tests/windows` contain
+  The files, floor, session, devices and movie probes in `tests/windows` contain
   standalone build instructions.

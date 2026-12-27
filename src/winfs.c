@@ -205,6 +205,50 @@ void cb_closedir(CbDir *d) {
     free(d);
 }
 
+/* A virus scanner, an indexer or a backup can hold a file for a moment,
+ * often just after we last wrote it. Give it up to a second of real time:
+ * a save is worth a late tick. Never wait indefinitely for another app. */
+static int again(int *slept, DWORD error) {
+    if (*slept >= 1000 || (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED &&
+                           error != ERROR_USER_MAPPED_FILE)) return 0;
+    int ms = *slept < 4 ? 1 : *slept < 100 ? *slept / 4 : 25;
+    Sleep(ms);
+    *slept += ms;
+    return 1;
+}
+
+/* Puts an open file in place of the one at path. On Windows 10 and NTFS
+ * the first form replaces even a file others are reading, as on Unix, if
+ * they allowed it to be deleted. Elsewhere it fails and the second one
+ * has to wait for them. */
+static int rename_open(HANDLE h, const wchar_t *path) {
+    DWORD bytes = (DWORD)wcslen(path) * sizeof *path;
+    DWORD len = sizeof(FILE_RENAME_INFO) + bytes, err;
+    FILE_RENAME_INFO *r = xalloc(len);
+    r->FileNameLength = bytes;
+    memcpy(r->FileName, path, bytes);
+    /* These need not be in the compiler's headers: FileRenameInfoEx, and
+     * its flags in place of ReplaceIfExists (replace, POSIX semantics). */
+    const FILE_INFO_BY_HANDLE_CLASS rename_ex = 22;
+    const DWORD unix_way = 1 | 2;
+    for (int slept = 0; ; ) {
+        memcpy(r, &unix_way, sizeof unix_way);
+        if (SetFileInformationByHandle(h, rename_ex, r, len)) break;
+        memset(r, 0, sizeof unix_way);
+        r->ReplaceIfExists = TRUE;
+        if (SetFileInformationByHandle(h, FileRenameInfo, r, len)) break;
+        err = GetLastError();
+        DWORD a = GetFileAttributesW(path);     /* these it will always refuse */
+        if ((a != INVALID_FILE_ATTRIBUTES && a & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY)) || !again(&slept, err)) {
+            free(r);
+            SetLastError(err);
+            return 0;
+        }
+    }
+    free(r);
+    return 1;
+}
+
 /* Use a private, newly created file in the same directory. The rename is
  * one operation on its open handle. Never truncate or unlink the old one,
  * even when the volume is full or another program has it open. */
@@ -239,33 +283,7 @@ static int put(const wchar_t *path, const void *data, size_t n, int save) {
         FILE_DISPOSITION_INFO keep = { FALSE };
         if (!FlushFileBuffers(h) || (marked && !SetFileInformationByHandle(h, FileDispositionInfo, &keep, sizeof keep))) goto bad;
     }
-    DWORD bytes = (DWORD)wcslen(path) * sizeof *path;
-    DWORD len = sizeof(FILE_RENAME_INFO) + bytes;
-    FILE_RENAME_INFO *r = xalloc(len);
-    r->ReplaceIfExists = TRUE;
-    r->FileNameLength = bytes;
-    memcpy(r->FileName, path, bytes);
-    /* A reader of the old file can prevent replacement. Only retry the
-     * rename of this still-open, complete file. Never reopen by name. */
-    for (unsigned attempt = 0; ; attempt++) {
-        if (SetFileInformationByHandle(h, FileRenameInfo, r, len)) {
-            free(r);
-            CloseHandle(h);
-            return 0;
-        }
-        err = GetLastError();
-        if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) break;
-        if (!attempt && err == ERROR_ACCESS_DENIED) {
-            DWORD a = GetFileAttributesW(path);
-            if (a != INVALID_FILE_ATTRIBUTES &&
-                (a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_READONLY))) break;
-        }
-        /* Preserve fast retries between frequent, short-lived reads. */
-        if (attempt < 64) SwitchToThread();
-        else if (!retry_share(attempt - 64)) break;
-    }
-    free(r);
-    SetLastError(err);
+    if (rename_open(h, path)) { CloseHandle(h); return 0; }
 bad:
     err = GetLastError();
     SetFileInformationByHandle(h, FileDispositionInfo, &drop, sizeof drop);
@@ -422,7 +440,12 @@ static int plain(HANDLE h, int64_t *size, const Guard *own) {
 int cb_game_open(const char *root, const char *rel, int64_t *size) {
     Guard g = { 0 };
     if (below(&g, root, rel, 0, 0)) return -1;
-    HANDLE h = open_read(g.path, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+    /* A save somebody has open must not look like one that cannot be read. */
+    HANDLE h;
+    int slept = 0;
+    do h = CreateFileW(g.path, GENERIC_READ, SHARE_ALL, NULL, OPEN_EXISTING,
+                       FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    while (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION && again(&slept, ERROR_SHARING_VIOLATION));
     int fd = plain(h, size, &g);
     release(&g);
     return fd;

@@ -41,6 +41,8 @@ void cb_notify(void) {}
 void cb_refreshed(void) {}
 void cb_pictured(void) { __atomic_add_fetch(&shown, 1, __ATOMIC_RELEASE); }
 void cb_leave_game_group(void) {}
+static int sessions;
+void cb_session_end(void) { __atomic_add_fetch(&sessions, 1, __ATOMIC_RELAXED); }
 int cb_waiting(void) { return 0; }
 int term_in_use(void) { return 0; }
 int mic_shutdown(void) { return 1; }
@@ -350,6 +352,11 @@ static void *game(void *arg) {
     SendMessageW(window, WM_SIZING, WMSZ_TOPLEFT, (LPARAM)&drag);
     assert(drag.left == was.left - 32 && drag.top == was.top - 20);
     assert(drag.right == was.right && drag.bottom == was.bottom);
+    assert(SendMessageW(window, WM_QUERYENDSESSION, 0, 0));
+    SendMessageW(window, WM_ENDSESSION, FALSE, 0);
+    assert(!__atomic_load_n(&sessions, __ATOMIC_RELAXED));
+    SendMessageW(window, WM_ENDSESSION, TRUE, 0);
+    assert(__atomic_load_n(&sessions, __ATOMIC_RELAXED) == 1);
     if (direct) {
         __atomic_store_n(&closing, 1, __ATOMIC_RELEASE);
         floor_publish();
