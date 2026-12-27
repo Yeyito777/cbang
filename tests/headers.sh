@@ -38,7 +38,8 @@ void init() {}
 void tick() { print(SPEED); }
 C
 for speed in 7 8; do
-    echo "enum { SPEED = $speed };" > "$src/game.h"
+    # glibc's math.h declares functions of NEON and SVE types on arm64.
+    printf '#include <math.h>\nenum { SPEED = %s };\n' "$speed" > "$src/game.h"
     "$CB" "$d" --headless --allow unsafe --ticks 1 >"$d/out" 2>"$d/err" || { cat "$d/err"; exit 1; }
     same "$(cat "$d/out")" "$speed"
 done

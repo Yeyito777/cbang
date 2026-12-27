@@ -505,7 +505,7 @@ static CSym *declare(CId *id, int kind, int st, CTy *ty, int tok) {
 }
 
 /* ---------- attributes ---------- */
-typedef struct { int packed, align, vec, weak, ctor, noreturn, constructor; CId *alias; int seen; CId *mode;     int room;               /* `cb_room(n)`: one more than n */
+typedef struct { int packed, align, vec, lanes, weak, ctor, noreturn, constructor; CId *alias; int seen; CId *mode;     int room;               /* `cb_room(n)`: one more than n */
 } Attr;
 static CEx *cond_expr(void);
 static CEx *expr(void);
@@ -555,7 +555,8 @@ static void attributes(Attr *at) {
                 expect(')');
                 continue;
             }
-            else if (is_id("vector_size") && is_at(P + 1, '(')) {
+            else if ((is_id("vector_size") || is_id("neon_vector_type") || is_id("neon_polyvector_type")) && is_at(P + 1, '(')) {
+                at->lanes = !is_id("vector_size");    /* clang's NEON attributes count elements, not bytes */
                 P += 2;
                 at->vec = (int)const_int(cond_expr(), "a vector's size");
                 expect(')');
@@ -590,7 +591,7 @@ static CTy *apply_attr(CTy *t, const Attr *at) {
     if (at->vec) {
         CTy *v = mk(K_VECTOR, no_qual(t));
         int64_t e = cf_sizeof(t);
-        v->len = e > 0 ? at->vec / e : -1;
+        v->len = at->lanes ? at->vec : e > 0 ? at->vec / e : -1;
         t = v;
     }
     if (at->align) {
@@ -2651,6 +2652,22 @@ CEx *cf_value(const char *text) {
 CId *cf_id(const char *s) { return intern(cf_fmt("%s", s), (int)strlen(s)); }
 CTy *cf_bytes(int64_t n) { CTy *t = mk(K_ARRAY, B(K_UCHAR)); t->len = n; return t; }
 
+#ifdef __aarch64__
+/* glibc's math.h declares vector functions even for a file that only uses
+ * ordinary arithmetic. gcc knows these NEON types without a typedef. The
+ * SVE types have no size and only occur in prototypes here. */
+static void arm_types(void) {
+    CTy *f = mk(K_VECTOR, B(K_FLOAT)), *d = mk(K_VECTOR, B(K_DOUBLE));
+    f->len = 4;
+    d->len = 2;
+    declare(cf_id("__Float32x4_t"), S_TYPEDEF, ST_TYPEDEF, f, 0);
+    declare(cf_id("__Float64x2_t"), S_TYPEDEF, ST_TYPEDEF, d, 0);
+    declare(cf_id("__SVFloat32_t"), S_TYPEDEF, ST_TYPEDEF, B(K_UNK), 0);
+    declare(cf_id("__SVFloat64_t"), S_TYPEDEF, ST_TYPEDEF, B(K_UNK), 0);
+    declare(cf_id("__SVBool_t"), S_TYPEDEF, ST_TYPEDEF, B(K_UNK), 0);
+}
+#endif
+
 CUnit *cf_parse(const char *path, const char *src, size_t n, void (*done)(CUnit *u, CTag *g)) {
     tag_done = done;
     /* one process reads many files: nothing of the last one may be known here, not even half a function an error ended it in */
@@ -2673,6 +2690,9 @@ CUnit *cf_parse(const char *path, const char *src, size_t n, void (*done)(CUnit 
     lex();
     P = 0;
     if (setjmp(fail)) return u;
+#ifdef __aarch64__
+    arm_types();
+#endif
     (void)cur_member;
     while (T[P].kind != CT_EOF) {
         if (accept(';')) continue;
