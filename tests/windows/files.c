@@ -44,6 +44,70 @@ static void snapshot(const char *dir) {
     rmdir_at(dir, "changeable");
 }
 
+/* Model a scanner that temporarily has the file open. The actual operation
+ * has to complete on its own while the timer releases the conflicting handle. */
+typedef struct { HANDLE reader, timer, closed; } Scan;
+static VOID CALLBACK release_reader(void *arg, BOOLEAN timed_out) {
+    (void)timed_out;
+    Scan *s = arg;
+    CloseHandle(s->reader);
+    SetEvent(s->closed);
+}
+
+static void scan(Scan *s, const wchar_t *path, DWORD share) {
+    s->reader = CreateFileW(path, GENERIC_READ, share, NULL, OPEN_EXISTING, 0, NULL);
+    check(s->reader != INVALID_HANDLE_VALUE);
+    s->closed = CreateEventW(NULL, TRUE, FALSE, NULL);
+    check(s->closed && CreateTimerQueueTimer(&s->timer, NULL, release_reader, s, 30, 0, WT_EXECUTEONLYONCE));
+}
+
+static void finish_scan(Scan *s) {
+    check(WaitForSingleObject(s->closed, 3000) == WAIT_OBJECT_0);
+    DeleteTimerQueueTimer(NULL, s->timer, INVALID_HANDLE_VALUE);
+    CloseHandle(s->closed);
+}
+
+static void sharing(const char *dir) {
+    const char *rel = "data/scan";
+    char *path = cb_abspath(xfmt("%s/%s", dir, rel));
+    wchar_t *wide = cb_wpath(path);
+    check(!cb_game_put(dir, rel, "first", 5));
+
+    Scan s;
+    scan(&s, wide, FILE_SHARE_READ);
+    check(!cb_game_put(dir, rel, "second", 6));
+    finish_scan(&s);
+    scan(&s, wide, 0);
+    int64_t size;
+    int fd = cb_game_open(dir, rel, &size);
+    char bytes[6];
+    check(fd >= 0 && size == 6 && _read(fd, bytes, 6) == 6 && !memcmp(bytes, "second", 6));
+    _close(fd);
+    finish_scan(&s);
+
+    scan(&s, wide, FILE_SHARE_READ);
+    check(!write_file(path, "third", 5));
+    finish_scan(&s);
+    scan(&s, wide, 0);
+    char *text = read_file(path, NULL);
+    check(text && !strcmp(text, "third"));
+    free(text);
+    finish_scan(&s);
+    scan(&s, wide, 0);
+    fd = cb_disk_open(path, &size);
+    check(fd >= 0 && size == 5 && _read(fd, bytes, 5) == 5 && !memcmp(bytes, "third", 5));
+    _close(fd);
+    finish_scan(&s);
+
+    HANDLE deny = CreateFileW(wide, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    check(deny != INVALID_HANDLE_VALUE);
+    check(!read_file(path, NULL) && errno == EACCES);
+    CloseHandle(deny);
+    check(!cb_game_remove(dir, rel));
+    free(wide);
+    free(path);
+}
+
 static void paths(const char *dir) {
     check(!cb_wide("\xff") && !cb_wide("\xc0\x80"));
     const char *bad[] = { "../out", "a/./b", "d/COM1.txt", "lPt9", "aux.a", "a/Prn", "Nul", "con/lock",
@@ -169,6 +233,7 @@ int main(int argc, char **argv) {
     char *app = xfmt("cbang-files-%s", process_name());
     char *dir = xfmt("%s 雪山 🍁", app);
     check(!cb_mkdir(dir));
+    sharing(dir);
     paths(dir);
     snapshot(dir);
     rmdir_at(dir, "");

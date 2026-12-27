@@ -86,13 +86,30 @@ static int descriptor(HANDLE h) {
 
 #define SHARE_ALL (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
 
+/* A scanner may hold a file for tens of milliseconds. Bound the backoff
+ * to 95 ms of requested sleep. Never wait on a game's advisory lock. */
+static int retry_share(unsigned attempt) {
+    static const DWORD delay[] = { 1, 2, 4, 8, 16, 32, 32 };
+    if (attempt >= sizeof delay / sizeof *delay) return 0;
+    Sleep(delay[attempt]);
+    return 1;
+}
+
+static HANDLE open_read(const wchar_t *path, DWORD flags) {
+    for (unsigned attempt = 0; ; attempt++) {
+        HANDLE h = CreateFileW(path, GENERIC_READ, SHARE_ALL, NULL, OPEN_EXISTING, flags, NULL);
+        if (h != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION) return h;
+        if (!retry_share(attempt)) return h;
+    }
+}
+
 FILE *cb_fopen(const char *path, const char *mode) {
     wchar_t *w = cb_wpath(path);
     if (!w) return NULL;
     FILE *f = NULL;
     if (!strcmp(mode, "rb")) {
         /* Readers must not stop a writer putting the next version in place. */
-        HANDLE h = CreateFileW(w, GENERIC_READ, SHARE_ALL, NULL, OPEN_EXISTING, 0, NULL);
+        HANDLE h = open_read(w, 0);
         if (h == INVALID_HANDLE_VALUE) failed(GetLastError());
         else {
             int fd = descriptor(h);
@@ -228,17 +245,24 @@ static int put(const wchar_t *path, const void *data, size_t n, int save) {
     r->ReplaceIfExists = TRUE;
     r->FileNameLength = bytes;
     memcpy(r->FileName, path, bytes);
-    /* A reader may still hold the old file, even with FILE_SHARE_DELETE.
-     * Give it a chance to close. Never wait indefinitely for another app. */
-    for (int attempt = 0; ; attempt++) {
+    /* A reader of the old file can prevent replacement. Only retry the
+     * rename of this still-open, complete file. Never reopen by name. */
+    for (unsigned attempt = 0; ; attempt++) {
         if (SetFileInformationByHandle(h, FileRenameInfo, r, len)) {
             free(r);
             CloseHandle(h);
             return 0;
         }
         err = GetLastError();
-        if (attempt == 64 || (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED)) break;
-        SwitchToThread();
+        if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) break;
+        if (!attempt && err == ERROR_ACCESS_DENIED) {
+            DWORD a = GetFileAttributesW(path);
+            if (a != INVALID_FILE_ATTRIBUTES &&
+                (a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_READONLY))) break;
+        }
+        /* Preserve fast retries between frequent, short-lived reads. */
+        if (attempt < 64) SwitchToThread();
+        else if (!retry_share(attempt - 64)) break;
     }
     free(r);
     SetLastError(err);
@@ -398,8 +422,7 @@ static int plain(HANDLE h, int64_t *size, const Guard *own) {
 int cb_game_open(const char *root, const char *rel, int64_t *size) {
     Guard g = { 0 };
     if (below(&g, root, rel, 0, 0)) return -1;
-    HANDLE h = CreateFileW(g.path, GENERIC_READ, SHARE_ALL, NULL, OPEN_EXISTING,
-                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    HANDLE h = open_read(g.path, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
     int fd = plain(h, size, &g);
     release(&g);
     return fd;
@@ -485,8 +508,7 @@ int cb_disk_open(const char *path, int64_t *size) {
     if ((*p != '/' && *p != '\\') || p[1] == '/' || p[1] == '\\' || strchr(p, ':')) { errno = EINVAL; return -1; }
     wchar_t *w = cb_wpath(path);
     if (!w) return -1;
-    HANDLE h = CreateFileW(w, GENERIC_READ, SHARE_ALL, NULL, OPEN_EXISTING,
-                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    HANDLE h = open_read(w, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
     int fd = plain(h, size, NULL);
     free(w);
     return fd;
