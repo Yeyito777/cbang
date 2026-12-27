@@ -224,4 +224,37 @@ compiled > /dev/null
 build "$far"
 [ "$(compiled)" -gt 220 ] || fail "too few pieces to test their names"
 
+# With many pieces and the default driver, an installed but unusable lld
+# falls back to the ordinary link. A failed ordinary link still fails the build.
+if [ "$(uname -s)" = Linux ]; then (
+    mv "$far" "$t/relink"
+    far="$t/relink"
+    export HOME="$t" NORMAL_PATH="$PATH"
+    mkdir "$t/driver"
+    cat > "$t/driver/cc" <<'X'
+#!/bin/sh
+export PATH="$NORMAL_PATH"
+case " $* " in
+    *" -fuse-ld=lld "*) echo lld >> "$HOME/links"; exit 1;;
+    *" -shared "*)
+        echo normal >> "$HOME/links"
+        if [ -n "${NO_LINK:-}" ]; then echo "link refused" >&2; exit 1; fi;;
+esac
+exec "$HOME/cc" "$@"
+X
+    printf '#!/bin/sh\nexit 1\n' > "$t/driver/ld.lld"
+    chmod +x "$t/driver/cc" "$t/driver/ld.lld"
+    export PATH="$t/driver:$PATH"
+    unset CBANG_CC
+    echo '// retry' >> "$far/changeable/main.cbang"
+    build "$far"
+    [ "$(cat "$t/links")" = "$(printf 'lld\nnormal')" ] || fail "no fallback for unusable lld"
+    echo '// fail' >> "$far/changeable/main.cbang"
+    if NO_LINK=1 "$CB" build "$far" > "$t/said" 2>&1; then fail "accepted a failed link"; fi
+    has "$(cat "$t/said")" 'link refused'
+    : > "$t/links"
+    with CBANG_CC=cc build "$far"
+    [ "$(cat "$t/links")" = normal ] || fail "replaced an explicit driver's linker"
+); fi
+
 echo "light builds: ok"

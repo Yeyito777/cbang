@@ -36,6 +36,7 @@ typedef struct CbCFiles {
 /* The program's own C can name the version it is: `extern const char cb_code_id[];`, as `cbang status` says it after code=. */
 
 typedef struct CfBuild CfBuild;
+const char *cfb_lld(void);                              /* linker flags for lld if installed, else "" */
 int cfb_any(const char *changeable);                    /* has it C files? */
 CfBuild *cfb_open(const char *changeable, int also);    /* NULL: no C files, unless there may be C! files that know of C */
 int cfb_units(const CfBuild *b);                        /* how many files */

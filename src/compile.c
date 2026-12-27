@@ -131,6 +131,7 @@ typedef struct {
 #endif
     int slot;
     int retried;              /* a late cache hit can still have files from the killed attempt */
+    int optional;              /* trying a faster linker: report only the ordinary linker's failure */
 } CcJob;
 
 /* MinGW tools do not all read Unicode paths. On Windows run them inside
@@ -423,6 +424,7 @@ static int run_cc_jobs(CcJob *jobs, int n, int most, const char *bin) {
     free(group.cwd);
 #endif
     if (failed >= 0) {
+        if (jobs[failed].optional) return -1;
         char *err = read_file(jobs[failed].err, NULL);
         Loc none = { 0 };
         if (failed == killed) {
@@ -441,8 +443,24 @@ static int run_cc_jobs(CcJob *jobs, int n, int most, const char *bin) {
 }
 
 #ifndef _WIN32
-static int run_cc(const char *cmd, const char *errfile) {
-    CcJob job = { .cmd = (char *)cmd, .err = (char *)errfile };
+static int link_generated(const char *cc, const char *output, const char *objects, char *errfile, int large_light) {
+    char *args = xfmt(" -shared -o '%s'%s -lm", output, objects);
+#ifdef __linux__
+    /* Linking hundreds of cached objects can take longer than compiling
+     * the edit. Try the same lld as for C files, on one core. Leave explicit
+     * compilers and wrappers alone. Older drivers may not support it. */
+    if (large_light && !getenv("CBANG_CC") && !strcmp(cc, "cc")) {
+        const char *lld = cfb_lld();
+        if (*lld) {
+            CcJob fast = { .cmd = xfmt("%s%s -Wl,--threads=1%s", cc, lld, args), .err = errfile, .optional = 1 };
+            if (!run_cc_jobs(&fast, 1, 1, NULL)) return 0;
+            unlink(output);
+        }
+    }
+#else
+    (void)large_light;
+#endif
+    CcJob job = { .cmd = xfmt("%s%s", cc, args), .err = errfile };
     return run_cc_jobs(&job, 1, 1, NULL);
 }
 
@@ -1087,7 +1105,7 @@ again:
             if (bad) say_link_errors(p, err_path);
             else bad = say_static_libs(trace);
             unlink(trace);
-        } else bad = run_cc(xfmt("%s -shared -o '%s'%s -lm", cc, tmp_lib, from_list), err_path);
+        } else bad = link_generated(cc, tmp_lib, from_list, err_path, light && nobj >= 64 && !p->uses_unsafe && !p->nlinks);
 #endif
         unlink(list);
         free(objs.p);

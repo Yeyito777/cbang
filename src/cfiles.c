@@ -364,9 +364,13 @@ static char *in_path(const char *name) {
     for (char *d = strtok_r(path, ":", &save); d; d = strtok_r(NULL, ":", &save)) { char *p = xfmt("%s/%s", d, name); if (!access(p, X_OK)) return p; }
     return NULL;
 }
-static const char *linker(void) {
+const char *cfb_lld(void) {
     /* with lld the code's place in the file is its address then, without which perf cannot walk its stacks */
-    return in_path("ld.lld") ? " -fuse-ld=lld -Wl,-z,separate-loadable-segments" : in_path("mold") ? " -fuse-ld=mold" : "";
+    return in_path("ld.lld") ? " -fuse-ld=lld -Wl,-z,separate-loadable-segments" : "";
+}
+static const char *linker(void) {
+    const char *lld = cfb_lld();
+    return *lld ? lld : in_path("mold") ? " -fuse-ld=mold" : "";
 }
 /* a directory of files, and it */
 static void drop_dir(const char *dir) {
