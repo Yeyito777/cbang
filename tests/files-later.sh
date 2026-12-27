@@ -107,6 +107,14 @@ byte got[4];
 void init() {
     byte mode[8];
     env_read("SLOW_SYNC", mode);
+    if (mode[0] == '3') {
+        try file_lock("new/nested/lock");
+        for (int i = 0; i < 2; i++) {
+            try file_save_later("new/nested/a", "new", 3);
+            try file_size("new/nested/a");
+        }
+        return;
+    }
     if (mode[0] == '2') { try file_write_later("sub/a", "new", 3); return; }
     try file_save_later("sub/a", "new", 3);
     if (mode[0] == '1') {
@@ -139,7 +147,9 @@ int fsync(int fd) {
     struct stat st;
     if (getenv("SLOW_SYNC") && *getenv("SLOW_SYNC") == '2') { errno = ENOSPC; return -1; }
     if (getenv("SLOW_SYNC")) {
-        if (!fstat(fd, &st) && S_ISREG(st.st_mode)) usleep(250000);
+        if (*getenv("SLOW_SYNC") == '3') {
+            if (!fstat(fd, &st) && S_ISDIR(st.st_mode)) write(2, "dirsync\n", 8);
+        } else if (!fstat(fd, &st) && S_ISREG(st.st_mode)) usleep(250000);
     } else if (!fstat(fd, &st) && S_ISDIR(st.st_mode) == (getenv("FAIL_DIR") != NULL)) {
         errno = getenv("UNSUPPORTED") ? atoi(getenv("UNSUPPORTED")) : ENOSPC;
         return -1;
@@ -159,6 +169,9 @@ C
     grep -q "^still writing 1" "$d/log" && grep -q "^settled 0" "$d/log" || { cat "$d/log"; exit 1; }
     SLOW_SYNC=2 LD_PRELOAD="$asan$d/fail.so" "$cb" "$d/sync" --headless --ticks 60 >"$d/log" 2>&1
     grep -q "^sync ok" "$d/log" || { cat "$d/log"; exit 1; }
+    SLOW_SYNC=3 LD_PRELOAD="$asan$d/fail.so" "$cb" "$d/sync" --headless --ticks 60 >"$d/log" 2>&1
+    # nested, new, data on first save (created by the lock), just nested on the second.
+    [ "$(grep -c '^dirsync' "$d/log")" = 4 ] || { cat "$d/log"; exit 1; }
     chmod 300 "$d/sync/data/sub"
     "$cb" "$d/sync" --headless --ticks 60 >"$d/log" 2>&1
     chmod 700 "$d/sync/data/sub"

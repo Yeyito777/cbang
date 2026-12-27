@@ -957,16 +957,34 @@ static int put_file(char *path, size_t root, const void *data, size_t n) {
     return cb_game_put(file_root(path), path, data, n) ? CB_E_IO : 0;
 }
 #else
+/* Locks and ordinary writes can create directories before the first save.
+ * Remember where they added entries. Like writes to data/, these updates
+ * are serialized with the writer. If full, sync the entire path instead. */
+enum { MAX_PARENTS = 64 };
+static char new_parents[MAX_PARENTS][256];
+static int nparents;
+
+static int parent_index(const char *name) {
+    for (int i = 0; i < nparents; i++) if (!strcmp(name, new_parents[i])) return i;
+    return -1;
+}
+
 /* The first `root` characters of the path are there already. */
 static void make_parents(const char *file, size_t root) {
     // Queued names are also read by the program while the writer runs.
     char path[2048];
     strcpy(path, file);
+    char *parent = path + root;
     for (char *p = path + root + 1; *p; p++) {
         if (*p != '/') continue;
         *p = 0;
-        mkdir(path, 0755);
+        if (!mkdir(path, 0755) && !strncmp(file + root, "/data/", 6) && nparents < MAX_PARENTS) {
+            *parent = 0;
+            if (parent_index(path + root) < 0) strcpy(new_parents[nparents++], path + root);
+            *parent = '/';
+        }
         *p = '/';
+        parent = p;
     }
 }
 
@@ -1002,6 +1020,15 @@ static int sync_save(int fd) {
     if (errno != ENOTSUP && errno != EINVAL && errno != ENOTTY) return -1;
 #endif
     return fsync(fd);
+}
+
+static int sync_directory(const char *dir) {
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    // A searchable, writable directory need not be readable.
+    if (fd < 0) return errno != EACCES;
+    int failed = sync_save(fd) && errno != EINVAL && errno != ENOTSUP;
+    close(fd);
+    return failed;
 }
 
 enum { WRITE_BATCH = 64 };
@@ -1069,17 +1096,19 @@ static int put_batch(Later *first, int count) {
         if (fat && sync_save(s->fd)) failed = 1; // FAT writes the directory entry through the inode
 #endif
     }
-    // Sync the directory and its ancestors: even a lock taken earlier
-    // may have made part of the path for the first time.
-    for (;;) {
-        int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        // A searchable, writable directory need not be readable.
-        if (fd < 0) { if (errno != EACCES) failed = 1; }
-        else {
-            if (sync_save(fd) && errno != EINVAL && errno != ENOTSUP) failed = 1;
-            close(fd);
+    // Flush the renames, then any new directory entries on the way up.
+    // Keep a failed sync pending for the next save.
+    size_t root = strlen(prog_dir);
+    for (int direct = 1;; direct = 0) {
+        int i = parent_index(dir + root);
+        if (direct || i >= 0 || nparents == MAX_PARENTS) {
+            if (sync_directory(dir)) failed = 1;
+            else if (i >= 0 && nparents < MAX_PARENTS) {
+                nparents--;
+                if (i != nparents) strcpy(new_parents[i], new_parents[nparents]);
+            }
         }
-        if (strlen(dir) == strlen(prog_dir)) break;
+        if (!nparents || !dir[root]) break;
         *strrchr(dir, '/') = 0;
     }
     for (int i = 0; i < count; i++) {
