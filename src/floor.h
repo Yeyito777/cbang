@@ -2,7 +2,11 @@
 #define CBANG_FLOOR_H
 #include "cbang.h"
 #include "rt.h"
+#ifdef _WIN32
+struct pollfd;
+#else
 #include <poll.h>
+#endif
 #include <pthread.h>
 
 /* The numbers needed to resume without reusing a stale device handle. */
@@ -76,6 +80,9 @@ void net_shutdown(void);
 void net_restart(void);
 
 int net_poll(struct pollfd *p, int max, int *held);
+#ifdef _WIN32
+void *net_event(void);
+#endif
 void net_wakes(const struct pollfd *p, int n);
 int cb_waiting(void);                   /* the program asked to sleep until something happens (holder.c) */
 void floor_doze(int on);

@@ -10,7 +10,15 @@
 #include <pthread.h>
 #include <signal.h>
 #include <errno.h>
+#ifdef _WIN32
+#include <windows.h>
+#undef MOD_SHIFT
+#undef MOD_ALT
+#include <bcrypt.h>
+#include "winfs.h"
+#else
 #include <sys/random.h>          /* getentropy */
+#endif
 #ifdef CB_SDL
 #include <SDL.h>
 #include <SDL_syswm.h>
@@ -700,7 +708,11 @@ void floor_audio_stats(Buf *b) {
 
 /* writes the last few seconds that were pushed as a 16-bit WAV */
 int floor_audio_wav(const char *path) {
+#ifdef _WIN32
+    FILE *f = cb_fopen(path, "wb");
+#else
     FILE *f = fopen(path, "wb");
+#endif
     if (!f || !au_keep) { if (f) fclose(f); return -1; }
     uint64_t n = au_pushed < AU_KEEP ? au_pushed : AU_KEEP, first = au_pushed - n;
     uint32_t bytes = (uint32_t)n * 4, u32;
@@ -1334,7 +1346,11 @@ static void f_local_time(CbCtx *c, CbSlice dst) {
     time_t now = time(NULL);
     struct tm t;
     memset(&t, 0, sizeof t);
+#ifdef _WIN32
+    if (localtime_s(&t, &now)) memset(&t, 0, sizeof t);
+#else
     if (!localtime_r(&now, &t)) memset(&t, 0, sizeof t);
+#endif
     int32_t v[6] = { t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec };
     int32_t *out = dst.p;
     for (uint32_t i = 0; i < dst.n && i < 6; i++) out[i] = v[i];
@@ -1352,6 +1368,12 @@ static int64_t f_utc_ms(CbCtx *c) {
 static int f_random_bytes(CbCtx *c, CbSlice dst) {
     uint8_t *p = dst.p;
     c->budget -= dst.n / 64 + 20;
+#ifdef _WIN32
+    if (dst.n && BCryptGenRandom(NULL, p, dst.n, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) {
+        memset(p, 0, dst.n);
+        return CB_E_IO;
+    }
+#else
     for (uint32_t at = 0; at < dst.n; ) {
         size_t n = dst.n - at < 256 ? dst.n - at : 256;     /* what getentropy gives at once */
         if (getentropy(p + at, n)) {
@@ -1360,6 +1382,7 @@ static int f_random_bytes(CbCtx *c, CbSlice dst) {
         }
         at += (uint32_t)n;
     }
+#endif
     return 0;
 }
 
@@ -1518,8 +1541,13 @@ int floor_init(RunOpts *o, const char *title) {
     if (!rng) rng = 1;
 #ifdef CB_SDL
     SDL_SetMainReady();
+#ifdef _WIN32
+    SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
+    SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_MODE_WARP, "0");
+#else
     const char *comma = o->class ? strchr(o->class, ',') : NULL, *class = comma ? comma + 1 : o->class;
     if (class) setenv("SDL_VIDEO_X11_WMCLASS", class, 1), setenv("SDL_VIDEO_WAYLAND_WMCLASS", class, 1);
+#endif
     if (o->bare) {                      /* what a game asks of the desktop, and an ordinary window does not */
         SDL_SetHint("SDL_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR", "0");
         SDL_SetHint("SDL_VIDEO_ALLOW_SCREENSAVER", "1");
@@ -1556,7 +1584,9 @@ int floor_init(RunOpts *o, const char *title) {
 #endif
     win = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, fbw * fbscale, fbh * fbscale, flags | SDL_WINDOW_HIDDEN);
     if (!win) { fprintf(stderr, "cbang: SDL: %s\n", SDL_GetError()); return -1; }
+#ifndef _WIN32
     if (class) unsetenv("SDL_VIDEO_X11_WMCLASS"), unsetenv("SDL_VIDEO_WAYLAND_WMCLASS");        /* not for the programs it starts */
+#endif
     SDL_SysWMinfo wm;
     SDL_VERSION(&wm.version);
     int have_wm = SDL_GetWindowWMInfo(win, &wm) == SDL_TRUE;
@@ -1596,6 +1626,9 @@ int floor_init(RunOpts *o, const char *title) {
     }
 #else
     if (want_direct && have_wm) {
+#ifdef _WIN32
+        if (wm.subsystem == SDL_SYSWM_WINDOWS) direct = gpu_window_attach(4, wm.info.win.hinstance, wm.info.win.window, hidden);
+#endif
 #if defined(SDL_VIDEO_DRIVER_X11)
         if (wm.subsystem == SDL_SYSWM_X11) {
             void *d = wm.info.x11.display;
@@ -3145,7 +3178,11 @@ void floor_set_virtual_ms(int64_t ms) {
 /* Pack RGB a row at a time. Metal supplies padded RGBA rows. Software
  * frames are 0xAARRGGBB words and are only read on the game thread. */
 static int write_ppm(const char *path, int w, int h, const uint8_t *rgba, size_t stride, const uint32_t *words) {
+#ifdef _WIN32
+    FILE *f = cb_fopen(path, "wb");
+#else
     FILE *f = fopen(path, "wb");
+#endif
     if (!f) return -1;
     size_t bytes = (size_t)w * 3;
     uint8_t *row = malloc(bytes);

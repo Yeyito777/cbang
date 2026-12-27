@@ -9,14 +9,14 @@
 #include "cbang.h"
 #include "rt.h"
 #include "floor.h"
+#include <pthread.h>
+#include <time.h>
+#ifdef CB_X11
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
-#include <pthread.h>
-#include <time.h>
 #include <unistd.h>
-#ifdef CB_X11
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
