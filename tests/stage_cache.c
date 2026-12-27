@@ -11,6 +11,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/xattr.h>
+#endif
 
 /* cccache.c names a compiler by the runtime header too */
 const unsigned char cb_rt_h[] = "rt";
@@ -38,6 +41,22 @@ int cb_shader_translate(const void *src, size_t n, int target, int kind, CbShade
     s->bindings[0].slot = kind;
     s->bindings[0].kind = target;
     return 1;
+}
+
+/* The script has every fstat come here: one file or directory can be another
+ * user's. */
+static ino_t foreign;
+#undef fstat
+int fstat(int fd, struct stat *st);
+int test_fstat(int fd, struct stat *st) {
+    int r = fstat(fd,st);
+    if (!r && foreign && st->st_ino == foreign) st->st_uid = geteuid() + 1;
+    return r;
+}
+static ino_t inode(const char *path) {
+    struct stat st;
+    assert(!stat(path,&st));
+    return st.st_ino;
 }
 
 static void check(const char *src, int kind, int miss) {
@@ -113,6 +132,84 @@ static void pipelines(const char *program) {
     assert(!cb_pipe_cache_read(&n) && !n);
     assert(!unlink(name));
     cb_stage_close();
+}
+
+/* Is the cache used? If not, the report names WHERE and says WHY. */
+static int kept(const char *program, const char *where, const char *why) {
+    cb_stage_open(program,CB_SPV,"G",1);
+    int used = cb_pipe_cache_enabled();
+    const char *problem = cb_stage_problem();
+    if (used) assert(!problem);
+    else assert(problem && !strncmp(problem,where,strlen(where)) && !strcmp(problem+strlen(where),why));
+    cb_stage_close();
+    return used;
+}
+
+static void users(const char *program, const char *dir) {
+    char parent[8192], path[8300];
+    const char *any = ": can be changed by any user", *other = ": belongs to another user", *open = ": is not private (mode 700)";
+    snprintf(parent,sizeof parent,"%s/parent",dir);
+    snprintf(path,sizeof path,"%s/stages",parent);
+    assert(!mkdir(parent,0700));
+    setenv("CBANG_STAGE_CACHE",path,1);
+    /* made with mkdir under a umask of 002 */
+    assert(!chmod(parent,0775) && kept(program,"",""));
+    struct stat st;
+    assert(!stat(path,&st) && (st.st_mode & 07777) == 0700);
+    assert(!chmod(parent,0777) && !kept(program,parent,any));
+    assert(!chmod(parent,0757) && !kept(program,parent,any));
+    assert(!chmod(parent,01777) && kept(program,"",""));
+    assert(!chmod(parent,0775));
+    foreign = inode(parent);
+    assert(!kept(program,parent,other));
+    foreign = inode(path);
+    assert(!kept(program,path,other));
+    foreign = 0;
+#ifdef __linux__
+    /* version 2; me rwx, user 12345 rwx, group ---, mask rwx, others --- */
+    struct { unsigned version; struct { unsigned short tag, perm; unsigned id; } e[5]; } acl =
+        { 2, { { 1,7,-1u }, { 2,7,12345 }, { 4,0,-1u }, { 16,7,-1u }, { 32,0,-1u } } };
+    if (!setxattr(path,"system.posix_acl_access",&acl,sizeof acl,0)) {
+        assert(!kept(program,path,open));
+        assert(!removexattr(path,"system.posix_acl_access"));
+    }
+#endif
+    /* refused, and left as it is */
+    assert(!chmod(path,0770) && !kept(program,path,open));
+    assert(!stat(path,&st) && (st.st_mode & 07777) == 0770);
+    assert(!chmod(path,0700) && kept(program,"",""));
+
+    /* one record of each kind, that others can write or own */
+    assert(!chdir(path));
+    cb_stage_open(program,CB_SPV,"G",1);
+    check("mine",CB_VERTEX,1);
+    cb_pipe_cache_write("mine",4);
+    char names[2][32];
+    assert(entries(names) == 1);
+    const char *files[] = { names[0], "pipelines@1" };
+    for (int i = 0; i < 2; i++) for (int how = 0; how < 3; how++) {
+        size_t n;
+        int before = builds;
+        char *p;
+        CbShader s = {0};
+        char err[64];
+        if (how == 2) foreign = inode(files[i]);
+        else assert(!chmod(files[i],how ? 0602 : 0620));
+        if (i) assert(!cb_pipe_cache_read(&n) && !n);
+        else {
+            assert(cb_stage_translate("mine",4,CB_MSL,CB_VERTEX,&s,err,sizeof err) && builds == before + 1);
+            free(s.data);
+        }
+        foreign = 0;
+        if (i) {
+            assert(!chmod(files[i],0600) && (p = cb_pipe_cache_read(&n)) && n == 4 && !memcmp(p,"mine",4));
+            free(p);
+        } else check("mine",CB_VERTEX,0);       /* a record of ours took its place */
+    }
+    cb_stage_close();
+    setenv("CBANG_STAGE_CACHE","off",1);
+    cb_stage_open(program,CB_SPV,"G",1);
+    assert(!cb_pipe_cache_enabled() && !cb_stage_problem());
 }
 
 int main(int argc, char **argv) {
@@ -252,5 +349,6 @@ int main(int argc, char **argv) {
     int n = entries(names);
     assert(n > 100 && n <= 512);
     pipelines(program);
+    users(program,dir);
     puts("Stage cache tests passed");
 }

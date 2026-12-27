@@ -7,7 +7,7 @@ trap 'rm -rf "$d"' EXIT
 mkdir -m 700 "$d/program" "$d/cache"
 build() {
     ${CC:-cc} -std=gnu11 ${CFLAGS:--O1} -DCB_STAGE_BUILD='"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"' \
-        tests/stage_cache.c src/stage_cache.c src/cccache.c src/util.c "$@" -o "$d/test"
+        -Dfstat=test_fstat tests/stage_cache.c src/stage_cache.c src/cccache.c src/util.c "$@" -o "$d/test"
 }
 build
 (cd "$d" && ./test write)

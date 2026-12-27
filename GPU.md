@@ -92,9 +92,11 @@ Keep the directory private. Entries contain translated code and resource
 layouts. The original WGSL and its file name are omitted, but generated
 code may still reveal implementation details. The holder skips reuse for
 paths through the program directory, symlinks, unsafe ancestors or a
-directory accessible to another user. Like the compiler cache, it trusts
-native processes running as the same user. The checksums detect damage
-and misplaced records. They do not authenticate the writer.
+directory accessible to another user, and `cbang gpu DIR` says which one
+was in the way. A group may write to an ancestor: it can move the private
+directory away but not put another one in its place. Like the compiler
+cache, it trusts native processes running as the same user. The checksums
+detect damage and misplaced records. They do not authenticate the writer.
 
 The key includes a SHA-256 digest covering all the WGSL passed to the
 translator, including assembled sources, selected entry points and patched

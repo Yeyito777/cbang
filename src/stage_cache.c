@@ -82,45 +82,70 @@ static void digest(const Part *parts, int count, char hex[65]) {
     cb_sha_end(&sha,hex);
 }
 
-/* Refuse symlinks, writable ancestors and any path through the program.
+static char problem[PATH_MAX + 100];
+const char *cb_stage_problem(void) { return *problem ? problem : NULL; }
+
+/* The directory is ours, with mode 700, which leaves an access list no rights
+ * either. A record is read only if it is ours alone too. So whoever can write
+ * to a directory above, as the group can by default on Ubuntu and Fedora, can
+ * move ours away but never have us read theirs. Refuse symlinks, an ancestor
+ * anyone can write to or another user's, and any path through the program.
  * Allow a sticky temporary parent but never use it as the private directory.
  * The @ in the actual file names also puts them outside cb_name_ok. */
 static int private_dir(const char *program) {
     struct stat root, st;
-    if (!program || stat(program, &root) || !S_ISDIR(root.st_mode) ||
-        geteuid() != getuid() || getegid() != getgid()) return -1;
     const char *own = getenv("CBANG_STAGE_CACHE"), *cc = getenv("CBANG_CACHE");
     const char *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
-    char path[PATH_MAX];
+    char path[PATH_MAX], whole[PATH_MAX];
     int n;
+    *problem = 0;
     if (own && *own) n = snprintf(path,sizeof path,"%s",own);
     else if (cc && *cc) n = snprintf(path,sizeof path,"%s/stages",cc);
     else if (xdg && *xdg == '/') n = snprintf(path,sizeof path,"%s/cbang/stages",xdg);
     else if (home && *home == '/') n = snprintf(path,sizeof path,"%s/.cache/cbang/stages",home);
-    else return -1;
-    if (n < 1 || (size_t)n >= sizeof path || path[0] != '/') return -1;
+    else { strcpy(problem,"HOME is not set"); return -1; }
+    if (!strcmp(path,"off") || !strcmp(path,"off/stages")) return -1;      /* as asked */
+    if (n < 1 || (size_t)n >= sizeof path || path[0] != '/') {
+        strcpy(problem,"its path is too long or does not start with /");
+        return -1;
+    }
+    if (!program || stat(program, &root) || !S_ISDIR(root.st_mode) ||
+        geteuid() != getuid() || getegid() != getgid()) {
+        strcpy(problem,"the program's folder cannot be read, or it runs with another user's rights");
+        return -1;
+    }
+    strcpy(whole,path);
     int fd = open("/",O_RDONLY|O_CLOEXEC|O_DIRECTORY);
-    if (fd < 0) return -1;
+    if (fd < 0) { strcpy(problem,"/ cannot be opened"); return -1; }
     char *next, *part = strtok_r(path,"/",&next);
+    int shown = 1;                      /* how much of the path fd is */
+    const char *why;
     for (;;) {
-        if (fstat(fd,&st) || (st.st_dev == root.st_dev && st.st_ino == root.st_ino) ||
-            (st.st_uid != geteuid() && st.st_uid != 0) ||
-            ((st.st_mode & 022) && !(st.st_mode & S_ISVTX))) break;
+        if (fstat(fd,&st)) { why = "cannot be read"; break; }
+        if (st.st_dev == root.st_dev && st.st_ino == root.st_ino) { why = "is the program's own folder"; break; }
+        if (st.st_uid != geteuid() && (st.st_uid != 0 || !part)) { why = "belongs to another user"; break; }
+        if ((st.st_mode & 002) && !(st.st_mode & S_ISVTX)) { why = "can be changed by any user"; break; }
         if (!part) {
-            if (st.st_uid == geteuid() && !(st.st_mode & 077)) return fd;
+            if (!(st.st_mode & 077)) return fd;
+            why = "is not private (mode 700)";
             break;
         }
-        if (!strcmp(part,".") || !strcmp(part,"..")) break;
+        shown = (int)(part - path + strlen(part));
+        if (!strcmp(part,".") || !strcmp(part,"..")) { why = "is not a plain path"; break; }
         int flags = O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW;
         int child = openat(fd,part,flags);
         if (child < 0 && errno == ENOENT && (!mkdirat(fd,part,0700) || errno == EEXIST))
             child = openat(fd,part,flags);
-        if (child < 0) break;
+        if (child < 0) {
+            why = errno == ELOOP || errno == ENOTDIR ? "is not a directory, or is a link" : strerror(errno);
+            break;
+        }
         close(fd);
         fd = child;
         part = strtok_r(NULL,"/",&next);
     }
     close(fd);
+    snprintf(problem,sizeof problem,"%.*s: %s",shown,whole,why);
     return -1;
 }
 

@@ -15,6 +15,7 @@ static BYTE device_id[512], loaded[32];
 static DATA_BLOB device;
 static int hit;
 
+const char *cb_stage_problem(void) { return NULL; }
 int cb_pipe_cache_enabled(void) { return device.cbData != 0; }
 
 void cb_stage_close(void) {

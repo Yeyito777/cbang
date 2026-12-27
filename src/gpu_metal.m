@@ -2475,6 +2475,9 @@ static void g_stats(Buf *b) {
     buf_printf(b, "GPU: canvas %dx%d, %llu frames drawn, %llu refused as busy, %llu draws, %llu compute steps, %d objects, %lld KB%s\n", canvas_w, canvas_h,
                (unsigned long long)frames_sent, (unsigned long long)frames_refused, (unsigned long long)draws, (unsigned long long)computes, live,
                (long long)(total_bytes / 1024), lost ? ", DEVICE LOST" : "");
+#ifdef CB_METAL_STAGE_CACHE
+    if (cb_stage_problem()) buf_printf(b, "  shaders are compiled again at every start, for want of a cache directory: %s\n", cb_stage_problem());
+#endif
     if (surface_ok) {
         uint64_t shown = __atomic_load_n(&presents, __ATOMIC_RELAXED), skipped = __atomic_load_n(&present_skips, __ATOMIC_RELAXED),
                  errors = __atomic_load_n(&present_errors, __ATOMIC_RELAXED);
