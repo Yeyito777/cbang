@@ -32,7 +32,7 @@ void init() {
     int r2[] = { big, state }; twoBind = try gpu_bind(two, r2);
 }
 void tick() {
-    if (over == 1) { return; }
+    if (over == 1) { quit(); return; }
     if (asked == 1) {
         if (gpu_read_ints(state, 0, result) == 4) { print("reuse", result[0], result[1], result[2], result[3]); over = 1; }
         return;
@@ -55,7 +55,9 @@ void tick() {
 }
 GAME
 "$cb" build "$d"
-"$cb" "$d" --headless --ticks 2400 --fps 480 >"$d/log" 2>&1 || { cat "$d/log"; exit 1; }
+# A software Vulkan device can take over 20 s for the same 400 frames.
+# Quit on the readback and retain a 60 s ceiling for a stuck queue.
+"$cb" "$d" --headless --ticks 28800 --fps 480 >"$d/log" 2>&1 || { cat "$d/log"; exit 1; }
 if grep -q "reuse unavailable" "$d/log"; then cat "$d/log"; exit 0; fi
 grep -q "reuse 400 0 0 24000" "$d/log" || { cat "$d/log"; exit 1; }
 echo "reused uploads passed"
