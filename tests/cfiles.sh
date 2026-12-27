@@ -286,6 +286,9 @@ cat > "$src/work/where.c" <<'C'
 typedef struct { const char *name; int v; } Def;
 #define TABLE(t) static const int t[] = { V, V + 1, V + 2, V + 3 }; static const int *t##_held;
 TABLE(minus) TABLE(bytes) TABLE(range) TABLE(first) TABLE(number) TABLE(either) TABLE(equal) TABLE(past)
+/* Three ints: consecutive images can be four bytes off a word boundary. */
+static const int odd1[] = { V, V + 1, V + 2 }, odd2[] = { V + 3, V + 4, V + 5 };
+static const int *held1, *held2;
 static const int grid[3][2] = { { V, V }, { V + 1, V + 1 }, { V + 2, V + 2 } }, *grid_held;
 static const Def defs[] = { { "a", V }, { "b", V + 1 }, { "c", V + 2 } };
 static const Def one = { "one", V }, two = { "two", V };
@@ -304,6 +307,7 @@ void where_tick(int n) {
     if (n == 1) {
         minus_held = &minus[1], bytes_held = &bytes[1], range_held = &range[1], first_held = &first[1], number_held = &number[1], either_held = &either[1], equal_held = &equal[1], past_held = &past[1];
         grid_held = grid[1];
+        held1 = odd1; held2 = odd2;
         def_held = def_of(1);
         one_held = plain_of(1);
         inside_held = &inside.d[1];
@@ -326,6 +330,8 @@ void where_tick(int n) {
     MUST(equal_held == &equal[1], 1);
     MUST(past + 4 - past_held, 3);
     MUST(grid_held == grid[1], 1);
+    MUST(held1 == odd1 && held2 == odd2, 1);
+    MUST(held1[1] + held2[1], 2 * V + 5);
     MUST(def_held == def_of(1), 1);
     MUST(one_held == plain_of(1), 1);
     MUST(inside_held == &inside.d[1], 1);
@@ -498,6 +504,8 @@ rm -rf "$src"
 mkdir -p "$src"
 echo 'extern int cb(); int v; void init() { unsafe { v = cb(); } } void tick() { }' > "$src/main.cbang"
 cat > "$src/named.c" <<'C'
+#undef linux
+int chosen(int linux) { return linux; }  /* must not expand again in the compiler */
 struct P;
 struct Q;
 typedef struct H { int (*f)(const struct P *p); int (*g)(struct Q *q); } H;
@@ -510,6 +518,38 @@ static const H *kept;
 int cb(void) { P p = { 3 }; struct Q q = { 4 }; kept = &h; return kept->f(&p) + kept->g(&q); }
 C
 CBANG_CC="${CBANG_CC:-cc} -Werror=incompatible-pointer-types" "$CB" check "$d" || exit 1
+
+# An initialiser follows the declaration, even after a file move or a
+# reordering. The old values stay where they are and new ones get names.
+rm -rf "$src"
+mkdir -p "$src"
+echo 'extern int sample(); int v; void init() {} void tick() { unsafe { v = sample(); } }' > "$src/main.cbang"
+cat > "$src/a.c" <<'C'
+typedef struct { int x; int y; } Child;
+typedef struct { int n; Child child; } Parent;
+static Parent held = {1, {0, 0}};
+int sample(void) {
+    Parent p = {4, {5, 6}};
+    Parent q = {.n = 4, 5, 6};
+    if (q.n != p.n || q.child.x != p.child.x || q.child.y != p.child.y) return -1;
+    return held.n++ * 1000 + p.n * 100 + p.child.x * 10 + p.child.y;
+}
+C
+sample() {
+    "$CB" step "$d" 1 >/dev/null
+    [ "$(global v)" = "$1" ] || { echo "got $(global v), wanted $1"; exit 1; }
+}
+start --paused --allow unsafe
+sample 1456
+head -2 "$src/a.c" > "$src/types.h"
+{ echo '#include "types.h"'; tail -n +3 "$src/a.c"; } > "$src/b.c"
+rm "$src/a.c"
+"$CB" apply "$d" --quick >/dev/null
+sample 2456
+sed -i 's/int x; int y;/int y; int x;/' "$src/types.h"
+"$CB" apply "$d" --quick >/dev/null
+sample 3465
+stop
 
 # asleep until the C code's own descriptor has something
 rm -rf "$src"

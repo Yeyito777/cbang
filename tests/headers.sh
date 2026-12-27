@@ -34,13 +34,20 @@ clear() { rm -rf "$src"; mkdir -p "$src"; printf 'void init() { }\nvoid tick() {
 clear
 cat > "$src/main.cbang" <<'C'
 include  "game.h";
+float scale = 4097.0;
 void init() {}
-void tick() { print(SPEED); }
+void tick() {
+    // A function that needs C's names must round the product too.
+    float x;
+    unsafe { x = factor(scale); }
+    print(SPEED, x * x - 16785408.0);
+}
 C
 for speed in 7 8; do
-    echo "enum { SPEED = $speed };" > "$src/game.h"
+    # glibc's math.h declares functions of NEON and SVE types on arm64.
+    printf '#include <math.h>\nenum { SPEED = %s };\nstatic inline float factor(float x) { return x; }\n' "$speed" > "$src/game.h"
     "$CB" "$d" --headless --allow unsafe --ticks 1 >"$d/out" 2>"$d/err" || { cat "$d/err"; exit 1; }
-    same "$(cat "$d/out")" "$speed"
+    same "$(cat "$d/out")" "$speed 0"
 done
 
 # An export alone also needs its C translation unit.
@@ -120,6 +127,14 @@ same "399 4
 $rc"
 same 3 "$(grep -c 'called from C' "$d/err")"
 
+# The third argument of main is the environment. Other tests here use
+# no arguments and two: the caller's function type must match each one.
+cat > "$d/env.c" <<'C'
+#include <stdio.h>
+int main(int argc, char **argv, char **env) { printf("%d %s %d\n", argc, argv[1], env && env[0] != 0); return 0; }
+C
+same "2 arg 1" "$("$CB" --main "$d/env.c" "$d" -- arg 2>"$d/err")"
+
 # ---- what is beside the program comes before what the program has, unless it says itself that it is weak
 cat > "$src/e.c" <<'C'
 int given(void) { return 1; }
@@ -155,6 +170,8 @@ refuse "writing a struct of C's belongs in unsafe code" 'void w(Buf[] b) { try b
 refuse "writing a struct of C's belongs in unsafe code" 'void w(Buf& b) { Buf o; b = o; }'
 refuse "writing a struct of C's belongs in unsafe code" 'void z(int& n) { n = 1; } void w(Buf& b) { try z(b.kind); }'
 refuse "cannot be passed where it would be written to" 'void z(int[] n) { } void w(Buf& b) { try z(b.rows); }'
+printf '%s\n' '#define HALF(x) ((short)((x) / 2))' '#define SUM(a, b) ((a) + (b))' >> "$src/c.h"
+refuse "argument 1 of h must be int, not void" 'void h(int n) { } unsafe void w(double x) { h(SUM(1, 2)); }'
 refuse "belongs in unsafe code" 'int w(Counter* c) { return c.n; }'
 refuse "'Cnt::Counter' is private to module Cnt" 'void w() { Cnt::Counter c; }'
 refuse "Counter" 'struct Counter { int m; }'
@@ -394,7 +411,7 @@ refuse "cannot initialise ItemFn" 'unsafe void f11() { ItemFn f = item_sum; }'
 refuse "following a pointer belongs in unsafe code" 'int u5() { Item* i = null; return i.level; }'
 refuse "budget takes a whole number" 'budget(0) export int zero(int n) else 1 { return 1; }'
 refuse "nonsense returns int, not bool" 'export int nonsense(int n) else true { return 1; }'
-refuse "nothere.h: No such file" 'include "nothere.h";'
+refuse "$(case $(${CBANG_CC:-cc} --version) in *clang*) echo "'nothere.h' file not found";; *) echo 'nothere.h: No such file';; esac)" 'include "nothere.h";'
 refuse "memory belongs in unsafe code" 'void f17() { float half17 = LIB_HALF; string s = LIB_NAME; }'
 refuse "changed takes 2 arguments, not 1" 'unsafe void f21() { lib_items.changed(lib_items); }'
 refuse "is a bit-field, volatile or atomic" 'unsafe void f22() { int a = &lib_items.level; }'
@@ -780,13 +797,14 @@ unsafe export void add16(byte* a, const byte* b, int n) {
 }
 unsafe __m128i twice(__m128i v, const __m128i* w) { return _mm_add_epi32(_mm_add_epi32(v, v), *w); }
 unsafe export int misc(int x) {
-    __m128i r[4]; __m128i zero = _mm_setzero_si128();
+    __m128i r[5]; __m128i zero = _mm_setzero_si128();
     r[0] = _mm_set1_epi32(x);
     r[1] = _mm_slli_epi16(r[0], 3);
     r[2] = _mm_srli_si128(r[1], 8);
     r[3] = _mm_shuffle_epi32(r[2], 0x4e);
     r[3] = twice(r[3], &r[0]);
     __m128 f = _mm_cvtepi32_ps(*(const __m128i_u*)&r[3]);
+    r[4] = _mm_or_si128(_mm_srli_si128(r[1], 8), zero);
     return _mm_cvtsi128_si32(r[3]) + _mm_movemask_epi8(_mm_cmpgt_epi32(r[3], zero)) + (int)_mm_cvtss_f32(f) + _mm_cvtsi128_si32(_mm_srli_epi32(r[0], TWO)) + sizeof(__m128i);
 }
 C
@@ -797,5 +815,82 @@ same "5 0 -1 237
 10 7 1.5 -3 x
 -896199
 5 8" "$("$CB" --main "$d/s.c" "$d" 2>"$d/err" || cat "$d/err")"
+
+# arm_neon.h declares groups of vectors by pragma with gcc, as structs
+# with clang. A C file needs the same types in its separate memory file.
+if [ "$(uname -m)" = aarch64 ]; then
+    clear
+    echo 'int update(unsigned char x);' > "$src/neon.h"
+    cat > "$src/neon.c" <<'C'
+#include <arm_neon.h>
+#include "neon.h"
+static uint8x16x2_t state;
+int update(unsigned char x) {
+    state.val[1] = vdupq_n_u8(x);
+    state.val[0] = vqaddq_u8(state.val[0], state.val[1]);
+    return vmaxvq_u8(state.val[0]);
+}
+C
+    cat > "$src/main.cbang" <<'C'
+include "neon.h";
+include "arm_neon.h";
+unsafe uint8x16_t mix(uint8x16_t a, uint8x16_t b) { return vqaddq_u8(vaddq_u8(a, b), b); }
+unsafe void sample(byte* dst, byte a, byte b) {
+    uint8x16x2_t pair;
+    pair.val[0] = vdupq_n_u8(a);
+    pair.val[1] = vdupq_n_u8(b);
+    vst1q_u8(dst, mix(pair.val[0], pair.val[1]));
+}
+void init() {
+    byte data[34];
+    unsafe { sample(&data[1], 145, 90); sample(&data[17], 221, 62); }
+    print(data[0], data[16], data[17], data[32], data[33]);
+}
+void tick() { unsafe { print(update(141), sizeof(uint8x16x2_t)); } }
+C
+    "$CB" "$d" --headless --allow unsafe --ticks 2 >"$d/out" 2>"$d/err" || { cat "$d/err"; exit 1; }
+    same "0 255 89 89 0
+141 32
+255 32" "$(cat "$d/out")"
+fi
+# The two-byte __bf16 has its own signature, distinct from bool both
+# alone and before another field.
+if printf '__bf16 v;\n' | ${CBANG_CC:-cc} -x c -fsyntax-only - >/dev/null 2>&1; then
+    clear
+    echo '__bf16 weight, weights[1]; struct Sample { __bf16 value; char tag; } sample;' > "$src/sample.c"
+    start --allow unsafe --paused
+    # Ten more need twenty bytes, more than the sixteen in reserve.
+    echo '_Bool weight; __bf16 weights[11]; struct Sample { _Bool value; char tag; } sample;' > "$src/sample.c"
+    if out=$("$CB" apply "$d" --quick 2>&1); then echo 'changed __bf16 to bool'; exit 1; fi
+    has "$out" 'Sample.value cannot change from __bf16 to bool'
+    has "$out" "global 'weight' cannot change from __bf16 to bool"
+    has "$out" "global 'weights' cannot change"
+    stop
+fi
+# Plain char in C follows the C compiler's flags, including in character
+# constants and array bounds. A C! character is a byte either way.
+clear
+cat > "$src/codes.h" <<'C'
+#define HIGH ((char)255)
+enum { ESC = '\x80' };
+static inline int high(void) { return (char)255; }
+C
+cat > "$src/main.cbang" <<'C'
+include "codes.h";
+void init() { unsafe { print(HIGH, high(), ESC, '\xff'); } }
+void tick() {}
+C
+cat > "$src/codes.c" <<'C'
+int values['\xff' < 0 ? 128 : 8];
+C
+echo '-funsigned-char' > "$src/c.flags"
+start --allow unsafe --paused
+has "$(cat "$d/out")" '255 255 128 255'
+echo '-fsigned-char' > "$src/c.flags"
+if out=$("$CB" apply "$d" --quick 2>&1); then echo 'missed growth of values'; exit 1; fi
+has "$out" "global 'values' cannot change"
+stop
+"$CB" "$d" --headless --allow unsafe --ticks 1 >"$d/out" 2>"$d/err" || { cat "$d/err"; exit 1; }
+has "$(cat "$d/out")" '-1 -1 -128 255'
 
 echo 'C headers passed'

@@ -510,6 +510,7 @@ static int knows_c(const char *src) {
 
 static uint64_t source_seed(void) {
     uint64_t h = fnv1a(CB_VERSION, strlen(CB_VERSION), FNV_SEED);
+    h = fnv1a(CB_GEN_FLAGS, strlen(CB_GEN_FLAGS), h);
     h = fnv1a(cb_rt_h, cb_rt_h_len, h);
     if (cb_target_windows()) h = fnv1a(cb_rt_win_h, strlen((const char *)cb_rt_win_h), h);
     h = fnv1a(cb_scheduler, strlen((const char *)cb_scheduler), h);
@@ -801,8 +802,12 @@ again:
     char *tmp_lib = xfmt("%s/%s%s.tmp%s", work, res->code_hash, suffix(), me);
     char *rt_path = xfmt("%s/rt.h", bin);
     char *head_path = xfmt("%s/%s.%s.h", work, res->code_hash, me);
-    const char *flags = xfmt(" -std=gnu11 %s -falign-functions=64 %s -fwrapv -fno-strict-aliasing -fno-math-errno -w -fstack-usage",
-                             light ? "-O1" : "-O2", cb_target_windows() ? "-D_WIN32_WINNT=0x0a00 -c" : "-fPIC");
+    const char *target = "-D_WIN32_WINNT=0x0a00 -c", *extra = "";
+#ifndef _WIN32
+    if (!cb_target_windows()) { target = "-fPIC"; extra = cb_cc_no_crc(cc); }
+#endif
+    const char *flags = xfmt(" -std=gnu11 %s -falign-functions=64 %s -w" CB_GEN_FLAGS "%s",
+                             light ? "-O1" : "-O2", target, extra);
     int nobj = 1, bad = write_file(rt_path, (const char *)cb_rt_h, cb_rt_h_len);
     if (cb_target_windows()) bad |= write_file(xfmt("%s/rt_win.h", bin), (const char *)cb_rt_win_h, strlen((const char *)cb_rt_win_h));
 #ifdef _WIN32

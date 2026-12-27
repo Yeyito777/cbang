@@ -168,7 +168,12 @@ static void cfiles_swap(const Lib *l) {
         const CbImage *m = &c->images[i];
         /* a word at a time: another thread may be reading it */
         uint64_t k = m->start;
-        for (; k + 8 <= m->end && !(((uintptr_t)m->to + k) & 7); k += 8) __atomic_store_n((uint64_t *)((char *)m->to + k), *(const uint64_t *)((const char *)m->from + k), __ATOMIC_RELAXED);
+        for (; k + 8 <= m->end && !(((uintptr_t)m->to + k) & 7); k += 8) {
+            uint64_t word;
+            /* The image need not be as aligned as the place it goes. */
+            memcpy(&word, (const char *)m->from + k, sizeof word);
+            __atomic_store_n((uint64_t *)((char *)m->to + k), word, __ATOMIC_RELAXED);
+        }
         for (; k < m->end; k++) ((char *)m->to)[k] = ((const char *)m->from)[k];
     }
     void **own = NULL;

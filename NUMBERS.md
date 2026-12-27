@@ -40,6 +40,8 @@ void advance(double speed) {
 - A decimal literal ending in `d` or `D` has type `double`, including `1d` and
   `1e-9d`. An unsuffixed decimal fraction still has type `float`. Writing
   `double x = 0.1;` widens a value already rounded to float precision.
+- In `a * b + c` the product rounds to its own precision before the addition,
+  both in constants and at run time.
 - Operators use the types of their operands. For example, `long n = a * b;`
   multiplies two `int` variables at 32 bits. Write `(long)a * b` to multiply
   at 64 bits. A `byte` takes part in arithmetic as an `int`.

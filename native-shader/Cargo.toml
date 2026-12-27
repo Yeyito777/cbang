@@ -9,6 +9,7 @@ crate-type = ["staticlib"]
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 naga = { version = "29", features = ["wgsl-in", "spv-out"] }
+spirv = "0.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 naga = { version = "29", features = ["wgsl-in", "msl-out"] }
@@ -16,3 +17,4 @@ naga = { version = "29", features = ["wgsl-in", "msl-out"] }
 # Exercise both writers through the C API on either host.
 [dev-dependencies]
 naga = { version = "29", features = ["wgsl-in", "spv-out", "msl-out"] }
+spirv = "0.4"

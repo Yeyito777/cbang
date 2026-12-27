@@ -52,7 +52,7 @@ light=$(sed -n 's/^for each in \(.*\); do also env CBANG_LIGHT=1 .*/\1/p' tests/
 [[ -n $features && -n $extra && -n $light ]] || { echo "cannot find tests in run.sh and features.sh"; exit 1; }
 scripts=(core crc)
 for name in $features $extra; do
-    case "$name" in terminal|upgrade|sound|cfiles|headers|bare) continue ;; esac
+    case "$name" in terminal|upgrade|sound|cfiles|headers|bare|x11|gpu-backlog) continue ;; esac
     scripts+=("$name")
 done
 for name in $light; do scripts+=("light-$name"); done

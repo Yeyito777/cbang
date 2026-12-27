@@ -161,6 +161,64 @@ static int is_open(void) {
 
 static char *entry_path(const char *key) { return xfmt("%s/%.2s/%s", dir, key, key + 2); }
 
+/* a word of the command `cc`, or a compiler that a script may call: where it is, its size and time */
+static void add_word(Buf *b, const char *w) {
+    struct stat st;
+    char *path = xstrdup(strchr(w, '/') ? "" : getenv("PATH") ? getenv("PATH") : "/usr/bin:/bin"), *save;
+    char *real = strchr(w, '/') ? realpath(w, NULL) : NULL, *p = real;
+    for (char *d = strtok_r(path, ":", &save); d && !p; d = strtok_r(NULL, ":", &save)) if (access(p = xfmt("%s/%s", d, w), X_OK)) p = NULL;
+    if (p && !stat(p, &st)) buf_printf(b, "%s %lld %lld\n", p, (long long)st.st_size, (long long)st.st_mtime);
+    free(path);
+    free(real);
+}
+
+/* clang (22) puts a table in place of a loop that computes a CRC, and what counted its rounds is wrong behind
+ * the loop: 1 and not 8. This is the option to leave such loops alone for a clang that has it, and "" for others:
+ * asked of the compiler itself, as Apple's has other numbers. The answer is kept while the compiler is the same file. */
+const char *cb_cc_no_crc(const char *cc) {
+    static const char option[] = " -mllvm -disable-loop-idiom-hashrecognize";
+    static NameMap known;
+    const char *has = nmap_get(&known, cc), *home = getenv("HOME");
+    if (has) return has;
+    char *name = xstrdup(cc), *words = xstrdup(cc), *save, *path = NULL, *was = NULL, *line = NULL, key[65];
+    Buf who = { 0 }, now = { 0 };
+    buf_puts(&who, cc);
+    buf_puts(&who, "\n");
+    for (char *w = strtok_r(words, " \"'", &save); w; w = strtok_r(NULL, " \"'", &save)) if (*w != '-') add_word(&who, w);
+    if (home) add_word(&who, xfmt("%s/.config/cbang/cc", home));
+    for (int i = 0; i < 3; i++) add_word(&who, i == 0 ? "cc" : i == 1 ? "gcc" : "clang");
+    if (is_open()) {
+        CbSha s;
+        cb_sha_begin(&s);
+        cb_sha_add(&s, option, sizeof option);
+        cb_sha_add(&s, who.p, who.n);
+        cb_sha_end(&s, key);
+        path = xfmt("%s/no-crc-%.32s", dir, key);
+        was = read_file(path, NULL);
+    }
+    /* `yes` or `no`, and the clang that said it: a script may have called one that is nowhere above */
+    char *eol = was ? strchr(was, '\n') : NULL, *at = eol ? strrchr(eol, '/') : NULL;
+    if (at) { char *file = xstrndup(eol + 1, strcspn(eol + 1, " ")); add_word(&now, file); }
+    if (eol && !strcmp(now.p ? now.p : "", eol + 1)) has = was[0] == 'y' ? option : "";
+    if (!has) {
+        FILE *f = popen(xfmt("%s%s -v -E -x c /dev/null -o /dev/null 2>&1", cc, option), "r");
+        size_t cap = 0;
+        now.n = 0;
+        while (f && getline(&line, &cap, f) > 0) {
+            char *q = strstr(line, "\" -cc1 ");
+            if (q && !strncmp(line, " \"/", 3) && !now.n) { *q = 0; add_word(&now, line + 2); }
+        }
+        has = f && !pclose(f) ? option : "";
+        char *text = xfmt("%s\n%s", *has ? "yes" : "no", now.n ? now.p : "");
+        if (path) write_file(path, text, strlen(text));
+        free(line);
+    }
+    free(words);
+    free(was);
+    nmap_put(&known, name, (void *)(uintptr_t)has);
+    return has;
+}
+
 static int whole_read(int fd, void *to, size_t n) {
     for (size_t got = 0; got < n;) {
         ssize_t r = read(fd, (char *)to + got, n - got);

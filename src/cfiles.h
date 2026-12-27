@@ -6,6 +6,10 @@
 #include <stddef.h>
 #include "cbang.h"
 
+/* For generated C, including a C! file that uses C headers. Each floating
+ * operation rounds on its own, as it does in check.c's constant evaluator. */
+#define CB_GEN_FLAGS " -fwrapv -fno-strict-aliasing -fno-math-errno -ffp-contract=off -fstack-usage"
+
 /* In every library of a program with C files, under the name `cb_cfiles`:
  * what is left to do once it is loaded, between two ticks. */
 typedef struct { uint32_t lib, slot; int32_t fn; } CbSlot;       /* a stub that exists: the library that has its word, which of its words, and how far its function's newest code is from `fn` */

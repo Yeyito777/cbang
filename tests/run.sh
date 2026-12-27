@@ -2399,8 +2399,8 @@ start "$d" && {
         "$CB" shot "$d" "$d/s.ppm" >/dev/null
         has "a 3D texture: the front slice" "$(pixel "$d/s.ppm" 8 8)" "255 0 0"
         has "a 3D texture: the back slice" "$(pixel "$d/s.ppm" 24 8)" "0 0 255"
-        # At 0.5 the two nearest RGBA8 values are 127 (NVIDIA) and 128.
-        has "a 3D texture: blended between slices" "$(pixel "$d/s.ppm" 40 8)" "^\(12[78]\) 0 \1$"
+        # Halfway gives 127.5 in each channel. Vulkan drivers round either way.
+        has "a 3D texture: blended between slices" "$(pixel "$d/s.ppm" 40 8)" "12[78] 0 12[78]"
         has "a 3D texture of bytes, filled whole" "$(pixel "$d/s.ppm" 8 24)" "170 0 0"
         has "a 3D texture of floats" "$(pixel "$d/s.ppm" 24 24)" "^12[78] 255 0$"
     else
@@ -2521,9 +2521,12 @@ start "$d" && {
         "$CB" shot "$d" "$d/s.ppm" >/dev/null
         has "a frame that does not clear keeps what was painted: the first square" "$(pixel "$d/s.ppm" 8 8)" "51 255 0"
         has "the second" "$(pixel "$d/s.ppm" 24 8)" "64 255 255"
-        # Square 14 is red 0.9, halfway between 229 and 230 at 8 bits.
-        # Vulkan implementations differ in rounding that last bit.
-        has "the last two" "$(pixel "$d/s.ppm" 40 56) $(pixel "$d/s.ppm" 56 56)" "^\(229\|230\) 255 0 *242 255 255"
+        # The red of square 14 is 0.9, or 229.5 in the captured bytes.
+        case "$(pixel "$d/s.ppm" 40 56)" in
+            "229 255 0"|"230 255 0") ok ;;
+            *) bad "the next to last square" "$(pixel "$d/s.ppm" 40 56)" ;;
+        esac
+        has "the last square" "$(pixel "$d/s.ppm" 56 56)" "242 255 255"
     else
         echo "    (no GPU: painting checks skipped)"
     fi
@@ -3294,4 +3297,6 @@ also sh tests/features.sh
 for each in cfiles headers modules bytes tables references wakes light incremental bare; do also sh "tests/$each.sh"; done
 # all that a light build says in another way: memory that moves, pointers, workers, tables
 for each in migrations pointers islands generics modules recovery tables; do also env CBANG_LIGHT=1 sh "tests/$each.sh"; done
+# clang, too: it counts on other things than gcc does
+if [ "$(uname -s)" = Linux ] && command -v clang > /dev/null; then for each in headers cfiles; do also env CBANG_CC=clang sh "tests/$each.sh"; done; fi
 [ "$FAIL" -eq 0 ]

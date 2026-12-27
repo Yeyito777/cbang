@@ -129,12 +129,23 @@ static void lay_out(CUnit *unit, CTag *g) {
     }
     pos = bits_up(pos, 8) / 8;
     if (pos < size && !g->flexible) PUSH(f, nf, filler("cb_spare", size - pos));
-    g->f = f;
-    g->nf = nf;
-    g->moved = 1;
-    cf_layout(g);
+    /* An initialiser and a designator followed by more values both walk
+     * the source members. Give those their offsets, not the padding or
+     * the order of the members in memory. */
+    CTag layout = *g;
+    layout.f = g->moved = f;
+    layout.nf = g->nmoved = nf;
+    layout.laid = 0;
+    cf_layout(&layout);
+    g->size = layout.size;
+    g->align = layout.align;
+    g->laid = 1;
     int bad = g->size != size;
-    for (int i = 0, k = 0; i < nf; i++) if (f[i].d0 >= 0 && f[i].s0 >= 0) bad |= f[i].bit != bit[order[k++]];
+    for (int i = 0, k = 0; i < nf; i++) if (f[i].d0 >= 0 && f[i].s0 >= 0) {
+        int at = order[k++];
+        bad |= f[i].bit != bit[at];
+        g->f[at] = f[i];
+    }
     if (bad && !u->nerr++) snprintf(u->err, sizeof u->err, "%s:%d: cannot lay out %s as the running program has it (this is a cbang bug)", u->files[g->file], g->line, key);
 }
 
@@ -153,16 +164,17 @@ static void put_flat(Buf *b, int from, int to) {
 static void edit_types(void) {
     for (int i = 0; i < u->ntags; i++) {       /* those inside others come first */
         CTag *g = u->tags[i];
-        if (g->kind == K_ENUM || !g->nf) continue;
-        CField *last = &g->f[g->nf - 1];
+        if (g->kind == K_ENUM) continue;
         if (!g->moved) {
+            if (!g->nf) continue;
+            CField *last = &g->f[g->nf - 1];
             if (last->s0 < 0) before(g->close, cf_fmt("unsigned char cb_spare[%lld]; ", (long long)last->ty->len));
             continue;
         }
         Buf b = { 0 };
         buf_puts(&b, "");
-        for (int k = 0; k < g->nf; k++) {
-            CField *f = &g->f[k];
+        for (int k = 0; k < g->nmoved; k++) {
+            CField *f = &g->moved[k];
             if (f->s0 < 0) {
                 buf_printf(&b, "unsigned char %s[%lld]", f->name->s, (long long)f->ty->len);
                 if (f->align) buf_printf(&b, " __attribute__((aligned(%d)))", f->align);
@@ -187,8 +199,10 @@ static void edit_types(void) {
 static int clear_spare(Buf *b, const CTag *g, const char *at, int depth) {
     int did = 1;
     if (g->sys) return 1;
-    for (int i = 0; i < g->nf; i++) {
-        const CField *f = &g->f[i];
+    int nf = g->moved ? g->nmoved : g->nf;
+    const CField *fields = g->moved ? g->moved : g->f;
+    for (int i = 0; i < nf; i++) {
+        const CField *f = &fields[i];
         if (f->s0 < 0) {
             if (strcmp(f->name->s, "cb_spare")) continue;
             if (b) buf_printf(b, " __builtin_memset(%s.cb_spare, 0, sizeof %s.cb_spare);", at, at);
@@ -242,13 +256,15 @@ static void edit_uncleared(void) {
 static void check_types(Buf *b, const CDecl *d) {
     for (int i = 0; i < d->ntags; i++) {
         CTag *g = d->tags[i];
-        if (g->depth || g->kind == K_ENUM || !g->nf || !(g->moved || g->f[g->nf - 1].s0 < 0)) continue;
+        if (g->depth || g->kind == K_ENUM || (!g->moved && (!g->nf || g->f[g->nf - 1].s0 >= 0))) continue;
         const char *n = type_name(g);
         if (!n) continue;
         cf_layout(g);
         buf_printf(b, " _Static_assert(sizeof(%s) == %lld", n, (long long)g->size);
-        for (int k = 0; k < g->nf && g->moved; k++)
-            if (g->f[k].width < 0 && g->f[k].name) buf_printf(b, " && __builtin_offsetof(%s, %s) == %lld", n, g->f[k].name->s, (long long)g->f[k].off);
+        for (int k = 0; k < g->nmoved; k++) {
+            CField *f = &g->moved[k];
+            if (f->width < 0 && f->name) buf_printf(b, " && __builtin_offsetof(%s, %s) == %lld", n, f->name->s, (long long)f->off);
+        }
         buf_puts(b, ", \"cbang: layout\");");
     }
 }
@@ -566,7 +582,8 @@ char *cf_memory(CUnit *unit, const CEmit *opt) {
         if (f) mark(&defs, f->i0 >= 0 ? f->i0 : f->d0);
         else buf_puts(&defs, "\n");
         if (what == 2) buf_printf(&defs, "__typeof__(%s) cbi_%d __asm__(\"cbi.%s\") __attribute__((visibility(\"hidden\"), used, aligned(__alignof__(%s))))", n, i, s->var->link + 4, n);
-        else if (room) buf_printf(&defs, "struct { __typeof__(%s) v; char room[%ld]; } cbd_%d __asm__(\"%s\") __attribute__((visibility(\"default\"), used, aligned(__alignof__(%s))))", n, room, i, place_of(s->var->link), n);
+        /* an array of 16 bytes and more lies at a multiple of 16: that is the ABI, and compilers count on it */
+        else if (room) buf_printf(&defs, "struct { __typeof__(%s) v; char room[%ld]; } cbd_%d __asm__(\"%s\") __attribute__((visibility(\"default\"), used, aligned(__alignof__(%s) > 16 ? __alignof__(%s) : 16)))", n, room, i, place_of(s->var->link), n, n);
         else buf_printf(&defs, "%s__typeof__(%s) %s", s->thread ? "__thread " : "", n, n);
         if (f && f->i0 >= 0) {
             buf_puts(&defs, what == 1 && room ? " = { .v = " : " = ");
@@ -577,6 +594,7 @@ char *cf_memory(CUnit *unit, const CEmit *opt) {
     }
     for (int i = 0; i < nneed; i++) if (need[i]->fnbody < 0) edit_decl(need[i], 1);
     Buf b = { 0 };
+    if (u->neon) buf_puts(&b, "#pragma " CF_NEON "\n");
     buf_puts(&b, "#pragma GCC visibility push(hidden)\n");
     int pack = 0;
     for (int i = 0; i < nneed; i++) {
@@ -602,7 +620,7 @@ char *cf_memory(CUnit *unit, const CEmit *opt) {
 /* ---------- the summary ---------- */
 /* One line for each type, variable and function of the program that this file
  * knows, tabs between the fields. A type is written as a signature:
- *   v b i1..i16 u1..u16 f2..f16 c<sig> L      void, bool, numbers, complex, va_list
+ *   v b i1..i16 u1..u16 b2 f1..f16 c<sig> L   void, bool, numbers, complex, va_list
  *   *<sig>  [N]<sig>  V<bytes>:<sig>          pointer, array, vector
  *   (<ret>|<params>)                          function
  *   e<bytes>{key}  {key}  S<bytes>:<align>{name}      enum, struct or union, one of a system header
@@ -644,6 +662,8 @@ static void sig(Buf *b, CTy *t, int in) {
     case K_INT128: buf_puts(b, "i16"); return;
     case K_UINT128: buf_puts(b, "u16"); return;
     case K_F16: buf_puts(b, "f2"); return;
+    case K_BF16: buf_puts(b, "b2"); return;
+    case K_MFP8: buf_puts(b, "f1"); return;
     case K_FLOAT: buf_puts(b, "f4"); return;
     case K_DOUBLE: buf_puts(b, "f8"); return;
     case K_LDOUBLE: buf_puts(b, sizeof(long double) == 8 ? "f8" : "f16"); return;

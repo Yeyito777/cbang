@@ -3108,7 +3108,12 @@ int cb_run_main(const char *lib, const char *dir, int argc, char **argv) {
     prog_dir = dir;
     unsafe_allowed = 1;
     if (lib_open(lib, &cur, &why)) { fprintf(stderr, "cbang: %s\n", why.p); return 126; }
-    int (**entry)(int, char **, char **) = (int (**)(int, char **, char **))dlsym(cur.dl, "cbang_main");
+    /* A call through a three-argument pointer is undefined for main(void)
+     * and main(int, char **), even where spare arguments cost nothing. */
+    const struct {
+        union { int (*none)(void); int (*args)(int, char **); int (*env)(int, char **, char **); } fn;
+        uint64_t nargs;
+    } *entry = dlsym(cur.dl, "cbang_main");
     if (!entry) { fprintf(stderr, "cbang: %s has no main()\n", lib); return 126; }
     fill_host();
     ctx.budget = tick_budget;
@@ -3116,7 +3121,9 @@ int cb_run_main(const char *lib, const char *dir, int argc, char **argv) {
     if (!ctx.depth || fresh_memory()) { fprintf(stderr, "cbang: no memory for %s\n", dir); return 126; }
     cfiles_first();
     free(why.p);
-    return (*entry)(argc, argv, environ);
+    if (!entry->nargs) return entry->fn.none();
+    if (entry->nargs == 2) return entry->fn.args(argc, argv);
+    return entry->fn.env(argc, argv, environ);
 #endif
 }
 

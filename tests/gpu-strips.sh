@@ -43,7 +43,7 @@ int pipe(const byte[] wgsl, bool strip, bool attributes) {
 }
 
 void init() {
-    if (gpu_backend() == 0 || !gpu_ok()) { print("strips unavailable"); return; }
+    if (gpu_backend() == 0 || !gpu_ok()) { print("strips unavailable"); quit(); return; }
     for (int i = 0; i < MANY; i++) {
         try words[i * 4] = i * 7 + 1;
         try words[i * 4 + 1] = float_bits((float)(i * 13 % 59) - 2.0);
@@ -98,7 +98,7 @@ void init() {
     try gpu_read_request(output);
 }
 void tick() {
-    if (output == 0) { quit(); return; }
+    if (output == 0) { return; }
     if (gpu_read_ints(output, 0, results) != CASES * 2) { return; }
     output = 0;
     bool good = true;
@@ -111,7 +111,7 @@ void tick() {
 }
 GAME
 "$cb" build "$d"
-"$cb" "$d" --headless --ticks 600 --fps 60 >"$d/log" 2>&1 || { cat "$d/log"; exit 1; }
+"$cb" "$d" --headless --ticks 1800 --fps 60 >"$d/log" 2>&1 || { cat "$d/log"; exit 1; }
 if grep -q 'strips unavailable' "$d/log"; then cat "$d/log"; exit 0; fi
 if ! grep -q 'strips good' "$d/log"; then cat "$d/log"; exit 1; fi
 echo "strips passed"

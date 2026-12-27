@@ -275,3 +275,56 @@ fn strips() {
     let screen = "@vertex fn vs_main(@builtin(vertex_index) v: u32) -> @builtin(position) vec4f { return vec4f(f32(v)); }";
     assert!(compile(screen, MSL, STRIP_VERTEX).is_err());
 }
+
+#[test]
+fn unsigned_texture_loads() {
+    use spirv::Op;
+    use std::collections::HashMap;
+
+    for (ty, args) in [
+        ("texture_2d<f32>", "id.xy, 0"),
+        ("texture_depth_2d", "id.xy, 0"),
+        ("texture_2d_array<f32>", "id.xy, 1u, 0"),
+        ("texture_3d<f32>", "id, 0"),
+        ("texture_2d<f32>", "vec2i(id.xy), 0"),
+    ] {
+        let shader = format!(
+            "@group(0) @binding(0) var tex: {ty};
+             @group(0) @binding(1) var<storage, read_write> dst: array<f32>;
+             @compute @workgroup_size(1) fn cs_main(@builtin(global_invocation_id) id: vec3u) {{
+                 dst[0] = vec4f(textureLoad(tex, {args})).x;
+             }}"
+        );
+        let (_, code) = compile(&shader, SPV, COMPUTE).unwrap();
+        let words: Vec<_> = code
+            .chunks_exact(4)
+            .map(|w| u32::from_ne_bytes(w.try_into().unwrap()))
+            .collect();
+        let mut vector = HashMap::new();
+        let mut scalar = HashMap::new();
+        let mut checked = 0;
+        let mut at = 5;
+        while at < words.len() {
+            let end = at + (words[at] >> 16) as usize;
+            let w = &words[at..end];
+            match Op::from_u32(w[0] & 0xffff) {
+                Some(Op::TypeVector) => {
+                    vector.insert(w[1], w[2]);
+                }
+                Some(Op::Constant) => {
+                    scalar.insert(w[2], w[1]);
+                }
+                Some(Op::ConstantComposite) if vector.contains_key(&w[1]) => {
+                    for component in &w[3..] {
+                        assert_eq!(scalar[component], vector[&w[1]], "{ty} {args}");
+                    }
+                    checked += 1;
+                }
+                Some(Op::Function) => break,
+                _ => {}
+            }
+            at = end;
+        }
+        assert!(checked > 0);
+    }
+}

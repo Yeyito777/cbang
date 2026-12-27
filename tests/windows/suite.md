@@ -38,7 +38,7 @@ and DLL interface test, run `sh tests/windows/emit.sh` with a Linux CBANG.
 * Omitted on Windows are C files and headers, the POSIX bare build, shared
   object and shader caches, Unix compiler wrappers and process limits,
   terminal/pty sessions, Unix signals, spare copies, upgrades, PipeWire and
-  Linux CUDA mocks. The suite still checks compiler build choices and
+  X11, Linux CUDA mocks and the LD_PRELOAD Vulkan stall fixture. The suite still checks compiler build choices and
   splitting from generated files, concurrent projects, unsafe code with
   the Windows CRT, the unavailable CUDA result, headless microphone
   permissions, live edits and a project path over 600 characters long.

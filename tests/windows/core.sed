@@ -8,7 +8,7 @@ s/\.so\([;" ]\)/.dll\1/g
 # Windows intentionally refuses hard links and directory reparse points in
 # saves. Use two real holders of one directory for lock contention.
 s/^start() { "\$CB" "\$1" --headless --paused/start() { "$CB" "$1" --headless --paused ${2-}/
-/^d=\$(mkprog lock)$/,/^# restart()/ {
+/^d=\$(mkprog lock)$/,/^# A short second lock/ {
     /^other=/,/^ln -s /d
     /^    ticks += 1;/i\
     if (copy_number() == 2) {\
@@ -16,6 +16,17 @@ s/^start() { "\$CB" "\$1" --headless --paused/start() { "$CB" "$1" --headless --
         try file_unlock(); try file_unlock(); return;\
     }
     /^cat > .*other\/changeable/,/^X$/d
+    s/^start "\$d"/start "$d" --many/
+    s/"\$other" --headless/"$d" --many --headless/g
+}
+/^d=\$(mkprog slots)$/,/^d=\$(mkprog slotsfloor)$/ {
+    /^other=/,/^ln -s /d
+    /^    ticks += 1;/i\
+    if (copy_number() == 2) {\
+        print("probe", try file_lock("a"), try file_lock_at(1, "b")); return;\
+    }
+    /^cat > .*other\/changeable/,/^X$/d
+    /slot 1 prevents upgrade/d
     s/^start "\$d"/start "$d" --many/
     s/"\$other" --headless/"$d" --many --headless/g
 }

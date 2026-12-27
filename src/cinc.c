@@ -152,7 +152,7 @@ int cinc_same(Type *t, const void *cty) {
     case K_STRUCT: case K_UNION: return t->kind == TY_STRUCT && t->sd->c_key;       /* or C! has given the name its struct */
     case K_CHAR: case K_LLONG: case K_ULLONG: case K_ENUM: case K_BOOL: return 0;
     case K_VECTOR: return t->kind == TY_STRUCT && t->sd->vector;
-    case K_LDOUBLE: case K_COMPLEX: case K_INT128: case K_UINT128: case K_F16: case K_F128: case K_VALIST: return t->kind == TY_COTHER;
+    case K_LDOUBLE: case K_COMPLEX: case K_INT128: case K_UINT128: case K_F16: case K_BF16: case K_F128: case K_MFP8: case K_VALIST: return t->kind == TY_COTHER;
     default: return t->kind == kind_of(c);
     }
 }
@@ -333,6 +333,10 @@ static char *question(const CInc *c) {
     for (int i = 0; i < c->nheaders; i++) buf_printf(&b, "# %d \"%s\"\n#include \"%s\"\n", c->lines[i], c->path, c->headers[i]);
     buf_puts(&b, NAMES "\n");
     for (int i = 0; i < c->nwords; i++) buf_printf(&b, "#ifdef %s\n" NAME "\"%s\" %s ;\n#endif\n", c->words[i], c->words[i], c->words[i]);
+    for (int i = 0; i < c->nwords; i++) {
+        const char *call = nmap_get(&c->calls, c->words[i]);
+        if (call) buf_printf(&b, "#ifdef %s\n" NAME "\"%s(\" %s%s ;\n#endif\n", c->words[i], c->words[i], c->words[i], call);
+    }
     return b.p;
 }
 
@@ -381,6 +385,10 @@ static int answer(Program *p, CInc *c, char *text) {
         n->name = w;
         if (m) while (*m == ' ') m++;
         n = s && (!m || !strcmp(m, w)) ? symbol(p, c, n, s) : macro(p, c, n, m);
+        if (n->kind == CN_MACRO && (m = nmap_get(&macros, xfmt("%s(", w)))) {
+            CEx *e = cf_value(m);
+            if (e && e->kind == X_CAST && e->ty && e->ty->kind != K_UNK && e->ty->kind != K_VOID) n->gives = type_of(p, e->ty);
+        }
         nmap_put(&c->names, w, n);
     }
     nmap_clear(&macros);
