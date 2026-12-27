@@ -192,4 +192,19 @@ has "$("$CB" dump "$t/live")" "extra"
 c=$("$CB" emit "$t/one")
 if printf '%s\n' "$c" | grep -q fn_never_called; then fail "a function that nothing calls was compiled"; fi
 has "$c" "fn_depth_of"
+
+# Many pieces in a directory with a long name: all their names are more than one argument of a command may be.
+part=$(printf '%0200d' 0)
+far="$t/$part/$part/$part"
+mkdir -p "$far/changeable"
+{ echo 'void init() {'
+  for k in $(seq 240); do
+    echo "int far_$k(int n) { int s = $k; for (int i = 0; i < n; i++) { s = s * 31 + i; print(\"far\", s); print(\"and\", i); } return s; }" > "$far/changeable/far$k.cbang"
+    echo "    try far_$k(1);"
+  done
+  echo '}'; echo 'void tick() {}'; } > "$far/changeable/main.cbang"
+compiled > /dev/null
+build "$far"
+[ "$(compiled)" -gt 220 ] || fail "too few pieces to test their names"
+
 echo "light builds: ok"

@@ -614,14 +614,19 @@ again:
         buf_puts(&objs, "");
         for (int k = 0; k < nobj; k++) buf_printf(&objs, " '%s'", cj[k].o);
         for (int k = 0; k < p->nlinks; k++) buf_printf(&objs, " -l%s", p->links[k]);
-        if (cfiles) {
+        /* in a file: one argument of a command, as sh has them all, is limited to 128 KB on Linux */
+        const char *list = xfmt("%s/%s.%s.objs", bin, res->code_hash, me);
+        const char *from_list = xfmt(" '@%s'", list);
+        if (write_file(list, objs.p, objs.n)) { diag(none, "cannot write into %s", bin); bad = 1; }
+        else if (cfiles) {
             const char *own = getenv("CBANG_LDFLAGS");      /* where this machine has its libraries */
             const char *trace = xfmt("%s.trace", err_path);
-            bad = run_cc_quiet(xfmt("%s -shared -Wl,-t -o '%s'%s %s%s -lm -lpthread", cc, tmp_lib, c_link, own ? own : "", objs.p), err_path, trace);
+            bad = run_cc_quiet(xfmt("%s -shared -Wl,-t -o '%s'%s %s%s -lm -lpthread", cc, tmp_lib, c_link, own ? own : "", from_list), err_path, trace);
             if (bad) say_link_errors(err_path);
             else bad = say_static_libs(trace);
             unlink(trace);
-        } else bad = run_cc(xfmt("%s -shared -o '%s'%s -lm", cc, tmp_lib, objs.p), err_path);
+        } else bad = run_cc(xfmt("%s -shared -o '%s'%s -lm", cc, tmp_lib, from_list), err_path);
+        unlink(list);
         free(objs.p);
     }
     if (!bad) {
