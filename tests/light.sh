@@ -193,6 +193,19 @@ c=$("$CB" emit "$t/one")
 if printf '%s\n' "$c" | grep -q fn_never_called; then fail "a function that nothing calls was compiled"; fi
 has "$c" "fn_depth_of"
 
+# Names and escaped text longer than the compiler's initial formatting buffers.
+mkdir -p "$t/long/changeable"
+name=v$(printf '%0300d' 1)
+cat > "$t/long/changeable/main.cbang" <<X
+void init() {
+    int $name = 42;
+    print("100% $name", $name);
+}
+void tick() {}
+X
+build "$t/long"
+has "$("$CB" "$t/long" --headless --ticks 1)" "100% $name 42"
+
 # Many pieces in a directory with a long name: all their names are more than one argument of a command may be.
 part=$(printf '%0200d' 0)
 far="$t/$part/$part/$part"
