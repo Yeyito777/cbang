@@ -231,6 +231,7 @@ struct Expr {
     int hex;                /* EX_INT written 0x...: its bits, for an unsigned type; EX_FLOAT written with an f */
     int static_ok;          /* EX_INDEX proven safe, ival stores its checked index */
     int safe;               /* prove.c: its check cannot fail; EX_FIELD: the object's address is at hand */
+    int walked;             /* prove.c: it has been judged; 2: and the walk was over in it */
     int is_alive;           /* EX_CALL alive(h) */
     int is_print;
     int special;            /* EX_CALL: SP_LEN, SP_COPY, SP_FILL */
@@ -264,6 +265,7 @@ struct Stmt {
     int is_unsafe;          /* ST_BLOCK written `unsafe { }`; a loop in unsafe code, which spends no budget;
                              * ST_ASSIGN whose division is not tested */
     int safe;               /* ST_ASSIGN: prove.c: the divisor is 1 or more */
+    int walked;             /* prove.c: the last walk that came here */
     struct {                /* prove.c, a loop: every round adds `by` to var once, in `at`, and it goes on only while */
         Var *var;           /* var has not passed `to`, which the loop does not change; NULL if not known */
         int64_t by;

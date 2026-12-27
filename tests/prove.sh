@@ -186,6 +186,10 @@ int len_calls() { return try len(G[try looked(1000):]); }
 int copy_moves() { g = 0; int t[1]; int u[1][1]; return try copy(t, try move(1), u[g], 0, 1); }
 int row_len() { got = 0; int t[1][80]; for (int i = 0; i < len(try t[i]); i++) { got++; } return 0; }
 int jobs() { parallel for (int i = 0; i < try G[g]; i++) { try wide[i] = i; } return 0; }
+int new_in_place(Node@ n, int& x) { x = 1; try free n; Node@ o = try new Node; return try (6 / x); }
+int slot_again(int& x) { x = 1; try resize(L, 0); try resize(L, 4); return try (6 / x); }
+int part_filled(int& x, int[] v) { x = 1; fill(v[1:], 9) catch {} return try G[x]; }
+int slot_pushed(int& x) { x = 1; try resize(L, 0); try push(L, 0); return try (6 / x); }
 depth(9) int steps(int n) { if (n == 0) { return 0; } int k = try steps(n - 1); got = k; return k + 3 + 0 * try G[k]; }
 int row_first(int i) { int t[9][9]; try t[1][i] = 7; g = i; return try t[try move(1)][g] + try t[g][try move(i)]; }
 
@@ -344,6 +348,10 @@ len_calls() => 8 -5
 copy_moves() => OutOfBounds 0
 row_len() => OutOfBounds 1
 g = 8; jobs() => OutOfBounds 0
+n = try new Node; new_in_place(n, n.v) => DivByZero 0
+slot_again(L[1]) => DivByZero 0
+part_filled(G[1], G) => OutOfBounds 0
+slot_pushed(L[0]) => DivByZero 0
 steps(2) => 6 3
 steps(5) => OutOfBounds 9
 row_first(1) => 14 0
@@ -417,6 +425,32 @@ void tick() { }
 X
 "$CB" "$d/plain" --headless --ticks 1 > "$d/out" 2> "$d/err" || bad "a plain call in a loop does not compile"
 says "sums 6"
+
+# ---------- what unsafe code can change ----------
+mkdir -p "$d/unsafe/changeable"
+cat > "$d/unsafe/changeable/main.cbang" <<'X'
+struct S { int x; int y; }
+int a[4]; int g; S s; S* p; int* kept;
+void keep(int& x) { unsafe { kept = &x; } }
+void change() { unsafe { *kept = 9; } }
+void nine(int& x) { x = 9; }
+int kept_address() { int i = 1; try keep(i); if (i < 0 || i > 3) { return -7; } unsafe { *kept = 9; } return try a[i]; }
+int kept_by_call() { int i = 1; try keep(i); if (i < 0 || i > 3) { return -7; } try change(); return try a[i]; }
+int through_pointer() { s.x = 1; unsafe { p = &s; try nine(p.x); } return try a[s.x]; }
+int view_of_one(int[] v) { g = 1; try v[0] = 9; return try a[g]; }
+int row_by_pointer() { int t[4]; unsafe { int* q = t; q[1] = 9; } return try a[t[1]]; }
+void init() {
+    int r = 0;
+    unsafe { r = view_of_one(view(&g, 1)) catch -1; }
+    print("changed", kept_address() catch -1, kept_by_call() catch -1, through_pointer() catch -1, r, row_by_pointer() catch -1);
+}
+void tick() { }
+X
+for how in 0 1; do
+    rm -rf "$d/unsafe/binary"
+    CBANG_PROVE=$how "$CB" --allow unsafe "$d/unsafe" --headless --ticks 1 > "$d/out" 2> "$d/err" || bad "unsafe changes with CBANG_PROVE=$how"
+    says "changed -1 -1 -1 -1 -1"
+done
 
 # ---------- random programs, with and without ----------
 if command -v python3 > /dev/null; then python3 tests/prove_fuzz.py "$CB" 1 "${FUZZ:-6}" || bad "a random program differs"; fi

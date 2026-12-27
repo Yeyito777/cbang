@@ -285,7 +285,11 @@ static Lin get(int p) {
 }
 
 /* ---------- what is forgotten: into w if the walk only looks ahead, else at once ---------- */
-static void forget(int p, char *w) { if (w) w[p] = 1; else env[p] = NONE; }
+static int raw_views;                                               /* some view of the program is made of an address: it can be of anything */
+static char *wrote;                                                 /* the places the walk itself has written */
+static void forget(int p, char *w) { if (w) w[p] = 1; else { env[p] = NONE; wrote[p] = 1; } }
+static void put(int p, Lin l) { env[p] = l; wrote[p] = 1; }
+static void forget_all(const char *w) { for (int i = 0; i < nplace; i++) if (w[i]) forget(i, NULL); }
 
 /* everything under p, and what else may be the same memory */
 static void forget_path(const Place *p, char *w) {
@@ -327,47 +331,44 @@ static void stored(Expr *lhs, char *w) {            /* something is written ther
         if ((e->kind == EX_INDEX && e->a->type && e->a->type->kind == TY_PTR) || e->via_ptr || e->kind == EX_DEREF) { forget_memory(w); return; }
         if (e->kind != EX_FIELD && e->kind != EX_INDEX) break;
         if (e->via_handle) break;
+        if (raw_views && e->kind == EX_INDEX && e->a->type->kind == TY_SLICE) { forget_memory(w); return; }
         /* an element of an array in a struct or a global: no place of ours, and only a reference can be the same memory */
     }
     forget_refs(w);
 }
 
+static void written(Expr *a, char *w) {             /* a view that may be written through */
+    while (a->kind == EX_PART && a->a->type && a->a->type->kind == TY_SLICE) a = a->a;
+    Place p = { .cls = P_REF, .root = a->var };
+    if (a->kind == EX_VIEW || a->kind == EX_PART) stored(a->a, w);
+    else if (a->kind != EX_IDENT) forget_memory(w);                     /* made of a pointer, or one of two */
+    else if (a->type->one) forget_path(&p, w);
+    else if (raw_views) forget_memory(w);
+    else forget_refs(w);
+}
+
 static int may_free(Func *f, StructDecl *sd) { return !f->frees || (f->frees[sd->index >> 6] >> (sd->index & 63) & 1); }
 
-static void called(Expr *e, char *w) {              /* what a call may have written */
-    if (e->kind == EX_CALLP || e->special == SP_MACRO || (e->fn && (e->fn->is_extern || e->fn->wild))) {
-        forget_memory(w);
-        for (int i = 0; i < e->nargs; i++) if (e->args[i]->kind == EX_VIEW || e->args[i]->kind == EX_PART) stored(e->args[i]->a, w);
-        return;
-    }
+/* what a call or a `new` may have written. What is not known to leave a place alone has written it. */
+static void called(Expr *e, char *w) {
+    int wild = e->kind == EX_CALLP || e->special == SP_MACRO || (e->fn && (e->fn->is_extern || e->fn->wild));
+    if (wild) forget_memory(w);
+    if (e->kind == EX_NEW) { forget_refs(w); return; }                  /* an object that a reference is to may be gone, and this one in its place */
     if (e->special == SP_PUSH || e->special == SP_RESIZE) {
         int p = place_at(P_VECLEN, e->args[0]->field);
         if (p >= 0) forget(p, w);
+        forget_refs(w);                                                 /* the same for an element */
         return;
     }
-    if (e->special == SP_COPY || e->special == SP_FILL) { forget_refs(w); return; }
-    if (e->bi) {
-        for (int i = 0; i < e->nargs; i++)
-            if (e->args[i]->type && e->args[i]->type->kind == TY_SLICE && !e->args[i]->type->readonly) forget_refs(w);
-        return;
-    }
-    if (!e->fn) return;
-    for (int i = 0; i < nplace; i++) {
+    if (e->special == SP_COPY || e->special == SP_FILL) { written(e->args[0], w); return; }
+    if (e->fn && !wild) for (int i = 0; i < nplace; i++) {
         if (place[i].cls == P_GLOBAL || place[i].cls == P_VECLEN) { if (cb_writes_global(e->fn, place[i].root)) forget(i, w); }
         else if (place[i].cls == P_REF) { if (cb_writes(e->fn)) forget(i, w); }
         else if (place[i].cls == P_ALIVE) { if (may_free(e->fn, place[i].type->sd)) forget(i, w); }
     }
-    for (int i = 0; i < e->nargs && i < e->fn->nparams; i++) {
-        Type *t = e->fn->params[i]->type;
-        if (t->kind != TY_SLICE || t->readonly) continue;
-        Expr *a = e->args[i];
-        if (a->kind == EX_VIEW) {
-            Place p;
-            if (resolve(a->a, &p)) forget_path(&p, w); else forget_refs(w);
-        } else if (a->kind == EX_IDENT && a->ident_kind == ID_VAR && t->one) {
-            Place p = { .cls = P_REF, .root = a->var };
-            forget_path(&p, w);
-        } else forget_refs(w);
+    if (e->bi || e->fn || wild) for (int i = 0; i < e->nargs; i++) {
+        Type *t = e->args[i]->type;
+        if (t && t->kind == TY_SLICE && !t->readonly) written(e->args[i], w);
     }
 }
 
@@ -376,7 +377,11 @@ static void ahead_e(Expr *e, char *w) {
     if (!e) return;
     ahead_e(e->a, w); ahead_e(e->b, w); ahead_e(e->c, w);
     for (int i = 0; i < e->nargs; i++) ahead_e(e->args[i], w);
-    if (e->kind == EX_CALL || e->kind == EX_CALLP) called(e, w);
+    if (e->kind == EX_CALL || e->kind == EX_CALLP || e->kind == EX_NEW) called(e, w);
+}
+static void freed(Stmt *s, char *w) {
+    for (int i = 0; i < nplace; i++)
+        if (place[i].cls == P_REF || (place[i].cls == P_ALIVE && (!s->e->type || s->e->type->kind != TY_HANDLE || s->e->type->sd == place[i].type->sd))) forget(i, w);
 }
 static void ahead_s(Stmt *s, char *w) {
     if (!s) return;
@@ -390,11 +395,15 @@ static void ahead_s(Stmt *s, char *w) {
     if (s->kind == ST_ASSIGN) stored(s->lhs, w);
     if (s->kind == ST_DECL || s->kind == ST_FOREACH) { Place p = { .cls = P_LOCAL, .root = s->var }; forget_path(&p, w); }
     if (s->catch_var) { Place p = { .cls = P_LOCAL, .root = s->catch_var }; forget_path(&p, w); }
-    if (s->kind == ST_FREE) {
-        for (int i = 0; i < nplace; i++)
-            if (place[i].cls == P_ALIVE && (!s->e->type || s->e->type->kind != TY_HANDLE || s->e->type->sd == place[i].type->sd)) forget(i, w);
-    }
+    if (s->kind == ST_FREE) freed(s, w);
+    if (s->is_parallel || s->phase_pct) forget_memory(w);
 }
+
+/* What was looked for ahead (w) must be all that the walk then writes: a write that it does not see would be taken for
+ * none. The two are not one, so this is asked wherever w is used. */
+static char *watch(void) { char *was = wrote; wrote = mem((size_t)nplace + 1); memset(wrote, 0, (size_t)nplace + 1); return was; }
+static void seen(const char *w) { for (int i = 0; i < nplace; i++) if (wrote[i] && !w[i]) longjmp(give_up, 1); }
+static void unwatch(char *was) { for (int i = 0; i < nplace; i++) was[i] |= wrote[i]; wrote = was; }
 
 /* ---------- paths that meet ---------- */
 static State save(int mark, Lin val) {
@@ -582,6 +591,7 @@ static int is_cmp(const char *op) { return op[0] == '<' ? op[1] != '<' : op[0] =
 static void cond(Expr *e, int mark, State *yes, State *no) {
     step();
     if (dead) { *yes = *no = (State){ .dead = 1 }; return; }
+    e->walked = 1;
     if (e->kind == EX_UNARY && e->op[0] == '!') { cond(e->a, mark, no, yes); return; }
     if (e->kind == EX_BOOL) {
         *yes = *no = save(mark, NONE);
@@ -792,13 +802,13 @@ static Lin call(Expr *e) {
         memset(w, 0, (size_t)nplace + 1);
         for (int i = 0; i < nplace; i++) w[i] = place[i].cls == P_ALIVE;
         ahead_e(e, w);
-        for (int i = 0; i < nplace; i++) if (w[i]) env[i] = NONE;
+        forget_all(w);
         if (e->a) { ev(e->a); if (!dead) undo(from); }
         for (int i = 0; i < e->nargs && !dead; i++) {
             ev(e->args[i]);
             if (dead) break;
             if (e->kind != EX_CALLP) undo(from);
-            for (int k = 0; k < nplace; k++) if (w[k]) env[k] = NONE;
+            forget_all(w);
         }
         if (!dead) called(e, NULL);
         return any(e->type);
@@ -818,7 +828,7 @@ static Lin call(Expr *e) {
     if (e->special == SP_PUSH || e->special == SP_RESIZE) {
         called(e, NULL);
         int p = place_at(P_VECLEN, e->args[0]->field);
-        if (p >= 0 && e->special == SP_RESIZE && v[1].n >= 0) { env[p] = v[1]; assume(times(v[1], -1)); }
+        if (p >= 0 && e->special == SP_RESIZE && v[1].n >= 0) { put(p, v[1]); assume(times(v[1], -1)); }
         return NONE;
     }
     if (e->special == SP_COPY) {
@@ -862,9 +872,17 @@ static Lin call(Expr *e) {
     return any(e->type);
 }
 
+static int walks;                                       /* numbers them */
+static Lin value(Expr *e);
 static Lin ev(Expr *e) {
     if (!e || dead) return NONE;
     step();
+    e->walked = 1;
+    Lin l = value(e);
+    if (dead) e->walked = 2;
+    return l;
+}
+static Lin value(Expr *e) {
     switch (e->kind) {
     case EX_INT: return fit(e->type && whole(e->type) ? e->type : NULL, num((int32_t)e->ival));
     case EX_LONG: return num(e->type && e->type->kind == TY_ULONG ? (I)(uint64_t)e->ival : (I)e->ival);
@@ -920,11 +938,14 @@ static Lin ev(Expr *e) {
         memset(w, 0, (size_t)nplace + 1);
         ahead_e(e->a, w);
         State before = save(m, NONE);
+        char *was = watch();
         Lin v = ev(e->a);
         s[0] = save(m, v);
         undo(m);
         load(&before);
-        for (int i = 0; i < nplace; i++) if (w[i]) env[i] = NONE;
+        seen(w);
+        unwatch(was);
+        forget_all(w);
         v = ev(e->b);
         s[1] = save(m, v);
         return join(s, 2, m);
@@ -957,7 +978,8 @@ static Lin ev(Expr *e) {
         }
         return fit(NULL, plus(to, from, -1));
     }
-    case EX_NEW: case EX_SIZEOF: return any(e->type);
+    case EX_NEW: called(e, NULL); return any(e->type);
+    case EX_SIZEOF: return any(e->type);
     case EX_ADDR: case EX_DEREF: case EX_NEWMEM: ev(e->a); return any(e->type);
     case EX_RESIZE: for (int i = 0; i < e->nargs; i++) ev(e->args[i]); return NONE;
     default: return any(e->type);
@@ -978,14 +1000,14 @@ static void store(Expr *lhs, Lin l) {
         stored(lhs, NULL);
         if (lhs->kind == EX_IDENT && lhs->ident_kind == ID_VAR && lhs->type && lhs->type->kind == TY_HANDLE) {
             int q = place_at(P_ALIVE, lhs->var);
-            if (q >= 0) env[q] = NONE;
+            if (q >= 0) forget(q, NULL);
         }
         return;
     }
     Place at;
     resolve(lhs, &at);
     forget_path(&at, NULL);
-    env[p] = l.n < 0 ? NONE : l;
+    put(p, l.n < 0 ? NONE : l);
 }
 
 /* lhs is evaluated for what its indexes and handles check */
@@ -1007,12 +1029,12 @@ static void core(Stmt *s) {
             if (dead) return;
             forget_path(&p, NULL);
             int at = find_place(&p, 0);
-            if (at >= 0) env[at] = l;
+            if (at >= 0) put(at, l);
             return;
         }
         forget_path(&p, NULL);
         int at = find_place(&p, 0);
-        if (at >= 0 && !s->is_unsafe) env[at] = num(0);
+        if (at >= 0 && !s->is_unsafe) put(at, num(0));
         Row *r = NULL;
         for (int i = 0; i < nrow; i++) if (row[i].v == s->var) r = &row[i];
         for (int i = 0; i < s->ninits && !dead; i++) {
@@ -1056,10 +1078,7 @@ static void core(Stmt *s) {
     case ST_FAIL: ev(s->e); dead = 1; return;
     case ST_FREE: {
         ev(s->e);
-        char *w = mem((size_t)nplace + 1);
-        memset(w, 0, (size_t)nplace + 1);
-        ahead_s(s, w);
-        for (int i = 0; i < nplace; i++) if (w[i]) env[i] = NONE;
+        if (!dead) freed(s, NULL);
         return;
     }
     default: return;
@@ -1295,6 +1314,7 @@ static void a_loop(Stmt *s) {
         }
     }
     State before = save(from, NONE);
+    char *was_wrote = watch();
     for (int round = 0;; round++) {
         step();
         undo(from);
@@ -1338,6 +1358,7 @@ static void a_loop(Stmt *s) {
         join(l->cont.s, l->cont.n, from);
         /* the facts of the head are among those of every path; join keeps some of them, the bounds are needed again */
         if (!dead && s->step) st(s->step);
+        seen(w);
         int again = 0;
         h = &hint[hi_at];
         if (!dead) {
@@ -1365,6 +1386,7 @@ static void a_loop(Stmt *s) {
             }
         }
         if (!again) {
+            unwatch(was_wrote);
             memset(&s->counted, 0, sizeof s->counted);
             /* a `for` with nothing else in its condition: others are mostly over before what it takes to begin is worth it */
             for (int p = 0; p < np && s->kind == ST_FOR && s->e && s->e->kind == EX_BINARY && is_cmp(s->e->op); p++)
@@ -1396,6 +1418,7 @@ static void a_loop(Stmt *s) {
 static void st(Stmt *s) {
     if (!s || dead) return;
     step();
+    s->walked = walks;
     if (s->is_parallel) {
         int m = nfact;
         Lin hi = NONE;
@@ -1414,8 +1437,9 @@ static void st(Stmt *s) {
             own = find_place(&p, 0);
             if (own >= 0) lo = env[own];
         }
-        for (int i = 0; i < nplace; i++) if (w[i]) env[i] = NONE;
+        forget_all(w);
         State before = save(m, NONE);
+        char *was_wrote = watch();
         int was = in_parallel, had = nloop;
         in_parallel = 1;
         if (nloop == 128) longjmp(give_up, 1);
@@ -1435,6 +1459,8 @@ static void st(Stmt *s) {
         in_parallel = was;
         undo(m);
         load(&before);
+        seen(w);
+        unwatch(was_wrote);
         return;
     }
     if (s->phase_pct) {
@@ -1445,7 +1471,7 @@ static void st(Stmt *s) {
         char *w = mem((size_t)nplace + 1);
         memset(w, 0, (size_t)nplace + 1);
         ahead_s(s, w);
-        for (int i = 0; i < nplace; i++) if (w[i] || memory(i) || place[i].cls == P_ALIVE) env[i] = NONE;
+        forget_all(w);
         if (s->catch_block) {
             State before = save(m, NONE);
             st(s->catch_block);
@@ -1515,11 +1541,14 @@ static void st(Stmt *s) {
     plain.catch_block = NULL;
     ahead_s(&plain, w);
     State before = save(m, NONE), end[2];
+    char *was = watch();
     core(s);
     end[0] = save(m, NONE);
     undo(m);
     load(&before);
-    for (int i = 0; i < nplace; i++) if (w[i]) env[i] = NONE;
+    seen(w);
+    unwatch(was);
+    forget_all(w);
     st(s->catch_block);
     end[1] = save(m, NONE);
     join(end, 2, m);
@@ -1544,16 +1573,37 @@ static void untrack(Expr *e) {
     while (e->kind == EX_FIELD || (e->kind == EX_INDEX && e->a->type && e->a->type->kind == TY_ARRAY)) { if (e->via_handle || e->via_ptr) return; e = e->a; }
     if (e->kind == EX_IDENT && e->ident_kind == ID_VAR && tracked(e->var)) ADD(known, nknown, cknown, e->var);
 }
+/* Is there a call or a `new` that runs and has not been judged? What it does would be unknown to all that follows. */
+static int missed(Expr *e) {
+    if (!e || e->walked == 2) return 0;
+    if (!e->walked && (e->kind == EX_NEW || e->kind == EX_CALL || e->kind == EX_CALLP)) return 1;
+    for (int i = 0; i < e->nargs; i++) if (missed(e->args[i])) return 1;
+    if (missed(e->a)) return 1;
+    if (e->a && e->a->walked == 2) return 0;
+    int may_not = e->walked && (e->kind == EX_COND || e->kind == EX_CATCH || (e->kind == EX_BINARY && (!strcmp(e->op, "&&") || !strcmp(e->op, "||"))));
+    return (!(may_not && e->b && !e->b->walked) && missed(e->b)) || (!(may_not && e->c && !e->c->walked) && missed(e->c));
+}
+static int missed_s(Stmt *s) {
+    if (!s || s->walked != walks) return 0;
+    if (missed(s->e) || missed(s->range_end) || (!(s->e && s->e->walked == 2) && missed(s->lhs))) return 1;
+    if (missed_s(s->init) || missed_s(s->step) || missed_s(s->then) || missed_s(s->els) || missed_s(s->catch_block)) return 1;
+    for (int i = 0; i < s->nbody; i++) if (missed_s(s->body[i])) return 1;
+    for (int i = 0; i < s->ncases; i++) for (int k = 0; k < s->cases[i]->nbody; k++) if (missed_s(s->cases[i]->body[k])) return 1;
+    return 0;
+}
 static void look_s(Stmt *s, int pass);
 static void look_e(Expr *e, int pass) {
     if (!e) return;
     size++;
-    if (!pass) e->safe = 0;                              /* of an earlier walk */
+    if (!pass) e->safe = e->walked = 0;                              /* of an earlier walk */
     look_e(e->a, pass); look_e(e->b, pass); look_e(e->c, pass);
     int fills = e->kind == EX_CALL && e->special == SP_FILL && e->args[0]->kind == EX_VIEW;      /* the row takes that value */
     for (int i = 0; i < e->nargs; i++) look_e(fills && !i ? e->args[0]->a : e->args[i], pass);
     if (e->ident_kind == ID_FUNC && e->fn && e->kind == EX_IDENT) e->fn->entry = 1;
     if (!pass) {
+        if (e->special == SP_VIEW) raw_views = 1;
+        /* unsafe code may keep the address of what it is given */
+        if (e->kind == EX_CALL && e->fn && e->fn->wild) for (int i = 0; i < e->nargs; i++) if (e->args[i]->kind == EX_VIEW && !e->args[i]->type->readonly) untrack(e->args[i]->a);
         if (e->kind == EX_ADDR) { drop_row(e->a); untrack(e->a); }
         if (e->kind == EX_CAST && e->cast_to && e->cast_to->kind == TY_PTR && e->a->type && e->a->type->kind == TY_ARRAY) { drop_row(e->a); untrack(e->a); }
         if ((e->kind == EX_VIEW || e->kind == EX_PART) && e->type && !e->type->readonly) drop_row(e->a);
@@ -1628,8 +1678,12 @@ static int walk(Func *f) {
         return 0;
     }
     env = mem(sizeof *env * (size_t)(nplace + 1));
+    char *base = wrote = mem((size_t)nplace + 1);
+    memset(base, 0, (size_t)nplace + 1);
     for (row_round = 0;; row_round++) {
         work = 0;
+        wrote = base;
+        walks++;
         nsym = nfact = ntrail = nhint = nloop = in_parallel = dead = rows_grew = 0;
         given = (Range){ BIG, -BIG };
         for (int i = 0; i < nplace; i++) env[i] = NONE;
@@ -1647,6 +1701,7 @@ static int walk(Func *f) {
         st(f->body);
         if (!rows_grew) break;
     }
+    if (missed_s(f->body)) longjmp(give_up, 1);
     if (whole_ret) f->gives = given.lo > given.hi ? all : given;
     for (int i = 0; i < nplace; i++)
         if (place[i].cls == P_ALIVE && ((Var *)place[i].root)->reused) PUSH(f->kept, f->nkept, (Var *)place[i].root);
@@ -1694,6 +1749,7 @@ void cb_prove(Program *p) {
         const char *s = f->name;
         if (f->is_export || f->island_entry || f->recursive || f->is_unsafe || !strcmp(s, "init") || !strcmp(s, "tick") || !strcmp(s, "cbang_restore") || !strcmp(s, "cbang_prewarm")) f->entry = 1;
         f->gives = kind_range(f->ret);
+        if (f->is_export) for (int k = 0; k < f->nparams; k++) if (f->params[k]->type->kind == TY_SLICE) raw_views = 1;
         if (f->is_extern || !f->body) continue;
         size = 0;
         nplace = nrow = nknown = nlimit = 0;
