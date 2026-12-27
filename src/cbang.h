@@ -522,4 +522,11 @@ int cb_copies(const char *dir, int *numbers, int max);
 int cb_client(const char *dir, const char *cmd, int quiet, char **reply);
 void cb_sock_path(const char *dir, char *out, size_t n);
 
+/* Windows distribution. A bundle loads a prebuilt library and its asset snapshot. */
+int cb_build_windows(const char *dir);
+#ifdef _WIN32
+const char *cb_bundle(void);      /* application name, or NULL for an ordinary launch */
+int cb_load_bundle(const char *dir, CompileResult *res, char assets_id[17]);
+#endif
+
 #endif
