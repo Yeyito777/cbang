@@ -674,7 +674,9 @@ static void emit_call(Expr *e) {
     if (fn->ret->kind != TY_VOID) O("%s __r%d; ", ctype(fn->ret), id);
     takes_frame(fn->ret);
     O("int __c%d = fn_%s(c%s%s); ", id, cb_cname(fn->name), args.p, fn->ret->kind != TY_VOID ? xfmt(", &__r%d", id) : "");
-    O("if (__c%d) ", id);
+    /* When a record is returned through a pointer, its caller normally
+     * goes straight on to use it. Keep the error jump off that path. */
+    O(fn->ret->kind == TY_VOID ? "if (__c%d) " : "if (CB_RARE(__c%d)) ", id);
     jump(xfmt("__c%d", id));
     if (fn->ret->kind != TY_VOID) O(" __r%d; })", id);
     else O(" (void)0; })");
@@ -873,7 +875,7 @@ static void ee_place(Expr *e) {
             int id = ++label;
             O("(*({ CbHandle __h%d = ", id);
             ee(e->a);
-            O("; %s *__p%d = (%s *)cb_object(c, %s, __h%d, sizeof(%s)); if (!__p%d) ", sname(e->sd), id, sname(e->sd), pool_of(e->sd), id, sname(e->sd), id);
+            O("; %s *__p%d = (%s *)cb_object(c, %s, __h%d, sizeof(%s)); if (CB_RARE(!__p%d)) ", sname(e->sd), id, sname(e->sd), pool_of(e->sd), id, sname(e->sd), id);
             raise("CB_E_STALE", e->loc.line);
             if (e->a->kind == EX_IDENT && e->a->ident_kind == ID_VAR && e->a->var->reused && !in_parallel) O(" __o_%s = __p%d;", vname(e->a->var), id);
             O(" __p%d; })).f_%s", id, cb_cname(e->name));
@@ -973,7 +975,7 @@ static void ee_place(Expr *e) {
             int id = ++label;
             O("(*({ int32_t __i%d = ", id);
             ee(e->b);
-            O("; void *__p%d = cb_vec_item(&c->pools[%s], (uint32_t)__i%d, sizeof(%s)); if (!__p%d) ", id, vec_of(e->a->type), id, cdecl(e->type, ""), id);
+            O("; void *__p%d = cb_vec_item(&c->pools[%s], (uint32_t)__i%d, sizeof(%s)); if (CB_RARE(!__p%d)) ", id, vec_of(e->a->type), id, cdecl(e->type, ""), id);
             raise_or(e->safe, "CB_E_BOUNDS", e->loc, "index");
             O(" (%s)__p%d; }))", cdecl(e->type, "(*)"), id);
             break;

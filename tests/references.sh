@@ -104,13 +104,18 @@ cat >"$main" <<'CB'
 struct Cell { int n = 8; }
 struct Pair { Cell data[2]; }
 Pair broken() { fail OutOfBounds; }
+Cell cells[*];
+Pair missing() { Pair p; p.data[0] = try cells[0]; return p; }
 void add(int& n) { n++; }
 void init() {
     Pair p = broken() catch { try add(p.data[0].n); }
-    print(p.data[0].n, p.data[1].n);
+    Pair q = missing() catch (e) { if (e == OutOfBounds) { try add(q.data[1].n); } }
+    print(p.data[0].n, p.data[1].n, q.data[0].n, q.data[1].n);
 }
 void tick() { quit(); }
 CB
-got=$("$CB" --headless --quiet "$d")
-[ "$got" = "9 8" ] || { echo "caught record initializer: $got"; exit 1; }
+for light in 0 1; do
+    got=$(CBANG_LIGHT=$light "$CB" --headless --quiet "$d")
+    [ "$got" = "9 8 8 9" ] || { echo "caught record initializer (light=$light): $got"; exit 1; }
+done
 echo "references: ok"
