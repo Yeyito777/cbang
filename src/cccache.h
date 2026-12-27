@@ -12,6 +12,9 @@ void cb_sha_end(CbSha *s, char hex[65]);
 /* What the compiler `cc` with these flags is: has to be a part of every key. NULL if it cannot be told: then keep nothing. */
 const char *cb_cc_identity(const char *cc, const char *flags, const char *rt_path);
 
+/* What `cc` has to be told so that it leaves loops that compute a CRC alone: "" or an option with a space before it. Goes into every key too. */
+const char *cb_cc_no_crc(const char *cc);
+
 /* key: from cb_sha_end. su_path may be NULL. */
 int cb_cache_get(const char *key, const char *o_path, const char *su_path);     /* 0: there, and both are written */
 void cb_cache_put(const char *key, const char *o_path, const char *su_path);

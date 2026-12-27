@@ -567,7 +567,7 @@ again:
     char *tmp_lib = xfmt("%s/%s.so.tmp%s", bin, res->code_hash, me);
     char *rt_path = xfmt("%s/rt.h", bin);
     char *head_path = xfmt("%s/%s.%s.h", bin, res->code_hash, me);
-    const char *flags = xfmt(" -std=gnu11 %s -falign-functions=64 -fPIC -fwrapv -fno-strict-aliasing -fno-math-errno -w -fstack-usage", light ? "-O1" : "-O2");
+    const char *flags = xfmt(" -std=gnu11 %s -falign-functions=64 -fPIC -fwrapv -fno-strict-aliasing -fno-math-errno -w -fstack-usage%s", light ? "-O1" : "-O2", cb_cc_no_crc(cc));
     int nobj = 1, bad = write_file(rt_path, (const char *)cb_rt_h, cb_rt_h_len);
     CcJob *cj = NULL;
     Span head = { 0 };

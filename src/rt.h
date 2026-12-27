@@ -3,7 +3,8 @@
 #ifndef CBANG_RT_H
 #define CBANG_RT_H
 /* gcc 15 looks for loops that compute a CRC and puts a table in their place. Of a loop left from its middle, as
- * C!'s are, it makes one that never ends or falls through into what follows (tests/crc.sh; cfiles.c says it for C files). */
+ * C!'s are, it makes one that never ends or falls through into what follows (tests/crc.sh; cfiles.c says it for C files).
+ * clang has the same since 22, gets the count of the rounds wrong, and is told by an option (cb_cc_no_crc in cccache.c). */
 #if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 15
 #pragma GCC optimize ("no-optimize-crc")
 #endif
