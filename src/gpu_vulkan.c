@@ -308,9 +308,13 @@ typedef struct {
     VkDeviceSize stage_bytes;
     unsigned joined_ticks;
     Res *retired, *reads;
-    int frame, capture;
+    int frame, capture, timed_out;
 } Batch;
 #define MAX_BATCHES 8
+/* Count all chunks in use, including the open command buffer. Spare
+ * chunks are bounded separately (32 MiB plus one CHUNK per slot). */
+#define UPLOAD_BUDGET (320 * 1024 * 1024)
+static VkDeviceSize staged;
 static Batch batches[MAX_BATCHES], *active;
 static VkQueryPool timestamps;
 static uint64_t timestamp_mask;
@@ -397,6 +401,7 @@ static void recycle(Batch *b) {
         b->retired = r->next;
         release(r);
     }
+    staged -= b->stage_bytes;
     while (b->chunks) {
         Chunk *k = b->chunks;
         b->chunks = k->next;
@@ -424,10 +429,32 @@ static void pump(void) {
     }
 }
 
+static int full(void) {
+    return pending == MAX_BATCHES || staged >= UPLOAD_BUDGET;
+}
+
+/* Even combined uploads can fill the queue on a very slow device. A
+ * single tick may need more than the budget (e.g. a large texture).
+ * Finish submitting that tick, then retire enough work to make room
+ * before starting another batch. Never hold a presentation lock here. */
+static void make_room(void) {
+    pump();
+    double until = ms_now() + 60000;
+    while (!lost && full()) {
+        Batch *first = &batches[head];
+        if (first->timed_out) return;   /* not another minute for every write */
+        double left = until - ms_now();
+        VkResult result = left > 0 ? vkWaitForFences(dev, 1, &first->fence, VK_TRUE, (uint64_t)(left * 1e6)) : VK_TIMEOUT;
+        if (result == VK_TIMEOUT) { first->timed_out = 1; return; }
+        if (result) { lost = 1; return; }
+        pump();
+    }
+}
+
 static int start_batch(void) {
     if (active) return !lost;
-    if (pending == MAX_BATCHES) pump();
-    if (lost || pending == MAX_BATCHES) return 0;
+    if (full()) make_room();
+    if (lost || full()) return 0;
     Batch *b = &batches[(head + pending) % MAX_BATCHES];
     VkCommandPoolCreateInfo pc = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, .queueFamilyIndex = family };
@@ -495,7 +522,11 @@ static void barrier(VkCommandBuffer cmd) {
 }
 
 static int stage(const void *src, size_t n, VkBuffer *buffer, VkDeviceSize *offset) {
-    if (!start_batch()) return 0;
+    if (!start_batch()) {
+        if (lost) return fail(CB_E_GPU, "Vulkan device lost during upload");
+        if (full()) return fail(CB_E_GPU, "Vulkan upload queue full after waiting 60 seconds for the GPU");
+        return fail(CB_E_GPU, "could not begin a Vulkan upload command buffer");
+    }
     Chunk *k = active->chunks;
     if (!k || k->size - k->used < n) {
         if (active->kept && n <= CHUNK) {
@@ -503,22 +534,26 @@ static int stage(const void *src, size_t n, VkBuffer *buffer, VkDeviceSize *offs
             active->kept = NULL;
         } else if (!(k = take_spare(n))) {
             k = calloc(1, sizeof *k);
-            if (!k) return 0;
+            if (!k) return fail(CB_E_GPU, "out of host memory for Vulkan upload metadata");
             /* A long run of uploads can otherwise exhaust Vulkan's limit
              * on simultaneous memory allocations before it runs out of bytes. */
             size_t minimum = active->stage_bytes >= 16 * 1024 * 1024 ? 4 * CHUNK : CHUNK;
             k->size = n < minimum ? minimum : (n + 15) & ~(size_t)15;
-            if (!make_buffer(&k->staging, k->size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1)) { free_chunk(k); return 0; }
+            if (!make_buffer(&k->staging, k->size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1)) {
+                free_chunk(k);
+                return fail(CB_E_GPU, "could not allocate or map a Vulkan staging buffer");
+            }
         }
         k->next = active->chunks;
         active->chunks = k;
         active->stage_bytes += k->size;
+        staged += k->size;
     }
     *buffer = k->staging.buffer;
     *offset = k->used;
     memcpy((char *)k->staging.map + k->used, src, n);
     k->used += (n + 15) & ~(size_t)15;
-    return 1;
+    return 0;
 }
 
 static int new_image(Image *im, int w, int h, int format, int samples, int levels, int dimension, int layers) {
@@ -784,7 +819,7 @@ static int g_write(CbCtx *c, int32_t buffer, int32_t offset, CbSlice data) {
     if (!n) return 0;
     VkBuffer src;
     VkBufferCopy region = { .dstOffset = offset, .size = n };
-    if (!stage(data.p, n, &src, &region.srcOffset)) return fail(CB_E_GPU, "could not stage a buffer write");
+    if (stage(data.p, n, &src, &region.srcOffset)) return CB_E_GPU;
     barrier(active->cmd);
     vkCmdCopyBuffer(active->cmd, src, r->buffer.buffer, 1, &region);
     return 0;
@@ -884,10 +919,9 @@ static void upload(Res *r, int level, int x, int y, int w, int h, const void *da
     VkBuffer src;
     VkBufferImageCopy copy = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level, r->vol ? 0 : upload_layer, 1 },
         .imageOffset = { x, y, r->vol ? upload_layer : 0 }, .imageExtent = { w, h, upload_depth } };
-    if (!stage(data, (size_t)w * h * bytes_per_pixel * upload_depth, &src, &copy.bufferOffset)) {
-        upload_error = fail(CB_E_GPU, "could not stage a texture write");
-        return;
-    }
+    if (upload_error) return;
+    upload_error = stage(data, (size_t)w * h * bytes_per_pixel * upload_depth, &src, &copy.bufferOffset);
+    if (upload_error) return;
     barrier(active->cmd);
     vkCmdCopyBufferToImage(active->cmd, src, r->texture.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
 }
@@ -1971,7 +2005,7 @@ static VkResult wait_last_batch(void) {
  * away, a finished frame is set aside for the window, and whatever the GPU
  * has finished is noticed. `patient` waits for the GPU to catch up, which is
  * what stepping by hand wants: the same steps then always give the same
- * result. A running game never waits. */
+ * result. A running game only waits if it has filled the upload queue. */
 void gpu_tick_end(int patient) {
     if (state != 1 || lost) return;
     if (in_pass) end_pass(0);
@@ -1985,14 +2019,12 @@ void gpu_tick_end(int patient) {
     if (!tick_drew && pending >= 2) {
         pump();
         if (lost) return;
-        /* On a slow device the first two frames can stay in flight for
-         * seconds. No further frame can start until one completes, but
-         * uploads for it must still fit. Use larger batches only while
-         * both frames are outstanding. As soon as a fence retires the
-         * next frame can submit the accumulated work as usual. */
+        /* A cold driver can hold two frames for thousands of catch-up
+         * ticks. Until a frame retires there is no new one to draw. Keep
+         * its uploads together by size regardless of the tick rate. */
         int behind = frames_sent - frames_finished >= 2;
-        if (pending >= 2 && active && active->stage_bytes < (behind ? 128 : 16) * 1024 * 1024 &&
-            active->joined_ticks < (behind ? 1024u : 32u) &&
+        if (pending >= 2 && active && staged < UPLOAD_BUDGET &&
+            (behind || (active->stage_bytes < 16 * 1024 * 1024 && active->joined_ticks < 32)) &&
             (!patient || wait_last_batch() == VK_TIMEOUT)) {
             active->joined_ticks++;
             return;
