@@ -22,3 +22,17 @@ endif
 
 $(SHADER_LIB): native-shader/Cargo.toml native-shader/Cargo.lock $(wildcard native-shader/src/*.rs) scripts/native-cargo.sh
 	sh scripts/native-cargo.sh build --release --target x86_64-pc-windows-gnu
+
+# Old MinGW linkers (including Ubuntu 24.04's) emit HIGHLOW base
+# relocations for SECREL offsets into Rust TLS. Windows rebases the
+# executable and the first validation on a worker reads the wrong address.
+# Use Rust's MinGW-capable LLD. On Debian the cross collect2 can select
+# a hardcoded ld even with -fuse-ld=lld, so supply the linker directly.
+WIN_LLD ?= $(shell "$${RUSTC:-rustc}" --print target-libdir)/../bin/gcc-ld/ld.lld
+HDR += $(WIN_DIR)/lld/collect2
+WIN_LINK += -B$(WIN_DIR)/lld/ -fno-use-linker-plugin
+
+$(WIN_DIR)/lld/collect2: FORCE
+	@test -x "$(WIN_LLD)" || { echo 'Install Rust with rustup or set WIN_LLD to an absolute ld.lld path.' >&2; exit 1; }
+	mkdir -p $(@D)
+	ln -sf "$(WIN_LLD)" $@
