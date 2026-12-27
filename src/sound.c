@@ -82,6 +82,13 @@ int sound_open(const char *name, int mic, const SDL_AudioSpec *want, SDL_AudioDe
     if (sound_ms() - __atomic_load_n(&plugged[mic], __ATOMIC_ACQUIRE) < SETTLE) return SOUND_EARLY;
     __atomic_store_n(&unplugged[mic], 0, __ATOMIC_RELEASE);
     SDL_AudioSpec have;
+#ifdef _WIN32
+    /* With no endpoint at all, SDL's WASAPI open waits eight seconds
+     * for one to appear. Drain virtually now and retry as for a failed open. */
+    const char *driver = SDL_GetCurrentAudioDriver();
+    if (!name && driver && !strcmp(driver, "wasapi") && SDL_GetNumAudioDevices(mic) == 0) *dev = 0;
+    else
+#endif
     *dev = SDL_OpenAudioDevice(name, mic, want, &have, 0);
     if (*dev) { users++; by_choice[mic] = !name; return SOUND_OPEN; }
     /* SDL does not notice when the system's sound is started, or started again. And it says there is no
