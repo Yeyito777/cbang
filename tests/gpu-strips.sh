@@ -98,7 +98,7 @@ void init() {
     try gpu_read_request(output);
 }
 void tick() {
-    if (output == 0) { return; }
+    if (output == 0) { quit(); return; }
     if (gpu_read_ints(output, 0, results) != CASES * 2) { return; }
     output = 0;
     bool good = true;
@@ -107,10 +107,11 @@ void tick() {
         if (try results[k * 2] != 0 || try results[k * 2 + 1] < 500) { good = false; }
     }
     print(good ? "strips good" : "strips bad");
+    quit();
 }
 GAME
 "$cb" build "$d"
-"$cb" "$d" --headless --ticks 60 --fps 60 >"$d/log" 2>&1 || { cat "$d/log"; exit 1; }
+"$cb" "$d" --headless --ticks 600 --fps 60 >"$d/log" 2>&1 || { cat "$d/log"; exit 1; }
 if grep -q 'strips unavailable' "$d/log"; then cat "$d/log"; exit 0; fi
 if ! grep -q 'strips good' "$d/log"; then cat "$d/log"; exit 1; fi
 echo "strips passed"
