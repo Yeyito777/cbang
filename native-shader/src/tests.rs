@@ -376,3 +376,75 @@ fn unsigned_texture_loads() {
         assert!(checked > 0);
     }
 }
+
+#[test]
+fn workgroup_memory_has_no_layout() {
+    use spirv::Op;
+
+    // The type of each variable a decoration reaches, by the variable's storage class.
+    let laid_out = |shader: &str| {
+        let (_, code) = compile(shader, SPV, COMPUTE).unwrap();
+        let words: Vec<_> = code
+            .chunks_exact(4)
+            .map(|w| u32::from_ne_bytes(w.try_into().unwrap()))
+            .collect();
+        let mut decorated = Vec::new();
+        let mut parts = std::collections::HashMap::new();
+        let mut found = Vec::new();
+        let mut at = 5;
+        while at < words.len() {
+            let end = at + (words[at] >> 16) as usize;
+            let w = &words[at..end];
+            match Op::from_u32(w[0] & 0xffff) {
+                Some(Op::Decorate) if w[2] == spirv::Decoration::ArrayStride as u32 => decorated.push(w[1]),
+                Some(Op::MemberDecorate) if w[3] == spirv::Decoration::Offset as u32 => decorated.push(w[1]),
+                Some(Op::TypeArray | Op::TypeRuntimeArray) => {
+                    parts.insert(w[1], vec![w[2]]);
+                }
+                Some(Op::TypeStruct) => {
+                    parts.insert(w[1], w[2..].to_vec());
+                }
+                Some(Op::TypePointer) => {
+                    parts.insert(w[1], vec![w[3]]);
+                }
+                Some(Op::Variable) => {
+                    let mut next = vec![w[1]];
+                    while let Some(id) = next.pop() {
+                        if decorated.contains(&id) {
+                            found.push(w[3]);
+                        }
+                        next.extend(parts.get(&id).into_iter().flatten());
+                    }
+                }
+                Some(Op::Function) => break,
+                _ => {}
+            }
+            at = end;
+        }
+        found
+    };
+    let buffer = spirv::StorageClass::StorageBuffer as u32;
+    let own = laid_out(
+        "struct Line { a: vec4u, b: mat2x2f, c: array<f32, 3> }
+         var<workgroup> lines: array<Line, 8>;
+         @group(0) @binding(0) var<storage, read_write> dst: array<vec2f>;
+         @compute @workgroup_size(8) fn cs_main(@builtin(local_invocation_index) i: u32) {
+             lines[i].b[0].x = f32(i);
+             workgroupBarrier();
+             dst[i] = lines[7u - i].b[0];
+         }",
+    );
+    // The runtime array and the struct round it.
+    assert_eq!(own, [buffer; 2]);
+    // One type for both: the buffer needs the stride.
+    let shared = laid_out(
+        "var<workgroup> line: array<u32, 8>;
+         @group(0) @binding(0) var<storage, read_write> dst: array<u32, 8>;
+         @compute @workgroup_size(8) fn cs_main(@builtin(local_invocation_index) i: u32) {
+             line[i] = i;
+             workgroupBarrier();
+             dst = line;
+         }",
+    );
+    assert!(shared.contains(&buffer));
+}

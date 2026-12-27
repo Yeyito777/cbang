@@ -168,7 +168,77 @@ fn spirv(module: &Module, info: &ModuleInfo, points: bool) -> Result<Vec<u32>> {
     };
     let mut words = spv::write_vec(module, info, &options, Some(&pipe)).map_err(|e| e.to_string())?;
     unsigned_image_bounds(&mut words);
+    workgroup_layout(&mut words);
     Ok(words)
+}
+
+// Naga 29 gives every array a stride and every struct member an offset.
+// Vulkan allows neither in workgroup memory without an extension. Leave
+// out those that no buffer needs. A type used by both keeps its layout,
+// because a copy between the two has to name one type.
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+fn workgroup_layout(words: &mut Vec<u32>) {
+    use spirv::{Decoration, Op, StorageClass};
+    use std::collections::{HashMap, HashSet};
+    let mut parts = HashMap::new();
+    let (mut local, mut laid_out) = (Vec::new(), Vec::new());
+    let mut at = 5; // SPIR-V header
+    while at < words.len() {
+        let count = (words[at] >> 16) as usize;
+        let args = &words[at + 1..at + count];
+        match (Op::from_u32(words[at] & 0xffff), args) {
+            (Some(Op::Function), _) => break, // end of declarations
+            (Some(Op::TypeArray | Op::TypeRuntimeArray), &[id, ty, ..]) => {
+                parts.insert(id, vec![ty]);
+            }
+            (Some(Op::TypeStruct), &[id, ref members @ ..]) => {
+                parts.insert(id, members.to_vec());
+            }
+            (Some(Op::TypePointer), &[id, _, ty]) => {
+                parts.insert(id, vec![ty]);
+            }
+            (Some(Op::Variable), &[ty, _, class, ..]) => match StorageClass::from_u32(class) {
+                Some(StorageClass::Workgroup) => local.push(ty),
+                Some(StorageClass::Uniform | StorageClass::StorageBuffer) => laid_out.push(ty),
+                _ => {}
+            },
+            _ => {}
+        }
+        at += count;
+    }
+    if local.is_empty() {
+        return;
+    }
+    let reach = |mut next: Vec<u32>| {
+        let mut seen = HashSet::new();
+        while let Some(id) = next.pop() {
+            if seen.insert(id) {
+                next.extend(parts.get(&id).into_iter().flatten());
+            }
+        }
+        seen
+    };
+    let (local, laid_out) = (reach(local), reach(laid_out));
+    let mut at = 5;
+    while at < words.len() {
+        let count = (words[at] >> 16) as usize;
+        let args = &words[at + 1..at + count];
+        let (id, kind) = match (Op::from_u32(words[at] & 0xffff), args) {
+            (Some(Op::Function), _) => break,
+            (Some(Op::Decorate), &[id, kind, ..]) => (id, kind),
+            (Some(Op::MemberDecorate), &[id, _, kind, ..]) => (id, kind),
+            _ => (0, 0),
+        };
+        let layout = matches!(
+            Decoration::from_u32(kind),
+            Some(Decoration::ArrayStride | Decoration::Offset | Decoration::MatrixStride | Decoration::ColMajor)
+        );
+        if layout && local.contains(&id) && !laid_out.contains(&id) {
+            words.drain(at..at + count);
+        } else {
+            at += count;
+        }
+    }
 }
 
 // Naga 29's write_coordinate_one always splats i32(1), even for the
