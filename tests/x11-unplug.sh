@@ -3,6 +3,7 @@
 # window is fullscreen on it, then restore the window's original size.
 set -eu
 [ "$(uname -s)" = Linux ] || exit 0
+[ "${CBANG_TEST_XORG:-}" = 1 ] || { echo "X11 unplug: skipped (set CBANG_TEST_XORG=1 to run dummy Xorg)"; exit 0; }
 for tool in Xorg xrandr xauth mcookie openbox wmctrl; do
     command -v "$tool" >/dev/null || { echo "X11 unplug: skipped (needs $tool)"; exit 0; }
 done
@@ -50,7 +51,7 @@ EOF
 cookie=$(mcookie)
 touch "$XAUTHORITY"
 xauth add :0 . "$cookie"
-Xorg -displayfd 3 -config "$d/dummy.conf" -nolisten tcp -noreset -auth "$XAUTHORITY" \
+Xorg -displayfd 3 -config "$d/dummy.conf" -novtswitch -sharevts -nolisten tcp -noreset -auth "$XAUTHORITY" \
     -logfile "$d/X.log" 3>"$d/display" >"$d/server" 2>&1 &
 server=$!
 i=0
