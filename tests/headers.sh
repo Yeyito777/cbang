@@ -129,6 +129,7 @@ struct Other *counter_other(Counter *c);
 int other_n(struct Other *o);
 int buf_sum(const Buf *b);
 double buf_w(const Buf *b, size_t n);
+int count_heads(const uint8_t *p, int n);
 void counter_free(Counter *c);
 enum { KIND_A, KIND_B = 5 };
 C
@@ -158,11 +159,24 @@ export int other_n(Other& o) else -1 { int n; unsafe { n = o.up.n; } return n + 
 // reading a struct of C's is ordinary code
 export int buf_sum(const Buf& b) else -1 { Buf mine = b; mine.kind = 1; return b.kind * mine.kind + (int)b.few + (int)(uint)b.len + try b.rows[1] + try rows(b.rows); }
 export double buf_w(const Buf[] b) else -1.0 { double w; for (int i = 0; i < len(b); i++) { w += try b[i].in.w; } return w; }
+// The browser counts UTF-8 characters between newlines this way.
+export int count_heads(const byte* p, int n) else -1 {
+    int count = 0;
+    unsafe { for (int i = 0; i < n; i++) { count += p[i] >> 6 != 2 ? 1 : 0; } }
+    return count;
+}
 C
 cat > "$d/m.c" <<'C'
 #include "c.h"
 #include <stdio.h>
 int main(int argc, char **argv) {
+    /* Exercise short, unaligned and non-multiple lengths of a vectorized loop. */
+    uint8_t bytes[258];
+    int heads = 0;
+    for (int i = 0; i <= 257; i++) {
+        if (count_heads(bytes + 1, i) != heads) return 99;
+        if (i < 257) { bytes[i + 1] = i * 37; heads += (bytes[i + 1] & 0xc0) != 0x80; }
+    }
     Buf b[2] = {{.kind = 7, .few = 5, .rows = {1, 20, 300, 4000}, .in = {.5}}, {.in = {2}}};
     Counter *c = counter_new(3);
     int n = counter_add(c, (const uint8_t *)"abca", 4, b);

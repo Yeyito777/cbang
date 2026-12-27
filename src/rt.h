@@ -2,6 +2,12 @@
  * Included by the holder and by every generated C file. */
 #ifndef CBANG_RT_H
 #define CBANG_RT_H
+/* Where C! works with C buffers, even a byte scan such as counting UTF-8
+ * characters usually needs a scalar tail. At -O2 gcc's very-cheap model
+ * rules those loops out. Set this before the inline helpers as well. */
+#if defined(CB_EXPORTS) && defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 12 && !defined(__OPTIMIZE_SIZE__)
+#pragma GCC optimize ("vect-cost-model=cheap")
+#endif
 /* gcc 15 looks for loops that compute a CRC and puts a table in their place. Of a loop left from its middle, as
  * C!'s are, it makes one that never ends or falls through into what follows (tests/crc.sh; cfiles.c says it for C files).
  * clang has the same since 22, gets the count of the rounds wrong, and is told by an option (cb_cc_no_crc in cccache.c).
