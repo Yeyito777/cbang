@@ -647,6 +647,44 @@ static int take_name(CbSlice name, char out[256]) {
     return cb_name_ok(out);
 }
 
+/* Keep the relative part separate on Windows, so the floor can pin its
+ * parents and refuse junctions before opening the file. */
+static const char *file_path(const char *sub, const char *rel) {
+#ifdef _WIN32
+    return xfmt_tmp("%s/%s", sub, rel);
+#else
+    return xfmt_tmp("%s/%s/%s", prog_dir, sub, rel);
+#endif
+}
+
+#ifdef _WIN32
+#include "winspawn.h"
+#include <io.h>
+
+static const char *file_root(const char *path) {
+    return cb_win_appdir() && !strncmp(path, "data/", 5) ? cb_win_appdir() : prog_dir;
+}
+
+static int game_read(CbCtx *c, const char *path, CbSlice *dst, int32_t *out) {
+    int64_t size;
+    int fd = cb_game_open(file_root(path), path, &size);
+    if (fd < 0) return errno == ENOENT ? CB_E_NOTFOUND : CB_E_IO;
+    int err = 0;
+    if (size > INT32_MAX || (dst && size > dst->n)) err = CB_E_TOOBIG;
+    else if (dst) {
+        if (size && _read(fd, dst->p, (unsigned)size) != size) err = CB_E_IO;
+        else c->budget -= size / 64 + 16;
+    }
+    _close(fd);
+    if (!err) *out = (int32_t)size;
+    return err;
+}
+
+static int size_of_file(const char *path, int32_t *out) { return game_read(NULL, path, NULL, out); }
+static int read_into(CbCtx *c, const char *path, CbSlice dst, int32_t *out) { return game_read(c, path, &dst, out); }
+static int remove_file(const char *path) { return cb_game_remove(file_root(path), path); }
+#else
+static int remove_file(const char *path) { return unlink(path); }
 static int size_of_file(const char *path, int32_t *out) {
     struct stat st;
     if (stat(path, &st)) return errno == ENOENT ? CB_E_NOTFOUND : CB_E_IO;
@@ -671,19 +709,30 @@ static int read_into(CbCtx *c, const char *path, CbSlice dst, int32_t *out) {
     return 0;
 }
 
+#endif
+
 static void later_settle(void);
 static int h_file_read(CbCtx *c, CbSlice name, CbSlice dst, int32_t *out) {
     later_settle();
     char rel[256];
     if (!take_name(name, rel)) return CB_E_BADNAME;
-    return read_into(c, xfmt_tmp("%s/data/%s", prog_dir, rel), dst, out);
+    return read_into(c, file_path("data", rel), dst, out);
 }
 
 /* The names of the files in data/, one to a line. Returns the length of the whole list: more than dst
  * has room for means that it holds only the names that fit. */
 typedef struct { uint8_t *p; size_t room, n; int64_t cost; int cut; } Names;
 static void list_names(Names *l, const char *sub, int depth) {
-    DIR *d = opendir(xfmt_tmp("%s/data/%s", prog_dir, sub));
+#ifdef _WIN32
+    CbDir *d = cb_game_dir(file_root("data/"), file_path("data", sub));
+    const char *leaf;
+    while (d && (leaf = cb_readdir(d))) {
+        char rel[256];
+        if (leaf[0] == '.' || cb_dir_islink(d) || snprintf(rel, sizeof rel, "%s%s", sub, leaf) > 200 || !cb_name_ok(rel)) continue;
+        l->cost += 100;
+        if (cb_dir_isdir(d)) {
+#else
+    DIR *d = opendir(file_path("data", sub));
     struct dirent *e;
     while (d && (e = readdir(d))) {
         char rel[256], path[4096];
@@ -691,13 +740,15 @@ static void list_names(Names *l, const char *sub, int depth) {
         if (e->d_name[0] == '.' || snprintf(rel, sizeof rel, "%s%s", sub, e->d_name) > 200) continue;
         if (!cb_name_ok(rel) || snprintf(path, sizeof path, "%s/data/%s", prog_dir, rel) >= (int)sizeof path || stat(path, &st)) continue;
         l->cost += 100;
+        if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)) continue;
         if (S_ISDIR(st.st_mode)) {
+#endif
             strcat(rel, "/");
             if (depth < 8) list_names(l, rel, depth + 1);
             continue;
         }
         size_t len = strlen(rel);
-        if (!S_ISREG(st.st_mode) || (len > 4 && !strcmp(rel + len - 4, ".tmp"))) continue;     /* the latter: being written */
+        if (len > 4 && !strcmp(rel + len - 4, ".tmp")) continue;     /* the latter: being written */
         rel[len++] = '\n';
         if (!l->cut && l->n + len <= l->room) memcpy(l->p + l->n, rel, len);
         else {
@@ -706,7 +757,11 @@ static void list_names(Names *l, const char *sub, int depth) {
         }
         l->n += len;
     }
+#ifdef _WIN32
+    if (d) cb_closedir(d);
+#else
     if (d) closedir(d);
+#endif
 }
 
 static int32_t h_file_names(CbCtx *c, CbSlice dst) {
@@ -723,15 +778,24 @@ static int h_file_size(CbCtx *c, CbSlice name, int32_t *out) {
     later_settle();
     char rel[256];
     if (!take_name(name, rel)) return CB_E_BADNAME;
-    return size_of_file(xfmt_tmp("%s/data/%s", prog_dir, rel), out);
+    return size_of_file(file_path("data", rel), out);
 }
 
 /* The files of whoever started the program, if they said it may read them. Only plain files: anything else might
  * make the game wait, or do something by being opened. */
 static int files_allowed;
 
-static int open_disk(CbSlice name, struct stat *st) {
+static int open_disk(CbSlice name, int64_t *size) {
     if (!files_allowed) return -CB_E_NOTALLOWED;
+#ifdef _WIN32
+    int n = cb_textlen(name);
+    if (n <= 0 || n >= 32768 * 4) return -CB_E_BADNAME;
+    char *path = xstrndup(name.p, (size_t)n);
+    int fd = cb_disk_open(path, size);
+    int err = errno;
+    free(path);
+    if (fd < 0) return err == ENOENT ? -CB_E_NOTFOUND : err == EINVAL || err == EILSEQ ? -CB_E_BADNAME : -CB_E_IO;
+#else
     char path[4096];
     const uint8_t *p = name.p;
     int n = cb_textlen(name), home = n > 1 && p[0] == '~' && p[1] == '/';
@@ -745,30 +809,37 @@ static int open_disk(CbSlice name, struct stat *st) {
     if (snprintf(path, sizeof path, "%s%.*s", start, n - home, (const char *)p + home) >= (int)sizeof path) return -CB_E_BADNAME;
     int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
     if (fd < 0) return errno == ENOENT || errno == ENOTDIR ? -CB_E_NOTFOUND : -CB_E_IO;
-    if (fstat(fd, st) || !S_ISREG(st->st_mode)) { close(fd); return -CB_E_NOTFOUND; }
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) { close(fd); return -CB_E_NOTFOUND; }
+    *size = st.st_size;
+#endif
     return fd;
 }
 
 static int h_disk_size(CbCtx *c, CbSlice name, int64_t *out) {
-    struct stat st;
     c->budget -= 100;
-    int fd = open_disk(name, &st);
+    int fd = open_disk(name, out);
     if (fd < 0) return -fd;
     close(fd);
-    *out = st.st_size;
     return 0;
 }
 
 static int h_disk_read(CbCtx *c, CbSlice name, int64_t at, CbSlice dst, int32_t *out) {
-    struct stat st;
+    int64_t size;
     c->budget -= 100;
     if (at < 0) return CB_E_BOUNDS;
-    int fd = open_disk(name, &st);
+    int fd = open_disk(name, &size);
     if (fd < 0) return -fd;
     size_t want = dst.n > INT32_MAX ? INT32_MAX : dst.n, got = 0;
     ssize_t n = 0;
+#ifdef _WIN32
+    if (at >= size) want = 0;
+    if (want && _lseeki64(fd, at, SEEK_SET) < 0) { close(fd); return CB_E_IO; }
+    while (got < want && (n = _read(fd, (uint8_t *)dst.p + got, (unsigned)(want - got))) > 0) got += (size_t)n;
+#else
     while (got < want && ((n = pread(fd, (uint8_t *)dst.p + got, want - got, (off_t)at + (off_t)got)) > 0 || (n < 0 && errno == EINTR)))
         if (n > 0) got += (size_t)n;
+#endif
     close(fd);
     if (n < 0) return CB_E_IO;
     c->budget -= (int64_t)got / 64;
@@ -776,6 +847,12 @@ static int h_disk_read(CbCtx *c, CbSlice name, int64_t at, CbSlice dst, int32_t 
     return 0;
 }
 
+#ifdef _WIN32
+static int put_file(char *path, size_t root, const void *data, size_t n) {
+    (void)root;
+    return cb_game_put(file_root(path), path, data, n) ? CB_E_IO : 0;
+}
+#else
 /* The first `root` characters of the path are there already. */
 static void make_parents(char *path, size_t root) {
     for (char *p = path + root + 1; *p; p++) {
@@ -798,6 +875,8 @@ static int put_file(char *path, size_t root, const void *data, size_t n) {
     if (fclose(f) || put != n || rename(tmp, path)) { unlink(tmp); return CB_E_IO; }
     return 0;
 }
+
+#endif
 
 /* Files written beside the program (file_write_later): copies of what they are to hold, in the order they were asked for.
  * A disk that others keep busy can take tens of milliseconds over a file that takes a third of one otherwise. */
@@ -842,7 +921,12 @@ static int write_name(const char *sub, CbSlice name, CbSlice src, int32_t n, cha
     if (!take_name(name, rel)) return CB_E_BADNAME;
     if (n < 0 || (uint32_t)n > src.n) return CB_E_BOUNDS;
     if (n > 64 * 1024 * 1024) return CB_E_TOOBIG;
+#ifdef _WIN32
+    if (cb_bundle() && strcmp(sub, "data")) return CB_E_NOTALLOWED;
+    snprintf(path, 2048, "%s/%s", sub, rel);
+#else
     snprintf(path, 2048, "%s/%s/%s", prog_dir, sub, rel);
+#endif
     return 0;
 }
 
@@ -902,7 +986,7 @@ static int h_file_remove(CbCtx *c, CbSlice name) {
     char rel[256];
     if (!take_name(name, rel)) return CB_E_BADNAME;
     c->budget -= 100;
-    if (unlink(xfmt_tmp("%s/data/%s", prog_dir, rel))) return errno == ENOENT ? CB_E_NOTFOUND : CB_E_IO;
+    if (remove_file(file_path("data", rel))) return errno == ENOENT ? CB_E_NOTFOUND : CB_E_IO;
     return 0;
 }
 
@@ -922,6 +1006,16 @@ static int h_file_lock(CbCtx *c, CbSlice name, int32_t *out) {
     if (!take_name(name, rel)) return CB_E_BADNAME;
     c->budget -= 100;
     if (held_fd >= 0) { *out = !strcmp(rel, held_name); return 0; }
+#ifdef _WIN32
+    snprintf(path, sizeof path, "data/%s", rel);
+    later_settle();
+    int fd = cb_game_lock(file_root(path), path);
+    if (fd < 0) {
+        *out = 0;
+        if (errno == EAGAIN) return 0;
+        return errno == ENOTSUP ? CB_E_NOTALLOWED : CB_E_IO;
+    }
+#else
     if (snprintf(path, sizeof path, "%s/data/%s", prog_dir, rel) >= (int)sizeof path) return CB_E_BADNAME;
     later_settle();
     make_parents(path, strlen(prog_dir));
@@ -942,6 +1036,7 @@ static int h_file_lock(CbCtx *c, CbSlice name, int32_t *out) {
         if (err == ENOLCK || err == EOPNOTSUPP || err == ENOTSUP || err == ENOSYS) return CB_E_NOTALLOWED;
         return CB_E_IO;
     }
+#endif
     held_fd = fd;
     strcpy(held_name, rel);
     *out = 1;
@@ -1001,56 +1096,99 @@ static int h_source_write(CbCtx *c, CbSlice name, CbSlice src, int32_t n) { retu
 static int h_source_read(CbCtx *c, CbSlice name, CbSlice dst, int32_t *out) {
     char rel[256];
     if (!take_name(name, rel)) return CB_E_BADNAME;
-    return read_into(c, xfmt_tmp("%s/changeable/%s", prog_dir, rel), dst, out);
+    return read_into(c, file_path("changeable", rel), dst, out);
 }
 
 static int h_source_size(CbCtx *c, CbSlice name, int32_t *out) {
     (void)c;
     char rel[256];
     if (!take_name(name, rel)) return CB_E_BADNAME;
-    return size_of_file(xfmt_tmp("%s/changeable/%s", prog_dir, rel), out);
+    return size_of_file(file_path("changeable", rel), out);
 }
 
 static int h_source_remove(CbCtx *c, CbSlice name) {
     if (cb_restoring()) return CB_E_BUSY;
+#ifdef _WIN32
+    if (cb_bundle()) return CB_E_NOTALLOWED;
+#endif
     char rel[256];
     if (!take_name(name, rel)) return CB_E_BADNAME;
     c->budget -= 100;
-    if (unlink(xfmt_tmp("%s/changeable/%s", prog_dir, rel))) return errno == ENOENT ? CB_E_NOTFOUND : CB_E_IO;
+    if (remove_file(file_path("changeable", rel))) return errno == ENOENT ? CB_E_NOTFOUND : CB_E_IO;
     return 0;
 }
 
+#ifdef _WIN32
+static HANDLE apply_process, apply_read, apply_job;
+#else
 static pid_t apply_pid;
-static int apply_fd = -1, apply_state;      /* 0 never asked, 1 under way, 2 applied, 3 refused */
+static int apply_fd = -1;
+#endif
+static int apply_state;      /* 0 never asked, 1 under way, 2 applied, 3 refused */
 static char apply_text[8192];
 static size_t apply_len;
 
 /* takes what the compiler has said so far, and notices when it is done */
 static void apply_poll(void) {
     if (apply_state != 1) return;
+#ifdef _WIN32
+    /* Check for exit first so we do not drop output written during the poll. */
+    DWORD wait = WaitForSingleObject(apply_process, 0);
+#endif
     for (;;) {
         char buf[1024];
+#ifdef _WIN32
+        DWORD n, ready;
+        if (!PeekNamedPipe(apply_read, NULL, 0, NULL, &ready, NULL) || !ready ||
+            !ReadFile(apply_read, buf, sizeof buf, &n, NULL) || !n) break;
+#else
         ssize_t n = read(apply_fd, buf, sizeof buf);
         if (n <= 0) break;
+#endif
         size_t room = sizeof apply_text - 1 - apply_len;
         if ((size_t)n > room) n = (ssize_t)room;
         memcpy(apply_text + apply_len, buf, (size_t)n);
         apply_len += (size_t)n;
         apply_text[apply_len] = 0;
     }
+#ifdef _WIN32
+    if (wait == WAIT_TIMEOUT) return;
+    DWORD code;
+    apply_state = wait == WAIT_OBJECT_0 && GetExitCodeProcess(apply_process, &code) && code == 0 ? 2 : 3;
+    CloseHandle(apply_read);
+    CloseHandle(apply_process);
+    CloseHandle(apply_job);
+#else
     int status = 0;
     if (waitpid(apply_pid, &status, WNOHANG) != apply_pid) return;
     close(apply_fd);
     apply_fd = -1;
     apply_state = WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 2 : 3;
+#endif
 }
 
+#ifndef _WIN32
 extern char **environ;
+#endif
 static int h_source_apply(CbCtx *c) {
     if (cb_restoring()) return CB_E_BUSY;
     apply_poll();
     if (apply_state == 1) return CB_E_BUSY;
     c->budget -= 5000;
+#ifdef _WIN32
+    if (cb_bundle()) return CB_E_NOTALLOWED;
+    HANDLE writer;
+    if (!CreatePipe(&apply_read, &writer, NULL, 0)) return CB_E_IO;
+    const char *argv[] = { self_path(), "--cbang", "apply", prog_dir, "--quick", NULL };
+    apply_job = cb_job();
+    apply_process = apply_job ? cb_spawn(self_path(), argv, NULL, writer, writer, apply_job) : NULL;
+    CloseHandle(writer);
+    if (!apply_process) {
+        CloseHandle(apply_read);
+        if (apply_job) CloseHandle(apply_job);
+        return CB_E_IO;
+    }
+#else
     int fds[2];
     if (pipe(fds)) return CB_E_IO;
     fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL, 0) | O_NONBLOCK);
@@ -1066,6 +1204,7 @@ static int h_source_apply(CbCtx *c) {
     close(fds[1]);
     if (rc) { close(fds[0]); return CB_E_IO; }
     apply_fd = fds[0];
+#endif
     apply_len = 0;
     apply_text[0] = 0;
     apply_state = 1;
@@ -1089,7 +1228,7 @@ static int h_asset_read(CbCtx *c, CbSlice name, CbSlice dst, int32_t *out) {
     if (!take_name(name, rel)) return CB_E_BADNAME;
     const Asset *a = cb_manifest_find(assets, rel);
     if (!a) return CB_E_NOTFOUND;
-    return read_into(c, xfmt_tmp("%s/binary/assets/%s", prog_dir, a->hash), dst, out);
+    return read_into(c, file_path("binary/assets", a->hash), dst, out);
 }
 
 static int h_asset_size(CbCtx *c, CbSlice name, int32_t *out) {
