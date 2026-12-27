@@ -160,7 +160,9 @@ static void lex(void) {
             if (!strncmp(q, "pragma", 6)) {
                 q += 6;
                 while (q < e && *q == ' ') q++;
-                if (!strncmp(q, "weak ", 5)) {
+                if (!strncmp(q, CF_NEON, sizeof CF_NEON - 1)) u->neon = 1;
+                else if (!strncmp(q, CF_CHAR, sizeof CF_CHAR - 1)) u->unsigned_char = q[sizeof CF_CHAR - 1] == '1';
+                else if (!strncmp(q, "weak ", 5)) {
                     q += 5;
                     while (q < e && *q == ' ') q++;
                     const char *w = q;
@@ -302,7 +304,7 @@ static int ty_const(const CTy *t) { while (t->kind == K_ARRAY) t = t->base; retu
 
 static const char *kind_words[] = { "?", "void", "bool", "char", "signed char", "unsigned char", "short", "unsigned short", "int", "unsigned", "long",
     "unsigned long", "long long", "unsigned long long", "__int128", "unsigned __int128", "enum", "float", "double", "long double", "_Float16", "__bf16", "_Float128",
-    "_Complex", "*", "[]", "()", "struct", "union", "vector", "va_list" };
+    "__mfp8", "_Complex", "*", "[]", "()", "struct", "union", "vector", "va_list" };
 const char *cf_type(const CTy *t) {
     const char *q = t->qual & Q_CONST ? "const " : "";
     if (is_rec(t) || t->kind == K_ENUM) {
@@ -324,7 +326,7 @@ const char *cf_type(const CTy *t) {
 int cf_alignof(CTy *t);
 static int nat_align(CTy *t) {
     switch (t->kind) {
-    case K_VOID: case K_FUNC: case K_BOOL: case K_CHAR: case K_SCHAR: case K_UCHAR: return 1;
+    case K_VOID: case K_FUNC: case K_BOOL: case K_CHAR: case K_SCHAR: case K_UCHAR: case K_MFP8: return 1;
     case K_SHORT: case K_USHORT: case K_F16: case K_BF16: return 2;
     case K_INT: case K_UINT: case K_FLOAT: return 4;
     case K_LONG: case K_ULONG: case K_LLONG: case K_ULLONG: case K_DOUBLE: case K_PTR: return 8;
@@ -345,7 +347,7 @@ int64_t cf_sizeof(CTy *t) {
     int64_t n;
     switch (t->kind) {
     case K_VOID: case K_FUNC: return 1;
-    case K_BOOL: case K_CHAR: case K_SCHAR: case K_UCHAR: return 1;
+    case K_BOOL: case K_CHAR: case K_SCHAR: case K_UCHAR: case K_MFP8: return 1;
     case K_SHORT: case K_USHORT: case K_F16: case K_BF16: return 2;
     case K_INT: case K_UINT: case K_FLOAT: return 4;
     case K_LONG: case K_ULONG: case K_LLONG: case K_ULLONG: case K_DOUBLE: case K_PTR: return 8;
@@ -449,7 +451,7 @@ static CTy *arith(CTy *a, CTy *b) {
 }
 static int is_unsigned(CTy *t) {
     if (t->kind == K_ENUM) return t->tag && t->tag->ety ? is_unsigned(t->tag->ety) : 1;
-    if (t->kind == K_CHAR) return CHAR_MIN == 0;
+    if (t->kind == K_CHAR) return u->unsigned_char;
     return t->kind == K_BOOL || t->kind == K_UCHAR || t->kind == K_USHORT || t->kind == K_UINT || t->kind == K_ULONG || t->kind == K_ULLONG || t->kind == K_UINT128 || t->kind == K_PTR;
 }
 static int64_t fit(int64_t v, CTy *t) {
@@ -505,7 +507,7 @@ static CSym *declare(CId *id, int kind, int st, CTy *ty, int tok) {
 }
 
 /* ---------- attributes ---------- */
-typedef struct { int packed, align, vec, weak, ctor, noreturn, constructor; CId *alias; int seen; CId *mode;     int room;               /* `cb_room(n)`: one more than n */
+typedef struct { int packed, align, vec, lanes, weak, ctor, noreturn, constructor; CId *alias; int seen; CId *mode;     int room;               /* `cb_room(n)`: one more than n */
 } Attr;
 static CEx *cond_expr(void);
 static CEx *expr(void);
@@ -555,7 +557,8 @@ static void attributes(Attr *at) {
                 expect(')');
                 continue;
             }
-            else if (is_id("vector_size") && is_at(P + 1, '(')) {
+            else if ((is_id("vector_size") || is_id("neon_vector_type") || is_id("neon_polyvector_type")) && is_at(P + 1, '(')) {
+                at->lanes = !is_id("vector_size");    /* clang's NEON attributes count elements, not bytes */
                 P += 2;
                 at->vec = (int)const_int(cond_expr(), "a vector's size");
                 expect(')');
@@ -590,7 +593,7 @@ static CTy *apply_attr(CTy *t, const Attr *at) {
     if (at->vec) {
         CTy *v = mk(K_VECTOR, no_qual(t));
         int64_t e = cf_sizeof(t);
-        v->len = e > 0 ? at->vec / e : -1;
+        v->len = at->lanes ? at->vec : e > 0 ? at->vec / e : -1;
         t = v;
     }
     if (at->align) {
@@ -1384,7 +1387,7 @@ static CEx *primary(void) {
         if (k->p[0] == '\'') {
             int n = 0;
             while (s < k->p + k->n - 1) { v = v << 8 | (char_at(&s) & 255); n++; }
-            v = n == 1 ? (int64_t)(char)v : (int64_t)(int)v;
+            v = n == 1 ? fit(v, B(K_CHAR)) : (int64_t)(int)v;
         } else utf8_next(&s, &v);
         P++;
         return num(v, t, t0);
@@ -2668,6 +2671,63 @@ CEx *cf_value(const char *text) {
 CId *cf_id(const char *s) { return intern(cf_fmt("%s", s), (int)strlen(s)); }
 CTy *cf_bytes(int64_t n) { CTy *t = mk(K_ARRAY, B(K_UCHAR)); t->len = n; return t; }
 
+#ifdef __aarch64__
+/* GCC's arm_neon.h has a pragma that declares the groups of vectors
+ * without putting them in the preprocessed C. clang writes the structs. */
+static void arm_group(const char *name, CTy *v, int count) {
+    CTag *g = new_tag(K_STRUCT, NULL, 0);
+    g->complete = g->sys = 1;
+    g->tydef = declare(cf_id(name), S_TYPEDEF, ST_TYPEDEF, tag_type(g), 0);
+    CTy *a = mk(K_ARRAY, v);
+    a->len = count;
+    CField f = { .name = cf_id("val"), .ty = a, .width = -1 };
+    PUSH(g->f, g->nf, f);
+    g->index = u->ntags;
+    PUSH(u->tags, u->ntags, g);
+}
+
+/* glibc's math.h declares vector functions even for a file that only uses
+ * ordinary arithmetic. gcc knows these NEON types without a typedef. The
+ * SVE types have no size and only occur in prototypes here. */
+static void arm_types(void) {
+    declare(cf_id("__SVFloat32_t"), S_TYPEDEF, ST_TYPEDEF, B(K_UNK), 0);
+    declare(cf_id("__SVFloat64_t"), S_TYPEDEF, ST_TYPEDEF, B(K_UNK), 0);
+    declare(cf_id("__SVBool_t"), S_TYPEDEF, ST_TYPEDEF, B(K_UNK), 0);
+    declare(cf_id("__fp16"), S_TYPEDEF, ST_TYPEDEF, B(K_F16), 0);
+    declare(cf_id("__mfp8"), S_TYPEDEF, ST_TYPEDEF, B(K_MFP8), 0);
+
+    if (!u->neon) {
+        CTy *f = mk(K_VECTOR, B(K_FLOAT)), *d = mk(K_VECTOR, B(K_DOUBLE));
+        f->len = 4;
+        d->len = 2;
+        declare(cf_id("__Float32x4_t"), S_TYPEDEF, ST_TYPEDEF, f, 0);
+        declare(cf_id("__Float64x2_t"), S_TYPEDEF, ST_TYPEDEF, d, 0);
+        return;
+    }
+    static const struct { const char *name; int kind; const char *mode; } types[] = {
+        { "Int8", K_SCHAR, "qi" }, { "Int16", K_SHORT, "hi" }, { "Int32", K_INT, "si" }, { "Int64", K_LONG, "di" },
+        { "Uint8", K_UCHAR }, { "Uint16", K_USHORT }, { "Uint32", K_UINT }, { "Uint64", K_ULONG },
+        { "Float16", K_F16, "hf" }, { "Float32", K_FLOAT, "sf" }, { "Float64", K_DOUBLE, "df" }, { "Bfloat16", K_BF16, "bf" },
+        { "Poly8", K_UCHAR }, { "Poly16", K_USHORT }, { "Poly64", K_ULONG }, { "Mfloat8", K_MFP8 }
+    };
+    declare(cf_id("__Poly128_t"), S_TYPEDEF, ST_TYPEDEF, B(K_UINT128), 0);
+    for (size_t i = 0; i < sizeof types / sizeof *types; i++) {
+        const char *name = types[i].name;
+        CTy *base = B(types[i].kind);
+        if (types[i].mode) declare(cf_id(cf_fmt("__builtin_aarch64_simd_%s", types[i].mode)), S_TYPEDEF, ST_TYPEDEF, base, 0);
+        if (*name == 'P') declare(cf_id(cf_fmt("__%s_t", name)), S_TYPEDEF, ST_TYPEDEF, base, 0);
+        for (int bytes = 8; bytes <= 16; bytes += 8) {
+            int lanes = bytes / cf_sizeof(base);
+            CTy *v = mk(K_VECTOR, base);
+            v->len = lanes;
+            declare(cf_id(cf_fmt("__%sx%d_t", name, lanes)), S_TYPEDEF, ST_TYPEDEF, v, 0);
+            for (int count = 2; count <= 4; count++)
+                arm_group(cf_fmt("%c%sx%dx%d_t", tolower(*name), name + 1, lanes, count), v, count);
+        }
+    }
+}
+#endif
+
 CUnit *cf_parse(const char *path, const char *src, size_t n, void (*done)(CUnit *u, CTag *g)) {
     tag_done = done;
     /* one process reads many files: nothing of the last one may be known here, not even half a function an error ended it in */
@@ -2683,6 +2743,7 @@ CUnit *cf_parse(const char *path, const char *src, size_t n, void (*done)(CUnit 
     for (size_t i = 0; i < sizeof kws / sizeof *kws; i++) intern(kws[i].s, (int)strlen(kws[i].s))->kw = kws[i].kw;
     for (int i = 0; i <= K_VALIST; i++) ty_basic[i].kind = (uint8_t)i;
     u = NEW(CUnit);
+    u->unsigned_char = CHAR_MIN == 0;
     u->path = path;
     u->src = src;
     u->n = n;
@@ -2690,6 +2751,9 @@ CUnit *cf_parse(const char *path, const char *src, size_t n, void (*done)(CUnit 
     lex();
     P = 0;
     if (setjmp(fail)) return u;
+#ifdef __aarch64__
+    arm_types();
+#endif
     (void)cur_member;
     while (T[P].kind != CT_EOF) {
         if (accept(';')) continue;

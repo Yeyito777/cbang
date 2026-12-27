@@ -132,10 +132,21 @@ endif
 # unloaded one used to be.
 # It builds its own copy, build/cbang-san, and leaves ./cbang alone.
 SAN = -fsanitize=address,undefined -fno-sanitize-recover=undefined
+# With Clang's ASan the fallback stack slots for escaping locals are
+# dynamic by default. Give them fixed places so -fstack-usage counts
+# them at every recursive call, even with use-after-return checks on.
+SAN_CLANG = $(shell $(CC) -dM -E -x c /dev/null | grep -q ' __clang__ ' && echo yes)
+SAN_STACK = $(if $(SAN_CLANG),-mllvm -asan-stack-dynamic-alloca=0)
+ifeq ($(UNAME_S),Linux)
+# Libraries with C files require a definition for every symbol at link
+# time. Link them and the holder to the same shared ASan runtime.
+SAN += $(if $(SAN_CLANG),-shared-libasan)
+SAN_ENV = $(if $(SAN_CLANG),LD_LIBRARY_PATH="$(shell $(CC) --print-runtime-dir)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}")
+endif
 test-sanitize: build/rt_h.c
 	rm -f build/cbang-san
 	$(MAKE) BIN=build/cbang-san CFLAGS="-O1 -g $(SAN) -fno-omit-frame-pointer -std=gnu11"
-	CBANG=$(CURDIR)/build/cbang-san CBANG_CC="$(CC) $(SAN) -g" ASAN_OPTIONS=detect_leaks=0:report_globals=0 sh tests/run.sh
+	$(SAN_ENV) CBANG=$(CURDIR)/build/cbang-san CBANG_CC="$(CC) $(SAN) $(SAN_STACK) -g" ASAN_OPTIONS=detect_leaks=0:report_globals=0 sh tests/run.sh
 	rm -rf build/cbang-san build/cbang-san.dSYM
 
 clean:

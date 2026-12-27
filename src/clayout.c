@@ -23,7 +23,8 @@ static const char *sig_end(const char *s) {     /* behind the signature that sta
         case '[': while (*s != ']') s++; s++; continue;
         case 'c': s++; continue;
         case 'V': while (*s != ':') s++; s++; continue;
-        case 'v': case 'b': case 'L': case '?': case '.': return s + 1;
+        case 'b': return s + (s[1] == '2' ? 2 : 1);    /* bool, or __bf16 */
+        case 'v': case 'L': case '?': case '.': return s + 1;
         case 'i': case 'u': case 'f': s++; while (*s >= '0' && *s <= '9') s++; return s;
         case '(': { int d = 0; do { if (*s == '(') d++; if (*s == ')') d--; s++; } while (d && *s); return s; }
         case 'e': case 'S': case '{': while (*s && *s != '}') s++; return *s ? s + 1 : s;
@@ -157,7 +158,8 @@ static void sig_size(LProg *p, const char *s, int64_t *size, int *align) {
     *size = 1;
     *align = 1;
     switch (*s) {
-    case 'v': case 'b': case '(': case '?': return;
+    case 'b': if (s[1] == '2') *size = *align = 2; return;
+    case 'v': case '(': case '?': return;
     case 'i': case 'u': case 'f': *size = *align = atoi(s + 1); return;
     case '*': *size = *align = 8; return;
     case 'L': *size = sizeof(va_list); *align = 8; return;
@@ -444,6 +446,7 @@ static int same_sig(LProg *now, LProg *was, const char *n, const char *o) {
     if (is_num(*n) && is_num(*o)) return atoi(n + 1) == atoi(o + 1);        /* signedness aside, and an enum is its number */
     if (*n != *o) return 0;
     switch (*n) {
+    case 'b': return (n[1] == '2') == (o[1] == '2');
     case '*': return same_target(now, was, n + 1, o + 1);
     case '[': return atoll(n + 1) == atoll(o + 1) && same_sig(now, was, strchr(n, ']') + 1, strchr(o, ']') + 1);
     case 'c': return same_sig(now, was, n + 1, o + 1);
@@ -482,10 +485,10 @@ static int same_sig(LProg *now, LProg *was, const char *n, const char *o) {
 static const char *say(const char *s) {        /* a signature for people */
     switch (*s) {
     case 'v': return "void";
-    case 'b': return "bool";
+    case 'b': return s[1] == '2' ? "__bf16" : "bool";
     case 'i': return s[1] == '1' && s[2] != '6' ? "char" : s[1] == '2' ? "short" : s[1] == '4' ? "int" : s[1] == '8' ? "long" : "__int128";
     case 'u': return s[1] == '1' && s[2] != '6' ? "unsigned char" : s[1] == '2' ? "unsigned short" : s[1] == '4' ? "unsigned" : s[1] == '8' ? "unsigned long" : "unsigned __int128";
-    case 'f': return s[1] == '4' ? "float" : s[1] == '8' ? "double" : s[1] == '2' ? "_Float16" : "long double";
+    case 'f': return s[1] == '4' ? "float" : s[1] == '8' ? "double" : s[1] == '2' ? "_Float16" : s[1] == '1' && s[2] != '6' ? "__mfp8" : "long double";
     case '*': return s[1] == '(' ? "a function pointer" : xfmt("%s *", say(s + 1));
     case '[': return xfmt("%s[%lld]", say(strchr(s, ']') + 1), atoll(s + 1));
     case 'e': return xfmt("enum %s", base_name(key_in(s)));

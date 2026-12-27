@@ -30,7 +30,7 @@ extern const unsigned char cb_rt_h[];
 extern const unsigned int cb_rt_h_len;
 
 /* raised with every change of what cfront.c, cfemit.c or clayout.c write */
-#define CF_VERSION "cf14"
+#define CF_VERSION "cf15"
 #define STATE "# " CF_VERSION "\n"
 
 typedef struct { const char *path; uint64_t hash; } Src;        /* path: within changeable/ */
@@ -67,6 +67,7 @@ struct CfBuild {
     FlagLine *fl; int nfl, flags_read;
     const char *cache, *tmp;
     Buf files;              /* of a build for one run: `s STAMP PATH` for each file outside the program that is in it */
+    const char *gen_flags;  /* the same arithmetic and loop options as for a C! file without headers */
 };
 
 static Loc nowhere;
@@ -446,14 +447,14 @@ static const char *pp_path(const CfBuild *b, const Unit *u) { return xfmt("%s/%s
 
 static const char *gen_path(const CfBuild *b, const Unit *u) { return xfmt("%s/%s.gen.c", b->tmp, hex(fnv1a(u->path, strlen(u->path), FNV_SEED))); }
 static int preprocess(CfBuild *b, Unit *u, int i) {
+    const char *cc = xfmt("%s -E -D__CBANG__=1 -include '%s/cbang_char.h'", cc_name(), b->cache);
     if (u->gen) {
         const char *slash = strrchr(u->path, '/'), *src = gen_path(b, u);
         if (write_file(src, u->gen, strlen(u->gen))) return -1;
-        return sh(xfmt("cd '%s' && %s -E -D__CBANG__=1 -iquote '%.*s' %s -isystem '%s' '%s' -o '%s' 2> '%s/%d.err'", b->dir, cc_name(), slash ? (int)(slash - u->path) : 1, slash ? u->path : ".",
+        return sh(xfmt("cd '%s' && %s -iquote '%.*s' %s -isystem '%s' '%s' -o '%s' 2> '%s/%d.err'", b->dir, cc, slash ? (int)(slash - u->path) : 1, slash ? u->path : ".",
                        u->flags, b->cache, src, pp_path(b, u), b->tmp, i));
     }
-    if (!sh(xfmt("cd '%s' && %s -E -D__CBANG__=1 %s '%s' -o '%s' 2> '%s/%d.err'", b->dir, cc_name(), u->flags, u->path, pp_path(b, u), b->tmp, i))) return 0;
-    return -1;
+    return sh(xfmt("cd '%s' && %s %s '%s' -o '%s' 2> '%s/%d.err'", b->dir, cc, u->flags, u->path, pp_path(b, u), b->tmp, i));
 }
 
 static struct timespec clock_of_files(void) {
@@ -553,14 +554,12 @@ static const char *cg_flags(const char *flags) {        /* without what the prep
     return f.p;
 }
 
-/* -falign-functions: which cache line a hot loop shares with what is chance otherwise, and chance is worth 3 % either way */
-#define CG "-w -fPIC -fno-semantic-interposition -ftls-model=initial-exec -falign-functions=64 -x cpp-output"
+/* Clang still expands names like linux in preprocessed input without -undef.
+ * -falign-functions: which cache line a hot loop shares with what is chance otherwise, and chance is worth 3 % either way */
+#define CG "-w -fPIC -fno-semantic-interposition -ftls-model=initial-exec -falign-functions=64 -x cpp-output -undef"
 
 /* rt.h says why. Not a flag: other compilers refuse one they do not know, and pass over this. For clang see cb_cc_no_crc. */
 #define NO_CRC "#pragma GCC optimize (\"no-optimize-crc\")\n"
-
-/* what C!'s arithmetic and memory need besides (compile.c) */
-#define CG_GEN " -fwrapv -fno-strict-aliasing -fno-math-errno -fstack-usage"
 
 /* What a file beside the program defines is there to be used, also where a header calls it weak.
    Only what it calls weak itself where it defines it gives way to the program's (`B` in its plan). */
@@ -594,12 +593,13 @@ static void not_weak(const char *o, const char *plan) {
 static void not_weak(const char *o, const char *plan) { (void)o; (void)plan; }
 #endif
 
+static const char *more_flags(const CfBuild *b, const Unit *u) { return u->gen ? b->gen_flags : cb_cc_no_crc(cc_name()); }
 static int compile(CfBuild *b, const Unit *u, int i, const char *text, const char *o) {
     char *c = xfmt("%s/%d.c", b->tmp, i), *tmp = xfmt("%s/%d.o", b->tmp, i);
-    if (u->gen) text = xfmt("%s\nstatic __attribute__((used)) void cbang_unit(void) { }\n", text);     /* clang says nothing of the stack in a file without functions */
     text = xfmt(NO_CRC "%s", text);
+    if (u->gen) text = xfmt("%s\nstatic __attribute__((used)) void cbang_unit(void) { }\n", text);     /* clang says nothing of the stack in a file without functions */
     if (write_file(c, text, strlen(text))) { fail(b, i, xfmt("cannot write %s", c)); return 1; }
-    if (sh(xfmt("%s %s " CG "%s%s -c '%s' -o '%s' 2> '%s/%d.err'", cc_name(), cg_flags(u->flags), u->gen ? CG_GEN : "", cb_cc_no_crc(cc_name()), c, tmp, b->tmp, i))) return 1;
+    if (sh(xfmt("%s %s " CG "%s -c '%s' -o '%s' 2> '%s/%d.err'", cc_name(), cg_flags(u->flags), more_flags(b, u), c, tmp, b->tmp, i))) return 1;
     if (!getenv("CBANG_KEEP_C")) unlink(c);
     if (u->gen && o == u->code_o && rename(xfmt("%s/%d.su", b->tmp, i), u->su)) { fail(b, i, xfmt("cannot write %s", u->su)); return 1; }
     if (u->extra) not_weak(tmp, xfmt("\n%s", u->plan));
@@ -668,7 +668,7 @@ static void plan_unit(CfBuild *b, Unit *u) {
     u->mem_plan = mem.p;
     uint64_t h = fnv1a(&u->pp, sizeof u->pp, unit_key(b, u));
     h = fnv1a(NO_CRC CG, strlen(NO_CRC CG), fnv1a(code.p, code.n, h));
-    h = fnv1a(cb_cc_no_crc(cc_name()), strlen(cb_cc_no_crc(cc_name())), h);
+    h = fnv1a(more_flags(b, u), strlen(more_flags(b, u)), h);
     u->code_o = xfmt("%s/%s.o", b->cache, hex(h));
     u->su = u->gen ? xfmt("%s/%s.su", b->cache, hex(h)) : NULL;
     u->need_code = !file_exists(u->code_o) || (u->su && !file_exists(u->su));
@@ -739,7 +739,12 @@ static char *stubs(CfBuild *b, const char *code, const char *from, LProg *was) {
     }
     buf_printf(&s, "\t.globl cb_cfiles\n\t.type cb_cfiles, %%object\n\t.size cb_cfiles, %d\ncb_cfiles:\n\t.quad %d, .Lcode, .Lfrom, %d, .Lslots, %d, .Limages, %d, .Lctors, %d, .Llibs, %d, .Lown, cb_export_env, %d, .Lcarry\n",
                (int)sizeof(CbCFiles), CB_CFILES, slots, images, ctors, p->nlibs, own, p->ncarry);
-    if (b->nextra) buf_puts(&s, "\t.globl cbang_main\n\t.type cbang_main, %object\n\t.size cbang_main, 8\ncbang_main:\n\t.quad main\n");
+    if (b->nextra) {
+        const LFunc *m = nmap_get(&p->fmap, "main");
+        int args = 0;
+        for (const char *q = m->sig; *q; q++) if (*q == '|' && q[1] != '?') args++;
+        buf_printf(&s, "\t.globl cbang_main\n\t.type cbang_main, %%object\n\t.size cbang_main, 16\ncbang_main:\n\t.quad main, %d\n", args);
+    }
     buf_printf(&s, "\t.globl cb_code_id\n\t.type cb_code_id, %%object\n\t.size cb_code_id, 17\ncb_code_id:\n.Lcode:\t.asciz \"%s\"\n.Lfrom:\t.asciz \"%s\"\n\t.section .note.GNU-stack, \"\", %%progbits\n", code, from ? from : "");
     return s.p;
 }
@@ -892,6 +897,17 @@ static int job_names(CfBuild *b, int i) {
     u->pp = 1;
     return write_dep(b, u, text, n, NULL, i) || write_file(kept_text(b, u), text, n);
 }
+/* A changed header compiles everything including it again, so leave it
+ * alone when its contents are the same. */
+static int cache_header(const char *path, const char *text, size_t len) {
+    size_t n;
+    char *was = read_file(path, &n);
+    int same = was && n == len && !memcmp(was, text, n);
+    free(was);
+    if (!same && write_file(path, text, len)) { diag(nowhere, "cannot write %s", path); return -1; }
+    return 0;
+}
+
 static int make_cache(CfBuild *b, const char *bin) {
     char root[4096];
     mkdir(bin, 0755);
@@ -900,11 +916,10 @@ static int make_cache(CfBuild *b, const char *bin) {
     mkdir(b->cache, 0755);
     b->tmp = xfmt("%s/.tmp%s", b->cache, process_name());
     if (mkdir(b->tmp, 0700) && errno != EEXIST) { diag(nowhere, "cannot write into %s", b->cache); return -1; }
-    size_t n;           /* for what cfb_add gives; as it was, if it is the same: everything that includes it is compiled again otherwise */
-    char *rt = xfmt("%s/cbang_rt.h", b->cache), *was = read_file(rt, &n);
-    if ((!was || n != cb_rt_h_len || memcmp(was, cb_rt_h, n)) && write_file(rt, (const char *)cb_rt_h, cb_rt_h_len)) { diag(nowhere, "cannot write %s", rt); return -1; }
-    free(was);
-    return 0;
+    /* Ask the preprocessor for each file: c.flags may change char's sign. */
+    static const char probe[] = "#ifdef __CHAR_UNSIGNED__\n#pragma " CF_CHAR "1\n#else\n#pragma " CF_CHAR "0\n#endif\n";
+    if (cache_header(xfmt("%s/cbang_char.h", b->cache), probe, sizeof probe - 1)) return -1;
+    return cache_header(xfmt("%s/cbang_rt.h", b->cache), (const char *)cb_rt_h, cb_rt_h_len);
 }
 int cfb_names(CfBuild *b, const char *bin, int n, const char *const *paths, char **texts, int jobs) {
     if (read_flags(b) || make_cache(b, bin)) return -1;
@@ -970,6 +985,7 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
     char root[4096];
     if (!realpath(bin, root)) { diag(nowhere, "cannot find %s", bin); return -1; }
     if (make_cache(b, bin)) return -1;
+    b->gen_flags = xfmt(CB_GEN_FLAGS "%s", cb_cc_no_crc(cc_name()));
     int bad = -1;
 
     /* read what changed */

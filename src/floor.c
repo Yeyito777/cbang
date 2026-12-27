@@ -105,6 +105,7 @@ static void stop_display_link(void);
 #ifdef CB_SDL
 static int vsync_on;
 #ifndef __APPLE__
+static int copy_rest;                   /* the SDL renderer need not present just to hear the refresh */
 static int link_on;                     /* a thread of its own hears the display's refreshes (Linux); presenting then never paces */
 #endif
 #endif
@@ -1485,6 +1486,13 @@ static void step_forward(int focus) {
 
 #ifdef CB_SDL
 static void window_asks(const Asks *a);
+
+static void open_window(int hidden) {
+    if (!hidden) SDL_ShowWindow(win);
+    SDL_PumpEvents();
+    window_at = mono_ms();
+    if (boot_tell > 0) fprintf(stderr, "cbang: window open %.0f ms after start\n", window_at - started_ms);
+}
 #endif
 
 int floor_init(RunOpts *o, const char *title) {
@@ -1559,26 +1567,18 @@ int floor_init(RunOpts *o, const char *title) {
     if (class) unsetenv("SDL_VIDEO_X11_WMCLASS"), unsetenv("SDL_VIDEO_WAYLAND_WMCLASS");        /* not for the programs it starts */
     SDL_SysWMinfo wm;
     SDL_VERSION(&wm.version);
-    int have_wm = SDL_GetWindowWMInfo(win, &wm) == SDL_TRUE;
+    int have_wm = SDL_GetWindowWMInfo(win, &wm) == SDL_TRUE, x11 = 0;
 #ifdef CB_X11
     if (have_wm && wm.subsystem == SDL_SYSWM_X11) {
-        window_number = (int32_t)wm.info.x11.window;
+        x11 = 1;
         /* sdl2-compat has SDL 3 wait for the window manager after each change, in steps of 10 ms, two of them when it is shown */
         SDL_SetHint("SDL_VIDEO_SYNC_WINDOW_OPERATIONS", "0");
-        if (comma) {
-            CbSlice instance = { (void *)o->class, (uint32_t)(comma - o->class) }, kind = { (void *)class, (uint32_t)strlen(class) };
-            if (!f_window_class(NULL, instance, kind)) window_asks(&asks), asks.what = 0;
-        }
-        desk_start(1, wm.info.x11.window);      /* before it is on the screen: it hears from the first whether it can be seen */
     }
 #endif
 #ifdef __APPLE__
     if (have_wm && wm.subsystem == SDL_SYSWM_COCOA) dress_nswindow((id)wm.info.cocoa.window, o->bare, fbw * fbscale, fbh * fbscale);
 #endif
-    if (!hidden) SDL_ShowWindow(win);
-    SDL_PumpEvents();                   /* on the screen now, before the GPU is set up */
-    window_at = mono_ms();
-    if (boot_tell > 0) fprintf(stderr, "cbang: window open %.0f ms after start\n", window_at - started_ms);
+    if (!x11) open_window(hidden);
     const char *novsync = getenv("CBANG_VSYNC");
     int want_pacing = !(novsync && !strcmp(novsync, "0"));
 #ifdef __APPLE__
@@ -1634,6 +1634,20 @@ int floor_init(RunOpts *o, const char *title) {
         if (!tex) { fprintf(stderr, "cbang: SDL: %s\n", SDL_GetError()); return -1; }
         cur_tex = tex;
     }
+#ifdef CB_X11
+    if (x11) {
+        /* SDL_CreateRenderer can replace the X window. Give only the final one its
+         * class and property listener, before the window manager sees it. */
+        if (!direct && !SDL_GetWindowWMInfo(win, &wm)) { fprintf(stderr, "cbang: SDL: %s\n", SDL_GetError()); return -1; }
+        window_number = (int32_t)wm.info.x11.window;
+        if (comma) {
+            CbSlice instance = { (void *)o->class, (uint32_t)(comma - o->class) }, kind = { (void *)class, (uint32_t)strlen(class) };
+            if (!f_window_class(NULL, instance, kind)) window_asks(&asks), asks.what = 0;
+        }
+        desk_start(1, wm.info.x11.window);      /* before it is on the screen: it hears from the first whether it can be seen */
+        open_window(hidden);
+    }
+#endif
     shown_fb = calloc((size_t)fbw * (size_t)fbh, sizeof *shown_fb);
     if (!shown_fb) return -1;
 #ifdef __APPLE__
@@ -2034,6 +2048,11 @@ void floor_link_rest(int on) {
     if (display_link && on) CVDisplayLinkStop(display_link);
     else if (display_link) CVDisplayLinkStart(display_link);
 #pragma clang diagnostic pop
+#else
+    if (!direct) {
+        __atomic_store_n(&copy_rest, on, __ATOMIC_RELEASE);
+        if (!on) floor_wake();
+    }
 #endif
 #ifdef CB_DRMLINK
     pthread_mutex_lock(&vb_mu);
@@ -2342,7 +2361,8 @@ static void show_again(void) {
 #if defined(__linux__) && defined(CB_NATIVE_GPU)
 /* Refresh the timer even when a paused game keeps the same canvas. */
 void floor_movie_redraw(void) {
-    if (direct) show_again();
+    show_again();
+    if (!direct) floor_wake();
 }
 #endif
 
@@ -2890,6 +2910,9 @@ static int wait_event(SDL_Event *ev, int ms) {
 void floor_window_loop(int *quit) {
 #ifdef CB_SDL
     double holdoff = 0, checked = 0, stalled = 0;
+#ifndef CB_DISPLAYLINK
+    int retry = 0;
+#endif
     int have_capture = 0, have_cursor = 1, have_shown = !(SDL_GetWindowFlags(win) & SDL_WINDOW_HIDDEN), boot_logical = 0;
     pthread_t present_thread;
     int presenting = direct && pthread_create(&present_thread, NULL, present_main, quit) == 0;
@@ -2910,7 +2933,8 @@ void floor_window_loop(int *quit) {
 #ifdef CB_DISPLAYLINK
         int got = wait_event(&ev, veiled ? 20 : __atomic_load_n(&event_wait, __ATOMIC_RELAXED));
 #else
-        int got = direct ? wait_event(&ev, __atomic_load_n(&event_wait, __ATOMIC_RELAXED)) : SDL_PollEvent(&ev);
+        int resting = !direct && !retry && __atomic_load_n(&copy_rest, __ATOMIC_ACQUIRE);
+        int got = direct || resting ? wait_event(&ev, __atomic_load_n(&event_wait, __ATOMIC_RELAXED)) : SDL_PollEvent(&ev);
 #endif
         double busy0 = wall_ms();
         while (got) {
@@ -2992,10 +3016,13 @@ void floor_window_loop(int *quit) {
 #ifdef CB_DISPLAYLINK
         int want = dirty;               /* nothing new, nothing to show */
 #else
-        int want = 1;                   /* presenting is also how we learn the display refreshed */
+        int want = dirty || !resting;   /* presenting is also how we learn the display refreshed */
 #endif
         if (want) {
             double p0 = wall_ms();
+#ifndef CB_DISPLAYLINK
+            retry = visible && p0 < holdoff;    /* even if the program sleeps before we can show this picture */
+#endif
             if (p0 < holdoff || !visible) {
                 pthread_mutex_lock(&stats_mu);
                 skipped_presents++;
@@ -3040,7 +3067,7 @@ void floor_window_loop(int *quit) {
         }
 #ifndef CB_DISPLAYLINK
         if (presented && vsync_on) vblank_signal(1, 0, mono_ns());
-        if (wall_ms() - busy0 < 2) SDL_Delay(presented ? 2 : 8);    /* presenting did not wait: do not spin */
+        if (!resting && wall_ms() - busy0 < 2) SDL_Delay(presented ? 2 : 8);    /* presenting did not wait: do not spin */
 #else
         (void)presented;
 #endif

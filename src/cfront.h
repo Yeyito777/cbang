@@ -13,6 +13,8 @@ typedef struct CEx CEx;
 typedef struct CDecl CDecl;
 
 /* ---------- tokens ---------- */
+#define CF_NEON "GCC aarch64 \"arm_neon.h\""
+#define CF_CHAR "cbang unsigned_char "
 enum { CT_EOF, CT_ID, CT_NUM, CT_CHR, CT_STR, CT_P };
 typedef struct {
     const char *p;          /* in the source text; what lies between two tokens is copied as it is */
@@ -40,7 +42,7 @@ struct CId {
 
 /* ---------- types ---------- */
 enum { K_UNK, K_VOID, K_BOOL, K_CHAR, K_SCHAR, K_UCHAR, K_SHORT, K_USHORT, K_INT, K_UINT, K_LONG, K_ULONG, K_LLONG, K_ULLONG,
-       K_INT128, K_UINT128, K_ENUM, K_FLOAT, K_DOUBLE, K_LDOUBLE, K_F16, K_BF16, K_F128, K_COMPLEX, K_PTR, K_ARRAY, K_FUNC, K_STRUCT, K_UNION, K_VECTOR, K_VALIST };
+       K_INT128, K_UINT128, K_ENUM, K_FLOAT, K_DOUBLE, K_LDOUBLE, K_F16, K_BF16, K_F128, K_MFP8, K_COMPLEX, K_PTR, K_ARRAY, K_FUNC, K_STRUCT, K_UNION, K_VECTOR, K_VALIST };
 enum { Q_CONST = 1, Q_VOLATILE = 2, Q_ATOMIC = 4 };
 struct CTy {
     uint8_t kind, qual, vararg, oldstyle;
@@ -193,6 +195,8 @@ typedef struct {
     int *dtors; int ndtors;         /* tokens of `destructor` */
     CPlace *places; int nplaces;    /* in lists for structs that were laid out by hand */
     CSym **syms; int nsyms;         /* all of the file's scope */
+    int neon;                       /* GCC's pragma declared the NEON tuples */
+    int unsigned_char;              /* plain char in this translation unit */
     int nerr;
     char err[512];
 } CUnit;
