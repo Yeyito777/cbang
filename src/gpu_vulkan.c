@@ -500,6 +500,12 @@ static int full(void) {
     return pending == MAX_BATCHES || uploads_full();
 }
 
+/* How long to wait for work in flight before a write or a frame fails, in
+ * ms. A driver reports a GPU that hangs long before a minute is over. In
+ * software one frame can take minutes: it compiles its shaders when they
+ * are first drawn. */
+static double patience(void) { return props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? 300000 : 60000; }
+
 static int wait_oldest(double until) {
     if (lost || !pending) return 0;
     Batch *first = &batches[head];
@@ -518,7 +524,7 @@ static int wait_oldest(double until) {
  * before starting another batch. Never hold a presentation lock here. */
 static void make_room(void) {
     pump();
-    double until = ms_now() + 60000;
+    double until = ms_now() + patience();
     while (full() && wait_oldest(until)) { }
 }
 
@@ -609,7 +615,11 @@ static int trim_uploads(void) {
 static int stage(const void *src, size_t n, VkBuffer *buffer, VkDeviceSize *offset) {
     if (!start_batch()) {
         if (lost) return fail(CB_E_GPU, "Vulkan device lost during upload");
-        if (full()) return fail(CB_E_GPU, "Vulkan upload queue full after waiting 60 seconds for the GPU");
+        if (full()) {
+            char text[96];
+            snprintf(text, sizeof text, "Vulkan upload queue full after waiting %.0f seconds for the GPU", patience() / 1000);
+            return fail(CB_E_GPU, text);
+        }
         return fail(CB_E_GPU, "could not begin a Vulkan upload command buffer");
     }
     Chunk *k = active->chunks;
@@ -630,7 +640,7 @@ static int stage(const void *src, size_t n, VkBuffer *buffer, VkDeviceSize *offs
                 /* A heap can fill before its estimate says so. Give back
                  * cached memory, then retire older work and retry without
                  * submitting the open pass or reordering this write. */
-                if (!until) until = ms_now() + 60000;
+                if (!until) until = ms_now() + patience();
                 if (trim_uploads()) continue;
                 if (n <= CHUNK && k->size > CHUNK) { k->size = CHUNK; continue; }
                 if (!wait_oldest(until)) {
@@ -668,7 +678,7 @@ static int new_image(Image *im, int w, int h, int format, int samples, int level
     while (!alloc_image(im, &ci)) {
         if (!im->image || im->mem.handle) return 0;  /* creation or binding failed */
         free_image(im);
-        if (!until) until = ms_now() + 60000;
+        if (!until) until = ms_now() + patience();
         if (trim_uploads()) continue;
         /* A tick can itself replace several targets. Once older batches
          * are gone, send completed offscreen work to retire those it
