@@ -373,6 +373,13 @@ typedef struct CbHost {
     /* floor level 36 */
     int (*file_lock)(CbCtx *, CbSlice name, int32_t *out);
     int (*file_unlock)(CbCtx *);
+    /* floor level 37 */
+    int (*file_space)(CbCtx *, int64_t *out);
+    void (*window_fullscreen)(CbCtx *, int32_t on);
+    int32_t (*window_is_fullscreen)(CbCtx *);
+    /* floor level 38 */
+    int (*file_lock_at)(CbCtx *, int32_t slot, CbSlice name, int32_t *out);
+    int (*file_unlock_at)(CbCtx *, int32_t slot);
 } CbHost;
 
 struct CbCtx {

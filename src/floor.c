@@ -1031,13 +1031,14 @@ static void f_window_attention(CbCtx *c) {
 
 /* ---- the window's place and kind ----
  * Sizes and places are in the display's real pixels, as window_width gives them. */
-enum { ASK_SIZE = 1, ASK_MOVE = 2, ASK_FIXED = 4, ASK_MIN = 8, ASK_CLASS = 16, ASK_AREA = 32, ASK_OPTION = 64, ASK_OPACITY = 128, ASK_STEPS = 256 };
-typedef struct { int what, w, h, x, y, fixed, min_w, min_h, step_w, step_h, option, clear; int32_t area[4]; char instance[64], kind[64]; } Asks;
+enum { ASK_SIZE = 1, ASK_MOVE = 2, ASK_FIXED = 4, ASK_MIN = 8, ASK_CLASS = 16, ASK_AREA = 32, ASK_OPTION = 64, ASK_OPACITY = 128, ASK_STEPS = 256, ASK_FULLSCREEN = 512 };
+typedef struct { int what, w, h, x, y, fixed, min_w, min_h, step_w, step_h, option, clear, fullscreen; int32_t area[4]; char instance[64], kind[64]; } Asks;
 static Asks asks;                       /* guarded by title_mu; `what` says which the window thread has yet to do */
 static int want_shown = 1;
 #if defined(CB_SDL) && defined(_WIN32)
 static int want_raise;
 #endif
+static int in_fullscreen;               /* last reported by the window thread */
 static int seen = 1;                    /* whether any of the window can be seen, as far as the window system says */
 
 static void ask(int what, void (*set)(Asks *, const int32_t *), const int32_t *v) {
@@ -1051,6 +1052,7 @@ static void ask_size(Asks *a, const int32_t *v) { a->w = v[0]; a->h = v[1]; }
 static void ask_move(Asks *a, const int32_t *v) { a->x = v[0]; a->y = v[1]; }
 static void ask_min(Asks *a, const int32_t *v) { a->min_w = v[0]; a->min_h = v[1]; }
 static void ask_steps(Asks *a, const int32_t *v) { a->step_w = v[0]; a->step_h = v[1]; }
+static void ask_fullscreen(Asks *a, const int32_t *v) { a->fullscreen = v[0]; }
 static void ask_fixed(Asks *a, const int32_t *v) { a->fixed = v[0]; }
 static void ask_option(Asks *a, const int32_t *v) { a->option = v[0]; }
 static void ask_opacity(Asks *a, const int32_t *v) { a->clear = v[0]; }
@@ -1079,6 +1081,16 @@ static void f_window_text_area(CbCtx *c, int32_t x, int32_t y, int32_t w, int32_
     asks.what |= ASK_AREA;
     pthread_mutex_unlock(&title_mu);
     if (now - told > 50) { told = now; floor_wake(); }
+}
+
+static void f_window_fullscreen(CbCtx *c, int32_t on) {
+    (void)c;
+    if (!headless) ask(ASK_FULLSCREEN, ask_fullscreen, (int32_t[]){ on != 0 });
+}
+
+static int32_t f_window_is_fullscreen(CbCtx *c) {
+    (void)c;
+    return __atomic_load_n(&in_fullscreen, __ATOMIC_RELAXED);
 }
 
 static void f_window_show(CbCtx *c, int32_t on) {
@@ -1124,7 +1136,8 @@ const char *floor_asked(int i) {
     pthread_mutex_unlock(&title_mu);
     *out = 0;
     if (i == 0 && *a.kind) snprintf(out, sizeof out, "%s\n%s", a.instance, a.kind);
-    if (i == 1) snprintf(out, sizeof out, "%d %d %d %d", a.min_w, a.min_h, a.fixed, a.option);
+    if (i == 1) snprintf(out, sizeof out, "%d %d %d %d %d", a.min_w, a.min_h, a.fixed, a.option,
+                         a.what & ASK_FULLSCREEN ? a.fullscreen : f_window_is_fullscreen(NULL));
 #ifdef CB_SDL
     pthread_mutex_lock(&au_mu);
     if (i == 2) snprintf(out, sizeof out, "%s\n%s", au_name, au_role);
@@ -1139,8 +1152,9 @@ void floor_ask_again(int i, const char *text) {
         return;
     }
     if (i == 2) { name_audio(text); return; }
-    int w = 0, h = 0, fixed = 0, option = 0;
-    if (sscanf(text, "%d %d %d %d", &w, &h, &fixed, &option) != 4) return;
+    int w = 0, h = 0, fixed = 0, option = 0, full = 0;
+    if (sscanf(text, "%d %d %d %d %d", &w, &h, &fixed, &option, &full) < 4) return;
+    if (full) f_window_fullscreen(NULL, 1);
     if (w > 0) f_window_min_size(NULL, w, h);
     if (fixed) f_window_resizable(NULL, 0);
     if (option) f_option_is_alt(NULL, 1);
@@ -1491,6 +1505,8 @@ void floor_fill_host(CbHost *h) {
     h->window_scale = f_window_scale;
     h->window_id = f_window_id;
     h->window_show = f_window_show;
+    h->window_fullscreen = f_window_fullscreen;
+    h->window_is_fullscreen = f_window_is_fullscreen;
     h->window_opacity = f_window_opacity;
     h->window_steps = f_window_steps;
     h->screen_width = f_screen_width;
@@ -2407,6 +2423,8 @@ static void update_window_pixels(void) {
     SDL_GetWindowSize(win, &ww, &wh);
     int changed = __atomic_exchange_n(&win_pw, w, __ATOMIC_RELAXED) != w;
     changed |= __atomic_exchange_n(&win_ph, h, __ATOMIC_RELAXED) != h;
+    int full = (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN) != 0;
+    changed |= __atomic_exchange_n(&in_fullscreen, full, __ATOMIC_RELAXED) != full;
     if (ww > 0 && w > 0) __atomic_store_n(&window_scale, (int32_t)((int64_t)w * 1000 / ww), __ATOMIC_RELAXED);
 #ifdef _WIN32
     /* The virtual screen includes displays to the left of or above the primary. */
@@ -2963,6 +2981,13 @@ static void window_asks(const Asks *all) {
         show_again();
     }
     if (a->what & ASK_MOVE) SDL_SetWindowPosition(win, points(a->x), points(a->y));
+    if (a->what & ASK_FULLSCREEN) {
+        /* Desktop fullscreen keeps the display's mode. SDL restores the
+         * windowed dimensions, including when changing displays. */
+        SDL_SetWindowFullscreen(win, a->fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+        update_window_pixels();
+        show_again();
+    }
     if (a->what & ASK_AREA) {
         SDL_Rect r = { points(a->area[0]), points(a->area[1]), points(a->area[2]), points(a->area[3]) };
         SDL_SetTextInputRect(&r);

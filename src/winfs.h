@@ -33,6 +33,7 @@ const char *cb_win_appdir(void);
 /* The floor never follows a link below the root it was given. Paths here
  * are "data/...", "changeable/..." or "binary/assets/...". */
 int cb_game_open(const char *root, const char *rel, int64_t *size);
+int cb_game_space(const char *root, int64_t *size);
 int cb_game_lock(const char *root, const char *rel);
 int cb_game_put(const char *root, const char *rel, const void *data, size_t n);
 int cb_game_remove(const char *root, const char *rel);

@@ -382,6 +382,11 @@ static const Builtin builtins[] = {
     { "tick_wait_fd", "vi", NULL, "tick_wait_fd", 0, 34 },
     { "file_lock", "bs", NULL, "file_lock", 1, 36 },
     { "file_unlock", "v", NULL, "file_unlock", 1, 36 },
+    { "file_space", "l", NULL, "file_space", 1, 37 },
+    { "window_fullscreen", "vb", NULL, "window_fullscreen", 0, 37 },
+    { "window_is_fullscreen", "b", NULL, "window_is_fullscreen", 0, 37 },
+    { "file_lock_at", "bis", NULL, "file_lock_at", 1, 38 },
+    { "file_unlock_at", "vi", NULL, "file_unlock_at", 1, 38 },
     { NULL, NULL, NULL }
 };
 

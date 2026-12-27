@@ -1095,8 +1095,11 @@ void tick() {
 | `file_writes_left()` | *can fail.* how many of those are not in place yet. Fails once with `IoError` after one that could not be written. A save of several files writes the one that names the others when this is 0 |
 | `file_remove(name)` | *can fail.* Delete the file; `NotFound` if there is none |
 | `file_size(name)` | *can fail.* |
-| `file_lock(name)` | *can fail.* Try to hold an exclusive advisory lock on a plain file in a writable directory. Creates the file if needed. Returns `false` immediately if another process holds it or this program holds a different lock. Repeating the same name returns `true`. A filesystem without locking reports `NotAllowed`. Read-only paths and permission failures report `IoError`. Use a dedicated file and never replace or remove it. The lock survives live changes and ends on restart or process exit, including a crash. |
-| `file_unlock()` | *can fail.* Drop the lock after pending writes finish. Safe if no lock is held. |
+| `file_space()` | *can fail.* Bytes available to this user on the volume holding `data/`, as a `long`. Before the directory exists this checks the program directory. This number can change immediately. A write can still fail. |
+| `file_lock(name)` | *can fail.* Try to hold an exclusive advisory lock on a plain file in a writable directory. Creates the file if needed. Returns `false` immediately if another process holds it or this program holds a different lock in slot 0. Repeating the same name returns `true`. A filesystem without locking reports `NotAllowed`. Read-only paths and permission failures report `IoError`. Use a dedicated file and never replace or remove it. The lock survives live changes and ends on restart or process exit, including a crash. |
+| `file_unlock()` | *can fail.* Drop the lock in slot 0 after pending writes finish. Safe if no lock is held. |
+| `file_lock_at(slot, name)` | *can fail.* As `file_lock` in slot 0 or 1. Each can hold one file. A name held in the other slot returns `false`. Use dedicated lock files. Other slot numbers give `OutOfBounds`. Requires floor 38. |
+| `file_unlock_at(slot)` | *can fail.* As `file_unlock` for the given slot. The other lock stays held. Requires floor 38. |
 | `file_names(dst)` | the names of all there are, in subdirectories too, one on each line and in no order. Returns the length of the whole list: if that is more than `dst` holds, only the names that fit are in it |
 
 Names use letters, digits, `.`, `_`, `-` and `/` for subdirectories; anything
@@ -1283,6 +1286,7 @@ no window).
 | `window_show(on)` | take it off the screen or put it there. Started with `cbang --hidden DIR`, a program has a window that nobody sees until this. On macOS it comes in sight with the first picture after this, not black before it |
 | `window_opacity(a)` | how solid it is, from 0 (not to be seen) to 1. On Linux only a compositor makes it so. On macOS a window shown while it is at 0 leaves the focus where it is |
 | `window_resize(w, h)`, `window_move(x, y)` | ask for another size or place, in real pixels. A window manager that lays windows out itself may not listen; `window_width()` says what became of it |
+| `window_fullscreen(on)`, `window_is_fullscreen()` | Ask to fill the display at its current resolution or return to a window. The second call reports the last state from the window system. It can take a few ticks to change. With no window it stays `false`. |
 | `screen_width()`, `screen_height()` | how large the desktop is, all displays together, in real pixels (0 with no window) |
 | `window_min_size(w, h)`, `window_resizable(on)` | the least the user can make of it; whether they can change its size at all |
 | `window_steps(w, h)` | whoever resizes it by hand does so in steps of this many pixels, counted from the least size |

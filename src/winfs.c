@@ -431,6 +431,23 @@ CbDir *cb_game_dir(const char *root, const char *rel) {
     return d;
 }
 
+/* The caller's quota on the volume it will save to, including when
+ * running from another drive with saves under LocalAppData. */
+int cb_game_space(const char *root, int64_t *size) {
+    Guard g = { 0 };
+    if (below(&g, root, "data/", 0, 0)) {
+        if (errno != ENOENT) return -1;
+        g.path = cb_wpath(root);
+        if (!g.path) return -1;
+    }
+    ULARGE_INTEGER bytes;
+    BOOL ok = GetDiskFreeSpaceExW(g.path, &bytes, NULL, NULL);
+    release(&g);
+    if (!ok) return -1;
+    *size = bytes.QuadPart > INT64_MAX ? INT64_MAX : (int64_t)bytes.QuadPart;
+    return 0;
+}
+
 int cb_game_lock(const char *root, const char *rel) {
     Guard g = { 0 };
     if (below(&g, root, rel, 1, 1)) return -1;
