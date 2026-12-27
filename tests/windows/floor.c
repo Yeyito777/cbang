@@ -6,7 +6,8 @@
  *       -lSDL2 -lbcrypt -ldxgi -ldxguid -ldwmapi -luser32 -pthread -o floor.exe
  *
  * SDL's dummy audio output still runs the device callback. Also set
- * CBANG_TEST_REFRESH=1 on a display that supports DXGI WaitForVBlank. */
+ * CBANG_TEST_REFRESH=1 on a display that supports DXGI WaitForVBlank.
+ * Run again with CBANG_PRESENT=copy to test SDL's fallback renderer. */
 #include <assert.h>
 const char *cb_bundle(void) { return "Window test"; }
 #include "../../src/floor.c"
@@ -97,6 +98,11 @@ static void *game(void *arg) {
     assert(f_audio_push(&c, (CbSlice){ samples, 4096 }) == 2048);
     WAIT(__atomic_load_n(&au_state, __ATOMIC_ACQUIRE) == AU_OPEN && !f_audio_queued(&c));
     assert(f_audio_rate(&c) == 48000);
+    if (!direct) {
+        int before = __atomic_load_n(&shown, __ATOMIC_ACQUIRE);
+        assert(!floor_wait_vblank(100) || floor_refresh_ms() > 0);
+        assert(__atomic_load_n(&shown, __ATOMIC_ACQUIRE) - before < 3);
+    }
     int64_t deadline = sound_ms() + 1500;
     while (link_on && !floor_refresh_ms() && sound_ms() < deadline) SDL_Delay(1);
     if (floor_refresh_ms() > 0) {
@@ -163,8 +169,10 @@ static void *game(void *arg) {
     WAIT(!IsIconic(window) && f_window_visible(&c) && GetForegroundWindow() == window);
     f_window_resize(&c, 480, 320);
     WAIT(__atomic_load_n(&win_pw, __ATOMIC_RELAXED) == 480 && __atomic_load_n(&win_ph, __ATOMIC_RELAXED) == 320);
-    __atomic_store_n(&closing, 1, __ATOMIC_RELEASE);
-    floor_publish();
+    if (direct) {
+        __atomic_store_n(&closing, 1, __ATOMIC_RELEASE);
+        floor_publish();
+    } else assert(PostMessageW(window, WM_CLOSE, 0, 0));
     return NULL;
 }
 
@@ -182,7 +190,12 @@ int main(void) {
     pthread_detach(timeout);
     SDL_setenv("SDL_AUDIODRIVER", "dummy", 1);
     RunOpts o = { .width = 320, .height = 200, .scale = 2, .fps = 120 };
-    assert(!floor_init(&o, ".") && window);
+    assert(!floor_init(&o, "."));
+    if (!window) {
+        assert(!direct && getenv("CBANG_PRESENT") && !strcmp(getenv("CBANG_PRESENT"), "copy"));
+        window = LongToHandle(f_window_id(NULL));
+        assert(IsWindow(window));
+    }
     assert(boot_w == 1 && boot_h == 1 && boot_px[0] == 0xff414243u);
     pthread_t th;
     assert(!pthread_create(&th, NULL, game, NULL));

@@ -1643,10 +1643,7 @@ int floor_init(RunOpts *o, const char *title) {
     SDL_VERSION(&wm.version);
     int have_wm = SDL_GetWindowWMInfo(win, &wm) == SDL_TRUE;
 #ifdef _WIN32
-    if (have_wm && wm.subsystem == SDL_SYSWM_WINDOWS) {
-        window_number = HandleToLong(wm.info.win.window);
-        if (cb_bundle()) fit_window();
-    }
+    if (cb_bundle()) fit_window();
 #endif
 #ifdef CB_X11
     if (have_wm && wm.subsystem == SDL_SYSWM_X11) {
@@ -1707,13 +1704,10 @@ int floor_init(RunOpts *o, const char *title) {
 #ifdef CB_DRMLINK
         if (direct && want_pacing) start_drm_link();
 #endif
-#ifdef _WIN32
-        if (direct && want_pacing) start_dxgi_link(wm.info.win.window);
-#endif
     }
 #endif
     if (!direct) {
-#ifdef CB_DISPLAYLINK
+#if defined(CB_DISPLAYLINK) || defined(_WIN32)
         /* presenting must return at once, so the main thread stays in the event loop */
         ren = SDL_CreateRenderer(win, -1, 0);
 #else
@@ -1730,6 +1724,13 @@ int floor_init(RunOpts *o, const char *title) {
     }
     shown_fb = calloc((size_t)fbw * (size_t)fbh, sizeof *shown_fb);
     if (!shown_fb) return -1;
+#ifdef _WIN32
+    /* A copying renderer may have recreated the window. */
+    if (SDL_GetWindowWMInfo(win, &wm) && wm.subsystem == SDL_SYSWM_WINDOWS) {
+        window_number = HandleToLong(wm.info.win.window);
+        if (want_pacing) start_dxgi_link(wm.info.win.window);
+    }
+#endif
 #ifdef __APPLE__
     if (nswindow) {
         CFNotificationCenterAddObserver(CFNotificationCenterGetLocalCenter(), &win, on_occlusion, CFSTR("NSWindowDidChangeOcclusionStateNotification"), NULL,
@@ -3201,7 +3202,7 @@ void floor_window_loop(int *quit) {
             SDL_Delay((Uint32)stall_ms);
             stalled = wall_ms();
         }
-#ifdef CB_DISPLAYLINK
+#if defined(CB_DISPLAYLINK) || defined(_WIN32)
         int got = wait_event(&ev, veiled ? 20 : __atomic_load_n(&event_wait, __ATOMIC_RELAXED));
 #else
         int got = direct ? wait_event(&ev, __atomic_load_n(&event_wait, __ATOMIC_RELAXED)) : SDL_PollEvent(&ev);
@@ -3292,7 +3293,7 @@ void floor_window_loop(int *quit) {
         pthread_mutex_unlock(&shown_mu);
 
         int presented = 0;
-#ifdef CB_DISPLAYLINK
+#if defined(CB_DISPLAYLINK) || defined(_WIN32)
         int want = dirty;               /* nothing new, nothing to show */
 #else
         int want = 1;                   /* presenting is also how we learn the display refreshed */
@@ -3341,7 +3342,7 @@ void floor_window_loop(int *quit) {
                 presented = 1;
             }
         }
-#ifndef CB_DISPLAYLINK
+#if !defined(CB_DISPLAYLINK) && !defined(_WIN32)
         if (presented && vsync_on) vblank_signal(1, 0, mono_ns());
         if (wall_ms() - busy0 < 2) SDL_Delay(presented ? 2 : 8);    /* presenting did not wait: do not spin */
 #else
