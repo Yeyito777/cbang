@@ -17,6 +17,7 @@
 #undef MOD_ALT
 #include <bcrypt.h>
 #ifdef CB_SDL
+#include <commctrl.h>
 #include <dxgi.h>
 #include <dwmapi.h>
 #endif
@@ -1139,7 +1140,7 @@ void floor_ask_again(int i, const char *text) {
     if (option) f_option_is_alt(NULL, 1);
 }
 
-/* the number other programs know the window by (X11, macOS); 0 if there is none */
+/* the number other programs know the window by (X11, macOS, Windows); 0 if there is none */
 static int32_t window_number;
 static int32_t f_window_id(CbCtx *c) { (void)c; return window_number; }
 
@@ -2880,6 +2881,35 @@ static void show_window(void) {
     SDL_ShowWindow(win);
 }
 
+#ifdef _WIN32
+/* SDL reports a drag when it is over. Windows asks first, in WM_SIZING,
+ * which lets us adjust just the edges being dragged. Rectangles include
+ * the window frame, increments are counted in client pixels. */
+static int stepped(int n, int base, int step) {
+    int count = n > base ? (n - base + step / 2) / step : 0;
+    return base || count ? base + count * step : step;
+}
+
+static LRESULT CALLBACK win_sizing(HWND hwnd, UINT msg, WPARAM edge, LPARAM data, UINT_PTR id, DWORD_PTR ref) {
+    if (msg == WM_NCDESTROY) RemoveWindowSubclass(hwnd, win_sizing, id);
+    if (msg == WM_SIZING) {
+        const Asks *a = (const Asks *)ref;
+        RECT frame, client, *r = (RECT *)data;
+        if (r && GetWindowRect(hwnd, &frame) && GetClientRect(hwnd, &client)) {
+            int bx = frame.right - frame.left - client.right, by = frame.bottom - frame.top - client.bottom;
+            int w = bx + stepped(r->right - r->left - bx, a->min_w, a->step_w);
+            int h = by + stepped(r->bottom - r->top - by, a->min_h, a->step_h);
+            if (edge == WMSZ_LEFT || edge == WMSZ_TOPLEFT || edge == WMSZ_BOTTOMLEFT) r->left = r->right - w;
+            if (edge == WMSZ_RIGHT || edge == WMSZ_TOPRIGHT || edge == WMSZ_BOTTOMRIGHT) r->right = r->left + w;
+            if (edge == WMSZ_TOP || edge == WMSZ_TOPLEFT || edge == WMSZ_TOPRIGHT) r->top = r->bottom - h;
+            if (edge == WMSZ_BOTTOM || edge == WMSZ_BOTTOMLEFT || edge == WMSZ_BOTTOMRIGHT) r->bottom = r->top + h;
+            return TRUE;
+        }
+    }
+    return DefSubclassProc(hwnd, msg, edge, data);
+}
+#endif
+
 static void window_asks(const Asks *all) {
     Asks left = *all, *a = &left;
 #ifdef CB_X11
@@ -2898,6 +2928,11 @@ static void window_asks(const Asks *all) {
     }
     if (a->what & ASK_MIN) SDL_SetWindowMinimumSize(win, points(a->min_w), points(a->min_h));
     if (a->step_w && a->what & (ASK_STEPS | ASK_MIN)) {     /* counted from the least size */
+#ifdef _WIN32
+        static Asks sizing;             /* only the window thread reads or writes this */
+        sizing = *a;
+        if (window_number) SetWindowSubclass(LongToHandle(window_number), win_sizing, 1, (DWORD_PTR)&sizing);
+#endif
 #ifdef CB_X11
         SDL_SysWMinfo wm;
         SDL_VERSION(&wm.version);

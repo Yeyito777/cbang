@@ -3,7 +3,7 @@
  * the repo root with the Windows compiler and SDL2 flags from the Makefile:
  *
  *   $CC $FLAGS -Isrc tests/windows/floor.c src/{desk,sound,speaker,keys}.c \
- *       -lSDL2 -lbcrypt -ldxgi -ldxguid -ldwmapi -luser32 -pthread -o floor.exe
+ *       -lSDL2 -lbcrypt -ldxgi -ldxguid -ldwmapi -luser32 -lcomctl32 -pthread -o floor.exe
  *
  * SDL's dummy audio output still runs the device callback. Also set
  * CBANG_TEST_REFRESH=1 on a display that supports DXGI WaitForVBlank.
@@ -251,8 +251,18 @@ static void *game(void *arg) {
     WAIT(IsIconic(window) && !f_window_visible(&c));
     assert(!floor_window_show(1));
     WAIT(!IsIconic(window) && f_window_visible(&c) && GetForegroundWindow() == window);
-    f_window_resize(&c, 480, 320);
+    f_window_min_size(&c, 240, 160);
+    f_window_steps(&c, 16, 12);
+    f_window_resize(&c, 480, 320); /* only sizing by hand is stepped */
     WAIT(__atomic_load_n(&win_pw, __ATOMIC_RELAXED) == 480 && __atomic_load_n(&win_ph, __ATOMIC_RELAXED) == 320);
+    RECT was;
+    assert(GetWindowRect(window, &was));
+    RECT drag = was;
+    drag.left -= 37;
+    drag.top -= 21;
+    SendMessageW(window, WM_SIZING, WMSZ_TOPLEFT, (LPARAM)&drag);
+    assert(drag.left == was.left - 32 && drag.top == was.top - 20);
+    assert(drag.right == was.right && drag.bottom == was.bottom);
     if (direct) {
         __atomic_store_n(&closing, 1, __ATOMIC_RELEASE);
         floor_publish();
