@@ -1,3 +1,4 @@
+#ifdef _WIN32
 /* The packaged application's private per-user directory holds one bounded
  * driver cache, outside the save tree. DPAPI ties it to the current user
  * and the same Vulkan device key used on Linux. A miss is always harmless. */
@@ -99,3 +100,4 @@ void cb_pipe_cache_write(const void *data, size_t n) {
     }
     LocalFree(blob.pbData);
 }
+#endif
