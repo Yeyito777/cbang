@@ -62,6 +62,9 @@ static int bundled(int argc, char **argv) {
 #endif
 
 int wmain(int argc, wchar_t **wide) {
+    /* The Windows CRT buffers redirected stderr until exit. A live
+     * client needs the startup verdict and any Errors during the run. */
+    setvbuf(stderr, NULL, _IONBF, 0);
     char **argv = xalloc(((size_t)argc + 1) * sizeof *argv);
     for (int i = 0; i < argc; i++) {
         argv[i] = cb_utf8(wide[i]);
