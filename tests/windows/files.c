@@ -1,5 +1,7 @@
 /* From the repository root with MinGW-w64 (or its cross compiler):
  * gcc -std=gnu11 -D_WIN32_WINNT=0x0A00 -Isrc -static tests/windows/files.c src/winfs.c src/util.c src/assets.c -lshell32 -lole32 -luuid -lbcrypt -o files.exe
+ * To force an NTFS replacement during a guarded read, substitute
+ * -DCB_TEST_RENAME for src/winfs.c in that command.
  * Run files.exe on Windows, or wine64 ./files.exe. Use a writable directory
  * on a local volume. Each run uses its own directory and LocalAppData name.
  * To interrupt more saves with randomized timing, pass a count and seed,
@@ -14,6 +16,23 @@
 
 #define check(e) do { if (!(e)) { fprintf(stderr, "line %d: %s (errno %d, Win32 %lu)\n", \
     __LINE__, #e, errno, GetLastError()); exit(1); } } while (0)
+
+#ifdef CB_TEST_RENAME
+/* Replace just after the reader checks the link count, before it verifies
+ * the name. Only this test build interposes on the Windows call. */
+static const char *replace_dir;
+static BOOL WINAPI query_name(HANDLE h, FILE_INFO_BY_HANDLE_CLASS kind, void *info, DWORD size) {
+    if (replace_dir && kind == FileNameInfo) {
+        const char *dir = replace_dir;
+        replace_dir = NULL;
+        check(!cb_game_put(dir, "data/slot", "next", 4));
+    }
+    return GetFileInformationByHandleEx(h, kind, info, size);
+}
+#define GetFileInformationByHandleEx query_name
+#include "winfs.c"
+#undef GetFileInformationByHandleEx
+#endif
 
 static void rmdir_at(const char *dir, const char *name) {
     char *path = *name ? xfmt("%s/%s", dir, name) : NULL;
@@ -169,6 +188,19 @@ static void paths(const char *dir) {
     check(ReadFile(deny, held_bytes, sizeof held_bytes, &got, NULL) && got == 4 && !memcmp(held_bytes, "held", 4));
     CloseHandle(deny);
     contents(path, replaced ? "new" : "held");
+#ifdef CB_TEST_RENAME
+    if (replaced) {
+        replace_dir = dir;
+        int reader = cb_game_open(dir, save, &size);
+        check(!replace_dir && reader >= 0);
+        char bytes[4];
+        check(_read(reader, bytes, sizeof bytes) == size);
+        check((size == 3 && !memcmp(bytes, "new", 3)) || (size == 4 && !memcmp(bytes, "next", 4)));
+        _close(reader);
+        contents(path, "next");
+        puts("replacement during guarded read passed");
+    }
+#endif
     /* A save made read-only is refused at once, not waited for. */
     check(!cb_game_put(dir, save, "new", 3) && SetFileAttributesW(wide, FILE_ATTRIBUTE_READONLY));
     ULONGLONG began = GetTickCount64();

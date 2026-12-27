@@ -423,30 +423,44 @@ static int same_child(HANDLE h, const Guard *g, DWORD volume) {
     return ok;
 }
 
-static int plain(HANDLE h, int64_t *size, const Guard *own) {
+static int plain(HANDLE h, int64_t *size, const Guard *own, int *replaced) {
     if (h == INVALID_HANDLE_VALUE) return failed(GetLastError());
     BY_HANDLE_FILE_INFORMATION info;
     if (GetFileType(h) != FILE_TYPE_DISK) { CloseHandle(h); errno = ENOENT; return -1; }
     if (!GetFileInformationByHandle(h, &info)) { CloseHandle(h); errno = EIO; return -1; }
     if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { CloseHandle(h); errno = ENOENT; return -1; }
-    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
-        (own && (info.nNumberOfLinks > 1 || !same_child(h, own, info.dwVolumeSerialNumber)))) {
-        CloseHandle(h); errno = EACCES; return -1;
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || (own && info.nNumberOfLinks > 1)) goto denied;
+    if (own && !same_child(h, own, info.dwVolumeSerialNumber)) {
+        /* NTFS can unlink an open reader's file during the name check.
+         * Ask again after the mismatch. Never accept the unmatched handle. */
+        FILE_STANDARD_INFO state;
+        if (replaced && GetFileInformationByHandleEx(h, FileStandardInfo, &state, sizeof state) &&
+            state.DeletePending && !state.NumberOfLinks) *replaced = 1;
+        goto denied;
     }
     *size = ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
     return descriptor(h);
+denied:
+    CloseHandle(h);
+    errno = EACCES;
+    return -1;
 }
 
 int cb_game_open(const char *root, const char *rel, int64_t *size) {
     Guard g = { 0 };
     if (below(&g, root, rel, 0, 0)) return -1;
-    /* A save somebody has open must not look like one that cannot be read. */
-    HANDLE h;
-    int slept = 0;
-    do h = CreateFileW(g.path, GENERIC_READ, SHARE_ALL, NULL, OPEN_EXISTING,
-                       FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    while (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION && again(&slept, ERROR_SHARING_VIOLATION));
-    int fd = plain(h, size, &g);
+    /* Keep the parents pinned across both scanner waits and replacements.
+     * Bound retries even if another process continually replaces the file. */
+    int fd, slept = 0, retries = 0;
+    for (;;) {
+        HANDLE h = CreateFileW(g.path, GENERIC_READ, SHARE_ALL, NULL, OPEN_EXISTING,
+                               FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION &&
+            again(&slept, ERROR_SHARING_VIOLATION)) continue;
+        int replaced = 0;
+        fd = plain(h, size, &g, &replaced);
+        if (!replaced || ++retries == 8) break;
+    }
     release(&g);
     return fd;
 }
@@ -500,7 +514,7 @@ int cb_game_lock(const char *root, const char *rel) {
     HANDLE h = CreateFileW(g.path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            NULL, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     int64_t size;
-    int fd = plain(h, &size, &g);
+    int fd = plain(h, &size, &g, NULL);
     release(&g);
     if (fd < 0) return -1;
     /* A byte far beyond the end: readers may still read the lock file. */
@@ -532,7 +546,7 @@ int cb_disk_open(const char *path, int64_t *size) {
     wchar_t *w = cb_wpath(path);
     if (!w) return -1;
     HANDLE h = open_read(w, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
-    int fd = plain(h, size, NULL);
+    int fd = plain(h, size, NULL, NULL);
     free(w);
     return fd;
 }
