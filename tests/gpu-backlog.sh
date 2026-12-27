@@ -5,7 +5,8 @@ set -eu
 [ "$(uname -s)" = Linux ] || exit 0
 cb=${CBANG:-$PWD/cbang}
 d=$(mktemp -d "${TMPDIR:-/tmp}/cbang-backlog.XXXXXXXX")
-trap 'rm -rf "$d"' EXIT
+pid=
+trap 'if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || :; wait "$pid" || :; fi; rm -rf "$d"' EXIT
 mkdir "$d/changeable"
 cat >"$d/changeable/main.cbang" <<'GAME'
 int buf;
@@ -53,6 +54,12 @@ VkResult vkGetFenceStatus(VkDevice dev, VkFence fence) {
     PFN_vkGetFenceStatus next = dlsym(RTLD_NEXT, "vkGetFenceStatus");
     return next(dev, fence);
 }
+VkResult vkWaitForFences(VkDevice dev, uint32_t count, const VkFence *fences,
+                         VkBool32 all, uint64_t timeout) {
+    if (timeout != UINT64_MAX && access(getenv("CB_RELEASE"), F_OK)) return VK_TIMEOUT;
+    PFN_vkWaitForFences next = dlsym(RTLD_NEXT, "vkWaitForFences");
+    return next(dev, count, fences, all, timeout);
+}
 C
 ${CC:-cc} -shared -fPIC "$d/fences.c" -ldl -o "$d/fences.so"
 # Keep the sanitizer runtime first in the loader's list.
@@ -60,4 +67,21 @@ asan=$(ldd "$cb" | awk '/libasan\.so/ {print $3 ":"}')
 CB_RELEASE="$d/data/release" LD_PRELOAD="$asan$d/fences.so" \
     "$cb" "$d" --headless --ticks 1600 --fps 1200 >"$d/log" 2>&1 || { cat "$d/log"; exit 1; }
 grep -q 'all uploads arrived' "$d/log" || { cat "$d/log"; exit 1; }
-echo 'Vulkan catch-up uploads passed'
+# A manual step waits up to half a second. Simulate a draw that takes
+# longer, so even manual steps need to retain their writes in order.
+rm "$d/data/release"
+CB_RELEASE="$d/data/release" LD_PRELOAD="$asan$d/fences.so" \
+    "$cb" "$d" --headless --paused >"$d/log" 2>&1 &
+pid=$!
+tries=0
+until "$cb" status "$d" >/dev/null 2>&1; do
+    tries=$((tries + 1))
+    [ "$tries" -le 100 ] && kill -0 "$pid" || { cat "$d/log"; exit 1; }
+    sleep 0.05
+done
+"$cb" step "$d" 520 >/dev/null || { cat "$d/log"; exit 1; }
+"$cb" quit "$d" >/dev/null 2>&1 || :
+wait "$pid" || { cat "$d/log"; exit 1; }
+pid=
+grep -q 'all uploads arrived' "$d/log" || { cat "$d/log"; exit 1; }
+echo 'Vulkan catch-up and stepped uploads passed'

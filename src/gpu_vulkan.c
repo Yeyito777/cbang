@@ -1962,6 +1962,11 @@ static int32_t g_show(CbCtx *c) {
     return 1;
 }
 
+static VkResult wait_last_batch(void) {
+    Batch *last = &batches[(head + pending - 1) % MAX_BATCHES];
+    return vkWaitForFences(dev, 1, &last->fence, VK_TRUE, 500000000);
+}
+
 /* After every tick: a pass left open (an Error on the way, usually) is thrown
  * away, a finished frame is set aside for the window, and whatever the GPU
  * has finished is noticed. `patient` waits for the GPU to catch up, which is
@@ -1974,9 +1979,10 @@ void gpu_tick_end(int patient) {
      * They upload data but draw no frame. Submitting a fence per tick fills
      * the ring before the first frame retires, losing valid uploads. Append
      * them in order to the open command buffer while the queue is backed
-     * up. Bound both retention and latency, and flush frames and manual
-     * steps immediately. A capture also submits the open batch itself. */
-    if (!patient && !tick_drew && pending >= 2) {
+     * up. Flush frames immediately. Manual steps first give the GPU
+     * half a second to catch up, but can hit the same backlog on a slow
+     * driver. A capture also submits the open batch itself. */
+    if (!tick_drew && pending >= 2) {
         pump();
         if (lost) return;
         /* On a slow device the first two frames can stay in flight for
@@ -1986,13 +1992,14 @@ void gpu_tick_end(int patient) {
          * next frame can submit the accumulated work as usual. */
         int behind = frames_sent - frames_finished >= 2;
         if (pending >= 2 && active && active->stage_bytes < (behind ? 128 : 16) * 1024 * 1024 &&
-            active->joined_ticks < (behind ? 1024u : 32u)) {
+            active->joined_ticks < (behind ? 1024u : 32u) &&
+            (!patient || wait_last_batch() == VK_TIMEOUT)) {
             active->joined_ticks++;
             return;
         }
     }
     frame_over();
-    if (patient && pending) vkWaitForFences(dev, 1, &batches[(head + pending - 1) % MAX_BATCHES].fence, VK_TRUE, 500000000);
+    if (patient && pending) wait_last_batch();
     pump();
 }
 
