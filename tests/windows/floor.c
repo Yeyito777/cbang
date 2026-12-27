@@ -8,6 +8,7 @@
  * SDL's dummy audio output still runs the device callback. Also set
  * CBANG_TEST_REFRESH=1 on a display that supports DXGI WaitForVBlank.
  * Run again with CBANG_PRESENT=copy to test SDL's fallback renderer.
+ * CBANG_TEST_PAD=1 attaches a virtual controller during the input checks.
  * CBANG_TEST_CLIPBOARD=1 overwrites this desktop's clipboard.
  * CBANG_TEST_AUDIO=1 tries the actual audio output with silence. */
 #include <assert.h>
@@ -33,6 +34,7 @@ const char *cb_bundle(void) { return "Window test"; }
 #include "../../src/floor.c"
 
 static HWND window;
+static SDL_GameController *pad;
 static int shown, quit;
 static int closing;
 void cb_notify(void) {}
@@ -165,6 +167,27 @@ static void taskbar(void) {
     SDL_ResetHint(SDL_HINT_DISPLAY_USABLE_BOUNDS);
 }
 
+/* Ask the window for the size it would request when dragged to 125% and
+ * 150%. Only the non-client frame should change. No OS settings change. */
+static void dpi_sizes(void) {
+    DWORD style = GetWindowLongW(window, GWL_STYLE);
+    RECT client, frame;
+    assert(GetClientRect(window, &client) && GetWindowRect(window, &frame));
+    assert(client.right == win_pw && client.bottom == win_ph);
+    float x, y;
+    window_to_picture(client.right / 4, client.bottom / 2, &x, &y);
+    assert(x == fbw / 4 && y == fbh / 2);
+    printf("current DPI %u, client %ldx%ld\n", GetDpiForWindow(window), client.right, client.bottom);
+    for (int dpi = 120; dpi <= 144; dpi += 24) {
+        SIZE size = {frame.right - frame.left, frame.bottom - frame.top};
+        assert(SendMessageW(window, WM_GETDPISCALEDSIZE, dpi, (LPARAM)&size));
+        RECT expected = client;
+        assert(AdjustWindowRectExForDpi(&expected, style, FALSE, 0, dpi));
+        printf("at %d DPI: frame %ldx%ld\n", dpi, size.cx, size.cy);
+        assert(size.cx == expected.right - expected.left && size.cy == expected.bottom - expected.top);
+    }
+}
+
 static BOOL CALLBACK check_display(HMONITOR monitor, HDC dc, RECT *r, LPARAM arg) {
     (void)dc;
     CbCtx *c = (CbCtx *)arg;
@@ -286,6 +309,16 @@ static void *game(void *arg) {
     enter(1, 0, 0);
     WAIT((floor_input_tick(), f_key(&c, 13)));
     assert(raw_mouse());
+    if (pad) {
+        SDL_Joystick *stick = SDL_GameControllerGetJoystick(pad);
+        assert(!SDL_JoystickSetVirtualAxis(stick, SDL_CONTROLLER_AXIS_LEFTX, 16384));
+        assert(!SDL_JoystickSetVirtualButton(stick, SDL_CONTROLLER_BUTTON_A, 1));
+        WAIT(SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX) == 16384);
+        WAIT(SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_A));
+        floor_input_tick();
+        assert(f_key(&c, 13) && !f_mouse_down(&c) && SDL_GetRelativeMouseMode() && raw_mouse());
+        puts("virtual controller active during raw mouse capture");
+    }
     SDL_Event move = { .motion = { .type = SDL_MOUSEMOTION, .xrel = 19, .yrel = -9 } };
     assert(SDL_PushEvent(&move) == 1);
     WAIT((floor_input_tick(), f_mouse_dx(&c) == 19 && f_mouse_dy(&c) == -9));
@@ -351,11 +384,25 @@ int main(void) {
         assert(IsWindow(window));
     }
     assert(boot_w == 1 && boot_h == 1 && boot_px[0] == 0xff414243u);
+    dpi_sizes();
     taskbar();
+    assert(!SDL_WasInit(SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER | SDL_INIT_HAPTIC));
+    int index = -1;
+    if (getenv("CBANG_TEST_PAD")) {
+        assert(!SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER));
+        index = SDL_JoystickAttachVirtual(SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_CONTROLLER_AXIS_MAX, SDL_CONTROLLER_BUTTON_MAX, 0);
+        assert(index >= 0 && SDL_JoystickIsVirtual(index));
+        pad = SDL_GameControllerOpen(index);
+        assert(pad);
+    }
     pthread_t th;
     assert(!pthread_create(&th, NULL, game, NULL));
     floor_window_loop(&quit);
     pthread_join(th, NULL);
+    if (pad) {
+        SDL_GameControllerClose(pad);
+        assert(!SDL_JoystickDetachVirtual(index));
+    }
     floor_shutdown();
     puts("Windows floor passed");
     return 0;
