@@ -2166,11 +2166,15 @@ static int64_t dxgi_stamp(int64_t frequency, uint32_t *us) {
     if (FAILED(DwmGetCompositionTimingInfo(NULL, &t)) || !t.qpcVBlank) return 0;
     int64_t period = (int64_t)t.qpcRefreshPeriod;
     if (period < frequency / 1000 || period > frequency / 10) return 0;
+    /* On a mixed-adapter desktop even the primary can have a different
+     * rate from DWM. Never drive a 60 Hz output with a 64 Hz clock. */
+    uint32_t dwm_us = (uint32_t)llround((double)period * 1e6 / frequency);
+    if (*us && abs((int)*us - (int)dwm_us) > (int)*us / 50) return 0;
     LARGE_INTEGER qpc;
     QueryPerformanceCounter(&qpc);
     int64_t now = mono_ns(), delta = qpc.QuadPart - (int64_t)t.qpcVBlank;
     if (delta < -period || delta > 2 * period) return 0;
-    *us = (uint32_t)llround((double)period * 1e6 / frequency);
+    if (!*us) *us = dwm_us;
     /* The stamp can refer to an adjacent refresh. */
     delta -= llround((double)delta / period) * period;
     return now - (int64_t)((double)delta * 1e9 / frequency);

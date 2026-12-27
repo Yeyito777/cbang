@@ -130,7 +130,19 @@ static BOOL CALLBACK check_display(HMONITOR monitor, HDC dc, RECT *r, LPARAM arg
     CbCtx *c = (CbCtx *)arg;
     int w = 640, h = 400;
     if (r->right - r->left <= w || r->bottom - r->top <= h) return TRUE;
-    printf("monitor (%ld,%ld) %ldx%ld\n", r->left, r->top, r->right-r->left, r->bottom-r->top);
+    int primary = 0;
+    uint32_t period = dxgi_period(monitor, &primary);
+    MONITORINFOEXW info = { .cbSize = sizeof info };
+    DEVMODEW mode = { .dmSize = sizeof mode };
+    assert(GetMonitorInfoW(monitor, (MONITORINFO *)&info));
+    EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode);
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    DWM_TIMING_INFO timing = { .cbSize = sizeof timing };
+    DwmGetCompositionTimingInfo(NULL, &timing);
+    printf("monitor (%ld,%ld) %ldx%ld%s: settings %lu Hz, period %.3f ms, DWM %.3f ms\n", r->left, r->top,
+           r->right-r->left, r->bottom-r->top, primary ? " primary" : "", mode.dmDisplayFrequency,
+           period / 1e3, timing.qpcRefreshPeriod * 1000.0 / frequency.QuadPart);
     f_window_move(c, r->left + (r->right-r->left-w)/2, r->top + (r->bottom-r->top-h)/2);
     WAIT(MonitorFromWindow(window, MONITOR_DEFAULTTONULL) == monitor);
     if (link_on) WAIT(__atomic_load_n(&dxgi_want, __ATOMIC_RELAXED) == monitor);
@@ -148,6 +160,7 @@ static BOOL CALLBACK check_display(HMONITOR monitor, HDC dc, RECT *r, LPARAM arg
         }
         double interval = (floor_refresh_at() - t) / n;
         printf("refresh measured %.3f ms, mode %.3f ms\n", interval, floor_refresh_ms());
+        assert(!period || fabs(period / 1e3 - floor_refresh_ms()) < 0.1);
         assert(fabs(interval - floor_refresh_ms()) < floor_refresh_ms() * 0.05);
         floor_link_rest(1);
         floor_skip_refreshes();
