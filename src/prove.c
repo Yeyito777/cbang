@@ -63,6 +63,7 @@ typedef struct { Stmt *s; signed char *mode; Range *r; int seen; } Hint;
 typedef struct { int s; Range was; } Trail;
 
 static Func *F;
+static Range given;                                                 /* what F gives back as far as it has been walked: nothing to rely on in it */
 static long work, work_max;
 
 static Range *sym; static int nsym, csym;
@@ -89,7 +90,8 @@ static Lin num(I c) { Lin l = { .c = c }; return l; }
 static Lin of_sym(int s) { Lin l = { .n = 1, .s = { s }, .k = { 1 } }; return l; }
 static Lin fresh(I lo, I hi) {
     if (lo == hi) return num(lo);
-    Range r = { lo, hi };
+    const I most = (I)1 << 64;                      /* it stands for a number of some type; a sum of ranges can be wider */
+    Range r = { lo < -most ? -most : lo, hi > most ? most : hi };
     ADD(sym, nsym, csym, r);
     return of_sym(nsym - 1);
 }
@@ -781,8 +783,8 @@ static Lin call(Expr *e) {
     step();
     if (e->special == SP_LEN) {
         Expr *a = e->args[0];
-        if (a->type->kind == TY_ARRAY) ev(a);           /* its indexes are evaluated */
-        return length_of(a);
+        Lin l = ev(a);                                  /* its indexes and its bounds */
+        return dead ? NONE : a->kind == EX_PART ? l : length_of(a);
     }
     if (e->special == SP_MACRO || e->special == SP_VIEW || e->kind == EX_CALLP) {
         int from = nfact;
@@ -802,7 +804,9 @@ static Lin call(Expr *e) {
         return any(e->type);
     }
     Lin few[8], few_len[8], *v = e->nargs > 8 ? mem(sizeof *v * (size_t)e->nargs) : few, *len = e->nargs > 8 ? mem(sizeof *v * (size_t)e->nargs) : few_len;
-    for (int i = 0; i < e->nargs; i++) {
+    static const int part_copy[] = { 0, 2, 1, 3, 4 };                     /* as it is written: dst, at, src, from, n */
+    for (int k = 0; k < e->nargs; k++) {
+        int i = e->special == SP_COPY && e->nargs == 5 ? part_copy[k] : k;
         Expr *a = e->args[i];
         v[i] = len[i] = NONE;
         if (e->bi && e->bi->sig[i + 1] == 'W') continue;
@@ -1044,7 +1048,7 @@ static void core(Stmt *s) {
     case ST_RETURN: {
         Lin v = ev(s->e);
         if (!dead && whole(F->ret)) {
-            put_range(&F->gives, range(v.n < 0 ? any(F->ret) : v));
+            put_range(&given, range(v.n < 0 ? any(F->ret) : v));
         }
         dead = 1;
         return;
@@ -1086,7 +1090,8 @@ static int still(Expr *e, const char *w, Lin *out) {
             return out->n >= 0 && !dead;
         }
         if (e->special != SP_LEN) return 0;
-        if (e->args[0]->type->kind != TY_ARRAY && e->args[0]->kind != EX_IDENT) return 0;
+        for (const Expr *a = e->args[0]; a->kind != EX_IDENT; a = a->a)      /* nothing in it is evaluated */
+            if (!(a->kind == EX_FIELD && !a->via_handle && !a->via_ptr) && !(a->kind == EX_INDEX && a->static_ok && a->a->type->kind == TY_ARRAY)) return 0;
         if (e->args[0]->type->kind == TY_VECTOR) { int p = place_at(P_VECLEN, e->args[0]->field); if (p < 0 || w[p]) return 0; }
         *out = length_of(e->args[0]);
         return 1;
@@ -1393,7 +1398,8 @@ static void st(Stmt *s) {
     step();
     if (s->is_parallel) {
         int m = nfact;
-        if (s->kind == ST_FOR) { st(s->init); ev(s->range_end); }
+        Lin hi = NONE;
+        if (s->kind == ST_FOR) { st(s->init); hi = ev(s->range_end); }
         if (dead) return;
         char *w = mem((size_t)nplace + 1);
         memset(w, 0, (size_t)nplace + 1);
@@ -1401,13 +1407,12 @@ static void st(Stmt *s) {
         ahead_s(s->then, w);
         for (int i = 0; i < s->nbody; i++) ahead_s(s->body[i], w);
         if (s->var) { Place p = { .cls = P_LOCAL, .root = s->var }; forget_path(&p, w); }
-        Lin lo = NONE, hi = NONE;
+        Lin lo = NONE;
         int own = -1;
         if (s->kind == ST_FOR) {
             Place p = { .cls = P_LOCAL, .root = s->init->var };
             own = find_place(&p, 0);
             if (own >= 0) lo = env[own];
-            hi = ev(s->range_end);
         }
         for (int i = 0; i < nplace; i++) if (w[i]) env[i] = NONE;
         State before = save(m, NONE);
@@ -1543,6 +1548,7 @@ static void look_s(Stmt *s, int pass);
 static void look_e(Expr *e, int pass) {
     if (!e) return;
     size++;
+    if (!pass) e->safe = 0;                              /* of an earlier walk */
     look_e(e->a, pass); look_e(e->b, pass); look_e(e->c, pass);
     int fills = e->kind == EX_CALL && e->special == SP_FILL && e->args[0]->kind == EX_VIEW;      /* the row takes that value */
     for (int i = 0; i < e->nargs; i++) look_e(fills && !i ? e->args[0]->a : e->args[i], pass);
@@ -1565,6 +1571,11 @@ static void look_e(Expr *e, int pass) {
 static void look_s(Stmt *s, int pass) {
     if (!s) return;
     size++;
+    if (!pass) {
+        s->safe = 0;
+        s->counted.var = NULL;
+        if (s->var) s->var->reused = 0;
+    }
     if (!pass && s->kind == ST_DECL && s->var->type && s->var->type->kind == TY_ARRAY) {
         Type *t = s->var->type;
         while (t->kind == TY_ARRAY) t = t->elem;
@@ -1591,6 +1602,9 @@ static void unmark(void) {
 /* 1: walked to the end; 0: too large or too strange, and nothing is marked */
 static int walk(Func *f) {
     F = f;
+    f->kept = NULL;
+    f->nkept = 0;
+    for (int i = 0; i < f->nparams; i++) f->params[i]->reused = 0;
     nplace = nrow = nknown = nlimit = nmarked = nsmarked = 0;
     size = 0;
     look_s(f->body, 0);
@@ -1617,7 +1631,7 @@ static int walk(Func *f) {
     for (row_round = 0;; row_round++) {
         work = 0;
         nsym = nfact = ntrail = nhint = nloop = in_parallel = dead = rows_grew = 0;
-        if (whole_ret) { f->gives.lo = BIG; f->gives.hi = -BIG; }
+        given = (Range){ BIG, -BIG };
         for (int i = 0; i < nplace; i++) env[i] = NONE;
         for (int i = 0; i < f->nparams; i++) {
             Var *v = f->params[i];
@@ -1633,9 +1647,7 @@ static int walk(Func *f) {
         st(f->body);
         if (!rows_grew) break;
     }
-    if (whole_ret && f->gives.lo > f->gives.hi) f->gives = all;
-    f->kept = NULL;
-    f->nkept = 0;
+    if (whole_ret) f->gives = given.lo > given.hi ? all : given;
     for (int i = 0; i < nplace; i++)
         if (place[i].cls == P_ALIVE && ((Var *)place[i].root)->reused) PUSH(f->kept, f->nkept, (Var *)place[i].root);
     mem_reset();

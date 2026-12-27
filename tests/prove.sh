@@ -180,6 +180,13 @@ int not_both(const byte[] a, int i) { if (!(i >= 0 && i < len(a))) { return try 
 int switched(int k) { int i = 3; switch (k) { case 1: i = 15; case 2: i = 16; default: i = k; } return try T[i]; }
 int caught_late(const byte[] a, int i) { int x = a[i] catch -1; return x + try a[i]; }
 int move(int to) { g = to; return 1; }
+int len_moves() { g = 0; int t[2]; int n = try len(t[try move(2):]); return n + try t[g]; }
+int looked(int i) { got = wide[i] catch -5; return 0; }
+int len_calls() { return try len(G[try looked(1000):]); }
+int copy_moves() { g = 0; int t[1]; int u[1][1]; return try copy(t, try move(1), u[g], 0, 1); }
+int row_len() { got = 0; int t[1][80]; for (int i = 0; i < len(try t[i]); i++) { got++; } return 0; }
+int jobs() { parallel for (int i = 0; i < try G[g]; i++) { try wide[i] = i; } return 0; }
+depth(9) int steps(int n) { if (n == 0) { return 0; } int k = try steps(n - 1); got = k; return k + 3 + 0 * try G[k]; }
 int row_first(int i) { int t[9][9]; try t[1][i] = 7; g = i; return try t[try move(1)][g] + try t[g][try move(i)]; }
 
 void init() {
@@ -332,6 +339,13 @@ switched(2) => OutOfBounds 0
 switched(-1) => OutOfBounds 0
 caught_late(a, 5) => 12 0
 caught_late(a, 6) => OutOfBounds 0
+len_moves() => OutOfBounds 0
+len_calls() => 8 -5
+copy_moves() => OutOfBounds 0
+row_len() => OutOfBounds 1
+g = 8; jobs() => OutOfBounds 0
+steps(2) => 6 3
+steps(5) => OutOfBounds 9
 row_first(1) => 14 0
 X
 awk -v out="$d/want" '{ split($0, p, " => "); c = p[1]; pre = ""; if (match(c, /.*; /)) { pre = substr(c, 1, RLENGTH); c = substr(c, RLENGTH + 1) }
