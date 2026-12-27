@@ -158,6 +158,24 @@ printf '#!/bin/sh\nexec "$@"\n' > "$t/runs"; chmod +x "$t/runs"
 rm -rf "$t/one/binary"
 with CBANG_CC="$t/runs $t/cc" build "$t/one"
 [ "$(compiled)" -eq 0 ] || fail "the same compiler by another way is taken for another"
+# The default compiler command names the wrapper through $HOME. Editing
+# that file can change the compiler or flags without changing the command.
+(
+    unset CBANG_CC
+    export HOME="$t/my home" CBANG_CACHE="$t/.personal-cache"
+    mkdir -p "$HOME/.config/cbang"
+    driver="$HOME/.config/cbang/cc"
+    for flag in first second; do
+        printf '#!/bin/sh\nexec "%s/cc" -DCHOICE=%s "$@"\n' "$t" "$flag" > "$driver"
+        chmod +x "$driver"
+        rm -rf "$t/one/binary"
+        build "$t/one"
+        [ "$(compiled)" -ge 3 ] || fail "used objects from a previous personal compiler"
+    done
+    rm -rf "$t/one/binary"
+    build "$t/one"
+    [ "$(compiled)" -eq 0 ] || fail "did not reuse objects from the same personal compiler"
+)
 # Entries that are damaged, cut or of another name count as none.
 for how in 'printf x | dd of="$e" bs=1 seek=300 conv=notrunc' 'head -c 400 "$e" > "$e.n"; mv "$e.n" "$e"' ': > "$e"' 'cp "$last" "$e"'; do
     last=

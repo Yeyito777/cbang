@@ -981,8 +981,8 @@ again:
         /* A personal compiler wrapper can distribute generated C without
          * changing the compiler on other machines or in the program. */
         const char *home = getenv("HOME");
-        cc = !cfiles && home && *home == '/' && !access(xfmt("%s/.config/cbang/cc", home), X_OK)
-             ? "\"$HOME/.config/cbang/cc\"" : "cc";
+        cc = !cfiles && home && *home == '/' && !access(xfmt("%s" CB_USER_CC_PATH, home), X_OK)
+             ? CB_USER_CC : "cc";
     }
 #endif
     /* the compiler's own files are this process's: two builds of one version at once (a start and

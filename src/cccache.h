@@ -27,6 +27,10 @@ void cb_sha_begin(CbSha *s);
 void cb_sha_add(CbSha *s, const void *data, size_t n);     /* one part of a key: ("ab", "c") is not ("a", "bc") */
 void cb_sha_end(CbSha *s, char hex[65]);
 
+/* Shell spelling keeps spaces and special characters in HOME intact. */
+#define CB_USER_CC_PATH "/.config/cbang/cc"
+#define CB_USER_CC "\"$HOME" CB_USER_CC_PATH "\""
+
 /* What the compiler `cc` with these flags is: has to be a part of every key. NULL if it cannot be told: then keep nothing. */
 const char *cb_cc_identity(const char *cc, const char *flags, const char *rt_path);
 

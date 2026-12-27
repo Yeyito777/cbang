@@ -186,6 +186,9 @@ static char *said_path(const char *cc, const char *flags) {
     cb_sha_add(&s, cb_rt_h, cb_rt_h_len);
     if (cc[0] != '/' && getcwd(here, sizeof here)) cb_sha_add(&s, here, strchr(cc, '/') ? strlen(here) : 0);
     for (int i = 0; of[i]; i++) { const char *v = getenv(of[i]); cb_sha_add(&s, v ? v : "", v ? strlen(v) + 1 : 0); }
+    /* stat cannot expand the shell's quoted $HOME. Track the wrapper
+     * itself so changing what it invokes asks the compiler again. */
+    if (!strcmp(cc, CB_USER_CC) && getenv("HOME")) add_stat(&s, xfmt("%s" CB_USER_CC_PATH, getenv("HOME")));
     for (char *w = strtok_r(words, " ", &save); w; w = strtok_r(NULL, " ", &save)) {
         if (*w == '-') continue;
         if (strchr(w, '/')) { add_stat(&s, w); continue; }
@@ -322,7 +325,7 @@ const char *cb_cc_no_crc(const char *cc) {
     buf_puts(&who, cc);
     buf_puts(&who, "\n");
     for (char *w = strtok_r(words, " \"'", &save); w; w = strtok_r(NULL, " \"'", &save)) if (*w != '-') add_word(&who, w);
-    if (home) add_word(&who, xfmt("%s/.config/cbang/cc", home));
+    if (home) add_word(&who, xfmt("%s" CB_USER_CC_PATH, home));
     for (int i = 0; i < 3; i++) add_word(&who, i == 0 ? "cc" : i == 1 ? "gcc" : "clang");
     if (is_open()) {
         CbSha s;
