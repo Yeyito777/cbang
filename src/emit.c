@@ -820,6 +820,37 @@ static void ee(Expr *e) {
         break;
     }
     case EX_INDEX:
+        if (cb_in_order(e) && e->a->type->kind != TY_SLICE) {
+            int id = ++label;
+            const char *to = cdecl(e->type, "(*)");
+            O("(*({ %s = (%s)(", cdecl(e->type, xfmt("(*__v%d)", id)), to);
+            ee(e->a);
+            O("); %s __i%d = ", ctype(e->b->type), id);
+            ee(e->b);
+            O("; ");
+            if (e->a->type->kind == TY_ARRAY && !e->unchecked && !e->safe) {
+                O("if ((uint32_t)__i%d >= %uu) ", id, (unsigned)e->a->type->count);
+                raise("CB_E_BOUNDS", e->loc.line);
+            }
+            O(" __v%d + __i%d; }))", id, id);
+            break;
+        }
+        if (e->a->type->kind == TY_SLICE && e->a->kind != EX_IDENT && e->a->kind != EX_STR) {
+            int id = ++label;
+            /* A computed view can select a different row on each evaluation.
+             * Check the length of the very view whose element we take. */
+            O("(*({ CbSlice __v%d = ", id);
+            ee(e->a);
+            O("; int32_t __i%d = ", id);
+            ee(e->b);
+            O("; ");
+            if (!e->unchecked && !e->safe) {
+                O("if ((uint32_t)__i%d >= __v%d.n) ", id, id);
+                raise("CB_E_BOUNDS", e->loc.line);
+            }
+            O(" ((%s)__v%d.p) + __i%d; }))", cdecl(e->type, "(*)"), id, id);
+            break;
+        }
         if (e->a->type->kind == TY_PTR) {
             O("(");
             ee(e->a);
@@ -852,18 +883,6 @@ static void ee(Expr *e) {
         }
         if (e->a->type->kind == TY_SLICE) {
             int id = ++label;
-            if (e->a->kind != EX_IDENT && e->a->kind != EX_STR) {
-                /* A computed view can select a different row on each evaluation.
-                 * Check the length of the very view whose element we take. */
-                O("(*({ CbSlice __v%d = ", id);
-                ee(e->a);
-                O("; int32_t __i%d = ", id);
-                ee(e->b);
-                O("; if ((uint32_t)__i%d >= __v%d.n) ", id, id);
-                raise("CB_E_BOUNDS", e->loc.line);
-                O(" ((%s)__v%d.p) + __i%d; }))", cdecl(e->type, "(*)"), id, id);
-                break;
-            }
             O("((%s *)(", ctype(e->type));
             ee(e->a);
             O(").p)[({ int32_t __i%d = ", id);

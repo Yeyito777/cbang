@@ -677,9 +677,11 @@ static Lin element(Expr *e) {
     return fresh(r.lo, r.hi);
 }
 
-/* a, then b, where C may do b first: neither relies on what the other finds */
-static Lin apart(Expr *a, Expr *b) {
-    if (b->kind == EX_INT || b->kind == EX_IDENT) { ev(a); return ev(b); }
+/* a and b of an index. Unless the emitter puts them in order (cb_in_order), nothing in them has an effect and
+ * C may do b first: neither relies on what the other finds. */
+static Lin apart(Expr *e) {
+    Expr *a = e->a, *b = e->b;
+    if (cb_in_order(e) || b->kind == EX_INT || b->kind == EX_IDENT) { ev(a); return ev(b); }
     int from = nfact, na = 0;
     char *was = mem((size_t)nplace + 1);
     for (int i = 0; i < nplace; i++) was[i] = env[i].n >= 0;
@@ -691,19 +693,14 @@ static Lin apart(Expr *a, Expr *b) {
     for (int i = 0; i < nplace; i++) if (place[i].cls == P_ALIVE) { now[i] = env[i].n >= 0; if (!was[i] && now[i]) { env[i] = NONE; na++; } }
     Lin l = ev(b);
     for (int i = 0; i < after.nd; i++) assume(after.d[i]);
-    if (na) {
-        char *w = mem((size_t)nplace + 1);
-        memset(w, 0, (size_t)nplace + 1);
-        ahead_e(b, w);
-        for (int i = 0; i < nplace; i++) if (place[i].cls == P_ALIVE && !was[i] && now[i] && !w[i]) env[i] = num(1);
-    }
+    if (na) for (int i = 0; i < nplace; i++) if (place[i].cls == P_ALIVE && !was[i] && now[i]) env[i] = num(1);
     return l;
 }
 
 static Lin index_of(Expr *e) {                          /* EX_INDEX: its checks; what the element is, is for the caller */
     Type *ta = e->a->type;
     if (e->static_ok) { ev(e->a); return num(e->ival); }
-    Lin i = apart(e->a, e->b);
+    Lin i = apart(e);
     if (dead || !ta || ta->kind == TY_PTR || e->unchecked) return i;
     Lin n = length_of(e->a);
     if (i.n < 0) i = any(e->b->type);

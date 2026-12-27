@@ -422,6 +422,7 @@ int cb_writes(Func *f);         /* anything but its own locals? */
 int cb_writes_global(Func *f, const void *global);
 void cb_facts(Program *p);      /* wild and frees of every function */
 void cb_prove(Program *p);      /* leaves out checks that cannot fail; after cb_check, before cb_emit */
+int cb_in_order(const Expr *e); /* EX_INDEX: must C be made to do the array before the index? */
 int cb_smaller(Stmt *s, int most);      /* fewer expressions and statements than that? */
 enum { CB_SHORT_LOOP = 30 };             /* a loop's body so small that a test of the budget in each round shows */
 int cb_plain_loop(Stmt *loop);  /* is its round all that uses the budget in it? */

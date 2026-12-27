@@ -179,6 +179,8 @@ int either(const byte[] a, int i) { if (i >= 0 || i < len(a)) { return try a[i];
 int not_both(const byte[] a, int i) { if (!(i >= 0 && i < len(a))) { return try a[i]; } return -7; }
 int switched(int k) { int i = 3; switch (k) { case 1: i = 15; case 2: i = 16; default: i = k; } return try T[i]; }
 int caught_late(const byte[] a, int i) { int x = a[i] catch -1; return x + try a[i]; }
+int move(int to) { g = to; return 1; }
+int row_first(int i) { int t[9][9]; try t[1][i] = 7; g = i; return try t[try move(1)][g] + try t[g][try move(i)]; }
 
 void init() {
     byte a[6]; int one[1]; for (int i = 0; i < 6; i++) { try a[i] = (byte)(i + 1); } for (int i = 0; i < 300; i++) { try wide[i] = i; }
@@ -330,6 +332,7 @@ switched(2) => OutOfBounds 0
 switched(-1) => OutOfBounds 0
 caught_late(a, 5) => 12 0
 caught_late(a, 6) => OutOfBounds 0
+row_first(1) => 14 0
 X
 awk -v out="$d/want" '{ split($0, p, " => "); c = p[1]; pre = ""; if (match(c, /.*; /)) { pre = substr(c, 1, RLENGTH); c = substr(c, RLENGTH + 1) }
     split(p[2], w, " "); print NR, (w[1] ~ /^-?[0-9]/ ? "none " w[1] : w[1] " -99"), w[2] > out

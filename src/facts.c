@@ -43,6 +43,24 @@ static int spends(Func *f) {
 
 int cb_spends_only_rounds(Stmt *loop) { return !in_expr(loop->e) && !in_stmt(loop->step) && !in_stmt(loop->then); }
 
+/* ---------- order ---------- */
+/* can it have an effect, or see one that comes from outside of it? */
+static int acts(const Expr *e) {
+    if (!e) return 0;
+    if (e->kind == EX_NEW || e->kind == EX_NEWMEM || e->kind == EX_RESIZE || e->kind == EX_CALLP) return 1;
+    if (e->kind == EX_CALL && e->special != SP_LEN && e->special != SP_MIN && e->special != SP_MAX && e->special != SP_BITS && !(e->bi && e->bi->pure)) return 1;
+    for (int i = 0; i < e->nargs; i++) if (acts(e->args[i])) return 1;
+    return acts(e->a) || acts(e->b) || acts(e->c);
+}
+/* an array that is where it is whatever happens */
+static int stays(const Expr *e) {
+    while ((e->kind == EX_FIELD && !e->via_handle && !e->via_ptr) || (e->kind == EX_INDEX && e->static_ok)) e = e->a;
+    return e->kind == EX_STR || (e->kind == EX_IDENT && e->ident_kind != ID_C && e->type && e->type->kind != TY_PTR);
+}
+/* C does not say which of a and b in a[b] comes first. Where it can matter the emitter writes a first, then b;
+ * elsewhere it leaves C the choice, and the proofs do too. */
+int cb_in_order(const Expr *e) { return !e->static_ok && ((acts(e->b) && !stays(e->a)) || (acts(e->a) && e->b->kind != EX_INT)); }
+
 /* how many expressions and statements, not counting past `most` */
 static int count_e(Expr *e, int most) {
     if (!e || most <= 0) return 0;
