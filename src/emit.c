@@ -129,7 +129,9 @@ static const char *ctype(Type *t) {
     case TY_INT: case TY_ERR: case TY_ENUM: return "int32_t";
     case TY_FLOAT: return "float";
     case TY_BOOL: case TY_BYTE: return "uint8_t";
-    case TY_SLICE: return "CbSlice";
+    /* T& is a view of one element in check.c. Passing its constant length too
+     * can push arguments onto the stack in every call of a hot loop. */
+    case TY_SLICE: return t->one ? "void *" : "CbSlice";
     case TY_HANDLE: case TY_NULL: return "CbHandle";
     case TY_STRUCT: return sname(t->sd);
     case TY_PTR: {
@@ -794,13 +796,13 @@ static void ee_place(Expr *e) {
         break;
     }
     case EX_VIEW:
-        O("((CbSlice){ (void *)(");
         if (e->type->one) {
-            O("&");
+            O("((void *)&(");
             ee_place(e->a);
-            O("), 1u })");
+            O("))");
             break;
         }
+        O("((CbSlice){ (void *)(");
         ee(e->a);
         O("), %uu })", (unsigned)e->a->type->count);
         break;
@@ -958,8 +960,11 @@ static void ee_place(Expr *e) {
                 O(", sizeof(%s)))", cdecl(e->type, ""));
                 break;
             }
-            if (e->a->type->kind == TY_SLICE) { O("((%s *)(", ctype(e->type)); ee(e->a); O(").p)["); }
-            else { O("("); ee(e->a); O(")["); }
+            if (e->a->type->kind == TY_SLICE) {
+                O("((%s *)(", ctype(e->type));
+                ee(e->a);
+                O(e->a->type->one ? "))[" : ").p)[");
+            } else { O("("); ee(e->a); O(")["); }
             ee(e->b);
             O("]");
             break;
@@ -1843,7 +1848,7 @@ static void emit_export(Func *f) {
         Type *t = f->params[i]->type;
         if (t->kind == TY_SLICE && t->one) {
             if (!f->is_unsafe) { O("    if (CB_RARE(!a%d)) { ", k); emit_no(f, "CB_E_BOUNDS", here, line); }
-            buf_printf(&args, ", (CbSlice){ (void *)a%d, 1u }", k++);
+            buf_printf(&args, ", (void *)a%d", k++);
         } else if (f->params[i]->is_text) {
             if (!f->is_unsafe) {
                 O("    if (CB_RARE(!a%d)) { ", k);

@@ -78,6 +78,27 @@ CB
 sed -i.old 's/try next("abc", m.r) catch (e)/next("abc", m.r) catch (e)/' "$main"
 got=$("$CB" --headless --quiet --allow unsafe "$d" | tr '\n' ' ')
 [ "$got" = "294 303 6 1 1 5 7 -1 30 1 2 19 1 1 1 0 " ] || { echo "references: $got"; exit 1; }
+# A view still carries its length. A reference beside it passes just the address.
+"$CB" emit "$d" > "$d/out.c"
+grep -Eq 'fn_next\(CbCtx \*c, CbSlice [^,]+, void \* *[^,]+\)' "$d/out.c" || { echo "expected one view and one pointer"; exit 1; }
+
+# References can alias each other and the view, also in a light build.
+cat >"$main" <<'CB'
+int change(int& dst, const int& src, const int[] v) {
+    dst += len(v);
+    return src + try v[1];
+}
+void init() {
+    int a[3];
+    a[1] = 5;
+    print(try change(a[1], a[1], a), a[1]);
+}
+void tick() { quit(); }
+CB
+for light in 0 1; do
+    got=$(CBANG_LIGHT=$light "$CB" --headless --quiet "$d")
+    [ "$got" = "16 8" ] || { echo "aliased references (light=$light): $got"; exit 1; }
+done
 # A caught initializer leaves a record with its defaults, also in the handler.
 cat >"$main" <<'CB'
 struct Cell { int n = 8; }
