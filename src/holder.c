@@ -1688,7 +1688,7 @@ typedef struct {
 static Pending pend;
 
 static int start_game_thread(pthread_t *game, void *(*entry)(void *), void *arg);
-#if defined(__APPLE__) && defined(CB_NATIVE_GPU)
+#ifdef CB_NATIVE_GPU
 #include "prewarm.h"
 #endif
 
@@ -2511,6 +2511,16 @@ static void *game_main(void *arg) {
         }
     } else {
         cfiles_first();
+#if defined(CB_NATIVE_GPU) && !defined(__APPLE__)
+        /* Collect recipes before init, while this library and snapshot
+         * are ours alone. The first actual GPU call starts the workers. */
+        const char *jobs = getenv("CBANG_GPU_JOBS");
+        if (!jobs || !*jobs || atoi(jobs) > 0) {
+            Manifest empty = {0};
+            run_warm(cur, prog_dir, &empty, assets);
+            gpu_prepare_begin();
+        }
+#endif
         run_entry(cur.m->init, "init");
         floor_after_tick(0);
         spare_ready();

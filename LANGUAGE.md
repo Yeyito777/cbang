@@ -827,9 +827,10 @@ and copy the latest one with `cuda_read_ints` or `cuda_read_floats`.
 diagnostic, and `cuda_free` retires a kernel or buffer. See the
 [operation table and example](GPU.md#cuda-in-c) for the call signatures.
 
-On Metal, an optional `void cbang_prewarm()` can build shaders made from
-several assets or specialized at runtime. On an asset swap the loader calls
-it with fresh default globals and empty pools. In this entry only,
+An optional `void cbang_prewarm()` can build shaders made from several
+assets or specialized at runtime. The holder calls it on Vulkan at startup
+and on Metal before an asset swap, with fresh default globals and empty
+pools. All assets count as new at startup. In this entry only,
 `asset_version(name)` is zero for unchanged assets. Read the incoming
 snapshot with `asset_read` and `asset_size` and call the same `gpu_shader`,
 `gpu_pipeline_with` and `gpu_compute` helpers that the game uses. Diagnostics
@@ -841,6 +842,15 @@ memory is discarded and a failure leaves ordinary shader construction
 available. Up to 256 shader and 256 pipeline requests are accepted per
 entry. A tick can reuse a prepared pipeline once when all source bytes
 and the layout match. `cbang gpu DIR` reports the reuse count.
+
+On Vulkan, the holder records the recipes before `init`, discards the
+private memory and builds them in order on up to four background threads
+once the device is open. Printed messages from this private run are
+discarded. An ordinary pipeline call waits for an exact build in progress
+or builds immediately if that recipe has yet to start. The CPU Vulkan
+driver defaults to one worker. `CBANG_GPU_JOBS=1` through `4` overrides
+the worker count, and `0` disables startup preparation.
+
 With older Metal holders, `apply` runs the entry over all assets to
 include generated WGSL under `.cbang/prewarm/` in the swap snapshot only.
 The first apply establishes the source hashes for matching live layouts

@@ -3,6 +3,13 @@
  * secondary buffer so writes during a pass precede the entire pass, and a
  * pass abandoned by the program can simply be left out of the submission.
  * All shared images stay in GENERAL after initialization. */
+#ifdef __linux__
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <sched.h>
+#endif
+#include <unistd.h>
 #include "cbang.h"
 #include "rt.h"
 #include "floor.h"
@@ -753,6 +760,7 @@ static int gpu_start(void) {
                     open_stage_cache();
                     open_pipeline_cache();
                     state = 1;
+                    gpu_prepare_begin();
                     return 1;
                 }
     }
@@ -1328,6 +1336,9 @@ void gpu_warm(const char *old_hash, const char *new_hash, const void *text, size
     pthread_mutex_unlock(&warm_mu);
 }
 
+static const char *read_options(CbSlice options, PipeDesc *desc);
+#include "gpu_prepare_vk.h"
+
 static int build_pipeline(CbCtx *c, int32_t shader, const PipeDesc *pd, int32_t *out) {
     Res *s = get(shader, R_SHADER);
     if (!s) return fail(CB_E_BADHANDLE, "not a live GPU shader");
@@ -1343,13 +1354,15 @@ static int build_pipeline(CbCtx *c, int32_t shader, const PipeDesc *pd, int32_t 
     r->pipe = calloc(1, sizeof *r->pipe);
     if (!r->pipe) { drop(r); return fail(CB_E_NOMEM, "out of memory"); }
     r->pipe->desc = pd ? *pd : (PipeDesc){ .ntargets = -1 };
-    if (!compile_pipeline(r->pipe, s->text, strlen(s->text), !pd, 0, gpu_msg)) { drop(r); return CB_E_GPU; }
+    if (!take_prepared(r->pipe, s->text)) {
+        if (!compile_pipeline(r->pipe, s->text, strlen(s->text), !pd, 0, gpu_msg)) { drop(r); return CB_E_GPU; }
+        built(B_PIPELINE, t0);
+    }
     if (pd) {
         for (int i = 0; i < pd->nv; i++) r->vstride += attr_bytes(pd->v[i]);
         for (int i = 0; i < pd->ni; i++) r->istride += attr_bytes(pd->i[i]);
     }
     remember(s->text_hash, &r->pipe->desc);
-    built(B_PIPELINE, t0);
     return 0;
 }
 
@@ -1374,8 +1387,7 @@ static int g_pipeline(CbCtx *c, int32_t shader, CbSlice attrs, int32_t flags, in
 /* options: a list of keys, each followed by its value or values. Zeros between
  * entries are skipped, so a longer array than needed is fine. */
 enum { K_ATTRS = 1001, K_INSTANCE_ATTRS, K_BLEND, K_TOPOLOGY, K_DEPTH, K_CULL, K_TARGETS, K_DEPTH_BIAS };
-static int g_pipeline_with(CbCtx *c, int32_t shader, CbSlice options, int32_t *out) {
-    NEED_GPU();
+static const char *read_options(CbSlice options, PipeDesc *desc) {
     PipeDesc pd;
     memset(&pd, 0, sizeof pd);
     const int32_t *o = options.p;
@@ -1389,21 +1401,30 @@ static int g_pipeline_with(CbCtx *c, int32_t shader, CbSlice options, int32_t *o
             int max = key == K_TARGETS ? MAX_TARGETS : MAX_ATTRS;
             *count = 0;
             while (i < options.n && o[i] != 0 && o[i] < 1000) {
-                if (*count == max) return fail(CB_E_BOUNDS, key == K_TARGETS ? "a pipeline draws to at most 4 targets" : "a pipeline takes at most 8 attributes of each kind");
+                if (*count == max) return key == K_TARGETS ? "a pipeline draws to at most 4 targets" : "a pipeline takes at most 8 attributes of each kind";
                 list[(*count)++] = o[i++];
             }
         } else if (key == K_BLEND || key == K_TOPOLOGY || key == K_DEPTH || key == K_CULL || key == K_DEPTH_BIAS) {
-            if (i >= options.n) return fail(CB_E_BOUNDS, "a pipeline option is missing its value");
+            if (i >= options.n) return "a pipeline option is missing its value";
             int32_t v = o[i++];
             if (key == K_BLEND) pd.blend = v;
-            else if (key == K_TOPOLOGY) { if (v < 0 || (v & 15)) return fail(CB_E_BOUNDS, "unknown topology"); pd.topo = v >> 4; }
+            else if (key == K_TOPOLOGY) { if (v < 0 || (v & 15)) return "unknown topology"; pd.topo = v >> 4; }
             else if (key == K_DEPTH) pd.depth = v;
             else if (key == K_DEPTH_BIAS) pd.bias = v;
             else pd.cull = v;
-        } else return fail(CB_E_BOUNDS, "pipeline options are GPU_ATTRS, GPU_INSTANCE_ATTRS, GPU_BLEND, GPU_TOPOLOGY, GPU_DEPTH_TEST, GPU_DEPTH_BIAS, GPU_CULL and GPU_TARGETS, each followed by its value");
+        } else return "pipeline options are GPU_ATTRS, GPU_INSTANCE_ATTRS, GPU_BLEND, GPU_TOPOLOGY, GPU_DEPTH_TEST, GPU_DEPTH_BIAS, GPU_CULL and GPU_TARGETS, each followed by its value";
     }
     if (!pd.ntargets) { pd.ntargets = 1; pd.targets[0] = F_RGBA8; }
     if (pd.ntargets == 1 && pd.targets[0] == -2) pd.ntargets = 0;      /* GPU_NONE */
+    *desc = pd;
+    return NULL;
+}
+
+static int g_pipeline_with(CbCtx *c, int32_t shader, CbSlice options, int32_t *out) {
+    NEED_GPU();
+    PipeDesc pd;
+    const char *why = read_options(options, &pd);
+    if (why) return fail(CB_E_BOUNDS, why);
     return build_pipeline(c, shader, &pd, out);
 }
 
@@ -2178,6 +2199,7 @@ static void g_stats(Buf *b) {
     double ahead_ms = warm_ms;
     pthread_mutex_unlock(&recipe_mu);
     if (ahead) buf_printf(b, "  %llu changed shader files were compiled ahead of their swap, in the background (%.0f ms in all)\n", (unsigned long long)ahead, ahead_ms);
+    if (reused) buf_printf(b, "  %d prepared pipelines reused in ticks\n", reused);
     static const char *names[3] = { "shaders", "pipelines", "binding sets" };
     for (int k = 0; k < 3; k++)
         if (build_n[k])
@@ -2200,6 +2222,7 @@ static void g_restart(void) {
 static void g_shutdown(void) {
     state = -1;
     pthread_mutex_lock(&warm_mu);
+    stop_preparing();
     close_pipeline_cache();
     cb_stage_close();
     if (dev) {
