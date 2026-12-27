@@ -12,8 +12,9 @@ def run(cb, d, mode, ticks, unsafe, budget=None, timeout=100):
     if other:                                       # one from before `inline`
         cb = os.environ['CB_' + other]
         with open(d + '/changeable/main.cbang') as f: src = f.read()
+        # Mixed cases need the generated C source and header on both sides.
+        shutil.copytree(d + '/changeable', d + '-' + other + '/changeable', dirs_exist_ok=True)
         d += '-' + other
-        os.makedirs(d + '/changeable', exist_ok=True)
         with open(d + '/changeable/main.cbang', 'w') as f: f.write(re.sub(r'^inline ', '', src, flags=re.M))
     env = dict(os.environ, CBANG_NO_BACKGROUND_BUILD='1', CBANG_PROVE=prove, CBANG_JOBS='1', CBANG_THREADS=os.environ.get('CBANG_THREADS', '1'))      # what `parallel` spends depends on which thread did how much
     if cc: env['CBANG_CC'] = os.environ['CC_' + cc]

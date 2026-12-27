@@ -474,6 +474,8 @@ X
     fuzz() { python3 "$@" > "$d/out" 2>&1 || bad "$*"; tail -1 "$d/out"; }
     fuzz tests/prove_fuzz.py "$CB" 1 "${FUZZ:-6}" test:O0 1:plain 0:O0
     LIMIT=600 SIZE=50 fuzz tests/prove_cases.py "$CB" 2 1 test:O0 0:O0
+    # The second compiler gets its own directory, including the C files.
+    CB_other="$CB" KIND=gp_heap LIMIT=4 fuzz tests/prove_cases.py "$CB" 1 1 test:O0 0:O0@other
     KIND=loop SIZE=25 fuzz tests/prove_cases.py "$CB" 1 200 test:O0 0:O0 1:O0
     KIND=calls SIZE=31 fuzz tests/prove_cases.py "$CB" 1 250 test:O0 0:O0
     KIND=tick fuzz tests/prove_cases.py "$CB" 1 24 test:O0 0:O0
