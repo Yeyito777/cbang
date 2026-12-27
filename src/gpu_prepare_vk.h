@@ -99,6 +99,16 @@ void gpu_prepare_begin(void) {
     if (!nbuilders) remaining = 0;
 }
 
+/* Polls never open a device or wait for a driver or a cache write. */
+static int32_t g_preparing(CbCtx *c) {
+    (void)c;
+    if (!nbuilders || lost) return 0;
+    pthread_mutex_lock(&prepare_mu);
+    int busy = remaining > 0;
+    pthread_mutex_unlock(&prepare_mu);
+    return busy;
+}
+
 /* The game thread requests one at a time. A queued match goes to the
  * next available worker. An in-flight match waits for just that build.
  * Speculative failure still gets the ordinary retry and diagnostics. */

@@ -186,7 +186,7 @@ typedef struct Builtin {
 /* The floor only grows. A running game's holder has the floor it was started
  * with, so a program may use a function only if that holder has it. Levels up
  * to 5 predate this scheme. */
-#define CB_FLOOR_LEVEL 38
+#define CB_FLOOR_LEVEL 39
 #define CB_UNSAFE_LEVEL 32
 #define CB_KINDS_LEVEL 32       /* short, ushort, sbyte, uint and ulong in memory */
 #define CB_POINTERS_LEVEL 33    /* pointers in memory */
@@ -305,7 +305,7 @@ struct Func {
     Func **callees;
     int ncallees;
     int island_entry, island_checked;
-    int warm_checked;
+    int warm_checked, warm_backend;
     const char *warm_forbidden;
     const char *game_only;      /* operation unavailable in a worker */
     Loc game_only_at;

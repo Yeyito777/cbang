@@ -146,6 +146,7 @@ void desk_fill_host(CbHost *h);
 /* Graphics driver and CUDA */
 int gpu_configure(void);
 void gpu_fill_host(CbHost *h);
+int32_t gpu_backend_code(CbCtx *c);
 void gpu_set_default_size(int w, int h);
 void gpu_tick_end(int patient);
 void gpu_prepare_begin(void);

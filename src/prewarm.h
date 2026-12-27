@@ -115,6 +115,7 @@ static int run_warm(Lib lib, const char *dir, const Manifest *before, const Mani
     if (!entry) return 0;
     CbHost h = { .alloc = warm_alloc, .free_ = h_free, .errname = warm_errname, .print = warm_print,
                  .asset_read = warm_read, .asset_size = warm_size, .asset_version = warm_version,
+                 .gpu_backend = gpu_backend_code,
                  .gpu_shader = warm_shader, .gpu_pipeline_with = warm_draw, .gpu_compute = warm_compute,
                  .gpu_free = warm_free, .gpu_message = warm_message };
     Warm w = { .c = { .host = &h, .budget = 20000000 }, .m = lib.m, .dir = dir,

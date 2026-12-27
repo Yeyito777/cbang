@@ -11,7 +11,7 @@ mkdir -p "$d/changeable/assets"
 echo '@compute @workgroup_size(1) fn cs_main() {}' >"$d/changeable/assets/body"
 cat >"$d/changeable/main.cbang" <<'GAME'
 int number = 41;
-int calls;
+int calls; bool wasBusy;
 int pipe;
 void build(int k) {
     byte source[256];
@@ -25,7 +25,7 @@ void build(int k) {
 void cbang_prewarm() {
     number = 999;
     print("private");
-    if (asset_version("body") != 0) {
+    if (gpu_backend() == GPU_VULKAN && asset_version("body") != 0) {
         for (int i = 0; i < 8; i++) { try build(i); }
     }
 }
@@ -33,6 +33,7 @@ void init() {
     if (gpu_backend() != GPU_VULKAN || !gpu_ok()) { print("no Vulkan"); quit(); }
 }
 void tick() {
+    wasBusy = gpu_preparing();
     byte mark[] = { 1 };
     try file_write("inside", mark, 1);
     try build(0);
@@ -88,6 +89,7 @@ for mode in request quit; do
         "$cb" dump "$d" >"$d/state"
         grep -q 'number = 43' "$d/state"
         grep -q 'calls = 1' "$d/state"
+        grep -q 'wasBusy = true' "$d/state"
         "$cb" gpu "$d" | grep -q '1 prepared pipelines reused'
         "$cb" quit "$d" >/dev/null
     else

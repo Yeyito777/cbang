@@ -835,7 +835,8 @@ pools. All assets count as new at startup. In this entry only,
 snapshot with `asset_read` and `asset_size` and call the same `gpu_shader`,
 `gpu_pipeline_with` and `gpu_compute` helpers that the game uses. Diagnostics
 (`print`, `gpu_message`) and `gpu_free` are allowed. Other devices,
-parallel work and tick phases are unavailable.
+parallel work and tick phases are unavailable. From floor 39 a recipe
+can also call `gpu_backend()` to select the same variants as live code.
 
 The entry is a hint and may be skipped. Its handles are private, its
 memory is discarded and a failure leaves ordinary shader construction
@@ -851,6 +852,12 @@ or promotes the matching queued build. The default reserves one logical
 CPU for the game. Software Vulkan on four or fewer logical CPUs uses one
 worker. `CBANG_GPU_JOBS=1` through `16` overrides
 the worker count, and `0` disables startup preparation.
+
+From floor 39, `gpu_preparing()` returns true while Vulkan startup builds
+are queued or in progress. Call `gpu_ok()` first to open the device. A
+loading screen can keep drawing until the query returns false. It never
+waits for a compiler and returns false on other backends. A finished
+recipe is a hint, so still handle ordinary pipeline creation errors.
 
 With older Metal holders, `apply` runs the entry over all assets to
 include generated WGSL under `.cbang/prewarm/` in the swap snapshot only.
