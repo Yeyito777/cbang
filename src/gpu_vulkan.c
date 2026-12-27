@@ -1085,7 +1085,10 @@ static int g_write(CbCtx *c, int32_t buffer, int32_t offset, CbSlice data) {
 static int texture_init(Res *r, int w, int h, int format, int flags, int levels, int dimension, int layers, int64_t size) {
     int depth = format == F_DEPTH, smooth = !!(flags & 8);
     int filterable = format != F_RGBA32F && format != F_R32F;
-    int sharp = (flags & 32) && filterable && !depth && features.samplerAnisotropy;
+    // Mesa's software renderer reads every texel under a pixel however many there are, which can
+    // take minutes for one picture. A graphics card stops at maxAnisotropy.
+    int sharp = (flags & 32) && filterable && !depth && features.samplerAnisotropy
+        && props.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU;
     int linear = ((flags & 1) || sharp || depth) && filterable;
     VkFormatProperties fp;
     vkGetPhysicalDeviceFormatProperties(phys, formats[format].fmt, &fp);

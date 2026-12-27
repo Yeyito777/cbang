@@ -2187,6 +2187,54 @@ start "$d" && {
     "$CB" quit "$d" >/dev/null
 }
 
+d=$(mkprog gpusharp)
+cat > "$d/changeable/main.cbang" <<'X'
+int ready; int pipe; int bind; int quad;
+byte msg[400];
+
+// neighbouring pixels read places far apart in the texture, as grass does
+void setup() {
+    try gpu_resize(64, 64);
+    int o[] = { GPU_ATTRS, 2 };
+    pipe = try gpu_pipeline_with(try gpu_shader("@group(0) @binding(0) var t: texture_2d<f32>; @group(0) @binding(1) var s: sampler; @vertex fn vs_main(@location(0) p: vec2f) -> @builtin(position) vec4f { return vec4f(p, 0.0, 1.0); } @fragment fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f { let q = vec2i(p.xy) & vec2i(1); return textureSampleLevel(t, s, vec2f(f32(q.x * 27 - q.y * 25), f32(q.x * 25 + q.y * 27)), 0.0); }"), o);
+    quad = try gpu_buffer(24, GPU_VERTEX);
+    float corners[] = { -1.0, -1.0, 3.0, -1.0, -1.0, 3.0 };
+    try gpu_write_floats(quad, 0, corners);
+    int t = try gpu_texture_with(128, 128, GPU_RGBA8, GPU_ANISOTROPIC + GPU_LINEAR + GPU_MIPS + GPU_REPEAT);
+    int white[16384];
+    fill(white, 0xFFFFFFFF);
+    try gpu_texture_write(t, white);
+    int r[] = { t };
+    bind = try gpu_bind(pipe, r);
+    ready = 1;
+}
+
+void init() {
+    if (!gpu_ok()) { return; }
+    setup() catch (e) { gpu_message(msg); print("setup failed:", e, msg); }
+}
+
+void tick() {
+    if (ready == 0) { return; }
+    try gpu_begin(GPU_SCREEN, 0xFF000000);
+    try gpu_draw(pipe, bind, quad, 0, 3);
+    try gpu_end();
+}
+X
+start "$d" && {
+    pid=$!
+    if "$CB" dump "$d" | grep -q "ready = 1"; then
+        "$CB" step "$d" 1 >/dev/null
+        ( sleep 15; kill -9 $pid ) >/dev/null 2>&1 & guard=$!
+        "$CB" shot "$d" "$d/sharp.ppm" >/dev/null 2>&1
+        has "a picture with a sharp texture is done in time, in software too" "$(pixel "$d/sharp.ppm" 30 30 2>/dev/null)" "255 255 255"
+        kill $guard 2>/dev/null
+    else
+        echo "    (no GPU: sharp texture check skipped)"
+    fi
+    "$CB" quit "$d" >/dev/null 2>&1
+}
+
 d=$(mkprog gpu4)
 cat > "$d/changeable/main.cbang" <<'X'
 int ready; int refused; int frames; int rate; int many; int gone;
