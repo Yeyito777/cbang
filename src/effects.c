@@ -289,7 +289,7 @@ static int device_of(const char *name, int *write) {
     if (!strncmp(name, "clip_", 5)) return DEV_CLIP;
     if (!strcmp(name, "audio_push") || !strcmp(name, "audio_unqueue") || !strcmp(name, "audio_name")) return DEV_AUDIO;
     if (!strcmp(name, "audio_queued") || !strcmp(name, "audio_delay_us")) { *write = 0; return DEV_AUDIO; }
-    if (!strncmp(name, "file_write", 10) || !strcmp(name, "file_remove") ||
+    if (!strncmp(name, "file_write", 10) || !strcmp(name, "file_save_later") || !strcmp(name, "file_remove") ||
         !strcmp(name, "file_lock") || !strcmp(name, "file_unlock") ||
         !strcmp(name, "file_lock_at") || !strcmp(name, "file_unlock_at")) return DEV_FILES;
     if (!strcmp(name, "file_read") || !strcmp(name, "file_size") || !strcmp(name, "file_space") || !strcmp(name, "file_names") || !strncmp(name, "disk_", 5)) { *write = 0; return DEV_FILES; }

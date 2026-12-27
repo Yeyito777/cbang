@@ -29,6 +29,12 @@ void tick() {
         int size = try file_size("dir/a.bin");
         int m = try file_read("dir/a.bin", got);
         print("last one wins", size == 999961 && m == size && got[0] == 40 && got[999960] == 40, try file_writes_left());
+        try file_write_later("mix", "a", 1);
+        try file_save_later("mix", "b", 1);
+        try file_read("mix", got); print("saved last", got[0] == 'b');
+        try file_save_later("mix", "c", 1);
+        try file_write_later("mix", "d", 1);
+        try file_read("mix", got); print("written last", got[0] == 'd');
         try file_write_later("b.txt", "1", 1); try file_write("b.txt", "2", 1);
         try file_read("b.txt", got); print("before a plain one", got[0] == '2');
         try file_write_later("c.txt", "1", 1); try file_remove("c.txt");
@@ -59,7 +65,7 @@ GAME
 mkdir -p "$d/data"; : >"$d/data/no"
 "$cb" build "$d" >/dev/null
 CBANG_THREADS=2 "$cb" "$d" --headless --ticks 60 --fps 60 >"$d/log" 2>&1 || { cat "$d/log"; exit 1; }
-for want in "last one wins true 0" "before a plain one true" "removed true" "refused 2" "told true" "told once 0" "parallel reads true"; do
+for want in "saved last true" "written last true" "last one wins true 0" "before a plain one true" "removed true" "refused 2" "told true" "told once 0" "parallel reads true"; do
     grep -q "^$want" "$d/log" || { echo "missing: $want"; cat "$d/log"; exit 1; }
 done
 [ "$(wc -c <"$d/data/end.bin" | tr -d ' ')" = 1000000 ] && [ "$(head -c 1 "$d/data/end.bin" | od -An -tu1 | tr -d ' ')" = 60 ] || { echo "not all there after the end"; exit 1; }
@@ -92,4 +98,93 @@ writer=$!
 "$cb" "$d/swap" --headless --fps 0 >"$d/log" 2>&1 || true
 rm "$d/going"; wait "$writer"
 grep -q "^whole true" "$d/log" || { echo "a read while the file was replaced was not whole"; cat "$d/log"; exit 1; }
+# A delayed write error can surface only at fsync. Never replace the
+# original on that error, and report directory sync failures too.
+if [ "$(uname -s)" = Linux ]; then
+    mkdir -p "$d/sync/changeable" "$d/sync/data/sub"
+    cat >"$d/sync/changeable/main.cbang" <<'GAME'
+byte got[4];
+void init() {
+    byte mode[8];
+    env_read("SLOW_SYNC", mode);
+    if (mode[0] == '3') {
+        try file_lock("new/nested/lock");
+        for (int i = 0; i < 2; i++) {
+            try file_save_later("new/nested/a", "new", 3);
+            try file_size("new/nested/a");
+        }
+        return;
+    }
+    if (mode[0] == '2') { try file_write_later("sub/a", "new", 3); return; }
+    try file_save_later("sub/a", "new", 3);
+    if (mode[0] == '1') {
+        file_size("other") catch { }
+        file_read("other", got) catch { }
+        print("still writing", try file_writes_left());
+        file_size("SUB/A") catch { }
+        print("settled", try file_writes_left());
+    }
+}
+void tick() {
+    int left = file_writes_left() catch (e) {
+        if (e != IoError) { fail e; }
+        try file_read("sub/a", got);
+        print("sync failed", got[0] == 'o', try file_writes_left());
+        quit(); return;
+    }
+    if (left == 0) { print("sync ok"); quit(); }
+}
+GAME
+    cat >"$d/fail.c" <<'C'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+int fsync(int fd) {
+    struct stat st;
+    if (getenv("SLOW_SYNC") && *getenv("SLOW_SYNC") == '2') { errno = ENOSPC; return -1; }
+    if (getenv("SLOW_SYNC")) {
+        if (*getenv("SLOW_SYNC") == '3') {
+            if (!fstat(fd, &st) && S_ISDIR(st.st_mode)) write(2, "dirsync\n", 8);
+        } else if (!fstat(fd, &st) && S_ISREG(st.st_mode)) usleep(250000);
+    } else if (!fstat(fd, &st) && S_ISDIR(st.st_mode) == (getenv("FAIL_DIR") != NULL)) {
+        errno = getenv("UNSUPPORTED") ? atoi(getenv("UNSUPPORTED")) : ENOSPC;
+        return -1;
+    }
+    return ((int (*)(int))dlsym(RTLD_NEXT, "fsync"))(fd);
+}
+C
+    cc -shared -fPIC -o "$d/fail.so" "$d/fail.c" -ldl
+    asan=$(ldd "$cb" | awk '$1 ~ /^lib(asan|clang_rt\.asan-[^.]+)\.so/ {print $3 ":"}')
+    "$cb" build "$d/sync" >/dev/null
+    printf old >"$d/sync/data/sub/a"
+    LD_PRELOAD="$asan$d/fail.so" "$cb" "$d/sync" --headless --ticks 60 >"$d/log" 2>&1
+    grep -q "^sync failed true 0" "$d/log" || { cat "$d/log"; exit 1; }
+    FAIL_DIR=1 LD_PRELOAD="$asan$d/fail.so" "$cb" "$d/sync" --headless --ticks 60 >"$d/log" 2>&1
+    grep -q "^sync failed false 0" "$d/log" || { cat "$d/log"; exit 1; }
+    SLOW_SYNC=1 LD_PRELOAD="$asan$d/fail.so" "$cb" "$d/sync" --headless --ticks 60 >"$d/log" 2>&1
+    grep -q "^still writing 1" "$d/log" && grep -q "^settled 0" "$d/log" || { cat "$d/log"; exit 1; }
+    SLOW_SYNC=2 LD_PRELOAD="$asan$d/fail.so" "$cb" "$d/sync" --headless --ticks 60 >"$d/log" 2>&1
+    grep -q "^sync ok" "$d/log" || { cat "$d/log"; exit 1; }
+    SLOW_SYNC=3 LD_PRELOAD="$asan$d/fail.so" "$cb" "$d/sync" --headless --ticks 60 >"$d/log" 2>&1
+    # nested, new, data on first save (created by the lock), just nested on the second.
+    [ "$(grep -c '^dirsync' "$d/log")" = 4 ] || { cat "$d/log"; exit 1; }
+    chmod 300 "$d/sync/data/sub"
+    "$cb" "$d/sync" --headless --ticks 60 >"$d/log" 2>&1
+    chmod 700 "$d/sync/data/sub"
+    grep -q "^sync ok" "$d/log" || { cat "$d/log"; exit 1; }
+    # A filesystem may have no directory fsync. Keep normal creation
+    # permissions and still reject an unsupported sync of the data itself.
+    for err in 22 95; do  # Linux EINVAL, ENOTSUP
+        (umask 027; FAIL_DIR=1 UNSUPPORTED=$err LD_PRELOAD="$asan$d/fail.so" "$cb" "$d/sync" --headless --ticks 60) >"$d/log" 2>&1
+        grep -q "^sync ok" "$d/log" || { cat "$d/log"; exit 1; }
+        [ "$(stat -c %a "$d/sync/data/sub/a")" = 640 ]
+        printf old >"$d/sync/data/sub/a"
+        UNSUPPORTED=$err LD_PRELOAD="$asan$d/fail.so" "$cb" "$d/sync" --headless --ticks 60 >"$d/log" 2>&1
+        grep -q "^sync failed true 0" "$d/log" || { cat "$d/log"; exit 1; }
+    done
+fi
 echo "files written later passed"

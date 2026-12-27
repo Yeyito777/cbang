@@ -6,6 +6,6 @@ void tick() {
     if (closing()) {
         fill(world, (byte)7);
         for (int i = 0; i < 8; i++) { try file_write_later("world", world, len(world)); }
-        try file_write_later("last", "saved", 5);
+        try file_save_later("last", "saved", 5);
     }
 }

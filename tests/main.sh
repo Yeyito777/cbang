@@ -112,4 +112,28 @@ wait
 12000" ] || { cat "$t/slow"; fail "one that ran while the next took its place"; }
 left=$(cd "$d/binary" && find . -name '*tmp*' -o -name '*.link' -o -name '*.c')
 [ -z "$left" ] || fail "left behind: $left"
+# All old dependencies still exist, but the same include now finds a
+# different file. Exercise both --main and what a C! file sees of C.
+mkdir "$t/a" "$t/b"
+echo '#define NUMBER 123' > "$t/a/pick.h"
+echo '#define NUMBER 456' > "$t/b/pick.h"
+cat > "$t/m.c" <<'C'
+#include <stdio.h>
+#include <pick.h>
+int main(void) { printf("%d -\n", NUMBER); return 0; }
+C
+C_INCLUDE_PATH="$t/a" run 123 99
+C_INCLUDE_PATH="$t/b" run 456 99
+C_INCLUDE_PATH="$t/b" run 456 0
+cat > "$d/changeable/main.cbang" <<'C'
+include "p.h";
+void init() { print(NUMBER); }
+void tick() {}
+C
+echo '#include <pick.h>' > "$d/changeable/p.h"
+for dir in a b a; do
+    out=$(CPATH="$t/$dir" "$CB" "$d" --headless --allow unsafe --ticks 1 2>"$t/err") || fail "cannot start"
+    want=123; [ "$dir" != b ] || want=456
+    [ "$out" = "$want" ] || fail "CPATH chose $out instead of $want"
+done
 echo "--main passed"

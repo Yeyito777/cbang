@@ -13,6 +13,14 @@
 #include "winspawn.h"
 #else
 #include <dirent.h>
+#include <strings.h>
+#ifdef __linux__
+#include <sys/vfs.h>
+#include <linux/magic.h>
+#ifndef EXFAT_SUPER_MAGIC
+#define EXFAT_SUPER_MAGIC 0x2011BAB0
+#endif
+#endif
 #include <dlfcn.h>
 #include <poll.h>
 #include <pwd.h>
@@ -787,7 +795,8 @@ static int read_into(CbCtx *c, const char *path, CbSlice dst, int32_t *out) {
 
 #endif
 
-static void later_settle(void);
+static void later_wait(const char *path);
+static void later_settle(void) { later_wait(NULL); }
 /* A snapshot of the bytes available to the caller on the volume used by
  * file_write. A new program need not have made its data directory yet. */
 static int h_file_space(CbCtx *c, int64_t *out) {
@@ -806,10 +815,11 @@ static int h_file_space(CbCtx *c, int64_t *out) {
 }
 
 static int h_file_read(CbCtx *c, CbSlice name, CbSlice dst, int32_t *out) {
-    later_settle();
     char rel[256];
     if (!take_name(name, rel)) return CB_E_BADNAME;
-    return read_into(c, file_path("data", rel), dst, out);
+    const char *path = file_path("data", rel);
+    later_wait(path);
+    return read_into(c, path, dst, out);
 }
 
 /* The names of the files in data/, one to a line. Returns the length of the whole list: more than dst
@@ -868,10 +878,11 @@ static int32_t h_file_names(CbCtx *c, CbSlice dst) {
 
 static int h_file_size(CbCtx *c, CbSlice name, int32_t *out) {
     (void)c;
-    later_settle();
     char rel[256];
     if (!take_name(name, rel)) return CB_E_BADNAME;
-    return size_of_file(file_path("data", rel), out);
+    const char *path = file_path("data", rel);
+    later_wait(path);
+    return size_of_file(path, out);
 }
 
 /* The files of whoever started the program, if they said it may read them. Only plain files: anything else might
@@ -946,13 +957,34 @@ static int put_file(char *path, size_t root, const void *data, size_t n) {
     return cb_game_put(file_root(path), path, data, n) ? CB_E_IO : 0;
 }
 #else
+/* Locks and ordinary writes can create directories before the first save.
+ * Remember where they added entries. Like writes to data/, these updates
+ * are serialized with the writer. If full, sync the entire path instead. */
+enum { MAX_PARENTS = 64 };
+static char new_parents[MAX_PARENTS][256];
+static int nparents;
+
+static int parent_index(const char *name) {
+    for (int i = 0; i < nparents; i++) if (!strcmp(name, new_parents[i])) return i;
+    return -1;
+}
+
 /* The first `root` characters of the path are there already. */
-static void make_parents(char *path, size_t root) {
+static void make_parents(const char *file, size_t root) {
+    // Queued names are also read by the program while the writer runs.
+    char path[2048];
+    strcpy(path, file);
+    char *parent = path + root;
     for (char *p = path + root + 1; *p; p++) {
         if (*p != '/') continue;
         *p = 0;
-        mkdir(path, 0755);
+        if (!mkdir(path, 0755) && !strncmp(file + root, "/data/", 6) && nparents < MAX_PARENTS) {
+            *parent = 0;
+            if (parent_index(path + root) < 0) strcpy(new_parents[nparents++], path + root);
+            *parent = '/';
+        }
         *p = '/';
+        parent = p;
     }
 }
 
@@ -973,13 +1005,122 @@ static int put_file(char *path, size_t root, const void *data, size_t n) {
 
 /* Files written beside the program (file_write_later): copies of what they are to hold, in the order they were asked for.
  * A disk that others keep busy can take tens of milliseconds over a file that takes a third of one otherwise. */
-typedef struct Later { struct Later *next; size_t n; char path[2048]; uint8_t data[]; } Later;
+typedef struct Later { struct Later *next; size_t n; int save; char path[2048]; uint8_t data[]; } Later;
 enum { LATER_BYTES = 256 * 1024 * 1024 };
 static pthread_mutex_t later_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t later_more = PTHREAD_COND_INITIALIZER, later_none = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t later_more = PTHREAD_COND_INITIALIZER, later_done = PTHREAD_COND_INITIALIZER;
 static Later *later_first, **later_end = &later_first;
 static size_t later_bytes;
 static int later_left, later_failed, later_running;
+
+#ifndef _WIN32
+static int sync_save(int fd) {
+#ifdef __APPLE__
+    if (!fcntl(fd, F_FULLFSYNC)) return 0;
+    if (errno != ENOTSUP && errno != EINVAL && errno != ENOTTY) return -1;
+#endif
+    return fsync(fd);
+}
+
+static int sync_directory(const char *dir) {
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    // A searchable, writable directory need not be readable.
+    if (fd < 0) return errno != EACCES;
+    int failed = sync_save(fd) && errno != EINVAL && errno != ENOTSUP;
+    close(fd);
+    return failed;
+}
+
+enum { WRITE_BATCH = 64 };
+typedef struct Staged { char tmp[2100]; int fd, old; } Staged;
+
+static int stage_file(Staged *s, const char *dir, Later *l) {
+    // A short name fits a single FAT entry. '~' cannot occur in a program's
+    // own file names. Use the same creation mode and umask as file_write.
+    int fd = -1;
+    for (int i = 0; i < 16; i++) {
+        unsigned id;
+        if (getentropy(&id, sizeof id)) return -1;
+        snprintf(s->tmp, sizeof s->tmp, "%s/~%07x.tmp", dir, id & 0xfffffff);
+        fd = open(s->tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+        if (fd >= 0 || errno != EEXIST) break;
+    }
+    if (fd < 0) return -1;
+    for (size_t put = 0; put < l->n;) {
+        ssize_t n = write(fd, l->data + put, l->n - put);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { close(fd); unlink(s->tmp); return -1; }
+        put += n;
+    }
+    return fd;
+}
+
+// Stage several files in one directory before asking for a flush. Journaling
+// filesystems can then commit them together. Publish them in request order.
+static int put_batch(Later *first, int count) {
+    Staged files[WRITE_BATCH];
+    char dir[2048];
+    strcpy(dir, first->path);
+    *strrchr(dir, '/') = 0;
+    make_parents(first->path, strlen(prog_dir));
+    int failed = 0;
+    Later *l = first;
+    for (int i = 0; i < count; i++) {
+        if (i) l = l->next;
+        Staged *s = &files[i];
+        s->old = -1;
+        s->fd = stage_file(s, dir, l);
+#ifdef __linux__
+        // Start data writeback for all of them before waiting on the first.
+        if (s->fd >= 0 && count > 1) sync_file_range(s->fd, 0, 0, SYNC_FILE_RANGE_WRITE);
+#endif
+    }
+    l = first;
+    for (int i = 0; i < count; i++) {
+        if (i) l = l->next;
+        Staged *s = &files[i];
+        if (s->fd < 0 || sync_save(s->fd)) { failed = 1; continue; }
+#ifdef __linux__
+        // FAT can free the old cluster chain before the directory points
+        // at the new one. Keep the old inode alive through the directory sync.
+        struct statfs fs;
+        int fat = !fstatfs(s->fd, &fs) && (fs.f_type == MSDOS_SUPER_MAGIC || fs.f_type == EXFAT_SUPER_MAGIC);
+        if (fat) {
+            s->old = open(l->path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+            if (s->old < 0 && errno != ENOENT) { failed = 1; continue; }
+        }
+#endif
+        if (rename(s->tmp, l->path)) { failed = 1; continue; }
+        s->tmp[0] = 0;
+#ifdef __linux__
+        if (fat && sync_save(s->fd)) failed = 1; // FAT writes the directory entry through the inode
+#endif
+    }
+    // Flush the renames, then any new directory entries on the way up.
+    // Keep a failed sync pending for the next save.
+    size_t root = strlen(prog_dir);
+    for (int direct = 1;; direct = 0) {
+        int i = parent_index(dir + root);
+        if (direct || i >= 0 || nparents == MAX_PARENTS) {
+            if (sync_directory(dir)) failed = 1;
+            else if (i >= 0 && nparents < MAX_PARENTS) {
+                nparents--;
+                memmove(new_parents[i], new_parents[nparents], sizeof new_parents[i]);
+            }
+        }
+        if (!nparents || !dir[root]) break;
+        *strrchr(dir, '/') = 0;
+    }
+    for (int i = 0; i < count; i++) {
+        Staged *s = &files[i];
+        if (s->old >= 0) close(s->old);
+        if (s->fd < 0) continue;
+        if (close(s->fd)) failed = 1;
+        if (s->tmp[0]) unlink(s->tmp);
+    }
+    return failed ? CB_E_IO : 0;
+}
+#endif
 
 static void *later_main(void *arg) {
     (void)arg;
@@ -987,24 +1128,54 @@ static void *later_main(void *arg) {
     for (;;) {
         while (!later_first) pthread_cond_wait(&later_more, &later_mu);
         Later *l = later_first;
+        int count = 1;
+#ifndef _WIN32
+        size_t prefix = (size_t)(strrchr(l->path, '/') - l->path) + 1;
+        for (Later *p = l->next; l->save && p && p->save && count < WRITE_BATCH; p = p->next) {
+            if (strncmp(p->path, l->path, prefix) || strchr(p->path + prefix, '/')) break;
+            count++;
+        }
+#endif
         pthread_mutex_unlock(&later_mu);
-        int e = put_file(l->path, strlen(prog_dir), l->data, l->n);
+        int e;
+#ifndef _WIN32
+        if (l->save) e = put_batch(l, count);
+        else
+#endif
+            e = put_file(l->path, strlen(prog_dir), l->data, l->n);
         pthread_mutex_lock(&later_mu);
         if (e) later_failed = e;
-        later_first = l->next;
+        for (int i = 0; i < count; i++) {
+            l = later_first;
+            later_first = l->next;
+            later_bytes -= l->n;
+            free(l);
+        }
         if (!later_first) later_end = &later_first;
-        later_bytes -= l->n;
-        free(l);
-        if (!__atomic_sub_fetch(&later_left, 1, __ATOMIC_RELEASE)) pthread_cond_broadcast(&later_none);
+        __atomic_sub_fetch(&later_left, count, __ATOMIC_RELEASE);
+        pthread_cond_broadcast(&later_done);
     }
     return NULL;
 }
 
-/* Waits for them: before the program's files are looked at in any other way, and before it ends. */
-static void later_settle(void) {
+/* A read of one file need not wait for an unrelated save. Names from
+ * the program are ASCII, even on filesystems that ignore their case.
+ * A list, mutation, restart or exit still waits for the entire queue. */
+static void later_wait(const char *path) {
     if (!__atomic_load_n(&later_left, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&later_mu);
-    while (later_left) pthread_cond_wait(&later_none, &later_mu);
+    while (later_first) {
+        if (path) {
+            Later *l = later_first;
+#ifdef _WIN32
+            while (l && _stricmp(l->path, path)) l = l->next;
+#else
+            while (l && strcasecmp(l->path, path)) l = l->next;
+#endif
+            if (!l) break;
+        }
+        pthread_cond_wait(&later_done, &later_mu);
+    }
     pthread_mutex_unlock(&later_mu);
 }
 
@@ -1018,7 +1189,7 @@ static int write_name(const char *sub, CbSlice name, CbSlice src, int32_t n, cha
     if (cb_bundle() && strcmp(sub, "data")) return CB_E_NOTALLOWED;
     snprintf(path, 2048, "%s/%s", sub, rel);
 #else
-    snprintf(path, 2048, "%s/%s/%s", prog_dir, sub, rel);
+    if (snprintf(path, 2048, "%s/%s/%s", prog_dir, sub, rel) >= 2048) return CB_E_BADNAME;
 #endif
     return 0;
 }
@@ -1034,7 +1205,7 @@ static int write_under(CbCtx *c, const char *sub, CbSlice name, CbSlice src, int
 
 static int h_file_write(CbCtx *c, CbSlice name, CbSlice src, int32_t n) { later_settle(); return write_under(c, "data", name, src, n); }
 
-static int h_file_write_later(CbCtx *c, CbSlice name, CbSlice src, int32_t n) {
+static int queue_file(CbCtx *c, CbSlice name, CbSlice src, int32_t n, int save) {
     char path[2048];
     int e = write_name("data", name, src, n, path);
     if (e) return e;
@@ -1043,12 +1214,13 @@ static int h_file_write_later(CbCtx *c, CbSlice name, CbSlice src, int32_t n) {
     if (!later_running && !pthread_create(&t, NULL, later_main, NULL)) { pthread_detach(t); later_running = 1; }
     int runs = later_running, full = later_bytes + (size_t)n > LATER_BYTES;
     pthread_mutex_unlock(&later_mu);
-    if (!runs) return write_under(c, "data", name, src, n);
+    if (!runs) return CB_E_IO;
     if (full) later_settle();
     Later *l = malloc(sizeof *l + (size_t)n);
     if (!l) return CB_E_NOMEM;
     l->next = NULL;
     l->n = (size_t)n;
+    l->save = save;
     memcpy(l->path, path, sizeof l->path);
     memcpy(l->data, src.p, (size_t)n);
     pthread_mutex_lock(&later_mu);
@@ -1061,6 +1233,9 @@ static int h_file_write_later(CbCtx *c, CbSlice name, CbSlice src, int32_t n) {
     c->budget -= n / 64 + 16;
     return 0;
 }
+
+static int h_file_write_later(CbCtx *c, CbSlice name, CbSlice src, int32_t n) { return queue_file(c, name, src, n, 0); }
+static int h_file_save_later(CbCtx *c, CbSlice name, CbSlice src, int32_t n) { return queue_file(c, name, src, n, 1); }
 
 /* How many are not in place yet. Says once that one could not be written. */
 static int h_file_writes_left(CbCtx *c, int32_t *out) {
@@ -3067,6 +3242,7 @@ static void fill_host(void) {
     host.file_read = h_file_read;
     host.file_write = h_file_write;
     host.file_write_later = h_file_write_later;
+    host.file_save_later = h_file_save_later;
     host.file_writes_left = h_file_writes_left;
     host.file_remove = h_file_remove;
     host.file_space = h_file_space;
