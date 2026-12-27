@@ -213,7 +213,7 @@ CId *cf_id(const char *s);
 CTy *cf_bytes(int64_t n);       /* unsigned char[n] */
 char *cf_spell(const CTy *t, const char *inner);        /* `T inner` as C writes it; NULL: it has no name */
 CEx *cf_value(const char *text);        /* an expression at the end of the unit read last, or NULL */
-
+void cf_drop_tokens(void);      /* after the last cf_value of a unit read for its headers */
 
 /* ---------- writing it out again (cfemit.c) ---------- */
 enum { V_CODE, V_MEM, V_CONST };    /* stays in the code; program memory; a constant whose address is known by, one place for good */

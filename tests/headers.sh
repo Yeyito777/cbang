@@ -68,6 +68,27 @@ C
 "$CB" "$d" --headless --allow unsafe --ticks 1 >"$d/out" 2>"$d/err" || { cat "$d/err"; exit 1; }
 same "9 8" "$(cat "$d/out")"
 
+# Fields are looked up after reading every file. Keep the first file's
+# anonymous types and macro values even after its tokens are gone.
+clear
+cat > "$src/first.h" <<'C'
+typedef struct { struct { int n; } child; } Outer;
+#define EXTRA (3 + 7)
+static inline Outer example(void) { return (Outer){ { 9 } }; }
+C
+cat > "$src/first.cbang" <<'C'
+include "first.h";
+int early() { unsafe { Outer x = example(); return x.child.n + EXTRA; } }
+C
+echo '#define EXTRA (7 + 8)' > "$src/last.h"
+cat > "$src/main.cbang" <<'C'
+include "last.h";
+void init() { print(try early(), EXTRA); }
+void tick() {}
+C
+"$CB" "$d" --headless --allow unsafe --ticks 1 >"$d/out" 2>"$d/err" || { cat "$d/err"; exit 1; }
+same "19 15" "$(cat "$d/out")"
+
 # An export alone also needs its C translation unit.
 clear
 cat > "$src/main.cbang" <<'C'

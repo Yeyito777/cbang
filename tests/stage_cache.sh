@@ -10,12 +10,12 @@ build() {
         -Dfstat=test_fstat tests/stage_cache.c src/stage_cache.c src/cccache.c src/util.c "$@" -o "$d/test"
 }
 build
-(cd "$d" && ./test write)
+(cd "$d" && ./test write && ./test keys >portable)
 if [ "$(uname -s)" = Darwin ]; then
-    build -DCB_STAGE_COMMONCRYPTO
+    build -DCB_SHA_COMMONCRYPTO
 elif pkg-config --atleast-version=3.0 libcrypto 2>/dev/null; then
-    build -DCB_STAGE_OPENSSL $(pkg-config --cflags libcrypto) -ldl
+    build -DCB_SHA_OPENSSL $(pkg-config --cflags libcrypto) -ldl -lpthread
 fi
-(cd "$d" && ./test read)
+(cd "$d" && ./test read && ./test keys >system && cmp portable system)
 rm -f "$d"/cache/stage@*
 (cd "$d" && ./test)

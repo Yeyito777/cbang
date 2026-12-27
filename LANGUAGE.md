@@ -1547,6 +1547,10 @@ deleted at any time. `CBANG_CC` names the C compiler. Otherwise cbang uses
 A wrapper that sends compilations elsewhere must also handle queries and
 link commands with the same compiler so cbang can identify it correctly.
 
+On Linux, a large light build of safe C! with the default `cc` tries
+`ld.lld` if installed, then the ordinary linker if that fails. It leaves
+`CBANG_CC` and personal wrappers in charge of their own linker.
+
 ## Scheduling frame work
 
 Write `use scheduler;` once in the program. The compiler includes

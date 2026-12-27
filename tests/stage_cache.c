@@ -1,6 +1,7 @@
 /* A fake translator with opaque data. Exercise real disk records and both
  * entry points without depending on a graphics device or a Rust install. */
 #include "../src/stage_cache.h"
+#include "../src/cccache.h"
 #include <assert.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -213,6 +214,23 @@ static void users(const char *program, const char *dir) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "keys")) {
+        /* As for compiled pieces, branch off a common header at a partial
+         * block. Compare every key with the portable build's output. */
+        unsigned char data[65537];
+        for (size_t i = 0; i < sizeof data; i++) data[i] = (unsigned char)i;
+        CbSha prefix;
+        cb_sha_begin(&prefix);
+        cb_sha_add(&prefix, data, 1039);
+        for (int i = 0; i <= 128; i++) {
+            char key[65];
+            CbSha one = prefix;
+            cb_sha_add(&one, data, i == 128 ? sizeof data : (size_t)i);
+            cb_sha_end(&one, key);
+            puts(key);
+        }
+        return 0;
+    }
     char program[4096], dir[4096], names[2][32], error[64];
     /* Both empty directories are owned by the test script. */
     assert(realpath("program",program) && realpath("cache",dir));

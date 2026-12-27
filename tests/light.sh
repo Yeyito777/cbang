@@ -13,7 +13,21 @@ real=${CBANG_CC:-cc}
 # a compiler that writes down what it compiles
 cat > "$t/cc" <<X
 #!/bin/sh
-for a; do case "\$a" in *.c) echo "\$a" >> "$t/compiled";; esac; done
+for a; do
+    case "\$a" in
+        *.c) echo "\$a" >> "$t/compiled";;
+        *.gch)
+            echo "\$a" >> "$t/headers"
+            if [ -f "$t/reject" ]; then : > "\$a"; exit 0; fi;;
+        -include)
+            case "\$*" in *.u0.c*) if [ -f "$t/kill" ]; then echo try >> "$t/tries"; exit 137; fi;; esac
+            if [ -f "$t/reject" ]; then
+                if [ -f "$t/late" ]; then cp -R "$t/.header-cache"/?? "\$CBANG_CACHE/"; fi
+                echo tried >> "$t/rejected"
+                exit 1
+            fi;;
+    esac
+done
 exec $real "\$@"
 X
 chmod +x "$t/cc"
@@ -88,6 +102,9 @@ light=$(run "$t/one")
 make_program "$t/two"
 build "$t/two"
 [ "$(compiled)" -eq 0 ] || fail "the same program was compiled again"
+for meta in "$t/two/binary/"*.meta; do
+    cmp "$meta" "$t/one/binary/${meta##*/}" || fail "a fully cached build changed its stack bound"
+done
 # A line more, a global, a struct and a function that come first: what did not change is not compiled again.
 { printf '\n\nint a_first;\nstruct Aaa { int x; }\nvoid aaa_touch() { a_first++; Aaa@ n = try new Aaa; try free n; }\n'; cat "$t/two/changeable/main.cbang"; } > "$t/new"
 sed 's/turns++;/turns++; try aaa_touch();/' "$t/new" > "$t/two/changeable/main.cbang"
@@ -113,6 +130,7 @@ compiled >/dev/null
 echo '// new version' >> "$t/big/changeable/main.cbang"
 build "$t/big"
 [ "$(compiled)" -eq 1 ] || fail "a comment recompiled more than the build id"
+[ "$(sed -n '/^stack=/p' "$t/big/binary/"*.meta | sort -u | wc -l)" -eq 1 ] || fail "a partially cached build changed its stack bound"
 before=$(run "$t/big" | grep OutOfBounds)
 { echo; cat "$t/big/changeable/part/lib.cbang"; } > "$t/new"
 cp "$t/new" "$t/big/changeable/part/lib.cbang"
@@ -193,6 +211,19 @@ c=$("$CB" emit "$t/one")
 if printf '%s\n' "$c" | grep -q fn_never_called; then fail "a function that nothing calls was compiled"; fi
 has "$c" "fn_depth_of"
 
+# Names and escaped text longer than the compiler's initial formatting buffers.
+mkdir -p "$t/long/changeable"
+name=v$(printf '%0300d' 1)
+cat > "$t/long/changeable/main.cbang" <<X
+void init() {
+    int $name = 42;
+    print("100% $name", $name);
+}
+void tick() {}
+X
+build "$t/long"
+has "$("$CB" "$t/long" --headless --ticks 1)" "100% $name 42"
+
 # Many pieces in a directory with a long name: all their names are more than one argument of a command may be.
 part=$(printf '%0200d' 0)
 far="$t/$part/$part/$part"
@@ -206,5 +237,79 @@ mkdir -p "$far/changeable"
 compiled > /dev/null
 build "$far"
 [ "$(compiled)" -gt 220 ] || fail "too few pieces to test their names"
+
+# Keep the compiler command short enough to see a linker's diagnostic.
+mv "$far" "$t/relink"
+far="$t/relink"
+
+# With many pieces and the default driver, an installed but unusable lld
+# falls back to the ordinary link. A failed ordinary link still fails the build.
+if [ "$(uname -s)" = Linux ]; then (
+    export HOME="$t" NORMAL_PATH="$PATH"
+    mkdir "$t/driver"
+    cat > "$t/driver/cc" <<'X'
+#!/bin/sh
+export PATH="$NORMAL_PATH"
+case " $* " in
+    *" -fuse-ld=lld "*) echo lld >> "$HOME/links"; exit 1;;
+    *" -shared "*)
+        echo normal >> "$HOME/links"
+        if [ -n "${NO_LINK:-}" ]; then echo "link refused" >&2; exit 1; fi;;
+esac
+exec "$HOME/cc" "$@"
+X
+    printf '#!/bin/sh\nexit 1\n' > "$t/driver/ld.lld"
+    chmod +x "$t/driver/cc" "$t/driver/ld.lld"
+    export PATH="$t/driver:$PATH"
+    unset CBANG_CC
+    echo '// retry' >> "$far/changeable/main.cbang"
+    build "$far"
+    [ "$(cat "$t/links")" = "$(printf 'lld\nnormal')" ] || fail "no fallback for unusable lld"
+    echo '// fail' >> "$far/changeable/main.cbang"
+    if NO_LINK=1 "$CB" build "$far" > "$t/said" 2>&1; then fail "accepted a failed link"; fi
+    has "$(cat "$t/said")" 'link refused'
+    : > "$t/links"
+    with CBANG_CC=cc build "$far"
+    [ "$(cat "$t/links")" = normal ] || fail "replaced an explicit driver's linker"
+); fi
+
+# Reuse rt.h on a cold build only. A compiler can accept a header
+# but refuse to use it. The same pieces must then build without it.
+pch="$t/header"
+export CBANG_CACHE="$t/.header-cache"
+mkdir -p "$pch/changeable"
+for k in $(seq 20); do cp "$far/changeable/far$k.cbang" "$pch/changeable/"; done
+{ sed '/try far_21(/,$d' "$far/changeable/main.cbang"; echo '} void tick() {}'; } > "$pch/changeable/main.cbang"
+: > "$t/headers"
+with CBANG_JOBS=1 build "$pch"
+[ "$(wc -l < "$t/headers")" -eq 1 ] || fail "expected one precompiled header"
+if ls "$pch/binary" | grep -Eq '\.(gch|su)$'; then fail "the header left temporary files"; fi
+rm -rf "$pch/binary"
+with CBANG_JOBS=1 build "$pch"
+[ "$(wc -l < "$t/headers")" -eq 1 ] || fail "a warm build precompiled the header"
+rm -rf "$pch/binary"
+touch "$t/reject"
+with CBANG_CACHE=off with CBANG_JOBS=1 build "$pch"
+[ -s "$t/rejected" ] || fail "the compiler did not try the header"
+has "$("$CB" "$pch" --headless --ticks 1 2>&1)" "far 620"
+
+# Another builder can fill the cache while the failed compiler runs.
+rm -rf "$pch/binary"
+touch "$t/late"
+compiled > /dev/null
+with CBANG_CACHE="$t/.late-cache" with CBANG_JOBS=1 build "$pch"
+[ "$(compiled)" -le 1 ] || fail "the retry missed entries filled during compilation"
+if ls "$pch/binary" | grep -Eq '\.u[0-9]+\.c$'; then fail "the failed compiler left its input behind"; fi
+
+# A second kill means the compiler ran out of room even with one job.
+# Keep this diagnostic instead of silently trying a third compilation.
+if [ "$(uname -s)" = Linux ]; then
+    rm -rf "$pch/binary"
+    rm "$t/reject" "$t/late"
+    touch "$t/kill"
+    if CBANG_CACHE=off CBANG_JOBS=1 "$CB" build "$pch" > "$t/said" 2>&1; then fail "ignored repeated kill"; fi
+    [ "$(wc -l < "$t/tries")" = 2 ] || fail "wrong retry count"
+    has "$(cat "$t/said")" 'out of memory'
+fi
 
 echo "light builds: ok"

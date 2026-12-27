@@ -34,14 +34,18 @@ char *xstrndup(const char *s, size_t n) {
 char *xstrdup(const char *s) { return xstrndup(s, strlen(s)); }
 
 char *xfmt(const char *fmt, ...) {
-    va_list ap, ap2;
+    /* The emitter makes many short names. Only format twice if the
+     * first result did not fit. */
+    char tmp[128];
+    va_list ap;
     va_start(ap, fmt);
-    va_copy(ap2, ap);
-    int n = vsnprintf(NULL, 0, fmt, ap);
+    int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
     va_end(ap);
+    if ((size_t)n < sizeof tmp) return xstrndup(tmp, (size_t)n);
     char *p = xalloc((size_t)n + 1);
-    vsnprintf(p, (size_t)n + 1, fmt, ap2);
-    va_end(ap2);
+    va_start(ap, fmt);
+    vsnprintf(p, (size_t)n + 1, fmt, ap);
+    va_end(ap);
     return p;
 }
 
@@ -64,14 +68,19 @@ void buf_putn(Buf *b, const char *s, size_t n) {
 void buf_puts(Buf *b, const char *s) { buf_putn(b, s, strlen(s)); }
 
 void buf_printf(Buf *b, const char *fmt, ...) {
-    va_list ap, ap2;
+    if (!strchr(fmt, '%')) { buf_puts(b, fmt); return; }
+    buf_reserve(b, 0);
+    size_t room = b->cap - b->n;
+    va_list ap;
     va_start(ap, fmt);
-    va_copy(ap2, ap);
-    int n = vsnprintf(NULL, 0, fmt, ap);
+    int n = vsnprintf(b->p + b->n, room, fmt, ap);
     va_end(ap);
-    buf_reserve(b, (size_t)n);
-    vsnprintf(b->p + b->n, (size_t)n + 1, fmt, ap2);
-    va_end(ap2);
+    if ((size_t)n >= room) {
+        buf_reserve(b, (size_t)n);
+        va_start(ap, fmt);
+        vsnprintf(b->p + b->n, (size_t)n + 1, fmt, ap);
+        va_end(ap);
+    }
     b->n += (size_t)n;
 }
 

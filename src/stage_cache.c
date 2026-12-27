@@ -10,18 +10,6 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#ifdef CB_STAGE_COMMONCRYPTO
-#include <CommonCrypto/CommonDigest.h>
-#elif defined(CB_STAGE_OPENSSL)
-#include <openssl/sha.h>
-#include <dlfcn.h>
-#if OPENSSL_VERSION_MAJOR == 3
-static __typeof__(&SHA256) system_sha;
-#else
-#undef CB_STAGE_OPENSSL
-#endif
-#endif
-
 #ifndef CB_STAGE_BUILD
 #define CB_STAGE_BUILD ""
 #endif
@@ -33,49 +21,9 @@ static unsigned char device_id[512];
 static size_t device_bytes;
 static const char version[] = "cb-stage-1/" CB_VERSION "/" CB_STAGE_BUILD;
 
-/* Match cb_sha_add exactly, including each part's uint64_t length.
- * Several passes over large inputs and outputs can otherwise dominate
- * a hit. The system library and the portable path share all records. */
 typedef struct { const void *data; size_t bytes; } Part;
 
-#if defined(CB_STAGE_COMMONCRYPTO) || defined(CB_STAGE_OPENSSL)
-static int accelerated(const Part *parts, int count, unsigned char bytes[32]) {
-#ifdef CB_STAGE_OPENSSL
-    if (!system_sha) return 0;
-#endif
-    /* One bounded source, stage or driver payload and its header. */
-    size_t n = 0;
-    for (int i = 0; i < count; i++) n += sizeof(uint64_t) + parts[i].bytes;
-    unsigned char *data = malloc(n), *p = data;
-    if (!data) return 0;
-    for (int i = 0; i < count; i++) {
-        uint64_t len = parts[i].bytes;
-        memcpy(p,&len,sizeof len); p += sizeof len;
-        memcpy(p,parts[i].data,len); p += len;
-    }
-#ifdef CB_STAGE_COMMONCRYPTO
-    int ok = CC_SHA256(data,(CC_LONG)n,bytes) == bytes;
-#else
-    int ok = system_sha(data,n,bytes) == bytes;
-#endif
-    free(data);
-    return ok;
-}
-#endif
-
 static void digest(const Part *parts, int count, char hex[65]) {
-#if defined(CB_STAGE_COMMONCRYPTO) || defined(CB_STAGE_OPENSSL)
-    unsigned char bytes[32];
-    if (accelerated(parts,count,bytes)) {
-        static const char digits[] = "0123456789abcdef";
-        for (int i = 0; i < 32; i++) {
-            hex[2*i] = digits[bytes[i] >> 4];
-            hex[2*i+1] = digits[bytes[i] & 15];
-        }
-        hex[64] = 0;
-        return;
-    }
-#endif
     CbSha sha;
     cb_sha_begin(&sha);
     for (int i = 0; i < count; i++) cb_sha_add(&sha,parts[i].data,parts[i].bytes);
@@ -153,14 +101,6 @@ void cb_stage_open(const char *program, int backend, const void *device, size_t 
     if (sizeof(CB_STAGE_BUILD) != 65 || !device || !bytes || bytes > sizeof device_id || directory >= 0) return;
     directory = private_dir(program);
     if (directory < 0) return;
-#ifdef CB_STAGE_OPENSSL
-    static int tried;
-    if (!tried) {
-        tried = 1;
-        void *so = dlopen("libcrypto.so.3",RTLD_NOW | RTLD_LOCAL);
-        if (so && !(system_sha = dlsym(so,"SHA256"))) dlclose(so);
-    }
-#endif
     backend_id = backend;
     memcpy(device_id,device,bytes);
     device_bytes = bytes;

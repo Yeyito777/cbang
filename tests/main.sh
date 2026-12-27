@@ -50,7 +50,10 @@ one "not one library"
 
 # the file with main(): the preprocessor, the compiler, the linker. As long as before, and at once
 sed 's/+ ADDS/- ADDS/' "$t/m.c" > "$t/m2" && cat "$t/m2" > "$t/m.c"
-run -94 4
+# p.c and the generated C! unit are still present. Only the last
+# unit, the edited main, should go to a reader process.
+CBANG_TIMES=1 run -94 4
+grep -q 'reading 1 ' "$t/err" || fail "sent unchanged units to the readers"
 sed 's/- ADDS/+ ADDS/' "$t/m.c" > "$t/m2" && cat "$t/m2" > "$t/m.c"
 run 106 4
 run 106 0

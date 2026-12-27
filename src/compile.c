@@ -119,6 +119,7 @@ int cb_cc_group;
 typedef struct {
     Buf text;                   /* what to compile: written to `c` when it is; empty if `c` is there already */
     char *c, *o, *su, *err;     /* its files; c is not deleted if there is no text */
+    char *cached_su;            /* a hit needs only its object on disk; check its stack report in memory */
     char *cmd;
     const char **argv;          /* MinGW, native or cross: no shell */
     char key[65];               /* its place among what was compiled before (cccache.c); "" for none */
@@ -127,9 +128,9 @@ typedef struct {
     HANDLE process;
 #else
     pid_t pid;
-    int retried;
 #endif
     int slot;
+    int retried;              /* a late cache hit can still have files from the killed attempt */
 } CcJob;
 
 /* MinGW tools do not all read Unicode paths. On Windows run them inside
@@ -254,9 +255,9 @@ static pid_t start_cc(const CcJob *job, pid_t *group) {
 /* Is it compiled already? Else starts it, unless another process is compiling the same just now. */
 static void begin_cc(CcJob *job, pid_t *group) {
     if (job->key[0]) {
-        if (!cb_cache_get(job->key, job->o, job->su)) { job->state = CC_DONE; return; }
+        if ((job->cached_su = cb_cache_get(job->key, job->o))) { job->state = CC_DONE; return; }
         if (cb_cache_lock(job->key)) return;
-        if (!cb_cache_get(job->key, job->o, job->su)) { cb_cache_unlock(job->key); job->state = CC_DONE; return; }
+        if ((job->cached_su = cb_cache_get(job->key, job->o))) { cb_cache_unlock(job->key); job->state = CC_DONE; return; }
     }
     if (job->o && (job->slot = cb_cache_slot()) < 0) {
         if (job->key[0]) cb_cache_unlock(job->key);
@@ -345,7 +346,7 @@ static int cc_killed(int st, const char *path) {
 #endif
 
 /* Compiles all that is not compiled yet, `most` at once. */
-static int run_cc_jobs(CcJob *jobs, int n, int most, const char *bin) {
+static int run_cc_jobs(CcJob *jobs, int n, int most, const char *bin, int optional) {
 #ifdef _WIN32
     CcGroup group = { cb_job(), cb_abspath(bin) };
     if (!group.job || !group.cwd) {
@@ -422,6 +423,7 @@ static int run_cc_jobs(CcJob *jobs, int n, int most, const char *bin) {
     free(group.cwd);
 #endif
     if (failed >= 0) {
+        if (optional && failed != killed) return -1;
         char *err = read_file(jobs[failed].err, NULL);
         Loc none = { 0 };
         if (failed == killed) {
@@ -440,9 +442,71 @@ static int run_cc_jobs(CcJob *jobs, int n, int most, const char *bin) {
 }
 
 #ifndef _WIN32
-static int run_cc(const char *cmd, const char *errfile) {
-    CcJob job = { .cmd = (char *)cmd, .err = (char *)errfile };
-    return run_cc_jobs(&job, 1, 1, NULL);
+/* Starting many compilers cold, parse rt.h once. The extra compiler
+ * runs before the others, so it needs several misses per worker to pay
+ * for itself. A wrapper may compile elsewhere without the local files. */
+static int want_header(const char *cc, CcJob *jobs, int n, int workers) {
+    const char *name = strrchr(cc, '/');
+    name = name ? name + 1 : cc;
+    if (strcmp(name, "cc") && strcmp(name, "gcc") && strcmp(name, "clang")) return 0;
+    int need = 8 * workers;
+    if (need < 16) need = 16;
+    for (int k = 0; k <= n - need; k++)
+        if (cb_cache_missing(jobs[k].key) && !--need) return 1;
+    return 0;
+}
+
+/* -include reads the very same guarded header as the first line of
+ * every light piece. Only this build sees its .gch, even if it stops
+ * part way through. The compiler, flags and rt.h are in the object key.
+ * A compiler that cannot make or use the header gets ordinary commands. */
+static int with_header(CcJob *jobs, int n, int workers, const char *cc, const char *flags,
+                       char *header, char *err) {
+    char *gch = xfmt("%s.gch", header);
+    CcJob pch = { .c = header, .o = gch, .err = err, .text = { .p = (char *)cb_rt_h, .n = cb_rt_h_len },
+                  .cmd = xfmt("%s%s -c -x c-header '%s' -o '%s'", cc, flags, header, gch) };
+    int rc = run_cc_jobs(&pch, 1, 1, NULL, 1);
+    if (pch.retried) workers = 1;
+    if (!rc) {
+        for (int k = 0; k < n; k++)
+            jobs[k].cmd = xfmt("%s%s -include '%s' -c '%s' -o '%s'", cc, flags, header, jobs[k].c, jobs[k].o);
+        rc = run_cc_jobs(jobs, n, workers, NULL, 1);
+        if (rc == -1) for (int k = 0; k < n; k++) {
+            CcJob *u = &jobs[k];
+            if (u->retried) workers = 1;
+            if (u->state == CC_DONE) continue;
+            /* The retry may hit the cache and never write its own C file. */
+            if (u->state == CC_FAILED) { unlink(u->c); unlink(u->o); unlink(u->su); unlink(u->err); }
+            u->state = CC_WAITS;
+            u->pid = 0;
+            u->cmd = xfmt("%s%s -c '%s' -o '%s'", cc, flags, u->c, u->o);
+        }
+    }
+    unlink(gch);
+    unlink(xfmt("%s.su", header));     /* GCC writes an empty report for the header. */
+    /* An unsupported header can fall back. A second kill must reach the caller. */
+    return rc == -1 ? run_cc_jobs(jobs, n, workers, NULL, 0) : rc;
+}
+
+static int link_generated(const char *cc, const char *output, const char *objects, char *errfile, int large_light) {
+    char *args = xfmt(" -shared -o '%s'%s -lm", output, objects);
+#ifdef __linux__
+    /* Linking hundreds of cached objects can take longer than compiling
+     * the edit. Try the same lld as for C files, on one core. Leave explicit
+     * compilers and wrappers alone. Older drivers may not support it. */
+    if (large_light && !getenv("CBANG_CC") && !strcmp(cc, "cc")) {
+        const char *lld = cfb_lld();
+        if (*lld) {
+            CcJob fast = { .cmd = xfmt("%s%s -Wl,--threads=1%s", cc, lld, args), .err = errfile };
+            if (!run_cc_jobs(&fast, 1, 1, NULL, 1)) return 0;
+            unlink(output);
+        }
+    }
+#else
+    (void)large_light;
+#endif
+    CcJob job = { .cmd = xfmt("%s%s", cc, args), .err = errfile };
+    return run_cc_jobs(&job, 1, 1, NULL, 0);
 }
 
 static int run_cc_quiet(const char *cmd, const char *errfile, const char *outfile) {
@@ -1048,7 +1112,14 @@ again:
         if (fit < (unsigned)parallel) parallel = fit ? (int)fit : 1;
     }
 #endif
-    if (!bad) bad = run_cc_jobs(cj, nobj, parallel, work);
+    if (!bad) {
+#ifndef _WIN32
+        if (light && !cb_target_windows() && want_header(cc, cj, nobj, parallel))
+            bad = with_header(cj, nobj, parallel, cc, flags, head_path, err_path);
+        else
+#endif
+            bad = run_cc_jobs(cj, nobj, parallel, work, 0);
+    }
     if (!bad) {
         Buf objs = { 0 };
         buf_puts(&objs, "");
@@ -1076,7 +1147,7 @@ again:
             const char *flags = packaging ? "-shared -static-libgcc -lm -Wl,--no-insert-timestamp,--disable-auto-image-base"
                                           : "-shared -static-libgcc -lm";
             mingw_args(&link, cc, flags, xfmt("@%s", cc_path(list)), tmp_lib);
-            bad = run_cc_jobs(&link, 1, 1, work);
+            bad = run_cc_jobs(&link, 1, 1, work, 0);
         }
 #ifndef _WIN32
         else if (cfiles) {
@@ -1086,7 +1157,7 @@ again:
             if (bad) say_link_errors(p, err_path);
             else bad = say_static_libs(trace);
             unlink(trace);
-        } else bad = run_cc(xfmt("%s -shared -o '%s'%s -lm", cc, tmp_lib, from_list), err_path);
+        } else bad = link_generated(cc, tmp_lib, from_list, err_path, light && nobj >= 64 && !p->uses_unsafe && !p->nlinks);
 #endif
         unlink(list);
         free(objs.p);
@@ -1096,10 +1167,10 @@ again:
         int have_su = 1;
         buf_puts(&su, "");
         for (int k = 0; k < nobj && have_su; k++) {
-            char *one = read_file(cj[k].su, NULL);
+            char *one = cj[k].cached_su ? cj[k].cached_su : read_file(cj[k].su, NULL);
             if (one) buf_puts(&su, one);
             else have_su = 0;
-            free(one);
+            if (!cj[k].cached_su) free(one);
         }
 #ifndef _WIN32
         if (cfiles) buf_puts(&su, cfb_stack(cfiles));
@@ -1131,11 +1202,14 @@ again:
         }
     }
     for (int k = 0; k < nobj; k++) {
-        if (cj[k].text.n) unlink(cj[k].c);
+        if (!cj[k].cached_su || cj[k].retried) {
+            if (cj[k].text.n) unlink(cj[k].c);
+            unlink(cj[k].su);
+            unlink(cj[k].err);
+        }
+        free(cj[k].cached_su);
         free(cj[k].text.p);
         unlink(cj[k].o);
-        unlink(cj[k].su);
-        unlink(cj[k].err);
     }
     unlink(head_path);
     unlink(err_path);

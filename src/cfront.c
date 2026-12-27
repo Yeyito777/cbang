@@ -2668,6 +2668,15 @@ CEx *cf_value(const char *text) {
     return e;
 }
 
+/* A C! file keeps the types, names and file table of its headers. Unlike
+ * a .c file, it never writes their tokens out again. Give that space back
+ * before reading the next file or forking the C workers. */
+void cf_drop_tokens(void) {
+    free(u->t);
+    T = u->t = NULL;
+    u->nt = 0;
+}
+
 CId *cf_id(const char *s) { return intern(cf_fmt("%s", s), (int)strlen(s)); }
 CTy *cf_bytes(int64_t n) { CTy *t = mk(K_ARRAY, B(K_UCHAR)); t->len = n; return t; }
 

@@ -392,6 +392,7 @@ static int answer(Program *p, CInc *c, char *text) {
         nmap_put(&c->names, w, n);
     }
     nmap_clear(&macros);
+    cf_drop_tokens();
     return 0;
 }
 
