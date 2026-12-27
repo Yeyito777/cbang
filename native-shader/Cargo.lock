@@ -40,6 +40,7 @@ name = "cbshader"
 version = "0.1.0"
 dependencies = [
  "naga",
+ "spirv",
 ]
 
 [[package]]

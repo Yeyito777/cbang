@@ -146,7 +146,51 @@ fn spirv(module: &Module, info: &ModuleInfo, points: bool) -> Result<Vec<u32>> {
         shader_stage: ep.stage,
         entry_point: ep.name.clone(),
     };
-    spv::write_vec(module, info, &options, Some(&pipe)).map_err(|e| e.to_string())
+    let mut words = spv::write_vec(module, info, &options, Some(&pipe)).map_err(|e| e.to_string())?;
+    unsigned_image_bounds(&mut words);
+    Ok(words)
+}
+
+// Naga 29's write_coordinate_one always splats i32(1), even for the
+// vecNu upper bound it emits for textureLoad with unsigned coordinates.
+// SPIR-V requires the component type to match exactly. Fix just that
+// declaration, keeping the bounds check and all instruction uses intact.
+#[cfg(any(test, target_os = "linux"))]
+fn unsigned_image_bounds(words: &mut Vec<u32>) {
+    use spirv::Op;
+    let (mut sint, mut uint) = (0, 0);
+    let (mut signed_one, mut unsigned_one) = (0, 0);
+    let mut unsigned_vectors = [0; 3];
+    let mut at = 5; // SPIR-V header
+    while at < words.len() {
+        let count = (words[at] >> 16) as usize;
+        let args = &words[at + 1..at + count];
+        match (Op::from_u32(words[at] & 0xffff), args) {
+            (Some(Op::Function), _) => break, // end of declarations
+            (Some(Op::TypeInt), &[id, 32, 1]) => sint = id,
+            (Some(Op::TypeInt), &[id, 32, 0]) => uint = id,
+            (Some(Op::TypeVector), &[id, ty, n @ 2..=4]) if ty == uint => {
+                unsigned_vectors[n as usize - 2] = id;
+            }
+            (Some(Op::Constant), &[ty, id, 1]) if ty == sint => signed_one = id,
+            (Some(Op::Constant), &[ty, id, 1]) if ty == uint => unsigned_one = id,
+            (Some(Op::ConstantComposite), &[ty, _, ref components @ ..])
+                if unsigned_vectors.contains(&ty)
+                    && components.iter().all(|&c| c == signed_one) =>
+            {
+                if unsigned_one == 0 {
+                    unsigned_one = words[3]; // bound on IDs
+                    words[3] += 1;
+                    let one = [(4 << 16) | Op::Constant as u32, uint, unsigned_one, 1];
+                    words.splice(at..at, one);
+                    at += one.len();
+                }
+                words[at + 3..at + count].fill(unsigned_one);
+            }
+            _ => {}
+        }
+        at += count;
+    }
 }
 
 #[cfg(any(test, target_os = "macos"))]
