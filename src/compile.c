@@ -281,6 +281,22 @@ static int memory_value(const char *dir, const char *file, unsigned long long *o
     return ok;
 }
 
+/* memory.current charges cached files too. The kernel can reclaim both
+ * file lists when compiler processes need those pages. */
+static unsigned long long memory_cache(const char *dir) {
+    char path[4160], line[256];
+    snprintf(path, sizeof path, "/sys/fs/cgroup%s/memory.stat", dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    unsigned long long bytes, cached = 0;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "inactive_file %llu", &bytes) == 1 ||
+            sscanf(line, "active_file %llu", &bytes) == 1) cached += bytes;
+    }
+    fclose(f);
+    return cached;
+}
+
 /* The host can have plenty of room while this build is in a smaller
  * cgroup. Check its ancestors too (a slice may have the limit). */
 static uint64_t memory_room(void) {
@@ -302,6 +318,8 @@ static uint64_t memory_room(void) {
         if (strstr(dir, "/..")) break;
         while (*dir) {
             if (memory_value(dir, "max", &limit) && memory_value(dir, "current", &used)) {
+                unsigned long long cache = memory_cache(dir);
+                used = used > cache ? used - cache : 0;
                 uint64_t left = used < limit ? limit - used : 0;
                 if (left < room) room = left;
             }
