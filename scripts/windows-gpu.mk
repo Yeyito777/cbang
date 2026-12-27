@@ -14,9 +14,10 @@ $(VK_HEADERS)/.ready: $(VULKAN_INCLUDE)/vulkan/vulkan_core.h scripts/windows-gpu
 	cp -R "$(VULKAN_INCLUDE)/vulkan" "$(VULKAN_INCLUDE)/vk_video" $(VK_HEADERS)/
 	touch $@
 
-# A packager may remap paths with Rust flags after a regular CLI build.
-# Let Cargo recheck its fingerprints even when no sources have changed.
 ifneq ($(WIN_APP),)
+# LLD hashes local DWARF paths into a CodeView ID that survives stripping.
+WIN_LINK += -Wl,--build-id=none
+# Let Cargo notice a packager's path remapping after a regular CLI build.
 $(SHADER_LIB): FORCE
 endif
 
