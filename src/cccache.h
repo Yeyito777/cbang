@@ -33,6 +33,8 @@ const char *cb_cc_identity(const char *cc, const char *flags, const char *rt_pat
 /* What `cc` has to be told so that it leaves loops that compute a CRC alone: "" or an option with a space before it. Goes into every key too. */
 const char *cb_cc_no_crc(const char *cc);
 
+int cb_cache_missing(const char *key);    /* a hint for precompiling rt.h, not a cache lookup */
+
 /* key: from cb_sha_end. su_path may be NULL. */
 char *cb_cache_get(const char *key, const char *o_path);     /* writes the object and returns its stack report, NULL on a miss */
 void cb_cache_put(const char *key, const char *o_path, const char *su_path);

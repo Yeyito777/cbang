@@ -356,6 +356,16 @@ const char *cb_cc_no_crc(const char *cc) {
     return has;
 }
 
+/* A hint for deciding whether to precompile rt.h. Never used to decide
+ * whether to take an object: cb_cache_get still checks every entry. */
+int cb_cache_missing(const char *key) {
+    if (!key[0] || !is_open()) return 1;
+    char *path = entry_path(key);
+    int missing = access(path, F_OK);
+    free(path);
+    return missing != 0;
+}
+
 static int whole_read(int fd, void *to, size_t n) {
     for (size_t got = 0; got < n;) {
         ssize_t r = read(fd, (char *)to + got, n - got);

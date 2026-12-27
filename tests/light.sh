@@ -13,7 +13,21 @@ real=${CBANG_CC:-cc}
 # a compiler that writes down what it compiles
 cat > "$t/cc" <<X
 #!/bin/sh
-for a; do case "\$a" in *.c) echo "\$a" >> "$t/compiled";; esac; done
+for a; do
+    case "\$a" in
+        *.c) echo "\$a" >> "$t/compiled";;
+        *.gch)
+            echo "\$a" >> "$t/headers"
+            if [ -f "$t/reject" ]; then : > "\$a"; exit 0; fi;;
+        -include)
+            case "\$*" in *.u0.c*) if [ -f "$t/kill" ]; then echo try >> "$t/tries"; exit 137; fi;; esac
+            if [ -f "$t/reject" ]; then
+                if [ -f "$t/late" ]; then cp -R "$t/.header-cache"/?? "\$CBANG_CACHE/"; fi
+                echo tried >> "$t/rejected"
+                exit 1
+            fi;;
+    esac
+done
 exec $real "\$@"
 X
 chmod +x "$t/cc"
@@ -224,11 +238,13 @@ compiled > /dev/null
 build "$far"
 [ "$(compiled)" -gt 220 ] || fail "too few pieces to test their names"
 
+# Keep the compiler command short enough to see a linker's diagnostic.
+mv "$far" "$t/relink"
+far="$t/relink"
+
 # With many pieces and the default driver, an installed but unusable lld
 # falls back to the ordinary link. A failed ordinary link still fails the build.
 if [ "$(uname -s)" = Linux ]; then (
-    mv "$far" "$t/relink"
-    far="$t/relink"
     export HOME="$t" NORMAL_PATH="$PATH"
     mkdir "$t/driver"
     cat > "$t/driver/cc" <<'X'
@@ -256,5 +272,44 @@ X
     with CBANG_CC=cc build "$far"
     [ "$(cat "$t/links")" = normal ] || fail "replaced an explicit driver's linker"
 ); fi
+
+# Reuse rt.h on a cold build only. A compiler can accept a header
+# but refuse to use it. The same pieces must then build without it.
+pch="$t/header"
+export CBANG_CACHE="$t/.header-cache"
+mkdir -p "$pch/changeable"
+for k in $(seq 20); do cp "$far/changeable/far$k.cbang" "$pch/changeable/"; done
+{ sed '/try far_21(/,$d' "$far/changeable/main.cbang"; echo '} void tick() {}'; } > "$pch/changeable/main.cbang"
+: > "$t/headers"
+with CBANG_JOBS=1 build "$pch"
+[ "$(wc -l < "$t/headers")" -eq 1 ] || fail "expected one precompiled header"
+if ls "$pch/binary" | grep -Eq '\.(gch|su)$'; then fail "the header left temporary files"; fi
+rm -rf "$pch/binary"
+with CBANG_JOBS=1 build "$pch"
+[ "$(wc -l < "$t/headers")" -eq 1 ] || fail "a warm build precompiled the header"
+rm -rf "$pch/binary"
+touch "$t/reject"
+with CBANG_CACHE=off with CBANG_JOBS=1 build "$pch"
+[ -s "$t/rejected" ] || fail "the compiler did not try the header"
+has "$("$CB" "$pch" --headless --ticks 1 2>&1)" "far 620"
+
+# Another builder can fill the cache while the failed compiler runs.
+rm -rf "$pch/binary"
+touch "$t/late"
+compiled > /dev/null
+with CBANG_CACHE="$t/.late-cache" with CBANG_JOBS=1 build "$pch"
+[ "$(compiled)" -le 1 ] || fail "the retry missed entries filled during compilation"
+if ls "$pch/binary" | grep -Eq '\.u[0-9]+\.c$'; then fail "the failed compiler left its input behind"; fi
+
+# A second kill means the compiler ran out of room even with one job.
+# Keep this diagnostic instead of silently trying a third compilation.
+if [ "$(uname -s)" = Linux ]; then
+    rm -rf "$pch/binary"
+    rm "$t/reject" "$t/late"
+    touch "$t/kill"
+    if CBANG_CACHE=off CBANG_JOBS=1 "$CB" build "$pch" > "$t/said" 2>&1; then fail "ignored repeated kill"; fi
+    [ "$(wc -l < "$t/tries")" = 2 ] || fail "wrong retry count"
+    has "$(cat "$t/said")" 'out of memory'
+fi
 
 echo "light builds: ok"
