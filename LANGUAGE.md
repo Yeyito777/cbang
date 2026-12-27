@@ -1496,10 +1496,13 @@ Ordinary builds compile C at `-O2`, in pieces of about 256 KB or more,
 up to one group per logical CPU. Functions from a file stay together where
 they fit. Small functions are copied into the groups that call them for
 inlining. Large programs without C includes give each group just the
-declarations it uses. With many files, their paths determine their groups,
-so editing one file leaves unrelated groups in the cache. The whole C
-is kept in `binary/`. If compiling in pieces puts the stack bound over the
-limit, cbang tries again as one file.
+declarations and copies it uses. A small function that would bring many
+more along may be compiled just once. With many files, their paths give
+the initial groups, so a small edit usually leaves unrelated groups in
+the cache. If one group has much more C to compile than others, cbang
+moves files to even out the work, counting the copies they would need.
+The whole C is kept in `binary/`. If compiling in pieces puts the stack
+bound over the limit, cbang tries again as one file.
 
 `CBANG_LIGHT=1` makes a light build for repeated changes and tests. It runs
 the same program at `-O1` and may run more slowly. Many smaller pieces

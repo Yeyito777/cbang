@@ -70,21 +70,42 @@ struct Node { Leaf leaves[4]; }
 Node nodes[4];
 int read_leaf(int i) { return try nodes[0].leaves[i].n; }
 X
+# A chain of individually small helpers. Copying the whole chain into
+# every caller would cost far more than the single function at its head.
+awk 'BEGIN {
+    print "int pass0(int x) { return x; }"
+    for (i = 1; i < 100; i++) print "int pass" i "(int x) { return try pass" (i - 1) "(x); }"
+}' >> "$d/changeable/data.cbang"
 echo 'void init() {} void tick() { int n = 0;' > "$d/changeable/main.cbang"
 for i in $(seq 1 32); do
-    # Keep a real function in each piece. Clang drops stack reports
-    # for a file of nothing but unused copies of small static functions.
+    # Most of these paths hash to the same group with four jobs (0 and
+    # 4 have the same low bits). The last three fill the other groups.
+    name=$(awk -v i="$i" 'BEGIN {
+        if (i > 29) { print "0000" (i - 29); exit }
+        for (j = 0; j < 5; j++) { printf "%d", (i % 2)*4; i = int(i / 2) }
+    }')
+    echo "int tiny$i(int x) { return try read_leaf(try pass99(x)); }" >> "$d/changeable/data.cbang"
     {
         echo "int part$i(int x) { int y = 0;"
-        awk 'BEGIN { for (j = 0; j < 32; j++) print "y = try read_leaf(x);" }'
+        awk -v i="$i" 'BEGIN { for (j = 0; j < 48; j++) print "y = try tiny" i "(x);" }'
         echo "return y + $i; }"
-    } > "$d/changeable/p$i.cbang"
+    } > "$d/changeable/p$name.cbang"
     echo "n += try part$i(1);" >> "$d/changeable/main.cbang"
 done
 echo 'print("total", n); try read_leaf(7); }' >> "$d/changeable/main.cbang"
 run() { "$CB" "$d" --headless --ticks 1 >"$t/log" 2>&1 || :; grep -q 'total 784' "$t/log" && grep 'OutOfBounds' "$t/log" || { cat "$t/log" >&2; fail 'bad output'; }; }
 : > "$t/jobs"
 first=$(run)
+awk '
+    /@cbang-unit@/ { group++ }
+    /^(static|CB_FN).* fn_part[0-9]+\(.*\) [{]/ { count[group]++; total++ }
+    /^(static|CB_FN).* fn_tiny[0-9]+\(.*\) [{]/ { copies++ }
+    /^(static|CB_FN).* fn_pass[0-9]+\(.*\) [{]/ { chain++ }
+    END {
+        if (copies != 32 || total != 32 || chain < 100 || chain >= 300) exit 1
+        for (g in count) if (count[g] > 12) exit 1
+    }
+' "$d"/binary/*.c || fail 'uneven optimized pieces or excessive helper copies'
 [ "$(wc -l < "$t/jobs")" -eq 4 ] || fail 'expected four optimized pieces'
 : > "$t/jobs"
 { echo; cat "$d/changeable/data.cbang"; } > "$t/edit"

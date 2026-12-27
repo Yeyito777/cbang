@@ -1999,7 +1999,7 @@ static int cmp_run_size(const void *a, const void *b) {
     if (x->size != y->size) return x->size < y->size ? 1 : -1;
     return x->from - y->from;
 }
-static void assign_units(Program *p, Buf *texts, int n, int units, int *unit_of) {
+static Run *assign_units(Program *p, Buf *texts, int n, int units, int *unit_of, int *count) {
     size_t total = 0;
     for (int i = 0; i < n; i++) if (unit_of[i] < units) total += texts[i].n;
     size_t target = total / (size_t)units + 1;
@@ -2021,6 +2021,7 @@ static void assign_units(Program *p, Buf *texts, int n, int units, int *unit_of)
         PUSH(runs, nruns, r);
         i = j;
     }
+    *count = nruns;
     /* With many files, assigning by size makes a small edit reshuffle
      * every piece. Hash the relative path, independent of checkout and
      * order. A file larger than a piece still gets several pieces. */
@@ -2041,7 +2042,7 @@ static void assign_units(Program *p, Buf *texts, int n, int units, int *unit_of)
         int filled = 0;
         for (int k = 0; k < units; k++) if (used[k]) filled++;
         free(used);
-        if (filled == units) { free(runs); return; }
+        if (filled == units) return runs;
     }
     if (nruns > 1) qsort(runs, (size_t)nruns, sizeof *runs, cmp_run_size);
     size_t *fill = xalloc(sizeof *fill * (size_t)units);
@@ -2053,7 +2054,7 @@ static void assign_units(Program *p, Buf *texts, int n, int units, int *unit_of)
         fill[best] += runs[r].size;
     }
     free(fill);
-    free(runs);
+    return runs;
 }
 
 /* The C of a file that knows C's names, whole: what it needs of the program,
@@ -2331,6 +2332,57 @@ static void emit_module(Program *p, const char *code_hash, const char *source_ha
     if (!split_id) O("%sconst CbModule *cbang_module(void) { return &cb_module; }\n", dll_export());
 }
 
+/* Work list for finding all the copies a set of functions needs. */
+typedef struct {
+    Buf *texts;
+    char *small;
+    int **callees, *ncallees, *todo;
+} Copies;
+
+/* Add todo[0..count) and all their small callees. The initial functions
+ * must not be in the piece yet. With a limit, just measure how much C
+ * that would add, stopping there and undoing the marks afterwards. */
+static size_t include_calls(Copies *c, char *in, int count, size_t limit) {
+    size_t size = 0;
+    for (int i = 0; i < count; i++) in[c->todo[i]] = 1;
+    for (int i = 0; i < count; i++) {
+        int f = c->todo[i];
+        size += c->texts[f].n;
+        if (limit && size >= limit) break;
+        for (int j = 0; j < c->ncallees[f]; j++) {
+            int g = c->callees[f][j];
+            if (c->small[g] && !in[g]) { in[g] = 1; c->todo[count++] = g; }
+        }
+    }
+    if (limit) for (int i = 0; i < count; i++) in[c->todo[i]] = 0;
+    return size;
+}
+
+/* Find a run to move out of the heaviest piece. The functions that
+ * aren't copies will certainly leave it. Charge the receiving piece
+ * for every new copy too. Maximize the guaranteed drop in the larger
+ * of these two loads, or leave the assignment alone. */
+static Run *move_run(Copies *c, Run *runs, int n, const int *unit_of, int from, char *dest, size_t gap) {
+    Run *best = NULL;
+    size_t gain = 0;
+    for (int r = 0; r < n; r++) {
+        Run *run = &runs[r];
+        if (unit_of[run->from] != from) continue;
+        size_t out = 0;
+        int count = 0;
+        for (int i = run->from; i < run->to; i++) if (!c->small[i] && c->texts[i].n) {
+            out += c->texts[i].n;
+            c->todo[count++] = i;
+        }
+        if (out <= gain || out >= gap) continue;
+        size_t add = include_calls(c, dest, count, gap);
+        if (add >= gap - gain) continue;
+        gain = gap - add < out ? gap - add : out;
+        best = run;
+    }
+    return best;
+}
+
 char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, const char *schema_hash, const char *from_hash,
                     int max_units, size_t unit_min) {
     Buf b = { 0 };
@@ -2374,7 +2426,8 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
         CInc *c = cinc_at(p, loc_of(i));
         for (int k = 0; k < p->nincs && c; k++) if (p->incs[k] == c) unit_of[i] = own + k;
     }
-    if (own > 1) assign_units(p, texts, n, own, unit_of);
+    int nruns = 0;
+    Run *runs = own > 1 ? assign_units(p, texts, n, own, unit_of, &nruns) : NULL;
 
     /* A small function is copied, static, into every piece that calls it, so
      * that it is inlined as it would be in one piece; the rest live in one
@@ -2383,19 +2436,46 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     for (int i = 0; i < p->nfuncs && units > 1 && !call_unknown; i++)
         small[i] = (unit_of[i] < own || plain[i].n) && !p->funcs[i]->island_entry && (plain[i].n ? plain[i].n : texts[i].n) <= (p->funcs[i]->is_inline ? (size_t)-1 : DUP_MAX) && !is_root(p, i);
     char *in = xalloc((size_t)units * (size_t)(n + 1));     /* in[k * n + i]: function i is in piece k */
-    for (int k = 0; k < units; k++) {
-        char *ink = in + (size_t)k * (size_t)n;
-        ntodo = 0;
-        for (int i = 0; i < n; i++)
-            if (unit_of[i] == k && used[i]) { ink[i] = 1; todo[ntodo++] = i; }
-        while (ntodo) {
-            int f = todo[--ntodo];
-            for (int c = 0; c < ncallees[f]; c++) {
-                int g = callees[f][c];
-                if (small[g] && !ink[g]) { ink[g] = 1; todo[ntodo++] = g; }
-            }
-        }
+    Copies copies = { texts, small, callees, ncallees, todo };
+    /* A small helper that brings a whole tree of other helpers with it
+     * is expensive to copy. Keep explicit inlining and loop calls as is. */
+    const size_t tree_limit = 32 * 1024;
+    for (int i = 0; local_headers && i < p->nfuncs; i++) {
+        if (!small[i] || !used[i] || p->funcs[i]->is_inline || p->funcs[i]->in_loop) continue;
+        todo[0] = i;
+        if (include_calls(&copies, in, 1, tree_limit) >= tree_limit) small[i] = 0;
     }
+    size_t *load = xalloc(sizeof *load * (size_t)units);
+    int hi = -1, lo = -1;
+    for (int round = 0;; round++) {
+        for (int k = 0; k < units; k++) {
+            if (round && k != hi && k != lo) continue;
+            char *ink = in + (size_t)k * (size_t)n;
+            memset(ink, 0, (size_t)n);
+            ntodo = 0;
+            /* With local headers, leave copies out of their home piece
+             * too unless a caller there actually needs them. */
+            for (int i = 0; i < n; i++)
+                if (used[i] && unit_of[i] == k && (!local_headers || !small[i])) todo[ntodo++] = i;
+            load[k] = include_calls(&copies, ink, ntodo, 0);
+        }
+
+        /* A path hash can give one compiler far more work than the rest.
+         * Keep cache locality by moving only a few runs and leave small
+         * differences alone: bytes of C are only an estimate. */
+        if (!local_headers || round >= 8 * units) break;
+        hi = lo = 0;
+        for (int k = 1; k < units; k++) {
+            if (load[k] > load[hi]) hi = k;
+            if (load[k] < load[lo]) lo = k;
+        }
+        size_t gap = load[hi] - load[lo];
+        if (gap <= load[hi] / 10) break;
+        Run *run = move_run(&copies, runs, nruns, unit_of, hi, in + (size_t)lo * (size_t)n, gap);
+        if (!run) break;
+        for (int i = run->from; i < run->to; i++) unit_of[i] = lo;
+    }
+    free(runs);
     char *external = xalloc((size_t)(n + 1));
     for (int i = 0; i < n; i++)
         external[i] = used[i] && (is_root(p, i) || p->funcs[i]->island_entry || call_unknown);
@@ -2432,6 +2512,7 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     int split_module = 0;
     for (int k = 0; k < units; k++) {
         char *ink = in + (size_t)k * (size_t)n;
+        if (local_headers && !load[k]) continue;
         Buf piece = { 0 };
         if (k >= own) {
             buf_puts(&piece, "");
@@ -2462,6 +2543,7 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     free(sig_at);
     free(plain_at);
     free(unit_of);
+    free(load);
     free(external);
     free(apart);
     free(small);
