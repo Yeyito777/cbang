@@ -120,6 +120,15 @@ struct StructDecl {
     int pointed;            /* something may point into one: it stays where it is, and what is in it too */
     int viewed;             /* an array in one was passed as a view */
     int uncleared;          /* its spare room may hold anything */
+    int made;               /* unsafe code makes objects of it in C's memory */
+    int passed;             /* a pointer to one goes to a function of C's */
+    int row;                /* they lie in rows, where room for more would cost time */
+    const void *sized_in;   /* the last function that used its size */
+    const char **from; int nfrom; Loc from_at;      /* its memory comes from these functions: is it cleared? (clayout.c) */
+    const Field *added;     /* a new field, which is only good if it is */
+    const char *key;        /* what clayout.c knows it by: `Node@src/x.c` for one in src/x.cbang */
+    const char *moved_from; /* the running program has it in another module */
+    const struct LType *was_c;      /* it was this struct of C's until now */
     int laid;               /* layout.c gave its fields their places: `at`, size, align, used */
     int64_t size, used;     /* used: the end of all it ever held; from there to size are zeros */
     int align;
@@ -141,6 +150,9 @@ struct EnumDecl {
     Loc loc;
     int is_old;
     int index;
+    int said;               /* layout.c has refused a change to it */
+    int pointed;            /* there are pointers to it: those in memory stay */
+    const char *key;        /* as a struct's */
 };
 
 typedef struct { const char *name; int code; Loc loc; } ErrorDecl;
@@ -376,6 +388,8 @@ struct Program {
     int uses_unsafe;           /* unsafe code or C functions: the holder asks for --allow unsafe */
     const char **links; int nlinks;    /* libraries named with `link` */
     Program *running;          /* what `old` was, also while it is not compared with */
+    const char *notes;         /* what a change does that may not be meant, a line each, or NULL */
+    int has_c;                 /* it has C files, whose memory can hold any pointer */
     int pointers;              /* memory holds pointers: nothing they can point to moves */
     int view_pointers;         /* a view is made a pointer somewhere */
     int own_layout;            /* its memory is not laid out as on a fresh start */
@@ -394,11 +408,13 @@ const char *cb_cname(const char *name);
 void cb_check(Program *p, const char *entry_file);
 void cb_effects(Program *p);
 char *cb_schema_text(Program *p);
+const char *cb_was_name(const StructDecl *sd);     /* what the running program calls it */
 void cb_layout(Program *p);     /* where everything lies in a program whose memory holds pointers */
 int64_t cb_type_layout(Type *t, int64_t *align);
 /* The size of a struct whose fields end at `end` and that cannot move once it
  * exists: with room for fields still to come. For C! (layout.c) and C (clayout.c). */
 int64_t cb_roomy_size(int64_t end, int64_t align, int64_t min);
+#define CB_SAY_RENAMED "note: %s.%s is gone and %s.%s is new: it starts as zero in those that exist, also if it is the old one with another name%s\n"
 #define CB_SAY_FIELD_TYPE "%s.%s cannot change from %s to %s while the program runs: something may point to a %s, so those that exist stay as they are. Give the field another name, or start the program again"
 #define CB_SAY_FIELD_ROOM "%s.%s does not fit into the %s structs that exist: something may point to them, so they stay as they are, with %lld bytes to spare, and this takes %lld. Start the program again for it"
 #define CB_SAY_GLOBAL_TYPE "global '%s' cannot change from %s to %s while the program runs: something may point to it, so it stays as it is. Use another name, or start the program again"

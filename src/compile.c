@@ -303,7 +303,7 @@ static Program *load_program(const char *dir, const char *from_text, char **main
     cfiles = cfb_open(changeable, may || nmains);
     if (cfiles) h ^= cfb_hash(cfiles);
     if (cfiles && !cfb_units(cfiles) && !p->nincs && !nmains) cfiles = NULL;
-    if (cfiles) p->uses_unsafe = 1;
+    if (cfiles) p->uses_unsafe = p->has_c = p->pointers = 1;
     *src_hash = h;
     if (p->nmigrates || p->nrenames)
         diag(none, "put one-shot migrations in changeable/migrate.cbang");
@@ -570,11 +570,13 @@ again:
             const Field *f = p->state->fields[i];
             if (f->loc.file && strstr(f->loc.file, "/changeable/")) cfb_global(cfiles, f->loc.file + strlen(dir) + strlen("/changeable/"), cinc_short(f->name), f->type, i);
         }
-        for (int i = 0; i < p->ctags.cap; i++) if (p->ctags.keys[i]) cfb_ours(cfiles, p->ctags.vals[i]);
+        for (int i = 0; i < p->nenums; i++) if (p->enums[i]->key) cfb_enum(cfiles, p->enums[i]);
+        for (int i = 0; i < p->nstructs; i++) if (p->structs[i]->laid && p->structs[i]->key) cfb_ours(cfiles, p->structs[i]);
         for (int i = 0; i < nmains; i++) cfb_main(cfiles, mains[i], main_flags);
         if (cb_nerrors || cfb_build(cfiles, bin, res->code_hash, from_code, jobs, &c_link, &notes)) { unlink(head_path); return -1; }
         if (notes && *notes) res->notes = notes;
     }
+    if (p->notes) res->notes = xfmt("%s%s", p->notes, notes ? notes : "");
     const char *identity = bad ? NULL : cb_cc_identity(cc, flags, rt_path);
     for (int k = 0; k < nobj; k++) {
         CcJob *u = &cj[k];

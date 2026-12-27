@@ -29,7 +29,7 @@ extern const unsigned char cb_rt_h[];
 extern const unsigned int cb_rt_h_len;
 
 /* raised with every change of what cfront.c, cfemit.c or clayout.c write */
-#define CF_VERSION "cf14"
+#define CF_VERSION "cf15"
 #define STATE "# " CF_VERSION "\n"
 
 typedef struct { const char *path; uint64_t hash; } Src;        /* path: within changeable/ */
@@ -50,7 +50,8 @@ typedef struct {
 } Unit;
 typedef struct { const char *what, *flags; int skip; } FlagLine;
 struct CfBuild {
-    LOurs *ours; int nours;                     /* structs of C! that the headers name */
+    LOurs *ours; int nours;                     /* structs of C!, by the names C has for them */
+    NameMap enums;
     const char *dir;        /* changeable/ */
     Src *src; int nsrc;
     NameMap by_path;
@@ -246,15 +247,32 @@ static void sig_of(Buf *b, const Type *t) {     /* cfemit.c, sig */
     case TY_PTR: buf_puts(b, "*"); sig_of(b, t->elem); return;
     case TY_CFUNC: buf_puts(b, "*("); buf_puts(b, "v)"); return;
     case TY_ARRAY: buf_printf(b, "[%d]", t->count); sig_of(b, t->elem); return;
-    case TY_ENUM: buf_puts(b, "i4"); return;
+    case TY_ENUM:
+        if (t->ed->key) buf_printf(b, "e4{%s}", t->ed->key);
+        else buf_puts(b, "i4");
+        return;
     case TY_STRUCT:
-        if (t->sd->c_name) { buf_printf(b, "{%s}", t->sd->c_name); return; }
+        if (t->sd->laid && t->sd->key) { buf_printf(b, "{%s}", t->sd->key); return; }
         if (t->sd->c_key) { const char *sp = strchr(t->sd->c_key, ' '); buf_printf(b, "{%s}", sp ? sp + 1 : t->sd->c_key); return; }
     }
     buf_puts(b, "?");
 }
+static const char *place(Loc at) {
+    const char *dir = at.file ? strstr(at.file, "/changeable/") : NULL;
+    return at.file ? xfmt("%s:%d", dir ? dir + strlen("/changeable/") : at.file, at.line) : "C!";
+}
+void cfb_enum(CfBuild *b, const EnumDecl *ed) {
+    Buf s = { 0 };
+    buf_puts(&s, "");
+    for (int i = 0; i < ed->n; i++) buf_printf(&s, "%s=%d;", ed->members[i], i);
+    nmap_put(&b->enums, ed->key, s.p);
+}
 void cfb_ours(CfBuild *b, const StructDecl *sd) {
-    LOurs o = { sd->c_name, sd->size, sd->used, sd->align, sd->uncleared, NULL, 0, sd->loc };
+    LOurs o = { .name = sd->key, .size = sd->size, .used = sd->used, .align = sd->align, .dirty = sd->uncleared, .loc = sd->loc, .was = sd->was_c ? sd->was_c->key : NULL,
+                .shown = sd->name, .old = cb_was_name(sd), .from = sd->from, .nfrom = sd->nfrom };
+    if (o.dirty) o.dirty_at = place(sd->uncleared_at);
+    else if (o.nfrom) o.dirty_at = place(sd->from_at);
+    if (sd->added) { o.added = sd->added->name; o.added_at = sd->added->loc; }
     for (int i = 0; i < sd->nfields; i++) {
         Buf s = { 0 };
         sig_of(&s, sd->fields[i]->type);
@@ -980,6 +998,7 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
     b->prog->nglobs = b->nglobs;
     b->prog->ours = b->ours;
     b->prog->nours = b->nours;
+    b->prog->enums = b->enums;
     for (int i = 0; i < b->nclearing; i++) nmap_put(&b->prog->clears, b->clearing[i], "!");
     for (int i = 0; i < b->nu; i++) {
         Unit *u = &b->u[i];
@@ -991,7 +1010,7 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
         if (i < own) cl_read(b->prog, u->sum);
     }
     for (int i = 0; i < b->nours; i++) {
-        LType *t = nmap_get(&b->prog->tmap, b->ours[i].name);
+        LType *t = strchr(b->ours[i].name, '@') ? NULL : nmap_get(&b->prog->tmap, b->ours[i].name);
         if (t && t->nf) diag(b->ours[i].loc, "a C file still knows what is in struct %s, which C! has now: they would not agree on it", b->ours[i].name);
     }
     if (cb_nerrors) goto out;
@@ -1010,6 +1029,12 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
         for (int i = 0; i < was->nlibs; i++)
             if (!file_exists(xfmt("%s/%s.so", root, was->libs[i]))) { diag(nowhere, "binary/%s.so is gone, which the running program was built from; restart it to change it", was->libs[i]); goto out; }
         LRefusal *r;
+        for (int i = 0; i < b->nours; i++) {
+            const char *why = cl_added(b->prog, was, i);
+            if (why) diag(b->ours[i].added_at, "%s.%s cannot be added while the program runs: memory that is not cleared is used as %s structs (%s), and there the new field could start as anything",
+                          b->ours[i].shown, b->ours[i].added, b->ours[i].shown, why);
+        }
+        if (cb_nerrors) goto out;
         int n = cl_against(b->prog, was, &r);
         for (int i = 0; i < n && i < 12; i++) diag(nowhere, "%s", r[i].text);
         if (n > 12) diag(nowhere, "and %d more like these", n - 12);
@@ -1019,6 +1044,7 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
             if (w && w != v && !w->gone && v->cls == 1 && v->init != w->init) buf_printf(&note, "note: %s starts out differently now; the running program keeps the value it has\n", short_name(v->link));
         }
     }
+    if (b->prog->notes) buf_puts(&note, b->prog->notes);
     if (was) {
         const char *left = cl_left(b->prog, was);
         if (*left) buf_printf(&note, "note: no global of the C! has the name of %s, which the C kept: what is in it is left behind\n", left);

@@ -17,6 +17,7 @@
  * The running program's places are part of its schema text. */
 #include "cbang.h"
 #include "clayout.h"
+#include "cinc.h"
 
 #define SPARE_MIN 128       /* structs of this size and more get spare room: smaller ones would be slower */
 
@@ -74,7 +75,7 @@ static Type *base(Type *t) {
     return t;
 }
 
-static const char *was_name(StructDecl *sd) { return sd->renamed_from ? sd->renamed_from->name : sd->name; }
+const char *cb_was_name(const StructDecl *sd) { return sd->renamed_from ? sd->renamed_from->name : sd->moved_from ? sd->moved_from : sd->name; }
 
 static Field *old_field(Program *p, StructDecl *od, StructDecl *sd, int k) {
     const char *name = sd->fields[k]->name;
@@ -91,15 +92,15 @@ static int same_bytes(Type *o, Type *n) {
     case TY_VECTOR: return same_bytes(o->elem, n->elem);
     case TY_PTR:
         if (o->elem->kind == TY_VOID || n->elem->kind == TY_VOID || o->elem->kind == TY_BYTE || n->elem->kind == TY_BYTE) return 1;
-        return o->elem->kind == n->elem->kind && (o->elem->kind == TY_STRUCT ? !strcmp(o->elem->sd->name, was_name(n->elem->sd)) : same_bytes(o->elem, n->elem));
-    case TY_HANDLE: return !strcmp(o->sd->name, was_name(n->sd));
+        return o->elem->kind == n->elem->kind && (o->elem->kind == TY_STRUCT ? !strcmp(o->elem->sd->name, cb_was_name(n->elem->sd)) : same_bytes(o->elem, n->elem));
+    case TY_HANDLE: return !strcmp(o->sd->name, cb_was_name(n->sd));
     case TY_ENUM:
         if (strcmp(o->ed->name, n->ed->name) || o->ed->n > n->ed->n) return 0;
         for (int i = 0; i < o->ed->n; i++)
             if (strcmp(o->ed->members[i], n->ed->members[i])) return 0;
         return 1;
     case TY_STRUCT: {
-        if (strcmp(o->sd->name, was_name(n->sd))) return 0;
+        if (strcmp(o->sd->name, cb_was_name(n->sd))) return 0;
         if (o->sd->laid && n->sd->laid) return 1;       /* lay() has seen to it */
         if (o->sd->nfields != n->sd->nfields || o->sd->laid || n->sd->laid || n->sd->migrate) return 0;
         for (int i = 0; i < o->sd->nfields; i++)
@@ -111,6 +112,70 @@ static int same_bytes(Type *o, Type *n) {
 }
 
 /* Without p->old this is the look at a change before its migration is read (compile.c): what does not fit is said the second time. */
+static int is_c(const StructDecl *sd) { return sd->c_key != NULL; }
+
+/* What the C files know a type of this file by: `Node` in src/x.cbang is what src/x.c would call `Node@src/x.c`. */
+static const char *key_for(NameMap *seen, const char *name, Loc loc) {
+    const char *dir = loc.file ? strstr(loc.file, "/changeable/") : NULL;
+    if (!dir) return NULL;
+    const char *path = dir + strlen("/changeable/");
+    int n = (int)strlen(path) - (int)strlen("bang");
+    const char *key = xfmt("%s@%.*s", cinc_short(name), n, path);
+    if (nmap_get(seen, key)) key = xfmt("%s@%.*s", name, n, path);
+    nmap_put(seen, key, seen);
+    return key;
+}
+static void name_keys(Program *p) {
+    NameMap seen = { 0 };
+    for (int i = 0; i < p->nstructs; i++) if (!is_c(p->structs[i])) p->structs[i]->key = p->structs[i]->c_name ? p->structs[i]->c_name : key_for(&seen, p->structs[i]->name, p->structs[i]->loc);
+    for (int i = 0; i < p->nenums; i++) p->enums[i]->key = key_for(&seen, p->enums[i]->name, p->enums[i]->loc);
+    nmap_clear(&seen);
+}
+
+/* A struct that is in another module now is known by its own name, if only one that is gone had it. */
+static void find_moved(Program *p, Program *was) {
+    for (int i = 0; i < p->nstructs; i++) {
+        StructDecl *sd = p->structs[i], *from = NULL;
+        if (is_c(sd) || sd->renamed_from || !(sd->pointed || sd->c_name) || cb_find_struct(was, sd->name)) continue;
+        int n = 0;
+        for (int k = 0; k < was->nstructs; k++) {
+            StructDecl *od = was->structs[k];
+            if (od->laid && !strcmp(cinc_short(od->name), cinc_short(sd->name)) && !cb_find_struct(p, od->name)) { from = od; n++; }
+        }
+        for (int k = 0; k < p->nstructs && n == 1; k++)
+            if (k != i && !strcmp(cinc_short(p->structs[k]->name), cinc_short(sd->name)) && !cb_find_struct(was, p->structs[k]->name)) n = 0;
+        if (n == 1) sd->moved_from = from->name;
+    }
+}
+
+/* Structs that were C's until now: those a header names, those that x.c had when x.cbang is there instead, and
+ * what these point to, whatever it is called now. */
+static int still_c(StructDecl *sd) { const char *f = sd->loc.file; return !f || file_exists(xfmt("%.*s", (int)(strlen(f) - strlen("bang")), f)); }
+static void find_c(Program *p, Program *was) {
+    if (!p->from_state) return;
+    for (int i = 0; i < p->nstructs; i++) {
+        StructDecl *sd = p->structs[i], *od = was ? cb_find_struct(was, cb_was_name(sd)) : NULL;
+        if (is_c(sd) || (od && od->laid) || !sd->key) continue;
+        sd->was_c = sd->c_name ? cl_held(p->from_state, sd->c_name) : still_c(sd) ? NULL : cl_type(p->from_state, sd->key);
+    }
+    for (int more = 1; more; ) {
+        more = 0;
+        for (int i = 0; i < p->nstructs; i++) {
+            StructDecl *sd = p->structs[i];
+            const LType *c = sd->was_c;
+            for (int k = 0; c && k < sd->nfields; k++) {
+                Type *t = sd->fields[k]->type;
+                const char *s = NULL;
+                for (int j = 0; j < c->nf; j++) if (!strcmp(c->f[j].name, sd->fields[k]->name)) s = c->f[j].sig;
+                for (; s && ((t->kind == TY_PTR && *s == '*') || (t->kind == TY_ARRAY && *s == '[')); t = t->elem) s = *s == '*' ? s + 1 : strchr(s, ']') + 1;
+                if (!s || *s != '{' || t->kind != TY_STRUCT || is_c(t->sd) || t->sd->was_c || (was && cb_find_struct(was, cb_was_name(t->sd)))) continue;
+                if ((t->sd->was_c = cl_type(p->from_state, xstrndup(s + 1, strcspn(s + 1, "}"))))) more = 1;
+            }
+        }
+    }
+    for (int i = 0; i < p->nstructs; i++) if (p->structs[i]->was_c) p->structs[i]->pointed = 1;
+}
+
 #define REFUSE(p, ...) do { if ((p)->old) diag(__VA_ARGS__); (p)->own_layout = 1; } while (0)
 
 /* the places the C compiler would give the fields; returns where the last ends */
@@ -126,6 +191,19 @@ static int64_t natural(StructDecl *sd, int64_t *align) {
     return end;
 }
 
+static int same_shape(Type *a, Type *b) {
+    for (; a->kind == b->kind && a->kind == TY_ARRAY; a = a->elem, b = b->elem) if (a->count != b->count) return 0;
+    return a->kind == b->kind;
+}
+
+static void enum_moved(Program *p, EnumDecl *o, EnumDecl *n) {
+    for (int i = 0; i < o->n && !n->said; i++)
+        if (i >= n->n || strcmp(o->members[i], n->members[i])) {
+            REFUSE(p, n->loc, "enum %s: %s would be another number than in the memory that is there, which something may point to: add new members at the end, or start the program again", n->name, o->members[i]);
+            n->said = 1;
+        }
+}
+
 static void lay(Program *p, StructDecl *sd) {
     if (sd->laid) return;
     for (int k = 0; k < sd->nfields; k++) {
@@ -134,17 +212,17 @@ static void lay(Program *p, StructDecl *sd) {
     }
     if (!sd->pointed) return;
     int64_t align, end = natural(sd, &align);
-    int min = sd->c_name ? 32 : SPARE_MIN;      /* what C knows has what C's have (clayout.c): the struct may have been C's */
-    if (end >= SPARE_MIN && align < 8 && !sd->c_name) align = 8;
+    /* what C can hold has what C's have (clayout.c), unless they lie in rows */
+    int min = sd->c_name || (p->has_c && sd->made && !sd->row && !sd->uncleared) ? 32 : SPARE_MIN;
+    if (end >= min && align < 8 && !sd->c_name) align = 8;
     sd->size = cb_roomy_size(end, align, min);
     sd->used = end;
     sd->align = (int)align;
     sd->laid = 1;
 
-    StructDecl *od = p->running && p->running->pointers ? cb_find_struct(p->running, was_name(sd)) : NULL;
-    if ((!od || !od->laid) && sd->c_name && p->from_state) {        /* C's until now? Then as C had it (what its fields are is compared in clayout.c) */
-        const LType *c = cl_held(p->from_state, sd->c_name);
-        if (!c) return;
+    StructDecl *od = p->running && p->running->pointers ? cb_find_struct(p->running, cb_was_name(sd)) : NULL;
+    if (sd->was_c) {                /* as C had it (what its fields are is compared in clayout.c) */
+        const LType *c = sd->was_c;
         od = xalloc(sizeof *od);
         od->size = c->size;
         od->align = c->align;
@@ -168,8 +246,12 @@ static void lay(Program *p, StructDecl *sd) {
         int64_t at = f->at;
         if (!of) { f->at = -1; continue; }
         if (of->type != f->type && !same_bytes(of->type, f->type))
-            REFUSE(p, f->loc, CB_SAY_FIELD_TYPE,
+        {
+            Type *a = base(of->type), *b = base(f->type);
+            if (a->kind == TY_ENUM && b->kind == TY_ENUM && !strcmp(a->ed->name, b->ed->name) && same_shape(of->type, f->type)) enum_moved(p, a->ed, b->ed);
+            else REFUSE(p, f->loc, CB_SAY_FIELD_TYPE,
                    sd->name, f->name, type_str(of->type), type_str(f->type), sd->name);
+        }
         f->at = of->at;
         if (f->at != at) p->own_layout = 1;
     }
@@ -187,10 +269,20 @@ static void lay(Program *p, StructDecl *sd) {
                    sd->name, f->name, sd->name, sd->uncleared_at.file ? sd->uncleared_at.file : "in the running program", sd->uncleared_at.line);
         else if (f->has_default || cb_has_default(f->type))
             REFUSE(p, f->loc, "%s.%s starts as zero in the %s structs that exist: it cannot have a default when it is added while the program runs", sd->name, f->name, sd->name);
+        if (!sd->added) sd->added = f;
         f->at = at;
         if (at + n > sd->used) sd->used = at + n;
     }
     sd->uncleared |= od->uncleared;
+    if (!sd->added || !p->old) return;
+    const Field *gone = NULL;
+    int n = 0;
+    for (int i = 0; i < od->nfields; i++) {
+        int k = 0;
+        while (k < sd->nfields && old_field(p, od, sd, k) != od->fields[i]) k++;
+        if (k == sd->nfields && od->fields[i]->type && od->fields[i]->type->kind == sd->added->type->kind && same_bytes(od->fields[i]->type, sd->added->type)) { gone = od->fields[i]; n++; }
+    }
+    if (n == 1) p->notes = xfmt("%s" CB_SAY_RENAMED, p->notes ? p->notes : "", sd->name, gone->name, sd->name, sd->added->name, xfmt(" (then say `rename %s.%s to %s;` in migrate.cbang)", sd->name, gone->name, sd->added->name));
 }
 
 static void lay_globals(Program *p) {
@@ -222,10 +314,35 @@ static void lay_globals(Program *p) {
     if (st->size > CB_MAX_TYPE_BYTES) REFUSE(p, st->nfields ? st->fields[0]->loc : st->loc, "the globals this program had since it started take more than %lld MB: start it again", (long long)(CB_MAX_TYPE_BYTES >> 20));
 }
 
+/* what goes for a struct goes for those that lie in it */
+static int inside(StructDecl *sd, StructDecl *in, int row) {
+    int more = !in->pointed || (sd->made && !in->made) || ((row || sd->row) && !in->row) || (sd->uncleared && !in->uncleared);
+    in->pointed = 1;
+    in->made |= sd->made;
+    in->row |= row || sd->row;
+    if (sd->uncleared && !in->uncleared) { in->uncleared = 1; in->uncleared_at = sd->uncleared_at; }
+    for (int i = 0; i < sd->nfrom; i++) {
+        int k = 0;
+        while (k < in->nfrom && strcmp(in->from[k], sd->from[i])) k++;
+        if (k < in->nfrom) continue;
+        if (!in->nfrom) in->from_at = sd->from_at;
+        PUSH(in->from, in->nfrom, sd->from[i]);
+        more = 1;
+    }
+    return more;
+}
+
 void cb_layout(Program *p) {
     Program *was = p->running && p->running->pointers ? p->running : NULL;
+    if (!p->has_c)              /* only C files say which functions clear what they return */
+        for (int i = 0; i < p->nstructs; i++)
+            for (int k = 0; k < p->structs[i]->nfrom; k++)
+                if (strcmp(p->structs[i]->from[k], "calloc") && !p->structs[i]->uncleared) { p->structs[i]->uncleared = 1; p->structs[i]->uncleared_at = p->structs[i]->from_at; }
+    if (p->has_c) name_keys(p);
+    if (was) find_moved(p, was);
+    find_c(p, was);
     for (int i = 0; i < p->nstructs; i++) {
-        StructDecl *sd = p->structs[i], *od = was ? cb_find_struct(was, was_name(sd)) : NULL;
+        StructDecl *sd = p->structs[i], *od = was ? cb_find_struct(was, cb_was_name(sd)) : NULL;
         if ((sd->viewed && p->view_pointers) || (od && od->laid)) sd->pointed = 1;
     }
     for (int k = 0; k < p->state->nfields; k++) {
@@ -239,9 +356,13 @@ void cb_layout(Program *p) {
         for (int i = 0; i < p->nstructs; i++)
             for (int k = 0; p->structs[i]->pointed && k < p->structs[i]->nfields; k++) {
                 Type *b = base(p->structs[i]->fields[k]->type);
-                if (b->kind == TY_STRUCT && !b->sd->pointed) more = b->sd->pointed = 1;
+                if (b->kind == TY_STRUCT && !is_c(b->sd)) more |= inside(p->structs[i], b->sd, b != p->structs[i]->fields[k]->type);
+                if (b->kind == TY_ENUM) b->ed->pointed = 1;
             }
     }
+    for (int i = 0; was && i < p->nenums; i++)
+        for (int k = 0; p->enums[i]->pointed && k < was->nenums; k++)
+            if (!strcmp(was->enums[k]->name, p->enums[i]->name)) enum_moved(p, was->enums[k], p->enums[i]);
     for (int i = 0; i < p->nstructs; i++) lay(p, p->structs[i]);
     lay_globals(p);
 }

@@ -787,7 +787,11 @@ static int views_ok;    /* set while resolving parameter types */
 static void points_to(Type *elem) {
     while (elem->kind == TY_ARRAY) elem = elem->elem;
     if (elem->kind == TY_STRUCT) elem->sd->pointed = 1;
+    if (elem->kind == TY_ENUM) elem->ed->pointed = 1;
 }
+
+/* there are more of them behind this one */
+static void in_row(Type *elem) { if (elem->kind == TY_STRUCT) elem->sd->row = 1; }
 
 /* memory that `new` did not make is used as elem: what lies in the spare room of a struct in it is anybody's guess */
 static void uncleared(Type *elem, Loc loc) {
@@ -795,6 +799,31 @@ static void uncleared(Type *elem, Loc loc) {
     if (elem->kind != TY_STRUCT || elem->sd->uncleared) return;
     elem->sd->uncleared = 1;
     elem->sd->uncleared_at = loc;
+}
+
+/* `(T*)e`, where e is no T*: does it point to a T that is there already, or to memory for one, and what is in that?
+ * Memory is what a function returns where T's size is asked for, and bytes. */
+static void cast_from(Expr *e, Type *elem, Loc loc) {
+    static const char *const makers[] = { "malloc", "calloc", "realloc", "reallocarray", "aligned_alloc", "memalign", "mmap" };
+    while (elem->kind == TY_ARRAY) elem = elem->elem;
+    if (elem->kind != TY_STRUCT || elem->sd->c_key) return;
+    StructDecl *sd = elem->sd;
+    while (e->kind == EX_TRY || e->kind == EX_CATCH || e->kind == EX_CAST) e = e->a;
+    int memory = F && sd->sized_in == F;
+    if (e->kind == EX_CALL && e->fn) {
+        const char *name = e->fn->c_name ? e->fn->c_name : cinc_short(e->fn->name);
+        for (size_t i = 0; i < sizeof makers / sizeof *makers; i++) memory |= !strcmp(name, makers[i]);
+        if (!memory) return;
+        sd->made = 1;
+        for (int i = 0; i < sd->nfrom; i++) if (!strcmp(sd->from[i], name)) return;
+        PUSH(sd->from, sd->nfrom, name);
+        if (sd->nfrom == 1) sd->from_at = loc;
+        return;
+    }
+    Type *t = e->type;
+    if (!memory && (e->kind == EX_IDENT || e->kind == EX_FIELD || e->kind == EX_INDEX || e->kind == EX_DEREF || e->kind == EX_CALLP) &&
+        t && ((t->kind == TY_PTR && (t->elem->kind == TY_VOID || t->elem->kind == TY_STRUCT || t->elem->kind == TY_COTHER)) || t->kind == TY_LONG || t->kind == TY_ULONG)) return;
+    uncleared(elem, loc);
 }
 
 static int holds_pointer(Type *t) {
@@ -1692,6 +1721,11 @@ static Type *check_call(Expr *e, int cov) {
     } else need(cov, e->loc, xfmt("the call to %s", fn->name));
     if (fn->index >= 0) add_callee(fn);
     check_args(e, fn, cov);
+    for (int k = 0; fn->is_extern && k < e->nargs; k++) {
+        Expr *a = e->args[k];
+        while (a->kind == EX_CAST) a = a->a;
+        if (a->type && a->type->kind == TY_PTR && a->type->elem->kind == TY_STRUCT) a->type->elem->sd->passed = 1;
+    }
     return fn->ret;
 }
 
@@ -1724,6 +1758,7 @@ static Type *pointer_binary(Expr *e, Type *ta, Type *tb) {
     if (ta->kind == TY_PTR && tb->kind == TY_PTR && !strcmp(op, "-") && type_eq(ta->elem, tb->elem) && ta->elem->kind != TY_VOID) return &t_long;
     if (ta->kind == TY_PTR && integral(tb->kind) && (!strcmp(op, "+") || !strcmp(op, "-"))) {
         if (ta->elem->kind == TY_VOID) diag(e->loc, "a void* has no elements to step over; cast it first");
+        in_row(ta->elem);
         return ta;
     }
     diag(e->loc, "'%s' cannot be applied to %s and %s", op, type_str(ta), type_str(tb));
@@ -1930,6 +1965,7 @@ static Type *cx(Expr *e, int cov) {
             if (!integral(tb->kind) && tb->kind != TY_BAD) diag(e->b->loc, "an index must be int or long, not %s", type_str(tb));
             if (ta->elem->kind == TY_VOID) { diag(e->loc, "a void* has no elements; cast it first"); break; }
             if (!whole(ta->elem, e->loc)) break;
+            if (e->b->kind != EX_INT || e->b->ival) in_row(ta->elem);
             t = ta->elem;
             break;
         }
@@ -1940,6 +1976,7 @@ static Type *cx(Expr *e, int cov) {
             if (ta->kind == TY_VECTOR && e->a->kind != EX_IDENT) diag(e->loc, "index a growable array by its global name");
             if (ta->kind == TY_VECTOR) context(2);
             e->unchecked = need_check(cov, e->loc, "indexing");
+            in_row(ta->elem);
             t = ta->elem;
             break;
         }
@@ -2000,7 +2037,7 @@ static Type *cx(Expr *e, int cov) {
                 break;
             }
             if (ta->kind != TY_PTR && !integral(ta->kind)) diag(e->loc, "cannot cast %s to %s", type_str(ta), type_str(to));
-            if (ta->kind != TY_PTR || !type_eq(ta->elem, to->elem)) uncleared(to->elem, e->loc);
+            if (ta->kind != TY_PTR || !type_eq(ta->elem, to->elem)) cast_from(e->a, to->elem, e->loc);
             break;
         }
         if (ta->kind == TY_PTR && to->kind == TY_LONG) break;
@@ -2031,6 +2068,8 @@ static Type *cx(Expr *e, int cov) {
         pt->kind = TY_PTR;
         pt->elem = elem;
         points_to(elem);
+        if (elem->kind == TY_STRUCT) elem->sd->made = 1;
+        if (e->a->kind != EX_INT || e->a->ival != 1) in_row(elem);
         if (!whole(elem, e->loc)) break;
         if (!integral(tn->kind) && !small(tn->kind) && tn->kind != TY_BAD) diag(e->a->loc, "how many is a whole number, not %s", type_str(tn));
         if (elem->kind != TY_BAD) t = pt;
@@ -2064,6 +2103,7 @@ static Type *cx(Expr *e, int cov) {
     case EX_SIZEOF: {
         resolve_type(P, e->cast_to, 0);
         whole(e->cast_to, e->loc);
+        for (Type *s = e->cast_to; s; s = s->kind == TY_ARRAY ? s->elem : NULL) if (s->kind == TY_STRUCT) s->sd->sized_in = F;
         t = &t_int;
         break;
     }
@@ -2841,7 +2881,8 @@ static int compat(Type *o, Type *n) {
     }
     if (o->kind != n->kind) return 0;
     switch (o->kind) {
-    case TY_PTR: return o->elem->kind == TY_VOID || n->elem->kind == TY_VOID || o->elem->kind == TY_BYTE || n->elem->kind == TY_BYTE || compat(o->elem, n->elem);
+    case TY_PTR: return o->elem->kind == TY_VOID || n->elem->kind == TY_VOID || o->elem->kind == TY_BYTE || n->elem->kind == TY_BYTE || compat(o->elem, n->elem) ||
+        (o->elem->kind == TY_STRUCT && n->elem->kind == TY_STRUCT && n->elem->sd->moved_from && !strcmp(o->elem->sd->name, n->elem->sd->moved_from));
     case TY_STRUCT: case TY_HANDLE: return !strcmp(o->sd->name, old_name(n->sd));
     case TY_ENUM: return !strcmp(o->ed->name, n->ed->name);
     default: return 1;
@@ -2932,7 +2973,7 @@ static void check_against_old(Program *p) {
     for (int i = 0; i <= p->nstructs; i++) {
         StructDecl *sd = i < p->nstructs ? p->structs[i] : p->state;
         StructDecl *od = find_struct(old, old_name(sd));
-        if (!od) continue;
+        if (!od || (sd != p->state && sd->laid && od->laid)) continue;     /* layout.c has compared them */
         for (int k = 0; k < sd->nfields; k++) {
             Field *f = sd->fields[k];
             Field *of = find_field(od, f->name);
@@ -3133,6 +3174,8 @@ void cb_check(Program *p, const char *entry_file) {
     }
     for (int i = 0; i < p->nfuncs; i++)
         if (p->funcs[i]->island_entry) check_island(p->funcs[i]);
+    for (int i = 0; i < p->nstructs; i++)        /* a library may keep it */
+        if (p->structs[i]->made && p->structs[i]->passed) p->pointers = 1;
     if (p->pointers && p->floor_needed < CB_POINTERS_LEVEL) {
         p->floor_needed = CB_POINTERS_LEVEL;
         p->floor_needed_by = "a pointer in memory";
@@ -3163,8 +3206,8 @@ void cb_check(Program *p, const char *entry_file) {
         if (p->funcs[i]->recursive) p->funcs[i]->depth_slot = p->ndepth++;
 
     for (int i = 0; i < p->nmigrates; i++) check_helper(p->migrates[i]);
-    if (p->old) check_against_old(p);
     if (!cb_nerrors && p->pointers) cb_layout(p);
+    if (p->old) check_against_old(p);
     if (!cb_nerrors) cb_effects(p);
 }
 

@@ -58,13 +58,19 @@ typedef struct { const char *name, *text; NameMap fns; } LUnit;     /* a file an
 
 /* A global of a C! file, for what x.c kept in a static and x.cbang keeps in a global of that name (or the other way). */
 typedef struct { const char *unit, *name, *sig; int field; } LGlob;
-/* A struct of C!'s that C knows by its name only; `used`: its fields end there, and zeros follow, unless `dirty`. */
-typedef struct { const char *name; int64_t size, used; int align, dirty; LField *f; int nf; Loc loc; } LOurs;
+/* A struct of C!'s, by the name C has for it or would have (`Node@src/x.c`); `used`: its fields end there, and zeros follow, unless `dirty`. */
+typedef struct { const char *name; int64_t size, used; int align, dirty; LField *f; int nf; Loc loc;
+                 const char *was;               /* it was this struct of C's until now */
+                 const char *shown, *old;       /* what C! calls it, and called it in the running program */
+                 const char *added, *dirty_at; Loc added_at;    /* it has a new field */
+                 const char **from; int nfrom;  /* the functions its memory comes from */
+                 LType *t; } LOurs;             /* as a type, once somebody asks */
 typedef struct { const LVar *v; int field; int out; } LCarry;      /* its value goes along: into the global `field` of the new program, or out of that of the running one */
 
 typedef struct {
     LGlob *globs; int nglobs;
     LOurs *ours; int nours;
+    NameMap enums;          /* C!'s, as the bodies of C's */
     const char **cbang; int ncbang; /* the C! files, as units: `src.a.c` is src/a.cbang */
     LCarry *carry; int ncarry;
     LType **types; int ntypes; NameMap tmap;
@@ -76,6 +82,7 @@ typedef struct {
     const char **ran; int nran;     /* constructors that ran and are gone, or are in another file now */
     const char **libs; int nlibs;   /* what the running program has loaded, oldest first */
     int threads;            /* it starts threads */
+    const char *notes;      /* what a change does that may not be meant, or NULL */
     NameMap clears;         /* functions that return cleared memory, by what they get it from: text, tabs between */
     const char **rows; int nrows;   /* types there are arrays of on the heap */
     const char **raw; int nraw;     /* the summaries' lines about memory that may not be clear */
@@ -94,5 +101,7 @@ const char *cl_left(const LProg *now, const LProg *was);    /* what x.c kept and
 char *cl_save(LProg *p);                                /* all of it, as a program that runs it has it */
 LProg *cl_load(const char *text);
 const LType *cl_held(const char *state, const char *name);  /* struct NAME, if the program whose state this file is may have some in memory */
+const LType *cl_type(const char *state, const char *key);   /* the same by its whole key */
 int cl_dirty(const LType *t);
+const char *cl_added(LProg *now, LProg *was, int i);     /* why the new field of C!'s struct i may not start as zero, or NULL */
 #endif
