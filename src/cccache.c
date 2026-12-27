@@ -334,6 +334,33 @@ void cb_cache_put(const char *key, const char *o_path, const char *su_path) {
     free(su);
 }
 
+/* The first 2^60 bytes of locks are for keys. The next 64 are the
+ * compilers shared by all builds. fcntl locks belong to the process, so
+ * remember which it holds already. No slots are held for cache hits or
+ * while waiting on another build. Exiting frees all slots automatically. */
+static unsigned char held[64];
+static int slot_lock(int i, short type) {
+    struct flock l = { .l_type = type, .l_whence = SEEK_SET, .l_start = (1LL << 60) + i, .l_len = 1 };
+    return fcntl(lock_fd, F_SETLK, &l);
+}
+int cb_cache_slot(void) {
+    if (!is_open() || lock_fd < 0) return 0;
+    const char *env = getenv("CBANG_TOTAL_JOBS");
+    long n = env && atol(env) > 0 ? atol(env) : sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 1) return 0;
+    for (int i = 0; i < n && i < 64; i++) {
+        if (held[i]) continue;
+        if (!slot_lock(i, F_WRLCK)) { held[i] = 1; return i + 1; }
+        if (errno != EAGAIN && errno != EACCES) return 0;
+    }
+    return -1;
+}
+void cb_cache_release(int slot) {
+    if (slot <= 0) return;
+    slot_lock(slot - 1, F_UNLCK);
+    held[slot - 1] = 0;
+}
+
 /* One process at a time makes an entry; others that need it do something else
  * or wait. The lock is a byte of one file, at the place the key says, and is
  * gone with the process that holds it. Two keys at one place only wait for

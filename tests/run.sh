@@ -3162,9 +3162,10 @@ echo
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ] || exit 1
 also() { "$@" || { FAIL=$((FAIL + 1)); echo "FAIL: $*"; }; }
+also env CBANG="$CB" sh tests/crc.sh
 export CBANG="$CB"
 also sh tests/features.sh
-for each in cfiles main headers modules bytes tables prove references wakes light bare; do also sh "tests/$each.sh"; done
+for each in cfiles main headers modules bytes tables prove references wakes light incremental bare; do also sh "tests/$each.sh"; done
 # all that a light build says in another way: memory that moves, pointers, workers, tables
 for each in migrations pointers islands generics modules recovery tables prove; do also env CBANG_LIGHT=1 sh "tests/$each.sh"; done
 # clang, too: it counts on other things than gcc does

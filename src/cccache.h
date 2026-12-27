@@ -17,4 +17,7 @@ int cb_cache_get(const char *key, const char *o_path, const char *su_path);     
 void cb_cache_put(const char *key, const char *o_path, const char *su_path);
 int cb_cache_lock(const char *key);         /* -1: another process is making it now */
 void cb_cache_unlock(const char *key);
+/* Share C compiler slots with other builds using this cache. */
+int cb_cache_slot(void);   /* -1: full, 0: no limit, >0: return with cb_cache_release */
+void cb_cache_release(int slot);
 #endif

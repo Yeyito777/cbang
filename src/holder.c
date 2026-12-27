@@ -2025,8 +2025,9 @@ static int handle_command(char *line, Buf *reply) {
 #if defined(__APPLE__) && defined(CB_NATIVE_GPU)
                    " prewarm=1"
 #endif
-                   "%s\n", cur.m->code_hash, cur.m->source_hash,
-                   cur.m->schema_hash, assets ? assets->id : "none", tick_no, err_total, floor_level(), spare_waits ? " waits" : "");
+                   "%s%s\n", cur.m->code_hash, cur.m->source_hash,
+                   cur.m->schema_hash, assets ? assets->id : "none", tick_no, err_total, floor_level(),
+                   cb_light_build() ? " light-edits=1" : "", spare_waits ? " waits" : "");
     } else if (!strcmp(line, "swap") && arg) {
         return swap_begin(arg, reply);
     } else if (!strcmp(line, "schema")) {

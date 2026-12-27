@@ -378,6 +378,9 @@ depth(64) int walk(Node@ n) {
 
 The compiler adds up the worst-case stack from the limits and the real frame
 sizes, and rejects the program if it would not fit.
+A function with large locals that a recursion calls is not inlined into it, so
+that it has them once and not in every level. One written `inline` is, and
+counts in each.
 
 `inline` before a function puts a copy of it into every call, whatever its
 size, so that an argument that is a number is worked out there and then:
@@ -1461,23 +1464,36 @@ that it was already built, and is what to run before handing a program over to
 be started: the start then loads it at once instead of compiling. Builds of one
 program take turns.
 
-A build's C is compiled in pieces at once, one for each core (`CBANG_JOBS=N`
-to choose how many), each piece no smaller than 256 KB of C, so a small
-program is still one piece. A source file's functions stay in one piece where
-it fits, so they can be inlined into each other; a small function is copied
-into every piece that calls it, and one called only from its own piece stays
-`static`, so the pieces run as fast as one file. The whole file is kept in
-`binary/` as before. Pieces can leave a function out of line that one file
-inlines, which counts against the stack bound; a build in pieces over the
-limit is made again as one file, so what built before still builds.
+Ordinary builds compile C at `-O2`, in pieces of about 256 KB or more,
+up to one group per logical CPU. Functions from a file stay together where
+they fit. Small functions are copied into the groups that call them for
+inlining. Large programs without C includes give each group just the
+declarations it uses. With many files, their paths determine their groups,
+so editing one file leaves unrelated groups in the cache. The whole C
+is kept in `binary/`. If compiling in pieces puts the stack bound over the
+limit, cbang tries again as one file.
 
-`CBANG_LIGHT=1` makes a light build: for a program that is changed and tried
-over and over, such as its tests. It does the same as any build of the source,
-more slowly (`-O1`), and has a version of its own beside the other. Its C is in
-many small pieces, each naming only what it uses, so that a change compiles
-the pieces it is in and nothing else. Give the variable to the commands that
-build and run it alike; without it a build is as before. A running program
-that has this source already stays as it is, whichever build it runs.
+`CBANG_LIGHT=1` makes a light build for repeated changes and tests. It runs
+the same program at `-O1` and may run more slowly. Many smaller pieces
+share tables of offsets and error locations. Changes of layout and lines
+can often rebuild just those tables. Each build kind has its own version.
+A running program already on this source keeps its current build.
+
+A program can opt in by including a file named
+`changeable/.cbang-light-tests`. With it, `cbang check`, an `apply` without
+a running copy, and `--headless` runs default to light builds. Windows,
+`--terminal`, `cbang build` and runs with `CBANG_PROFILE_CLOCK` still
+default to optimized builds. A live `apply` defaults to light when all
+target copies request light edits in their status. Explicit `CBANG_LIGHT=0`
+or `CBANG_LIGHT=1` takes precedence. To prebuild a light test, set
+`CBANG_LIGHT=1` for both build and run.
+
+`CBANG_JOBS=N` sets the parallelism of a build and the number of groups
+to try even for a small ordinary build. By default a light build uses up
+to half the logical CPUs, rounded up. Builds sharing a cache also share
+a limit of one compiler per logical CPU for generated C, up to 64.
+Set `CBANG_TOTAL_JOBS=N` alike for all those builds to choose another limit.
+Turning off the cache disables the shared limit.
 
 A check that the compiler can prove cannot fail is not made. `CBANG_PROVE=0` makes
 them all, and `CBANG_PROVE=test` makes them too but ends the program with
@@ -1489,9 +1505,10 @@ whole C text, the flags and the compiler, for every program and checkout on
 the computer: the same piece is compiled once. `CBANG_CACHE=DIR` puts it
 elsewhere, `CBANG_CACHE=off` keeps nothing, and `CBANG_CACHE_MB` is its limit
 (2048), beyond which what was unused longest is deleted. All of it can be
-deleted at any time. `CBANG_CC` names the C compiler, `cc` otherwise, and may
-be a program that runs it elsewhere: that has to run every other command than
-`-c` with the same compiler too, as this is how cbang learns which one it is.
+deleted at any time. `CBANG_CC` names the C compiler. Otherwise cbang uses
+`cc`, or an executable `~/.config/cbang/cc` for programs without C files.
+A wrapper that sends compilations elsewhere must also handle queries and
+link commands with the same compiler so cbang can identify it correctly.
 
 ## Scheduling frame work
 
