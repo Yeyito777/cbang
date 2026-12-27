@@ -1,3 +1,4 @@
+#ifdef _WIN32
 /* Native Windows entry. The compiler is a console program. A packaged
  * application has a GUI entry and supplies its defaults in cb_app_start. */
 #include "cbang.h"
@@ -81,3 +82,4 @@ int wmain(int argc, wchar_t **wide) {
 #endif
     return cb_main(argc, argv);
 }
+#endif

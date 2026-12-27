@@ -1,3 +1,4 @@
+#ifdef _WIN32
 /* winfs.c: use wide Windows APIs even when the current code page is not UTF-8. */
 #include "cbang.h"
 #include "winfs.h"
@@ -473,3 +474,4 @@ int cb_disk_open(const char *path, int64_t *size) {
     free(w);
     return fd;
 }
+#endif
