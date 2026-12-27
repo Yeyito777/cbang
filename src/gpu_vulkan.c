@@ -637,8 +637,11 @@ static int has_ext(const VkExtensionProperties *list, uint32_t n, const char *na
 
 #ifdef _WIN32
 static int unavailable(const char *reason) {
-    snprintf(gpu_msg, sizeof gpu_msg, "%s Vulkan 1.3 is required. Install the latest graphics driver from your PC or GPU manufacturer.%s",
-             reason, rejected);
+    const char *help = " Vulkan 1.3 is required. Install the latest graphics driver from your PC or GPU manufacturer.";
+#ifdef CB_APP
+    if (cb_bundle()) help = "";     /* The launch dialog already gives driver instructions. */
+#endif
+    snprintf(gpu_msg, sizeof gpu_msg, "%s%s%s", reason, help, rejected);
     return 0;
 }
 
