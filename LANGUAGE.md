@@ -377,6 +377,8 @@ depth(64) int walk(Node@ n) {
 
 The compiler adds up the worst-case stack from the limits and the real frame
 sizes, and rejects the program if it would not fit.
+A function with large locals that a recursion calls is not inlined into it, so
+that it has them once and not in every level.
 
 ## Ordered tasks
 
