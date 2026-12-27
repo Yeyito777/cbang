@@ -1105,7 +1105,7 @@ static int put_batch(Later *first, int count) {
             if (sync_directory(dir)) failed = 1;
             else if (i >= 0 && nparents < MAX_PARENTS) {
                 nparents--;
-                if (i != nparents) strcpy(new_parents[i], new_parents[nparents]);
+                memmove(new_parents[i], new_parents[nparents], sizeof new_parents[i]);
             }
         }
         if (!nparents || !dir[root]) break;
