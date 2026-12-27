@@ -146,6 +146,73 @@ static inline float cb_win_tanf(float value) {
     return copysignf(t, value);
 }
 
+/* Sine on all finite float inputs. Coefficients, reduction table and
+ * algorithm adapted from Arm Optimized Routines v21.02,
+ * https://github.com/ARM-software/optimized-routines/tree/v21.02/math
+ * sinf.c and sincosf_data.c, Copyright (c) 2018-2019, Arm Limited.
+ * sincosf.h, Copyright (c) 2018, Arm Limited.
+ *
+ * MIT License
+ *
+ * Copyright (c) 1999-2019, Arm Limited.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+static inline float cb_win_sinf(float value) {
+    if (!isfinite(value)) return value - value;
+    double x = fabsf(value);
+    if (x < 0x1p-12) return value;
+    unsigned quadrant;
+    if (x < 120) {
+        quadrant = (unsigned)(x * 0x1.45f306dc9c883p-1 + 0.5);
+        x -= quadrant * 0x1.921fb54442d18p+0;
+    } else {
+        /* A window of 96 bits of 4/pi, selected by the input exponent.
+         * The high two bits of the product below count quarter turns,
+         * the remaining 62 give the fraction of a quarter turn. */
+        static const uint32_t digits[24] = {
+            0xa2, 0xa2f9, 0xa2f983, 0xa2f9836e, 0xf9836e4e, 0x836e4e44,
+            0x6e4e4415, 0x4e441529, 0x441529fc, 0x1529fc27, 0x29fc2757, 0xfc2757d1,
+            0x2757d1f5, 0x57d1f534, 0xd1f534dd, 0xf534ddc0, 0x34ddc0db, 0xddc0db62,
+            0xc0db6295, 0xdb629599, 0x6295993c, 0x95993c43, 0x993c4390, 0x3c439041
+        };
+        uint32_t bits = (uint32_t)cb_float_bits(value);
+        const uint32_t *d = digits + ((bits >> 26) & 15);
+        uint64_t m = ((bits & 0x7fffff) | 0x800000) << ((bits >> 23) & 7);
+        uint64_t product = (m*d[0] << 32) + m*d[4] + (m*d[8] >> 32);
+        quadrant = (unsigned)((product + (UINT64_C(1) << 61)) >> 62);
+        x = (int64_t)(product - ((uint64_t)quadrant << 62)) * 0x1.921fb54442d18p-62;
+    }
+    /* The residual lies in [-pi/4, pi/4]. Odd quadrants need cosine. */
+    double z = x*x;
+    if (quadrant & 1) {
+        double tail = -0x1.6c087e89a359dp-10 + z*0x1.99343027bf8c3p-16;
+        x = (1 - z*0x1.ffffffd0c621cp-2) + z*z*0x1.55553e1068f19p-5 + z*z*z*tail;
+    } else {
+        double tail = 0x1.1107605230bc4p-7 - z*0x1.994eb3774cf24p-13;
+        x = (x - x*z*0x1.555545995a603p-3) + x*z*z*tail;
+    }
+    return (((quadrant >> 1) & 1) ^ (value < 0)) ? (float)-x : (float)x;
+}
+
+#define sinf cb_win_sinf
+
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC pop_options
 #endif

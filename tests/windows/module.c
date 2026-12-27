@@ -2,7 +2,7 @@
 #include <windows.h>
 #include <assert.h>
 
-typedef struct { uint8_t mark; int64_t at; double value; int32_t index; float y, x, angle, slope; } Sample;
+typedef struct { uint8_t mark; int64_t at; double value; int32_t index; float y, x, angle, slope, wave; } Sample;
 
 static int64_t frame(CbCtx *c) { (void)c; return 0x123456789abcdef0LL; }
 
@@ -26,7 +26,7 @@ int main(int argc, char **argv) {
     const CbType *state = &m->types[m->state_type];
     assert(state->nfields == 1 && state->size == sizeof(Sample));
     const CbType *sample = &m->types[state->fields[0].ref];
-    assert(sample->nfields == 8 && sample->fields[1].offset == offsetof(Sample, at));
+    assert(sample->nfields == 9 && sample->fields[1].offset == offsetof(Sample, at));
     CbHost host = { .frame_us = frame, .disk_read = read_at };
     Sample s = { 0 };
     CbCtx ctx = { .budget = 10000, .host = &host, .state = &s };
@@ -45,8 +45,12 @@ int main(int argc, char **argv) {
     s.x = -1;
     s.y = 0x1p25f;
     assert(!m->tick(&ctx) && cb_float_bits(s.angle) == 0x3fc90fda);
+    s.y = cb_bits_float(1118071159);
+    assert(!m->tick(&ctx) && cb_float_bits(s.wave) == 1056978817);
+    s.y = cb_bits_float(1197742249);
+    assert(!m->tick(&ctx) && cb_float_bits(s.wave) == 1039810228);
     s.x = s.y = -0.0f;
-    assert(!m->tick(&ctx) && (uint32_t)cb_float_bits(s.angle) == 0xc0490fdb && signbit(s.slope));
+    assert(!m->tick(&ctx) && (uint32_t)cb_float_bits(s.angle) == 0xc0490fdb && signbit(s.slope) && signbit(s.wave));
     uint8_t done = 0;
     assert(!restore(&ctx, &done) && done == 1);
     FreeLibrary(dll);
