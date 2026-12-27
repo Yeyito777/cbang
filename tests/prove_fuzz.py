@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """prove_fuzz.py CBANG FIRST COUNT: small random programs, each run with the checks that cannot fail left out and with
-all of them (CBANG_PROVE=0). What they print, the budget they use and every Error with its line must be the same."""
+all of them (CBANG_PROVE=0), and with all of them where a proven one ends the program if it fails (=test). What they print, the budget they use and every Error with its line must be the same."""
 import concurrent.futures as cf, os, random, re, shutil, subprocess, sys, tempfile
 
 # length (0: not known here), may be written, of ints (else bytes)
@@ -263,16 +263,16 @@ def main():
         d = f'{top}/{seed}'
         os.makedirs(d + '/changeable')
         open(d + '/changeable/main.cbang', 'w').write(src)
-        out = []
-        for prove in ('1', '0'):
+        out, versions = [], set()
+        for prove in ('1', '0', 'test'):
             env = dict(os.environ, CBANG_NO_BACKGROUND_BUILD='1', CBANG_PROVE=prove, CBANG_BUDGET=random.Random(seed).choice(['900', '1100', '3000', '30000']))
-            shutil.rmtree(d + '/binary', ignore_errors=True)
             r = subprocess.run([cb, d, '--headless', '--fps', '0', '--ticks', str(2 * nt)], capture_output=True, text=True, env=env, errors='replace')
-            out.append(r.stdout + '\n--\n' + r.stderr); rc = r.returncode
+            versions.update(re.findall(r'\(code \w+\)', r.stderr))
+            out.append(r.stdout + '\n--\n' + re.sub(r' \(code \w+\)', '', r.stderr)); rc = r.returncode
             if rc: break
-        if rc or out[0] != out[1]:
+        if rc or len(set(out)) > 1 or len(versions) != 3:
             for i, o in enumerate(out): open(f'{d}/out{i}', 'w').write(o)
-            return seed, 'stops: ' + re.sub('/.*/', '', out[-1])[:300] if rc else 'differs', out
+            return seed, 'stops: ' + re.sub('/.*/', '', out[-1])[:300] if rc else 'differs' if len(set(out)) > 1 else 'is not three versions', out
         if not os.environ.get('KEEP'): shutil.rmtree(d)
         else: open(f'{d}/out0', 'w').write(out[0])
         return seed, '', out

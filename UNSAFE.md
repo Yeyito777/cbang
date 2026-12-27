@@ -73,6 +73,7 @@ Allocation, `push` and every call to the floor always need one.
 | `(T*)q`, `(T*)n`, `(long)p` | casts between pointers and with `long` |
 | `(T*)h` | the object of a handle |
 | `sizeof(T)` | an `int` |
+| `view(p, n)` | the `n` elements from `p` as a view, at most 2^30: the compiler relies on it |
 
 `const T**` leads to pointers that can be changed, to `T`s that cannot; `const T* const*`
 to pointers that cannot either, and `const T* const[] list` is a view of such, as a parameter.

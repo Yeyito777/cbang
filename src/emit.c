@@ -183,17 +183,29 @@ static const char *raised(const char *code, int line) {
  * where the budget ends. Where it is left, its rounds so far are taken off: `var` has come `by` further in each. */
 static Stmt *paid;              /* the loop */
 static int paid_past;           /* after the statement that adds: the round is not over, but var has come further */
+static void unproven(Loc loc, const char *what);
 static const char *settle(void) {
     if (!paid) return "";
     int64_t by = paid->counted.by;
     const char *sum = by > 0 ? xfmt("(int64_t)%s - __from", vname(paid->counted.var)) : xfmt("__from - (int64_t)%s", vname(paid->counted.var));
     if (by < 0) by = -by;
-    return xfmt("__left -= %s%s; ", by == 1 ? sum : xfmt("(%s) / %lld", sum, (long long)by), paid_past ? " - 1" : "");
+    const char *n = xfmt("%s%s", by == 1 ? sum : xfmt("(%s) / %lld", sum, (long long)by), paid_past ? " - 1" : "");
+    if (cb_prove_test) {
+        Buf *was = out, b = { 0 };
+        out = &b;
+        O("if (%s != __rounds || (%d && __rounds > %d)) ", n, paid->counted.rounds, paid->counted.rounds);
+        unproven(paid->loc, "rounds");
+        out = was;
+        return xfmt("%s __left -= %s; ", b.p, n);
+    }
+    return xfmt("__left -= %s; ", n);
 }
 static const char *give_back(void) { return held ? xfmt("%sc->budget = __left; ", settle()) : ""; }
 
+static Loc paid_for;            /* CBANG_PROVE=test: the loop whose end is evaluated again, which cannot fail */
 static void jump(const char *code) {
     int t = tgt[ntgt - 1], leaves = 0;
+    if (t < 0) { unproven(paid_for, "end of the loop"); return; }
     for (int i = 0; i < held - 1; i++) if (tgt[i] == t) leaves = 1;
     if (t == 0) O("{ __e = %s; %sgoto __out; }", code, leaves ? give_back() : "");
     else O("{ __e%d = %s; %sgoto __catch%d; }", t, code, leaves ? give_back() : "", t);
@@ -205,6 +217,16 @@ static void raise(const char *code, int line) {
     O(" }");
 }
 
+/* CBANG_PROVE=test: a check that prove.c leaves out is made all the same, and must not fail */
+static void unproven(Loc loc, const char *what) {
+    char at[400];
+    snprintf(at, sizeof at, "%s", loc.file ? loc.file : "");
+    for (char *p = at; *p; p++) if (*p == '\\' || *p == '"' || *p == '%' || *p == '\n') *p = '_';
+    O("{ extern __attribute__((visibility(\"default\"))) int dprintf(int, const char *, ...); extern __attribute__((visibility(\"default\"))) void _exit(int); dprintf(2, \"unproven: %s:%d:%d: %s\\n\"); _exit(134); }", at, loc.line, loc.col, what);
+}
+static void raise_or(int proven, const char *code, Loc loc, const char *what) {
+    if (proven) unproven(loc, what); else raise(code, loc.line);
+}
 static void emit_float(double f) {
     if (isnan(f)) { O("((float)NAN)"); return; }
     if (isinf(f)) { O(f > 0 ? "((float)INFINITY)" : "(-(float)INFINITY)"); return; }
@@ -252,6 +274,7 @@ static void emit_cstring(const char *s, size_t n) {
 }
 
 static void ee(Expr *e);
+static void ee_place(Expr *e);
 
 /* A place of C's as what it is here: `before` it is written and after. The
  * bytes are the same; the C type can be another (char, an enum, a pointer that
@@ -552,6 +575,11 @@ static void emit_call(Expr *e) {
         const Builtin *b = e->bi;
         if (e->safe) {          /* get_int and its like, from a place inside */
             int put = b->name[0] == 'p', real = !strcmp(b->name + 4, "float");
+            if (cb_prove_test) {
+                O("if (__a%d_1 < 0 || (int64_t)__a%d_1 + %d > (int64_t)__a%d_0.n) ", id, id, strcmp(b->name + 4, "short") ? 4 : 2, id);
+                unproven(e->loc, b->name);
+                O(" ");
+            }
             O("%scb_%s_%s(__a%d_0, __a%d_1", real && !put ? "cb_bits_float(" : "", strcmp(b->name + 4, "short") ? "int" : "short", put ? "to" : "at", id, id);
             if (put) O(real ? ", cb_float_bits(__a%d_2)" : ", __a%d_2", id);
             O("%s); })", real && !put ? ")" : "");
@@ -683,12 +711,31 @@ static void emit_binary(Expr *e) {
         O("((int64_t)(%s - %s))", x, y);
     } else if (!is_int) {
         O("(%s %s %s)", x, op, y);     /* float + - * / */
-    } else emit_integer(ta, op[0], x, y, e->loc.line, e->unchecked || e->safe);
+    } else {
+        if (e->safe && cb_prove_test) { O("if (%s < 1) ", y); unproven(e->loc, "divisor"); O(" "); }
+        emit_integer(ta, op[0], x, y, e->loc.line, e->unchecked || e->safe);
+    }
     O("; })");
 }
 
 static void ee(Expr *e) {
     if (paid && e == paid->counted.to && !paid->counted.rounds) { O("__to"); return; }
+    if (!cb_prove_test || !e->said || e->kind == EX_INT || e->kind == EX_LONG || e->kind == EX_BOOL || !F || !F->walked) { ee_place(e); return; }
+    int id = ++label, big = e->type->kind == TY_ULONG;
+    O("({ %s __w%d = ", ctype(e->type), id);
+    ee_place(e);
+    if (big) O("; if (__w%d < %lluULL || __w%d > %lluULL) ", id, (unsigned long long)e->said->lo, id, (unsigned long long)e->said->hi);
+    else {
+        O("; if ((int64_t)__w%d > %lldLL", id, (long long)e->said->hi);
+        if (e->said->lo > INT64_MIN) O(" || (int64_t)__w%d < %lldLL", id, (long long)e->said->lo);
+        O(") ");
+    }
+    unproven(e->loc, xfmt("a value not from %lld to %lld", (long long)e->said->lo, (long long)e->said->hi));
+    O(" __w%d; })", id);
+}
+
+/* as a place, whose address is taken */
+static void ee_place(Expr *e) {
     switch (e->kind) {
     case EX_LONG:
         if (e->type && (e->type->kind == TY_UINT || e->type->kind == TY_ULONG)) O("((%s)%lluULL)", ctype(e->type), (unsigned long long)e->ival);
@@ -709,7 +756,7 @@ static void ee(Expr *e) {
         O("((CbSlice){ (void *)(");
         if (e->type->one) {
             O("&");
-            ee(e->a);
+            ee_place(e->a);
             O("), 1u })");
             break;
         }
@@ -726,9 +773,9 @@ static void ee(Expr *e) {
         O("; int32_t __t%d = ", id);
         if (e->c) ee(e->c); else O("(int32_t)__v%d.n", id);
         O("; ");
-        if (!e->unchecked && !e->safe) {
+        if (!e->unchecked && (!e->safe || cb_prove_test)) {
             O("if ((uint32_t)__f%d > (uint32_t)__t%d || (uint32_t)__t%d > __v%d.n) ", id, id, id, id);
-            raise("CB_E_BOUNDS", e->loc.line);
+            raise_or(e->safe, "CB_E_BOUNDS", e->loc, "part");
         }
         /* An outer slice advances by whole rows, including all trailing dimensions. */
         O(" (CbSlice){ (%s)__v%d.p + __f%d, (uint32_t)(__t%d - __f%d) }; })", cdecl(e->a->type->elem, "(*)"), id, id, id, id);
@@ -770,7 +817,11 @@ static void ee(Expr *e) {
             ee(e->a);
             O(")%sf_%s", e->via_ptr ? "->" : ".", cb_cname(e->name));
         } else if (e->safe) {
-            O("__o_%s->f_%s", vname(e->a->var), cb_cname(e->name));
+            if (cb_prove_test) {
+                O("(*({ if (!__o_%s || cb_object(c, %s, %s, sizeof(%s)) != __o_%s) ", vname(e->a->var), pool_of(e->sd), vname(e->a->var), sname(e->sd), vname(e->a->var));
+                unproven(e->loc, "handle");
+                O(" __o_%s; })).f_%s", vname(e->a->var), cb_cname(e->name));
+            } else O("__o_%s->f_%s", vname(e->a->var), cb_cname(e->name));
         } else if (e->unchecked) {
             O("((%s *)cb_at(c, %s, ", sname(e->sd), pool_of(e->sd));
             ee(e->a);
@@ -787,7 +838,7 @@ static void ee(Expr *e) {
         as_ours(e, own, 1, 0);
         break;
     }
-    case EX_ADDR: O("(&("); ee(e->a); O("))"); break;
+    case EX_ADDR: O("(&("); ee_place(e->a); O("))"); break;
     case EX_DEREF: O("(*("); ee(e->a); O("))"); break;
     case EX_SIZEOF: O("((int32_t)sizeof(%s))", cdecl(e->cast_to, "")); break;
     case EX_NEWMEM: {
@@ -828,9 +879,9 @@ static void ee(Expr *e) {
             O("); %s __i%d = ", ctype(e->b->type), id);
             ee(e->b);
             O("; ");
-            if (e->a->type->kind == TY_ARRAY && !e->unchecked && !e->safe) {
+            if (e->a->type->kind == TY_ARRAY && !e->unchecked && (!e->safe || cb_prove_test)) {
                 O("if ((uint32_t)__i%d >= %uu) ", id, (unsigned)e->a->type->count);
-                raise("CB_E_BOUNDS", e->loc.line);
+                raise_or(e->safe, "CB_E_BOUNDS", e->loc, "index");
             }
             O(" __v%d + __i%d; }))", id, id);
             break;
@@ -844,9 +895,9 @@ static void ee(Expr *e) {
             O("; int32_t __i%d = ", id);
             ee(e->b);
             O("; ");
-            if (!e->unchecked && !e->safe) {
+            if (!e->unchecked && (!e->safe || cb_prove_test)) {
                 O("if ((uint32_t)__i%d >= __v%d.n) ", id, id);
-                raise("CB_E_BOUNDS", e->loc.line);
+                raise_or(e->safe, "CB_E_BOUNDS", e->loc, "index");
             }
             O(" ((%s)__v%d.p) + __i%d; }))", cdecl(e->type, "(*)"), id, id);
             break;
@@ -859,7 +910,7 @@ static void ee(Expr *e) {
             O("]");
             break;
         }
-        if (e->unchecked || e->safe) {
+        if (e->unchecked || (e->safe && !cb_prove_test)) {
             if (e->a->type->kind == TY_VECTOR) {
                 O("(*(%s)cb_vec_raw(&c->pools[%s], (uint32_t)", cdecl(e->type, "(*)"), vec_of(e->a->type));
                 ee(e->b);
@@ -877,7 +928,7 @@ static void ee(Expr *e) {
             O("(*({ int32_t __i%d = ", id);
             ee(e->b);
             O("; void *__p%d = cb_vec_item(&c->pools[%s], (uint32_t)__i%d, sizeof(%s)); if (!__p%d) ", id, vec_of(e->a->type), id, cdecl(e->type, ""), id);
-            raise("CB_E_BOUNDS", e->loc.line);
+            raise_or(e->safe, "CB_E_BOUNDS", e->loc, "index");
             O(" (%s)__p%d; }))", cdecl(e->type, "(*)"), id);
             break;
         }
@@ -890,7 +941,7 @@ static void ee(Expr *e) {
             O("; if ((uint32_t)__i%d >= (", id);
             ee(e->a);
             O(").n) ");
-            raise("CB_E_BOUNDS", e->loc.line);
+            raise_or(e->safe, "CB_E_BOUNDS", e->loc, "index");
             O(" __i%d; })]", id);
             break;
         }
@@ -903,7 +954,7 @@ static void ee(Expr *e) {
             O("({ int32_t __i%d = ", id);
             ee(e->b);
             O("; if ((uint32_t)__i%d >= %uu) ", id, (unsigned)e->a->type->count);
-            raise("CB_E_BOUNDS", e->loc.line);
+            raise_or(e->safe, "CB_E_BOUNDS", e->loc, "index");
             O(" __i%d; })", id);
         }
         O("]");
@@ -1035,7 +1086,7 @@ static void emit_core(Stmt *s) {
         if (is_raw(s->lhs)) {
             if (!strcmp(s->op, "=")) { c_place(s->lhs); O(" = __t%d; }", id); break; }
             O("%s __q%d = ", ctype(tl), id);        /* read, changed and written, as C's `x.bits += 1` is */
-            ee(s->lhs);
+            ee_place(s->lhs);
             O("; ");
             c_place(s->lhs);
             O(" = ({ ");
@@ -1045,18 +1096,19 @@ static void emit_core(Stmt *s) {
             break;
         }
         if (!strcmp(s->op, "=")) {
-            ee(s->lhs);
+            ee_place(s->lhs);
             O(" = __t%d; }", id);
             break;
         }
         O("%s *__q%d = &(", ctype(tl), id);
-        ee(s->lhs);
+        ee_place(s->lhs);
         O("); ");
         char op = s->op[0];
         char cur[32], rhs[32];
         snprintf(cur, sizeof cur, "(*__q%d)", id);
         snprintf(rhs, sizeof rhs, "__t%d", id);
         O("%s = ({ ", cur);
+        if (s->safe && cb_prove_test) { O("if (%s < 1) ", rhs); unproven(s->loc, "divisor"); O(" "); }
         if (tl->kind == TY_FLOAT || tl->kind == TY_DOUBLE) O("%s %c %s", cur, op, rhs);
         else if (tl->kind == TY_PTR) O("%s %c %s", cur, op, rhs);
         else emit_integer(tl, op, cur, rhs, s->loc.line, s->is_unsafe || s->safe);
@@ -1221,6 +1273,19 @@ static void emit_loop(Stmt *s) {
     int id = ++label;
     O("for (;;) {\n");
     if (s->e) {
+        if (paid && cb_prove_test && !paid->counted.rounds) {
+            Stmt *was = paid;
+            int all = tgt[0], last = tgt[ntgt - 1];
+            paid = NULL;
+            paid_for = s->loc;
+            tgt[0] = tgt[ntgt - 1] = -1;
+            O("if (!__short && __to != ("); ee(was->counted.to); O(")) ");
+            tgt[0] = all;
+            tgt[ntgt - 1] = last;
+            paid = was;
+            unproven(s->loc, "end of the loop");
+            O("\n");
+        }
         O("if (!("); ee(s->e); O(")) { %s", settle());
         if (paid && !paid->counted.rounds) { O("if (__builtin_expect(__short && __left < 0, 0)) "); out_of_budget(s->loc.line, "c->budget = __left; "); }
         O("goto __brk%d; }\n", id);
@@ -1236,6 +1301,7 @@ static void emit_loop(Stmt *s) {
     O("__cont%d: ;\n", id);
     if (s->kind == ST_FOR && s->step) es(s->step);
     if (!s->is_unsafe && !paid) budget_check(s->loc.line);
+    if (paid && cb_prove_test) O("__rounds++;\n");
     O("}\n__brk%d: ;\n", id);
 }
 
@@ -1244,6 +1310,7 @@ static void emit_counted(Stmt *s) {
     if (s->counted.rounds) {       /* the C compiler sees how many, and unrolls it */
         int holds = hold(s);
         O("if (__builtin_expect(__left >= %d, 1)) {\nint64_t __from = %s;\n", s->counted.rounds, vname(s->counted.var));
+        if (cb_prove_test) O("int64_t __rounds = 0;\n");
         paid = s;
         paid_past = 0;
         emit_loop(s);
@@ -1263,6 +1330,7 @@ static void emit_counted(Stmt *s) {
     int holds = hold(s);
     O("int __short = __builtin_expect(__span / %lld >= __left, 0);\n", by);
     O("if (__short) __to = (%s)(__from %c ((__left < 0 ? 0 : __left) * %lld + %d));\n", ctype(to->type), up ? '+' : '-', by, strict);
+    if (cb_prove_test) O("int64_t __rounds = 0;\n");
     paid = s;
     paid_past = 0;
     emit_loop(s);
@@ -1272,6 +1340,7 @@ static void emit_counted(Stmt *s) {
 }
 
 static void es(Stmt *s) {
+    if (cb_prove_test && F->walked && s->walked != F->walked && s->kind != ST_BLOCK) { unproven(s->loc, "this is never reached"); O("\n"); }
     if (border && s->kind != ST_BLOCK) O("\n# %d \"%s\"\n", s->loc.line, border->path);
     if (s->phase_pct) { emit_phase(s); return; }
     if (s->is_parallel) { emit_parallel(s); return; }

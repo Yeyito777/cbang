@@ -205,6 +205,7 @@ typedef struct Builtin {
  * may: a sum of a place in it and a small number is then an int. */
 #define CB_VIEW_MAX ((int64_t)1 << 30)
 
+typedef struct { __int128 lo, hi; } Span128;
 struct Expr {
     int kind;
     Loc loc;
@@ -232,6 +233,7 @@ struct Expr {
     int static_ok;          /* EX_INDEX proven safe, ival stores its checked index */
     int safe;               /* prove.c: its check cannot fail; EX_FIELD: the object's address is at hand */
     int walked;             /* prove.c: it has been judged; 2: and the walk was over in it */
+    Span128 *said;          /* CBANG_PROVE=test: what prove.c takes its value to lie between */
     int is_alive;           /* EX_CALL alive(h) */
     int is_print;
     int special;            /* EX_CALL: SP_LEN, SP_COPY, SP_FILL */
@@ -288,8 +290,6 @@ struct Stmt {
     Expr *range_end;        /* parallel for (int i = a; i < END; i++) */
 };
 
-typedef struct { __int128 lo, hi; } Span128;
-
 struct Func {
     Module *module;
     Func *contract;         /* registry method implemented by this function */
@@ -317,6 +317,7 @@ struct Func {
     int entry;              /* prove.c: called from where it does not look, with anything */
     Span128 *takes, gives;  /* prove.c: what its parameters (a view: its length) and its result can be */
     Var **kept; int nkept;  /* prove.c: its reused handles */
+    int walked;             /* CBANG_PROVE=test: the walk of prove.c that stands */
     int wild;               /* facts.c: unsafe code or C may run in a call of it */
     uint64_t *frees;        /* facts.c: the structs whose objects a call may free, a bit each */
     int can_fail;           /* emit.c: an Error can leave it (0 unknown, 1 no, 2 yes) */
@@ -423,6 +424,7 @@ void cb_effects(Program *p);
 int cb_writes(Func *f);         /* anything but its own locals? */
 int cb_writes_global(Func *f, const void *global);
 void cb_facts(Program *p);      /* wild and frees of every function */
+extern int cb_prove_test;      /* CBANG_PROVE=test: all that prove.c takes for certain is tested as the program runs, which ends with where and what if it is not so */
 void cb_prove(Program *p);      /* leaves out checks that cannot fail; after cb_check, before cb_emit */
 int cb_in_order(const Expr *e); /* EX_INDEX: must C be made to do the array before the index? */
 int cb_smaller(Stmt *s, int most);      /* fewer expressions and statements than that? */

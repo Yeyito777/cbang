@@ -872,6 +872,7 @@ static Lin call(Expr *e) {
     return any(e->type);
 }
 
+int cb_prove_test;
 static int walks;                                       /* numbers them */
 static Lin value(Expr *e);
 static Lin ev(Expr *e) {
@@ -880,6 +881,13 @@ static Lin ev(Expr *e) {
     e->walked = 1;
     Lin l = value(e);
     if (dead) e->walked = 2;
+    if (cb_prove_test && whole(e->type) && !dead) {
+        Range all = kind_range(e->type), r = l.n < 0 ? all : range(l);
+        if (r.lo < all.lo) r.lo = all.lo;               /* a sum of ranges can be wider than its type; a value cannot */
+        if (r.hi > all.hi) r.hi = all.hi;
+        if (!e->said) e->said = xalloc(sizeof *e->said);
+        *e->said = r;
+    }
     return l;
 }
 static Lin value(Expr *e) {
@@ -1673,6 +1681,7 @@ static int walk(Func *f) {
     env = NULL;
     if (setjmp(give_up)) {
         unmark();
+        F->walked = 0;
         if (whole_ret) F->gives = all;
         mem_reset();
         return 0;
@@ -1683,7 +1692,7 @@ static int walk(Func *f) {
     for (row_round = 0;; row_round++) {
         work = 0;
         wrote = base;
-        walks++;
+        f->walked = ++walks;
         nsym = nfact = ntrail = nhint = nloop = in_parallel = dead = rows_grew = 0;
         given = (Range){ BIG, -BIG };
         for (int i = 0; i < nplace; i++) env[i] = NONE;
@@ -1737,6 +1746,7 @@ static int by_order(const void *a, const void *b) {      /* callers first */
 void cb_prove(Program *p) {
     cb_facts(p);
     const char *off = getenv("CBANG_PROVE");
+    cb_prove_test = off && !strcmp(off, "test");
     if (off && !strcmp(off, "0")) return;
     int n = p->nfuncs;
     Func **order = xalloc(sizeof *order * (size_t)(n + 1));

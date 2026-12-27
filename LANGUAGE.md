@@ -1479,6 +1479,11 @@ the pieces it is in and nothing else. Give the variable to the commands that
 build and run it alike; without it a build is as before. A running program
 that has this source already stays as it is, whichever build it runs.
 
+A check that the compiler can prove cannot fail is not made. `CBANG_PROVE=0` makes
+them all, and `CBANG_PROVE=test` makes them too but ends the program with
+`unproven: file:line:column` if one fails that was proven, which is a bug of cbang.
+Both are versions of their own. `CBANG_PROVE=say cbang emit` lists the checks that stay.
+
 What the C compiler makes is kept in `~/.cache/cbang/cc`, by the hash of the
 whole C text, the flags and the compiler, for every program and checkout on
 the computer: the same piece is compiled once. `CBANG_CACHE=DIR` puts it

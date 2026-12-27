@@ -362,10 +362,11 @@ awk -v out="$d/want" '{ split($0, p, " => "); c = p[1]; pre = ""; if (match(c, /
 sed -i.bak -e "/^CASES\$/{r $d/calls
 d
 }" "$main"
-both() { CBANG_PROVE=$1 run; grep -E '^[0-9]+ ' "$d/out" > "$d/got"; cmp -s "$d/want" "$d/got" || { diff "$d/want" "$d/got"; bad "with CBANG_PROVE=$1"; }; }
+both() { CBANG_PROVE=$1 run; grep -E '^[0-9]+ ' "$d/out" > "$d/got"; cmp -s "$d/want" "$d/got" || { diff "$d/want" "$d/got"; bad "with CBANG_PROVE=$1"; }; grep -o '(code .*' "$d/err" >> "$d/versions"; }
 both 0
-rm -rf "$d/binary"
-both 1
+both 1          # a version of its own, as the next is
+both test       # each check that is left out is made all the same, and ends the program if it fails
+[ "$(sort -u "$d/versions" | wc -l)" -eq 3 ] || bad "builds with other checks are one version"
 CBANG_PROVE=say "$CB" emit "$d" 2>&1 > /dev/null | grep '^ok_' > "$d/said"
 grep -v ', 0 left' "$d/said" && bad "a check stays that cannot fail"
 grep ': 0 proven' "$d/said" | grep -v '^ok_\(shift\|byte\|mod\|mask\):' && bad "nothing is proven"      # those check.c sees
@@ -446,7 +447,7 @@ void init() {
 }
 void tick() { }
 X
-for how in 0 1; do
+for how in 0 1 test; do
     rm -rf "$d/unsafe/binary"
     CBANG_PROVE=$how "$CB" --allow unsafe "$d/unsafe" --headless --ticks 1 > "$d/out" 2> "$d/err" || bad "unsafe changes with CBANG_PROVE=$how"
     says "changed -1 -1 -1 -1 -1"

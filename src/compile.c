@@ -231,7 +231,12 @@ static int light_build(void) {
     const char *env = getenv("CBANG_LIGHT");
     return env && *env && strcmp(env, "0");
 }
-static uint64_t build_kind(uint64_t h) { return light_build() ? fnv1a("light", 5, h) : h; }
+/* CBANG_PROVE=0 and =test are other code too (prove.c), and must not find the usual build, nor leave theirs for it */
+static uint64_t build_kind(uint64_t h) {
+    const char *prove = getenv("CBANG_PROVE");
+    if (light_build()) h = fnv1a("light", 5, h);
+    return prove && (!strcmp(prove, "0") || !strcmp(prove, "test")) ? fnv1a(prove, strlen(prove), h) : h;
+}
 
 static const char *meta_get(const char *meta, const char *key, char *out, size_t n) {
     out[0] = 0;
