@@ -64,4 +64,32 @@ for want in "last one wins true 0" "before a plain one true" "removed true" "ref
 done
 [ "$(wc -c <"$d/data/end.bin" | tr -d ' ')" = 1000000 ] && [ "$(head -c 1 "$d/data/end.bin" | od -An -tu1 | tr -d ' ')" = 60 ] || { echo "not all there after the end"; exit 1; }
 [ -z "$(find "$d/data" -name '*.tmp')" ] || { echo "a half-written file is left"; exit 1; }
+
+# Another process replaces the file all the while: a read gives one whole version of it, never an error or part of a longer one.
+mkdir -p "$d/swap/changeable" "$d/swap/data"
+cat >"$d/swap/changeable/main.cbang" <<'GAME'
+byte got[6000]; int torn; int short_; int long_;
+void init() { }
+void tick() {
+    for (int i = 0; i < 2000; i++) {
+        int n = file_read("r.txt", got) catch -1;
+        if (n == 10 && got[0] == 's') { short_ += 1; }
+        else if (n == 5000 && got[0] == 'l') { long_ += 1; }
+        else { torn += 1; }
+    }
+    if (time_ms() > 1500) { print("whole", torn == 0 && short_ > 0 && long_ > 0, torn, short_, long_); quit(); }
+}
+GAME
+printf ssssssssss >"$d/short"
+head -c 5000 /dev/zero | tr '\0' l >"$d/long"
+cp "$d/short" "$d/swap/data/r.txt"
+"$cb" build "$d/swap" >/dev/null
+: >"$d/going"
+( while [ -e "$d/going" ]; do
+    for k in short long; do cp "$d/$k" "$d/new"; mv -f "$d/new" "$d/swap/data/r.txt"; done
+  done ) &
+writer=$!
+"$cb" "$d/swap" --headless --fps 0 >"$d/log" 2>&1 || true
+rm "$d/going"; wait "$writer"
+grep -q "^whole true" "$d/log" || { echo "a read while the file was replaced was not whole"; cat "$d/log"; exit 1; }
 echo "files written later passed"

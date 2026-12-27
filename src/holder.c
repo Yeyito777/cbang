@@ -759,18 +759,28 @@ static int size_of_file(const char *path, int32_t *out) {
     return 0;
 }
 
+/* The size belongs to the file that was opened. Another copy of the program
+ * can put a new one in its place at any moment (put_file). */
 static int read_into(CbCtx *c, const char *path, CbSlice dst, int32_t *out) {
-    int32_t size;
-    int e = size_of_file(path, &size);
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT ? CB_E_NOTFOUND : CB_E_IO;
+    struct stat st;
+    int e = 0;
+    if (fstat(fd, &st)) e = CB_E_IO;
+    else if (!S_ISREG(st.st_mode)) e = CB_E_NOTFOUND;
+    else if ((uint64_t)st.st_size > dst.n || st.st_size > INT32_MAX) e = CB_E_TOOBIG;
+    size_t size = e ? 0 : (size_t)st.st_size, got = 0;
+    while (got < size) {
+        ssize_t n = read(fd, (char *)dst.p + got, size - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
     if (e) return e;
-    if ((uint32_t)size > dst.n) return CB_E_TOOBIG;
-    FILE *f = fopen(path, "rb");
-    if (!f) return CB_E_IO;
-    size_t got = fread(dst.p, 1, (size_t)size, f);
-    fclose(f);
-    if (got != (size_t)size) return CB_E_IO;
-    c->budget -= size / 64 + 16;
-    *out = size;
+    if (got != size) return CB_E_IO;
+    c->budget -= (int64_t)size / 64 + 16;
+    *out = (int32_t)size;
     return 0;
 }
 
