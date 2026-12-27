@@ -202,7 +202,17 @@ CfBuild *cfb_open(const char *changeable, int also) {
     b->dir = xstrdup(changeable);
     scan(b, "");
     if (b->nsrc > 1) qsort(b->src, (size_t)b->nsrc, sizeof *b->src, cmp_src);
-    b->names = b->hnames = b->cnames = FNV_SEED;
+    /* Changing the search path can select a different header even when
+     * every old dependency is still there, untouched. Both the program
+     * and each unit (including what C! knows of C) need to see that. */
+    static const char *const search[] = { "CPATH", "C_INCLUDE_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX", NULL };
+    b->hnames = b->cnames = FNV_SEED;
+    for (int i = 0; search[i]; i++) {
+        const char *v = getenv(search[i]);
+        if (v) b->hnames = fnv1a(v, strlen(v) + 1, b->hnames);
+        b->hnames = fnv1a(&i, sizeof i, b->hnames);
+    }
+    b->names = b->hnames;
     for (int i = 0; i < b->nsrc; i++) {
         size_t n;
         char *text = read_file(xfmt("%s/%s", b->dir, b->src[i].path), &n);
@@ -844,7 +854,7 @@ static void add_files(CfBuild *b) {
 
 static const char *slot_path(const char *bin, const char *slot, const char *end) { return xfmt("%s/c/%s.%s", bin, slot, end); }
 static uint64_t kept_key(uint64_t key) {
-    static const char *of[] = { "CBANG_LDFLAGS", "CBANG_NO_SPARES", "CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX", NULL };
+    static const char *of[] = { "CBANG_LDFLAGS", "CBANG_NO_SPARES", "LIBRARY_PATH", NULL };
     uint64_t h = fnv1a(CF_VERSION, strlen(CF_VERSION), key), id = cc_id();
     struct stat st;
     h = fnv1a(&id, sizeof id, h);
