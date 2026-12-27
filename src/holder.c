@@ -2330,7 +2330,8 @@ static int32_t h_process_id(CbCtx *c) { (void)c; return (int32_t)getpid(); }
 
 static void shot_reply(int fd, const char *path, int failed) {
     Buf reply = { 0 };
-    buf_printf(&reply, failed ? "failed: cannot write %s\n" : "ok: wrote %s\n", path);
+    if (failed == SHOT_NO_PICTURE) buf_puts(&reply, "failed: no picture came back from the GPU\n");
+    else buf_printf(&reply, failed ? "failed: cannot write %s\n" : "ok: wrote %s\n", path);
     send_reply(fd, &reply);
 }
 

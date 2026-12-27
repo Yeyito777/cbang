@@ -55,6 +55,7 @@ void floor_input_tick(void);
 void floor_set_virtual_ms(int64_t ms);
 /* The callback owns the reply socket and may run on a worker. */
 typedef void (*ShotReply)(int fd, const char *path, int failed);
+#define SHOT_NO_PICTURE 2      /* why a screenshot failed: the GPU's picture did not come; any other: the file */
 void floor_shot(const char *path, int fd, ShotReply reply);
 double floor_refresh_ms(void);
 void floor_ticks_begin(int by_display);

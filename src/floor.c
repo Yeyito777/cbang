@@ -3748,24 +3748,32 @@ void floor_shot(const char *path, int fd, ShotReply reply) {
         /* One full canvas at most, even if a client writes to a slow pipe.
          * Copy the path out of the command buffer before returning. */
         static _Atomic int busy;
-        if (busy) { reply(fd, path, 1); return; }
+        if (busy) { reply(fd, path, SHOT_NO_PICTURE); return; }
         busy = 1;
         char *file = xstrdup(path);
         if (gpu_capture_async(^(const uint8_t *px, int w, int h, size_t stride) {
-            int failed = !px || write_ppm(file, w, h, px, stride, NULL);
+            int failed = px ? write_ppm(file, w, h, px, stride, NULL) : SHOT_NO_PICTURE;
             busy = 0;
             reply(fd, file, failed);
             free(file);
         })) return;
         free(file);
         busy = 0;
-        reply(fd, path, 1);
+        reply(fd, path, SHOT_NO_PICTURE);
         return;
     }
 #endif
-    int w = 0, h = 0;
-    const uint8_t *g = show_gpu ? gpu_capture(&w, &h, 2000, NULL) : NULL;
-    int failed = g ? write_ppm(path, w, h, g, (size_t)w * 4, NULL)
-                   : write_ppm(path, fbw, fbh, NULL, 0, fb);
-    reply(fd, path, failed);
+    if (show_gpu) {
+        /* A software driver can take seconds over a large picture. The first
+         * one back may be a copy of an older frame that was still on its way. */
+        const uint8_t *g = NULL;
+        int w = 0, h = 0, old = 1;
+        for (int i = 0; i < 2 && old; i++) {
+            old = 0;
+            g = gpu_capture(&w, &h, 30000, &old);
+        }
+        reply(fd, path, g && !old ? write_ppm(path, w, h, g, (size_t)w * 4, NULL) : SHOT_NO_PICTURE);
+        return;
+    }
+    reply(fd, path, write_ppm(path, fbw, fbh, NULL, 0, fb));
 }
