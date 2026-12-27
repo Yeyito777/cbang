@@ -46,6 +46,23 @@ reject 'long x = 0x10000000000000000L;' '1 to 16 digits'
 reject 'long x = 4294967296;' 'does not fit in int'
 reject 'int a[2]; print(a[(int)4294967298L]);' 'outside the array'
 
+# Each product rounds down by 1. On arm64 gcc used to fuse the subtraction
+# into it, giving 1 where a constant or the light build gave 0.
+cat > "$main" <<'X'
+float f = 4097.0;
+double d = 134217729d;
+const float F = 4097.0 * 4097.0 - 16785408.0;
+const double D = 134217729d * 134217729d - 18014398777917440d;
+void init() {
+    print("round", F, f * f - 16785408.0, D, d * d - 18014398777917440d);
+}
+void tick() {}
+X
+for light in 0 1; do
+    out=$(CBANG_LIGHT=$light "$CB" "$d" --headless --ticks 1)
+    has "$out" 'round 0 0 0 0'
+done
+
 cat > "$main" <<'X'
 const int MIN32 = -2147483648;
 const long MIN = -9223372036854775808L;

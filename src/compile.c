@@ -286,6 +286,13 @@ static int knows_c(const char *src) {
     return 0;
 }
 
+static uint64_t source_seed(void) {
+    uint64_t h = fnv1a(CB_VERSION, strlen(CB_VERSION), FNV_SEED);
+    h = fnv1a(CB_GEN_FLAGS, strlen(CB_GEN_FLAGS), h);
+    h = fnv1a(cb_rt_h, cb_rt_h_len, h);
+    return fnv1a(cb_scheduler, strlen((const char *)cb_scheduler), h);
+}
+
 static Program *load_program(const char *dir, const char *from_text, char **main_path, char **migrate_src, uint64_t *src_hash) {
     char *changeable = xfmt("%s/changeable", dir);
     Loc none = { 0 };
@@ -300,9 +307,7 @@ static Program *load_program(const char *dir, const char *from_text, char **main
         return NULL;
     }
     Program *p = xalloc(sizeof *p);
-    uint64_t h = fnv1a(CB_VERSION, strlen(CB_VERSION), FNV_SEED);
-    h = fnv1a(cb_rt_h, cb_rt_h_len, h);
-    h = fnv1a(cb_scheduler, strlen((const char *)cb_scheduler), h);
+    uint64_t h = source_seed();
     *migrate_src = NULL;
     int may = 0;
     for (int i = 0; i < nfiles; i++) {
@@ -354,9 +359,7 @@ int cb_compile_cached(const char *dir, CompileResult *res) {
     nfiles = 0;
     scan_dir(changeable, 0);
     if (nfiles > 1) qsort(files, (size_t)nfiles, sizeof *files, cmp_str);
-    uint64_t h = fnv1a(CB_VERSION, strlen(CB_VERSION), FNV_SEED);
-    h = fnv1a(cb_rt_h, cb_rt_h_len, h);
-    h = fnv1a(cb_scheduler, strlen((const char *)cb_scheduler), h);
+    uint64_t h = source_seed();
     int may = 0;
     for (int i = 0; i < nfiles; i++) {
         if (!strcmp(files[i], migrate_path)) continue;
@@ -532,7 +535,7 @@ again:
     char *tmp_lib = xfmt("%s/%s.so.tmp%s", bin, res->code_hash, me);
     char *rt_path = xfmt("%s/rt.h", bin);
     char *head_path = xfmt("%s/%s.%s.h", bin, res->code_hash, me);
-    const char *flags = xfmt(" -std=gnu11 %s -falign-functions=64 -fPIC -fwrapv -fno-strict-aliasing -fno-math-errno -w -fstack-usage%s", light ? "-O1" : "-O2", cb_cc_no_crc(cc));
+    const char *flags = xfmt(" -std=gnu11 %s -falign-functions=64 -fPIC -w" CB_GEN_FLAGS "%s", light ? "-O1" : "-O2", cb_cc_no_crc(cc));
     int nobj = 1, bad = write_file(rt_path, (const char *)cb_rt_h, cb_rt_h_len);
     CcJob *cj = NULL;
     Span head = { 0 };

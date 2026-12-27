@@ -34,14 +34,20 @@ clear() { rm -rf "$src"; mkdir -p "$src"; printf 'void init() { }\nvoid tick() {
 clear
 cat > "$src/main.cbang" <<'C'
 include  "game.h";
+float scale = 4097.0;
 void init() {}
-void tick() { print(SPEED); }
+void tick() {
+    // A function that needs C's names must round the product too.
+    float x;
+    unsafe { x = factor(scale); }
+    print(SPEED, x * x - 16785408.0);
+}
 C
 for speed in 7 8; do
     # glibc's math.h declares functions of NEON and SVE types on arm64.
-    printf '#include <math.h>\nenum { SPEED = %s };\n' "$speed" > "$src/game.h"
+    printf '#include <math.h>\nenum { SPEED = %s };\nstatic inline float factor(float x) { return x; }\n' "$speed" > "$src/game.h"
     "$CB" "$d" --headless --allow unsafe --ticks 1 >"$d/out" 2>"$d/err" || { cat "$d/err"; exit 1; }
-    same "$(cat "$d/out")" "$speed"
+    same "$(cat "$d/out")" "$speed 0"
 done
 
 # An export alone also needs its C translation unit.
