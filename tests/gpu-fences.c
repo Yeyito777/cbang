@@ -43,6 +43,9 @@ void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice gpu, VkPhysicalDeviceM
         for (uint32_t i = 0; i < props->memoryHeapCount; ++i) props->memoryHeaps[i].size = 48 * 1024 * 1024;
 }
 
+/* With a 32x32 canvas the only allocations of a MiB or more are the
+ * test's render targets. Make room for one at a time on this heap. */
+static VkDeviceMemory target;
 VkResult vkAllocateMemory(VkDevice dev, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *callbacks,
                           VkDeviceMemory *memory) {
     static int chunks;
@@ -51,5 +54,20 @@ VkResult vkAllocateMemory(VkDevice dev, const VkMemoryAllocateInfo *info, const 
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
     PFN_vkAllocateMemory next = dlsym(RTLD_NEXT, "vkAllocateMemory");
+    if (getenv("CB_ONE_IMAGE") && info->allocationSize >= 1024 * 1024) {
+        if (target) {
+            fprintf(stderr, "old image still allocated\n");
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        VkResult result = next(dev, info, callbacks, memory);
+        if (result == VK_SUCCESS) target = *memory;
+        return result;
+    }
     return next(dev, info, callbacks, memory);
+}
+
+void vkFreeMemory(VkDevice dev, VkDeviceMemory memory, const VkAllocationCallbacks *callbacks) {
+    PFN_vkFreeMemory next = dlsym(RTLD_NEXT, "vkFreeMemory");
+    if (memory == target) target = VK_NULL_HANDLE;
+    next(dev, memory, callbacks);
 }

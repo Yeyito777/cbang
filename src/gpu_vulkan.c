@@ -660,7 +660,23 @@ static int new_image(Image *im, int w, int h, int format, int samples, int level
         .mipLevels = levels, .arrayLayers = volume ? 1 : layers, .samples = samples, .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT };
     if (dimension == CB_TEX_2D) ci.usage |= depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if (samples == 1) ci.usage |= VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    if (!start_batch() || !alloc_image(im, &ci)) return 0;
+    if (!start_batch()) return 0;
+    /* On a resize the old targets can be gone from the game but still
+     * held by earlier submissions. Only this thread owns the batches,
+     * so keep the retry out of the presenter's and recorder's alloc_image. */
+    double until = 0;
+    while (!alloc_image(im, &ci)) {
+        if (!im->image || im->mem.handle) return 0;  /* creation or binding failed */
+        free_image(im);
+        if (!until) until = ms_now() + 60000;
+        if (trim_uploads()) continue;
+        /* A tick can itself replace several targets. Once older batches
+         * are gone, send completed offscreen work to retire those it
+         * dropped. Never split a pass or publish a partial frame. */
+        if (!pending && retired && !in_pass && !tick_drew && !submit_batch(0)) return 0;
+        if (!wait_oldest(until) || !start_batch()) return 0;
+        trim_uploads();
+    }
     static const VkImageViewType types[] = { 0, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_VIEW_TYPE_3D, VK_IMAGE_VIEW_TYPE_CUBE };
     VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = im->image, .viewType = types[dimension],
         .format = ci.format, .subresourceRange = { depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, ci.arrayLayers } };

@@ -118,3 +118,30 @@ for condition in CB_SMALL_HEAP CB_REFUSE_UPLOAD; do
 done
 grep -q 'staging allocation refused' "$d/log" || { cat "$d/log"; exit 1; }
 echo 'Vulkan upload budget and staging allocation recovery passed'
+
+# A resize replaces a picture dropped last tick, or earlier in the same
+# tick. Its allocation is held until the corresponding fence signals.
+cat >"$d/changeable/main.cbang" <<'GAME'
+int made;
+void init() {}
+void picture() {
+    int pic = try gpu_texture_with(512, 512, GPU_RGBA8, 0);
+    try gpu_begin(pic, 0); try gpu_end();
+    try gpu_free(pic);
+    made++;
+}
+void tick() {
+    try picture();
+    if (arg_count() > 0) { try picture(); }
+    if (made == 2) { print("picture replaced"); quit(); }
+}
+GAME
+"$cb" build "$d"
+for mode in '' same; do
+    rm -f "$d/data/release"
+    CB_ONE_IMAGE=1 CB_RELEASE="$d/data/release" CB_UNBLOCK=1 LD_PRELOAD="$asan$d/fences.so" \
+        "$cb" "$d" --headless --size 32x32 --ticks 3 -- $mode >"$d/log" 2>&1 || { cat "$d/log"; exit 1; }
+    [ "$(grep -c 'full queue wait' "$d/log")" = 1 ] && grep -q 'old image still allocated' "$d/log" &&
+        grep -q 'picture replaced' "$d/log" && ! grep -q 'returned Error' "$d/log" || { cat "$d/log"; exit 1; }
+done
+echo 'Vulkan image replacement under memory pressure passed'
