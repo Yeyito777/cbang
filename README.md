@@ -7,6 +7,7 @@ compiler and the process that holds a running program.
 - [DESIGN.md](DESIGN.md): the goals and rules, and the ideas already rejected.
 - [LANGUAGE.md](LANGUAGE.md): the language as implemented.
 - [GPU.md](GPU.md) covers native drivers, CUDA, frame timing and profiling.
+- [WINDOWS.md](WINDOWS.md) covers the Windows x64 compiler and standalone games.
 - [LIVE.md](LIVE.md): how to change a game while someone is playing it.
 
 ## Build
@@ -16,8 +17,9 @@ make            # needs a C compiler; SDL2 (the window) and, on Linux, FFmpeg (v
 make test       # end-to-end checks, headless
 ```
 
-`cc` must also be available at runtime: cbang compiles C! to C and calls it.
-Tested on macOS (arm64, clang) and Linux (x86-64, gcc).
+For live development, cbang compiles C! to C and calls a local compiler.
+Tested on macOS (arm64, clang), Linux (x86-64, gcc) and Windows (x64,
+MinGW-w64 GCC). Packaged Windows games run without a compiler.
 
 With Rust 1.87+ and Cargo, make builds the Metal driver on macOS and the
 Vulkan driver on Linux with Vulkan 1.3 development files installed. Use
@@ -85,9 +87,10 @@ is typed there and draws with what it writes.
 For automation there is `--headless --paused` with `cbang step DIR N`,
 `cbang key DIR CODE 0|1` and `cbang shot DIR FILE`. Run `./cbang --help`.
 
-With a Metal or Linux Vulkan window, `cbang record DIR FILE.mp4` starts
+With a Metal or Vulkan window, `cbang record DIR FILE.mp4` starts
 recording the canvas and stereo output. On Linux this requires `ffmpeg`
-with libx264 and AAC on PATH. `cbang record-stop DIR` waits for the MP4 to
+with libx264 and AAC on PATH. Windows uses Media Foundation.
+`cbang record-stop DIR` waits for the MP4 to
 finish. A REC timer appears on the display alone. The H.264 picture fits
 within 1920×1200 (1200×1920 in portrait) at up to 60 fps. A resize keeps
 the same video dimensions and centres the new picture. Normal exit also

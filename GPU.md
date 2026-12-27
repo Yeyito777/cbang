@@ -41,7 +41,10 @@ outside `/usr/include`. The Windows build loads `vulkan-1.dll` from the
 system directory at first use. The graphics driver supplies it. There is
 no SDK to install on the player's PC or loader to ship with the game.
 Without Vulkan, the compiler and pixel-buffer programs still work.
-Screenshots are supported on Windows. Recording and CUDA are unavailable.
+Windows uses mailbox presentation when available, then FIFO. Both avoid
+tearing. The count of frames handed to the compositor can exceed the
+monitor refresh rate. Screenshots work on Windows. MP4 recording requires
+Media Foundation with H.264 and AAC encoders. CUDA is unavailable.
 
 - `make NATIVE=1` requires the native build. By default, make detects
   its toolchain and Vulkan headers where applicable.
