@@ -27,7 +27,9 @@ void floor_publish(void);
 void floor_wake(void);
 void floor_window_loop(int *quit);
 #ifdef _WIN32
+int floor_win_wait(void *thread, uint32_t timeout);      /* its handle; 0 if it still runs after so many ms */
 void floor_win_join(pthread_t thread, uint32_t timeout);
+void cb_session_end(void);                               /* the last tick and its saves, now (holder.c) */
 #endif
 void floor_displayed(double begun, double at);           /* when the display showed a picture */
 void floor_slide(double later, int steady);              /* seconds by which each refresh is told of later than the last one was, or QUEUE_HOME (queue.h); not steady: none */

@@ -87,19 +87,24 @@ static int64_t mono_ns(void) {
 /* The driver or clipboard can be blocked in SendMessage on this very
  * thread. Keep servicing sent messages until it is out. At process exit
  * a desktop service that never comes back can be left behind. */
-void floor_win_join(pthread_t thread, uint32_t timeout) {
-    HANDLE th = pthread_gethandle(thread);
+int floor_win_wait(void *thread, uint32_t timeout) {
+    HANDLE th = thread;
     ULONGLONG start = GetTickCount64();
     while (th) {
         ULONGLONG elapsed = GetTickCount64() - start;
         DWORD remaining = timeout == INFINITE ? INFINITE : elapsed < timeout ? timeout - (DWORD)elapsed : 0;
         DWORD rc = MsgWaitForMultipleObjectsEx(1, &th, remaining, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE);
-        if (rc == WAIT_TIMEOUT) { pthread_detach(thread); return; }
+        if (rc == WAIT_TIMEOUT) return 0;
         if (rc != WAIT_OBJECT_0 + 1) break;
         MSG msg;
         PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
     }
-    pthread_join(thread, NULL);
+    return 1;
+}
+
+void floor_win_join(pthread_t thread, uint32_t timeout) {
+    if (floor_win_wait(pthread_gethandle(thread), timeout)) pthread_join(thread, NULL);
+    else pthread_detach(thread);
 }
 #endif
 
@@ -1600,6 +1605,17 @@ static void fit_window(void) {
 }
 #endif
 
+#ifdef _WIN32
+/* Signing out, shutting down or restarting for an update never closes the
+ * window: Windows ends the process once this message is answered. */
+static LRESULT CALLBACK win_session(HWND hwnd, UINT msg, WPARAM ending, LPARAM data, UINT_PTR id, DWORD_PTR ref) {
+    (void)ref;
+    if (msg == WM_NCDESTROY) RemoveWindowSubclass(hwnd, win_session, id);
+    if (msg == WM_ENDSESSION && ending) { cb_session_end(); return 0; }
+    return DefSubclassProc(hwnd, msg, ending, data);
+}
+#endif
+
 static void open_window(int hidden) {
     if (!hidden) SDL_ShowWindow(win);
     SDL_PumpEvents();
@@ -1786,6 +1802,7 @@ int floor_init(RunOpts *o, const char *title) {
     if (SDL_GetWindowWMInfo(win, &wm) && wm.subsystem == SDL_SYSWM_WINDOWS) {
         window_number = HandleToLong(wm.info.win.window);
         desk_start(3, HandleToULong(wm.info.win.window));
+        SetWindowSubclass(wm.info.win.window, win_session, 2, 0);
         if (want_pacing) start_dxgi_link(wm.info.win.window);
     }
 #endif
