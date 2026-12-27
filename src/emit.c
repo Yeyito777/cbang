@@ -178,6 +178,8 @@ static const char *raised(const char *code, int line) {
 /* A counted loop has no test of the budget in it. If there is not enough for all its rounds, its bound is moved to
  * where the budget ends. Where it is left, its rounds so far are taken off: `var` has come `by` further in each. */
 static Stmt *paid;              /* the loop */
+static int moved;               /* its bound is __to */
+static int ahead;               /* its needs are met */
 static int paid_past;           /* after the statement that adds: the round is not over, but var has come further */
 static const char *settle(void) {
     if (!paid) return "";
@@ -248,6 +250,7 @@ static void emit_cstring(const char *s, size_t n) {
 }
 
 static void ee(Expr *e);
+static int proven(Expr *e);
 
 /* A place of C's as what it is here: `before` it is written and after. The
  * bytes are the same; the C type can be another (char, an enum, a pointer that
@@ -541,9 +544,9 @@ static void emit_call(Expr *e) {
     if (e->bi) {
         /* a floor call; the fallible ones return an Error code */
         const Builtin *b = e->bi;
-        if (e->safe) {          /* get_int and its like, from a place inside */
+        if (proven(e)) {        /* get_int and its like, from a place inside */
             int put = b->name[0] == 'p', real = !strcmp(b->name + 4, "float");
-            O("%scb_%s_%s(__a%d_0, __a%d_1", real && !put ? "cb_bits_float(" : "", strcmp(b->name + 4, "short") ? "int" : "short", put ? "to" : "at", id, id);
+            O("%scb_%s_%s(__a%d_0, __a%d_1", real && !put ? "cb_bits_float(" : "", real ? "int" : b->name + 4, put ? "to" : "at", id, id);
             if (put) O(real ? ", cb_float_bits(__a%d_2)" : ", __a%d_2", id);
             O("%s); })", real && !put ? ")" : "");
             return;
@@ -678,8 +681,9 @@ static void emit_binary(Expr *e) {
     O("; })");
 }
 
+static int proven(Expr *e) { return e->safe || (ahead && e->ahead); }
 static void ee(Expr *e) {
-    if (paid && e == paid->counted.to && !paid->counted.rounds) { O("__to"); return; }
+    if (moved && e == paid->counted.to) { O("__to"); return; }
     switch (e->kind) {
     case EX_LONG:
         if (e->type && (e->type->kind == TY_UINT || e->type->kind == TY_ULONG)) O("((%s)%lluULL)", ctype(e->type), (unsigned long long)e->ival);
@@ -717,7 +721,7 @@ static void ee(Expr *e) {
         O("; int32_t __t%d = ", id);
         if (e->c) ee(e->c); else O("(int32_t)__v%d.n", id);
         O("; ");
-        if (!e->unchecked && !e->safe) {
+        if (!e->unchecked && !proven(e)) {
             O("if ((uint32_t)__f%d > (uint32_t)__t%d || (uint32_t)__t%d > __v%d.n) ", id, id, id, id);
             raise("CB_E_BOUNDS", e->loc.line);
         }
@@ -818,7 +822,7 @@ static void ee(Expr *e) {
             O("]");
             break;
         }
-        if (e->unchecked || e->safe) {
+        if (e->unchecked || proven(e)) {
             if (e->a->type->kind == TY_VECTOR) {
                 O("(*(%s)cb_vec_raw(&c->pools[%s], (uint32_t)", cdecl(e->type, "(*)"), vec_of(e->a->type));
                 ee(e->b);
@@ -1182,7 +1186,7 @@ static void emit_loop(Stmt *s) {
     O("for (;;) {\n");
     if (s->e) {
         O("if (!("); ee(s->e); O(")) { %s", settle());
-        if (paid && !paid->counted.rounds) { O("if (__builtin_expect(__short && __left < 0, 0)) "); out_of_budget(s->loc.line, "c->budget = __left; "); }
+        if (moved) { O("if (__builtin_expect(__short && __left < 0, 0)) "); out_of_budget(s->loc.line, "c->budget = __left; "); }
         O("goto __brk%d; }\n", id);
     }
     loops[nloops++] = id;
@@ -1199,34 +1203,65 @@ static void emit_loop(Stmt *s) {
     O("}\n__brk%d: ;\n", id);
 }
 
-/* a round more than the budget pays for is run, as ever, before the Error */
+static void emit_need(const Need *n) {
+    O(" && %lldLL", (long long)n->c);
+    for (int i = 0; i < n->n; i++) {
+        O(" + %lldLL * ", (long long)n->term[i].k);
+        if (n->term[i].len) O("(int64_t)%s.n", vname(n->term[i].len));
+        else if (n->term[i].b) { O("(int32_t)((uint32_t)("); ee(n->term[i].a); O(") * (uint32_t)("); ee(n->term[i].b); O("))"); }
+        else { O("(int64_t)("); ee(n->term[i].a); O(")"); }
+    }
+    if (n->last) O(" + %lldLL * __last", (long long)n->last);
+    O(" >= 0");
+}
+
+/* Written twice: without any test of the budget, and without the checks that hold in every round if they hold in the
+ * first and the last, where there is enough and they do; else as it stands. */
+static void emit_twice(Stmt *s) {
+    O("int64_t __from = %s;\nif (__builtin_expect(__left > __last", vname(s->counted.var));
+    for (int i = 0; i < s->counted.nneeds; i++) emit_need(&s->counted.needs[i]);
+    O(", 1)) {\n");
+    paid = s;
+    paid_past = 0;
+    ahead = 1;
+    emit_loop(s);
+    paid = NULL;
+    ahead = 0;
+    O("} else {\n");
+    emit_loop(s);
+    O("}\n");
+}
+
+/* If there is not enough budget, the bound is where the last round it pays for ends, and the one after that, which is
+ * run as ever before the Error. */
 static void emit_counted(Stmt *s) {
     if (s->counted.rounds) {       /* the C compiler sees how many, and unrolls it */
         int holds = hold(s);
-        O("if (__builtin_expect(__left >= %d, 1)) {\nint64_t __from = %s;\n", s->counted.rounds, vname(s->counted.var));
-        paid = s;
-        paid_past = 0;
-        emit_loop(s);
-        paid = NULL;
-        O("} else {\n");
-        emit_loop(s);
-        O("}\n");
+        O("enum { __last = %d };\n", s->counted.rounds - 1);
+        emit_twice(s);
         let_go(holds);
         return;
     }
     Expr *to = s->counted.to;
     int up = s->counted.by > 0, strict = s->counted.strict;
     long long by = up ? s->counted.by : -s->counted.by;
-    O("int64_t __from = %s;\n%s __to = ", vname(s->counted.var), ctype(to->type));
+    const char *var = vname(s->counted.var);
+    O("%s __to = ", ctype(to->type));
     ee(to);
-    O(";\nint64_t __span = %s - %d;\nif (__span >= 0) {\n", up ? "(int64_t)__to - __from" : "__from - (int64_t)__to", strict);
+    O(";\nint64_t __span = %s - %d;\nif (__span >= 0) {\n", up ? xfmt("(int64_t)__to - %s", var) : xfmt("(int64_t)%s - __to", var), strict);
     int holds = hold(s);
-    O("int __short = __builtin_expect(__span / %lld >= __left, 0);\n", by);
-    O("if (__short) __to = (%s)(__from %c ((__left < 0 ? 0 : __left) * %lld + %d));\n", ctype(to->type), up ? '+' : '-', by, strict);
-    paid = s;
-    paid_past = 0;
-    emit_loop(s);
-    paid = NULL;
+    O("int64_t __last = __span / %lld;\n", by);
+    if (s->counted.nneeds) emit_twice(s);
+    else {
+        O("int64_t __from = %s;\nint __short = __builtin_expect(__last >= __left, 0);\n", var);
+        O("if (__short) __to = (%s)(__from %c ((__left < 0 ? 0 : __left) * %lld + %d));\n", ctype(to->type), up ? '+' : '-', by, strict);
+        paid = s;
+        paid_past = 0;
+        moved = 1;
+        emit_loop(s);
+        paid = NULL;
+        moved = 0;
+    }
     let_go(holds);
     O("}\n");
 }
@@ -1254,7 +1289,7 @@ static void es(Stmt *s) {
     case ST_FOR: {
         O("{\n");
         if (s->kind == ST_FOR && s->init) es(s->init);
-        if (!s->is_unsafe && s->counted.var && !crowded && cb_smaller(s->then, CB_SHORT_LOOP) && cb_plain_loop(s)) emit_counted(s);
+        if (!s->is_unsafe && s->counted.var && !crowded && (s->counted.nneeds || cb_smaller(s->then, CB_SHORT_LOOP)) && cb_plain_loop(s)) emit_counted(s);
         else {
             int holds = hold(s);
             emit_loop(s);

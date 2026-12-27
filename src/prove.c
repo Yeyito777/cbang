@@ -54,13 +54,16 @@ static void mem_reset(void) {
 /* ---------- state ---------- */
 enum { P_LOCAL, P_GLOBAL, P_REF, P_VECLEN, P_LEN, P_ALIVE };
 enum { DEEP = 4 };
-typedef struct { int cls, depth; const void *root; Field *path[DEEP]; Type *type; } Place;
+typedef struct { int cls, depth; const void *root; Field *path[DEEP]; Type *type; Expr *e; } Place;
 typedef struct { Var *v; I lo, hi; } Row;                             /* a local array and what its elements can be */
 typedef struct { int dead, nd; Lin *env, val, *d; } State;
 typedef struct { State *s; int n, cap; } States;
 typedef struct { int mark; States brk, cont; } Loop;
-typedef struct { Stmt *s; signed char *mode; Range *r; int seen; } Hint;
+typedef struct { Stmt *s; signed char *mode; Range *r; int seen, tight; } Hint;   /* tight: 1 what is counted stays below CB_VIEW_MAX, 2 or it may not */
 typedef struct { int s; Range was; } Trail;
+typedef struct { int s; Lin l; } Wrapped;                             /* s is l, or that modulo 2^32 */
+typedef struct { int s; Lin a, b; } Product;                         /* s is a * b modulo 2^32 */
+typedef struct { Expr *e, *in; Lin i; int width; } Late;             /* a check that stays: `width` elements of `in` from i on */
 
 static Func *F;
 static long work, work_max;
@@ -77,6 +80,9 @@ static Hint *hint; static int nhint, chint;
 static Lin *env;
 static int dead, in_parallel, nloop;
 static Loop loop[128];
+static Wrapped *wrapped; static int nwrapped, cwrapped;
+static Product *product; static int nproduct, cproduct;
+static Late *late; static int nlate, clate;
 static Expr **marked; static int nmarked, cmarked;
 static Stmt **smarked; static int nsmarked, csmarked;
 
@@ -224,7 +230,9 @@ static Lin fit(Type *t, Lin l) {
         return num(want.lo + (c < 0 ? c + span : c));
     }
     if ((have.lo >= want.lo || prove(plus(num(want.lo), l, -1))) && (have.hi <= want.hi || prove(more(l, -want.hi)))) return l;
-    return any(t);
+    Lin r = any(t);
+    if (t->kind == TY_INT || t->kind == TY_UINT) { Wrapped as = { r.s[0], l }; ADD(wrapped, nwrapped, cwrapped, as); }
+    return r;
 }
 
 /* ---------- places ---------- */
@@ -238,6 +246,7 @@ static int resolve(Expr *e, Place *p) {
     int n = 0;
     memset(p, 0, sizeof *p);
     p->type = e->type;
+    p->e = e;
     for (; e->kind == EX_FIELD && !e->via_handle && !e->via_ptr; e = e->a) {
         if (n == DEEP || !e->field || !e->sd || e->sd->c_key) return 0;
         path[n++] = e->field;
@@ -259,7 +268,7 @@ static int resolve(Expr *e, Place *p) {
 }
 static int find_place(const Place *p, int create) {
     for (int i = 0; i < nplace; i++)
-        if (place[i].cls == p->cls && place[i].root == p->root && place[i].depth == p->depth && !memcmp(place[i].path, p->path, sizeof(Field *) * (size_t)p->depth)) return i;
+        if (place[i].cls == p->cls && place[i].root == p->root && place[i].depth == p->depth && !memcmp(place[i].path, p->path, sizeof(Field *) * (size_t)p->depth)) { if (!place[i].e) place[i].e = p->e; return i; }
     if (!create) return -1;
     ADD(place, nplace, cplace, *p);
     return nplace - 1;
@@ -499,6 +508,7 @@ static Lin ev(Expr *e);
 static void mark(Expr *e, int safe) {
     if (safe && !e->safe) ADD(marked, nmarked, cmarked, e);
     e->safe = safe;
+    e->ahead = 0;
 }
 
 static int const_of(Lin l, I *c) { if (l.n) return 0; *c = l.c; return 1; }
@@ -522,6 +532,14 @@ static Lin operate(Type *t, char op, Lin a, Lin b) {
             /* below 2^126, so exact */
             I p[4] = { x.lo * y.lo, x.lo * y.hi, x.hi * y.lo, x.hi * y.hi }, lo = p[0], hi = p[0];
             for (int i = 1; i < 4; i++) { if (p[i] < lo) lo = p[i]; if (p[i] > hi) hi = p[i]; }
+            if (t->kind == TY_INT) {                    /* the same two numbers have the same product */
+                int have = 0;
+                while (have < nproduct && !(same(product[have].a, a) && same(product[have].b, b))) have++;
+                Lin r = have < nproduct ? of_sym(product[have].s) : any(t);
+                if (have == nproduct) { Product as = { r.s[0], a, b }; ADD(product, nproduct, cproduct, as); }
+                if (lo >= all.lo && hi <= all.hi) { assume(plus(num(lo), r, -1)); assume(more(r, -hi)); }
+                return r;
+            }
             if (lo >= all.lo && hi <= all.hi) return fresh(lo, hi);
         }
         return any(t);
@@ -708,6 +726,7 @@ static Lin index_of(Expr *e) {                          /* EX_INDEX: its checks;
     Lin n = length_of(e->a);
     if (i.n < 0) i = any(e->b->type);
     mark(e, prove(times(i, -1)) && prove_le(more(i, 1), n));
+    if (!e->safe) { Late as = { e, e->a, i, 1 }; ADD(late, nlate, clate, as); }
     assume(times(i, -1));
     assume_le(more(i, 1), n);
     return i;
@@ -735,10 +754,11 @@ static Lin builtin(Expr *e, Lin *v, Lin *len) {
     int width = 0;
     if (!strncmp(n, "get_", 4) || !strncmp(n, "put_", 4)) {
         const char *k = n + 4;
-        width = !strcmp(k, "short") ? 2 : !strcmp(k, "int") || !strcmp(k, "float") ? 4 : 0;
+        width = !strcmp(k, "short") ? 2 : !strcmp(k, "int") || !strcmp(k, "float") ? 4 : !strcmp(k, "long") ? 8 : 0;
     }
     if (width && e->nargs >= 2 && v[1].n >= 0) {
         mark(e, prove(times(v[1], -1)) && prove_le(more(v[1], width), len[0]));
+        if (!e->safe) { Late as = { e, e->args[0], v[1], width }; ADD(late, nlate, clate, as); }
         assume(times(v[1], -1));
         assume_le(more(v[1], width), len[0]);
         if (!strcmp(n, "get_short")) return fresh(0, 65535);
@@ -1231,6 +1251,133 @@ static Expr *end_of(Expr *e, int p, int up, const char *w, int *strict) {
     return still(y, w, &l) ? y : NULL;
 }
 
+/* ---------- checks before a loop in place of those in it ---------- */
+/* the places that the loop's statements read */
+static void reads_e(Expr *e, char *r) {
+    if (!e) return;
+    int p = place_of(e);
+    if (p >= 0) r[p] = 1;
+    reads_e(e->a, r); reads_e(e->b, r); reads_e(e->c, r);
+    for (int i = 0; i < e->nargs; i++) reads_e(e->args[i], r);
+}
+static void reads_s(Stmt *s, char *r) {
+    if (!s) return;
+    reads_e(s->e, r); reads_e(s->lhs, r);
+    reads_s(s->init, r); reads_s(s->step, r); reads_s(s->then, r); reads_s(s->els, r); reads_s(s->catch_block, r);
+    for (int i = 0; i < s->nbody; i++) reads_s(s->body[i], r);
+    for (int i = 0; i < s->ninits; i++) reads_e(s->inits[i], r);
+    for (int i = 0; i < s->ncases; i++) for (int k = 0; k < s->cases[i]->nbody; k++) reads_s(s->cases[i]->body[k], r);
+}
+
+static int small_int(Type *t) { return whole(t) && t->kind != TY_LONG && t->kind != TY_ULONG; }
+static int at_start(const Lin *start, const char *reads, int np, Lin l) {
+    for (int p = 0; p < np; p++) if (reads[p] && start[p].n > 0 && place[p].e && small_int(place[p].type) && same(start[p], l)) return p;
+    return -1;
+}
+
+/* l >= 0 in every round, as a sum of what the places hold before the loop */
+static int need_of(Lin l, int t, const Lin *start, const char *reads, int np, Var *len, Need *out) {
+    *out = (Need){ 0 };
+    for (int i = 0; i < l.n; i++) if (l.s[i] == t) {
+        if (l.k[i] > 1 << 20 || l.k[i] < -(1 << 20)) return 0;
+        if (l.k[i] < 0) out->last = l.k[i];               /* else the first round is the least */
+        l = plus(l, of_sym(t), -l.k[i]);
+        break;
+    }
+    while (l.n > 0) {
+        if (out->n == 4) return 0;
+        Lin best = NONE;
+        int from = -1, a = -1, b = -1;
+        I times_ = 0;
+        for (int p = 0; p < np; p++) {
+            if (!reads[p] || start[p].n < 1 || !place[p].e || !small_int(place[p].type)) continue;
+            for (int i = 0; i < l.n; i++) for (int j = 0; j < start[p].n; j++) {
+                if (l.s[i] != start[p].s[j] || l.k[i] % start[p].k[j]) continue;
+                Lin d = plus(l, start[p], -(l.k[i] / start[p].k[j]));
+                if (d.n >= 0 && d.n < (best.n < 0 ? l.n : best.n)) { best = d; from = p; times_ = l.k[i] / start[p].k[j]; }
+            }
+        }
+        for (int i = 0; from < 0 && i < l.n; i++)
+            for (int k = 0; k < nproduct; k++) {
+                if (product[k].s != l.s[i]) continue;
+                a = at_start(start, reads, np, product[k].a); b = at_start(start, reads, np, product[k].b);
+                if (a >= 0 && b >= 0) { times_ = l.k[i]; best = plus(l, of_sym(l.s[i]), -l.k[i]); from = a; }
+                break;
+            }
+        if (from < 0 || times_ > 1 << 20 || times_ < -(1 << 20)) return 0;
+        out->term[out->n].a = place[from].e;
+        out->term[out->n].b = b >= 0 ? place[b].e : NULL;
+        out->term[out->n].len = NULL;
+        out->term[out->n++].k = (int64_t)times_;
+        l = best;
+    }
+    if (l.c > (I)1 << 40 || l.c < -((I)1 << 40)) return 0;
+    out->c = (int64_t)l.c;
+    if (len) { out->term[out->n].len = len; out->term[out->n].a = out->term[out->n].b = NULL; out->term[out->n++].k = 1; }
+    return 1;
+}
+
+static int add_need(Stmt *s, const Need *n) {
+    enum { NEEDS = 8 };
+    if (!n->n && !n->last && n->c >= 0) return 1;
+    for (int i = 0; i < s->counted.nneeds; i++) {
+        Need *h = &s->counted.needs[i];
+        int k = 0;
+        if (h->n != n->n || h->last != n->last) continue;
+        while (k < n->n && h->term[k].a == n->term[k].a && h->term[k].b == n->term[k].b && h->term[k].len == n->term[k].len && h->term[k].k == n->term[k].k) k++;
+        if (k < n->n) continue;
+        if (n->c < h->c) h->c = n->c;
+        return 1;
+    }
+    if (s->counted.nneeds == NEEDS) return 0;
+    if (!s->counted.needs) s->counted.needs = xalloc(sizeof(Need) * NEEDS);
+    s->counted.needs[s->counted.nneeds++] = *n;
+    return 1;
+}
+
+/* does a round end the loop, or the function, with no Error? Then it is a search, and mostly over soon. */
+static int leaves(Stmt *s, int inner) {
+    if (!s) return 0;
+    if (s->kind == ST_RETURN || (s->kind == ST_BREAK && !inner)) return 1;
+    int in = inner || s->kind == ST_WHILE || s->kind == ST_FOR || s->kind == ST_FOREACH;
+    if (leaves(s->then, in) || leaves(s->els, in) || leaves(s->catch_block, in)) return 1;
+    for (int i = 0; i < s->nbody; i++) if (leaves(s->body[i], in)) return 1;
+    for (int i = 0; i < s->ncases; i++) for (int k = 0; k < s->cases[i]->nbody; k++) if (leaves(s->cases[i]->body[k], in)) return 1;
+    return 0;
+}
+
+/* The checks from late[first] on stay in the loop. An index that is the same sum in every round, but for what the round's
+ * number adds, is right in all of them if it is in the first and the last. t is that number. */
+static void check_ahead(Stmt *s, int first, int t, const Lin *start, int np) {
+    if (first == nlate || leaves(s->then, 0) || !cb_smaller(s->then, CB_TWICE) || !cb_plain_loop(s)) return;
+    char *reads = mem((size_t)np + 1);
+    memset(reads, 0, (size_t)np + 1);
+    reads_e(s->e, reads); reads_s(s->step, reads); reads_s(s->then, reads);
+    for (int i = first; i < nlate; i++) {
+        Lin l = late[i].i;
+        for (int again = 1, k = 0; again && k < 20; k++) {      /* what may have wrapped: it has not if the sum is in the array */
+            again = 0;
+            for (int j = 0; j < l.n && !again; j++)
+                for (int w = 0; w < nwrapped; w++)
+                    if (wrapped[w].s == l.s[j]) { l = plus(plus(l, of_sym(l.s[j]), -l.k[j]), wrapped[w].l, l.k[j]); again = 1; break; }
+        }
+        if (l.n < 0) continue;
+        Expr *in = late[i].in;
+        Var *len = NULL;
+        Lin room = times(l, -1);
+        if (in->kind == EX_VIEW && !in->type->one) in = in->a;
+        if (in->type->kind == TY_ARRAY) room = more(room, in->type->count - late[i].width);
+        else if (in->kind == EX_IDENT && in->ident_kind == ID_VAR && in->type->kind == TY_SLICE) { len = in->var; room = more(room, -late[i].width); }
+        else continue;
+        Need low, high;
+        int had = s->counted.nneeds;
+        if (!need_of(l, t, start, reads, np, NULL, &low) || !need_of(room, t, start, reads, np, len, &high)) continue;
+        if (!add_need(s, &low) || !add_need(s, &high)) { s->counted.nneeds = had; continue; }
+        late[i].e->ahead = 1;
+        ADD(marked, nmarked, cmarked, late[i].e);
+    }
+}
+
 static void a_loop(Stmt *s) {
     if (s->kind == ST_FOR && s->init) st(s->init);
     if (dead) return;
@@ -1293,11 +1440,19 @@ static void a_loop(Stmt *s) {
         }
     }
     State before = save(from, NONE);
+    int first_late = nlate, more_bounds = hint[hi_at].tight == 1;
     for (int round = 0;; round++) {
         step();
+        nlate = first_late;
         undo(from);
         load(&before);
         h = &hint[hi_at];
+        for (int p = 0; p < np && more_bounds && nb < 24; p++) {
+            int up = by[p] > 0;
+            if (w[p] && h->mode[p] == STEADY && by[p] && place[p].type->kind == TY_INT && (up ? range(start[p]).hi <= CB_VIEW_MAX : range(start[p]).lo >= -CB_VIEW_MAX))
+                bs.b[nb++] = (Bound){ p, up, num(up ? CB_VIEW_MAX : -CB_VIEW_MAX) };
+        }
+        more_bounds = 0;
         Lin t = fresh(0, (I)1 << 62);
         Lin *head = mem(sizeof *head * (size_t)(np + 1));
         for (int p = 0; p < np; p++) {
@@ -1317,6 +1472,7 @@ static void a_loop(Stmt *s) {
             if (hint[hi_at].mode[bs.b[i].p] == GONE) continue;
             if (bs.b[i].up) assume_le(v, bs.b[i].y); else assume_le(bs.b[i].y, v);
         }
+        int sums = nwrapped;
         Loop *l = &loop[nloop];
         memset(l, 0, sizeof *l);
         l->mark = from;
@@ -1327,7 +1483,10 @@ static void a_loop(Stmt *s) {
             /* `from` is where the walk goes back to, so the head's facts are saved along */
             cond(s->e, from, &yes, &leave);
             load(&yes);
+            /* `i + 8 <= n` says little if the sum may have wrapped: see if i stays where it cannot */
+            if (nwrapped > sums && !hint[hi_at].tight) { hint[hi_at].tight = 1; more_bounds = 1; continue; }
         }
+        nlate = first_late;                             /* those in the condition are not part of the round */
         nloop++;
         st(s->then);
         nloop--;
@@ -1343,6 +1502,7 @@ static void a_loop(Stmt *s) {
                 Bound b = bs.b[i];
                 if (h->mode[b.p] == GONE) continue;
                 if (env[b.p].n >= 0 && (b.up ? prove_le(env[b.p], b.y) : prove_le(b.y, env[b.p]))) continue;
+                if (!b.y.n && hint[hi_at].tight == 1) hint[hi_at].tight = 2;
                 bs.b[i--] = bs.b[--nb];
                 again = 1;
             }
@@ -1365,7 +1525,7 @@ static void a_loop(Stmt *s) {
         if (!again) {
             memset(&s->counted, 0, sizeof s->counted);
             /* a `for` with nothing else in its condition: others are mostly over before what it takes to begin is worth it */
-            for (int p = 0; p < np && s->kind == ST_FOR && s->e && s->e->kind == EX_BINARY && is_cmp(s->e->op); p++)
+            for (int p = 0; p < np && s->kind == ST_FOR && s->e && s->e->kind == EX_BINARY && is_cmp(s->e->op) && !(getenv("LV") && leaves(s->then, 0)); p++)
                 if (w[p] && h->mode[p] == STEADY && !dead && place[p].cls == P_LOCAL && !place[p].depth && place[p].type->kind != TY_LONG && place[p].type->kind != TY_ULONG) {
                     Expr *to = end_of(s->e, p, by[p] > 0, w, &s->counted.strict);
                     if (!to || !by[p] || by[p] > INT32_MAX || by[p] < -INT32_MAX) continue;
@@ -1380,8 +1540,10 @@ static void a_loop(Stmt *s) {
                         if (span >= 0 && k <= 64) s->counted.rounds = (int)k;
                     }
                     ADD(smarked, nsmarked, csmarked, s);
+                    check_ahead(s, first_late, t.s[0], start, np);
                     break;
                 }
+            nlate = first_late;
             push_state(&l->brk, leave);
             l = &loop[nloop];
             if (l->brk.n) join(l->brk.s, l->brk.n, from); else { undo(from); dead = 1; }
@@ -1586,7 +1748,7 @@ static void look_s(Stmt *s, int pass) {
 }
 
 static void unmark(void) {
-    for (int i = 0; i < nmarked; i++) marked[i]->safe = 0;
+    for (int i = 0; i < nmarked; i++) marked[i]->safe = marked[i]->ahead = 0;
     for (int i = 0; i < nplace; i++) if (place[i].cls == P_ALIVE) ((Var *)place[i].root)->reused = 0;
     for (int i = 0; i < nsmarked; i++) { smarked[i]->safe = 0; smarked[i]->counted.var = NULL; }
 }
@@ -1619,7 +1781,7 @@ static int walk(Func *f) {
     env = mem(sizeof *env * (size_t)(nplace + 1));
     for (row_round = 0;; row_round++) {
         work = 0;
-        nsym = nfact = ntrail = nhint = nloop = in_parallel = dead = rows_grew = 0;
+        nsym = nfact = ntrail = nwrapped = nproduct = nlate = nhint = nloop = in_parallel = dead = rows_grew = 0;
         if (whole_ret) { f->gives.lo = BIG; f->gives.hi = -BIG; }
         for (int i = 0; i < nplace; i++) env[i] = NONE;
         for (int i = 0; i < f->nparams; i++) {
@@ -1646,14 +1808,16 @@ static int walk(Func *f) {
 }
 
 /* CBANG_PROVE=say: which checks stay */
-static int nsafe, nleft;
+static int nsafe, nahead, nleft;
 static void say_e(Expr *e) {
     if (!e) return;
     say_e(e->a); say_e(e->b); say_e(e->c);
     for (int i = 0; i < e->nargs; i++) say_e(e->args[i]);
-    int check = (e->kind == EX_INDEX && !e->static_ok && !e->unchecked && e->a->type && e->a->type->kind != TY_PTR) || (e->kind == EX_FIELD && e->via_handle && !e->unchecked) || (e->kind == EX_PART && !e->unchecked);
+    int check = (e->kind == EX_INDEX && !e->static_ok && !e->unchecked && e->a->type && e->a->type->kind != TY_PTR) || (e->kind == EX_FIELD && e->via_handle && !e->unchecked) || (e->kind == EX_PART && !e->unchecked)
+        || (e->kind == EX_CALL && e->bi && e->bi->host && (!strncmp(e->bi->host, "cb_get_", 7) || !strncmp(e->bi->host, "cb_put_", 7)));
     if (!check) return;
     if (e->safe) nsafe++;
+    else if (e->ahead) nahead++;
     else { nleft++; fprintf(stderr, "%s:%d:%d: %s\n", e->loc.file ? e->loc.file : "", e->loc.line, e->loc.col, e->kind == EX_FIELD ? "handle" : "bounds"); }
 }
 static void say_s(Stmt *s) {
@@ -1708,9 +1872,9 @@ void cb_prove(Program *p) {
         int ok = !f->is_unsafe && walk(f);
         f->gives = was;                                  /* callers have used that */
         if (off && !strcmp(off, "say")) {
-            nsafe = nleft = 0;
+            nsafe = nahead = nleft = 0;
             say_s(f->body);
-            fprintf(stderr, "%s: %d proven, %d left%s, work %ld of %ld\n", f->name, nsafe, nleft, ok ? "" : ", given up", work, work_max);
+            fprintf(stderr, "%s: %d proven, %d before their loop, %d left%s, work %ld of %ld\n", f->name, nsafe, nahead, nleft, ok ? "" : ", given up", work, work_max);
         }
         if (!ok) for (int k = 0; k < f->ncallees; k++) f->callees[k]->entry = 1;
     }

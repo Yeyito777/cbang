@@ -85,7 +85,7 @@ struct Reader { int at; }
 enum Color { RED, GREEN, BLUE }
 const int T[] = { 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 };
 const byte STEP[] = { 8, 8, 4, 2 };
-int G[8]; int L[*]; int g; int got; Node@ kept; Reader R; int wide[300];
+int G[8]; int L[*]; int g; int got; Node@ kept; Reader R; int wide[300]; byte wide_a[16]; byte wide_b[16];
 
 int ok_sum(const byte[] a) { int s = 0; for (int i = 0; i < len(a); i++) { s += try a[i]; } return s; }
 int last_too(const byte[] a) { got = 0; for (int i = 0; i <= len(a); i++) { got += 1; got += 0 * try a[i]; } return 0; }
@@ -156,6 +156,9 @@ int two_callers() { got = try takes(15); return try takes(16); }
 int part(const byte[] a, int i, int n) { return try ok_sum(a[i:n]); }
 int while_shrinks(int n) { got = 0; int i = 0; while (i < n) { got += 1; got += 0 * try T[i]; n -= 1; i += 3; if (i > 9) { n = 100; } } return got; }
 int shift(int x) { return try T[x >> 28]; }
+int ok_words(const byte[] a, byte[] b) { int s = 0; for (int i = 0; i + 8 <= len(a) && i + 8 <= len(b); i += 8) { long v = try get_long(a, i); try put_long(b, i, v + 1L); s += (int)(v >> 32) + try get_int(b, i + 4) + try get_short(b, i + 6); } return s; }
+int word(const byte[] a, int i) { return (int)(try get_long(a, i) >> 56); }
+int word_past(byte[] a) { got = 0; for (int i = 0; i <= len(a) - 7; i++) { try put_long(a, i, 0L); got++; } return 0; }
 int ok_found(const byte[] a, int b) { int i = find(a, b); return i < 0 ? -7 : try a[i]; }
 int ok_min(const byte[] a, int n) { int s = 0; for (int i = 0; i < min(n, len(a)); i++) { s += try a[i]; } return s; }
 int min_late(const byte[] a, int n) { got = 0; for (int i = 0; i < min(n, len(a) + 1); i++) { got = i; got += try a[i]; } return 0; }
@@ -169,6 +172,18 @@ int ok_any(const byte[] a, int from) { int i = find_any(a, STEP, from); return i
 int found_text(const byte[] a, const byte[] t) { int i = find(a, t); return i < 0 ? -7 : try a[i]; }
 int ok_skip(const byte[] a) { int i = skip(a, STEP); return i < len(a) ? try a[i] : -7; }
 int skipped(const byte[] a, int from) { return try a[skip(a, a, from)]; }
+int all_rows(byte[] d, const byte[] s, int o, int w) { got = 0; for (int x = 0; x < w; x++) { try d[o + x * 4 + 3] = s[x * 3 + 2]; try d[o + x * 4] = s[x * 3]; got++; } return try d[3]; }
+int all_table(int n) { got = 0; for (int i = 0; i < n; i++) { got += try T[i]; } return n; }
+int all_shift(int[] a, int by) { got = 0; for (int i = 0; i < 4; i++) { try a[i] = i; try a[i + by] = a[i] + 1; got++; } return try a[by]; }
+int all_down(byte[] d, int from, int n) { got = 0; for (int i = n; i > 0; i--) { try d[from + i] = (byte)i; got++; } return try d[from + 1]; }
+int all_step(byte[] d, int o, int n) { got = 0; int p = o; for (int i = 0; i < n; i += 2) { try d[p] = (byte)7; p += 3; got++; } return p; }
+int all_words(byte[] d, int o, int n) { got = 0; for (int i = 0; i < n; i++) { try put_int(d, o + i * 4, i); got++; } return try get_int(d, o); }
+int all_square(int[] a, int y, int w) { got = 0; for (int x = 0; x < w; x++) { try a[y * w + x] = x; got++; } return try a[y * w]; }
+int some_rounds(byte[] d, int o) { got = 0; for (int i = 0; i < 20; i++) { if (i > 3) { try d[o - i] = (byte)1; } got++; } return got; }
+int leaves(const byte[] d, int o, int n) { got = 0; for (int i = 0; i < n; i++) { if (try d[o + i] == 9) { break; } got++; } return got; }
+int own_bound(byte[] d, int& n) { got = 0; for (int i = 0; i < n; i++) { if (i == 2) { n = 40; } try d[i] = (byte)i; got++; } return got; }
+int own_base(byte[] d, int& o) { got = 0; for (int i = 0; i < 6; i++) { try d[o + i] = (byte)i; if (i == 2) { o = 40; } got++; } return got; }
+int own_element(int[] a, int& o) { got = 0; for (int i = 0; i < 6; i++) { try a[o + i] = 8; got++; } return got; }
 int ok_shift(int x) { return try T[(x >> 28) & 15] + try T[(int)((uint)x >> 28)]; }
 int narrow(int x) { short s = (short)x; if (x >= 0 && x < 100000) { return try wide[s]; } return -7; }
 int product(int a) { if (a < 0) { return -7; } int p = a * 4; if (p < 16) { return try T[p]; } return -8; }
@@ -181,7 +196,7 @@ int switched(int k) { int i = 3; switch (k) { case 1: i = 15; case 2: i = 16; de
 int caught_late(const byte[] a, int i) { int x = a[i] catch -1; return x + try a[i]; }
 
 void init() {
-    byte a[6]; int one[1]; for (int i = 0; i < 6; i++) { try a[i] = (byte)(i + 1); } for (int i = 0; i < 300; i++) { try wide[i] = i; }
+    byte a[6]; int one[1]; for (int i = 0; i < 6; i++) { try a[i] = (byte)(i + 1); } for (int i = 0; i < 300; i++) { try wide[i] = i; } for (int i = 0; i < 16; i++) { try wide_a[i] = (byte)i; }
     for (int i = 0; i < 4; i++) { try push(L, i); }
     Node@ n = try new Node; Node@ m = try new Node; try n.next = m;
     Error none; Error e; int r;
@@ -286,6 +301,11 @@ while_shrinks(9) => 3 3
 while_shrinks(16) => OutOfBounds 7
 shift(2147483647) => 12 0
 shift(-1) => OutOfBounds 0
+ok_words(wide_a, wide_b) => 740833844 0
+word(wide_a, 8) => 15 0
+word(wide_a, 9) => OutOfBounds 0
+word(wide_a, -1) => OutOfBounds 0
+word_past(wide_b) => OutOfBounds 9
 ok_found(a, 6) => 6 0
 ok_found(a, 9) => -7 0
 ok_min(a, 4) => 10 0
@@ -313,7 +333,46 @@ found_text(a[2:2], a[2:2]) => OutOfBounds 0
 ok_skip(a) => 1 0
 skipped(a, 3) => OutOfBounds 0
 ok_shift(-1) => 40 0
-narrow(299) => 299 0
+all_rows(wide_b, a, 0, 2) => 3 2
+all_rows(wide_b, a, 0, 3) => OutOfBounds 2
+all_rows(wide_b, wide_a, 8, 2) => 3 2
+all_rows(wide_b, wide_a, 8, 3) => OutOfBounds 2
+all_rows(wide_b, wide_a, -1, 2) => OutOfBounds 0
+all_rows(wide_b, wide_a, -4, 2) => OutOfBounds 0
+all_rows(wide_b, wide_a, 2147483645, 2) => OutOfBounds 0
+all_rows(wide_b, wide_a, 0, 1073741825) => OutOfBounds 4
+all_rows(wide_b, wide_a, 40, 0) => 2 0
+all_table(16) => 16 200
+all_table(17) => OutOfBounds 200
+all_table(-1) => -1 0
+all_shift(G, 4) => 1 4
+all_shift(G, 5) => OutOfBounds 3
+all_shift(G, 0) => 1 4
+all_shift(G, -1) => OutOfBounds 0
+all_down(wide_b, 5, 10) => 1 10
+all_down(wide_b, 5, 11) => OutOfBounds 0
+all_down(wide_b, -2, 5) => OutOfBounds 4
+all_step(wide_b, 0, 12) => 18 6
+all_step(wide_b, 1, 10) => 16 5
+all_step(wide_b, 1, 11) => OutOfBounds 5
+all_step(wide_b, 1, 13) => OutOfBounds 5
+all_words(wide_b, 0, 4) => 0 4
+all_words(wide_b, 1, 4) => OutOfBounds 3
+all_words(wide_b, -1, 4) => OutOfBounds 0
+all_square(wide, 9, 30) => 0 30
+all_square(wide, 10, 30) => OutOfBounds 0
+all_square(wide, 65536, 65536) => OutOfBounds 300
+all_square(wide, -1, 5) => OutOfBounds 0
+some_rounds(wide_b, 19) => 20 20
+some_rounds(wide_b, 15) => OutOfBounds 16
+leaves(wide_a, 0, 99) => 9 9
+leaves(wide_a, 10, 99) => OutOfBounds 6
+g = 4; own_bound(wide_b, g) => OutOfBounds 16
+g = 4; own_base(wide_b, g) => OutOfBounds 3
+wide[2] = 3; own_element(wide, wide[2]) => 6 6
+wide[2] = 0; own_element(wide, wide[2]) => 6 6
+wide[2] = 295; own_element(wide, wide[2]) => OutOfBounds 5
+narrow(290) => 290 0
 narrow(65535) => OutOfBounds 0
 product(3) => 17 0
 product(1073741823) => OutOfBounds 0
@@ -342,9 +401,12 @@ both 0
 rm -rf "$d/binary"
 both 1
 CBANG_PROVE=say "$CB" emit "$d" 2>&1 > /dev/null | grep '^ok_' > "$d/said"
-grep -v ', 0 left' "$d/said" && bad "a check stays that cannot fail"
+grep -v ', 0 before their loop, 0 left' "$d/said" && bad "a check stays that cannot fail"
 grep ': 0 proven' "$d/said" | grep -v '^ok_\(shift\|byte\|mod\|mask\):' && bad "nothing is proven"      # those check.c sees
 grep -q '^ok_shift' "$d/said" || bad "nothing is said"
+CBANG_PROVE=say "$CB" emit "$d" 2>&1 > /dev/null | grep '^all_' > "$d/said"
+grep -v ' [1-9][0-9]* before their loop, [01] left' "$d/said" && bad "a check stays that can be made before its loop"
+grep -q '^all_rows' "$d/said" || bad "nothing is said"
 
 # ---------- a function that is copied into every call ----------
 mkdir -p "$d/i/changeable"

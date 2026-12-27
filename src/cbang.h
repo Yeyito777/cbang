@@ -231,6 +231,7 @@ struct Expr {
     int hex;                /* EX_INT written 0x...: its bits, for an unsigned type */
     int static_ok;          /* EX_INDEX proven safe, ival stores its checked index */
     int safe;               /* prove.c: its check cannot fail; EX_FIELD: the object's address is at hand */
+    int ahead;              /* prove.c: nor in a loop whose needs were seen to be met before it */
     int is_alive;           /* EX_CALL alive(h) */
     int is_print;
     int special;            /* EX_CALL: SP_LEN, SP_COPY, SP_FILL */
@@ -271,6 +272,8 @@ struct Stmt {
         Stmt *at;
         int strict;         /* it ends at `to`, not after it */
         int rounds;         /* how many at most, if that is known and there are few, or 0 */
+        int nneeds;         /* what makes the indexes marked `ahead` in the loop right in every round */
+        struct Need *needs;
     } counted;
     int phase_pct;           /* capped call in tick, 0 for ordinary statements */
     Expr **protected_globals;
@@ -417,12 +420,15 @@ void cb_modules(Program *p);
 const char *cb_cname(const char *name);
 void cb_check(Program *p, const char *entry_file);
 void cb_effects(Program *p);
+/* c + the sum of k * place (or place * place, or a view's length) + last * the number of the last round, from 0, is not below 0 */
+typedef struct Need { int n; struct { Expr *a, *b; Var *len; int64_t k; } term[5]; int64_t last, c; } Need;
 int cb_writes(Func *f);         /* anything but its own locals? */
 int cb_writes_global(Func *f, const void *global);
 void cb_facts(Program *p);      /* wild and frees of every function */
 void cb_prove(Program *p);      /* leaves out checks that cannot fail; after cb_check, before cb_emit */
 int cb_smaller(Stmt *s, int most);      /* fewer expressions and statements than that? */
-enum { CB_SHORT_LOOP = 30 };             /* a loop's body so small that a test of the budget in each round shows */
+enum { CB_SHORT_LOOP = 30,               /* a loop's body so small that a test of the budget in each round shows */
+       CB_TWICE = 120 };                 /* ... that it may be written once with the checks and once without */
 int cb_plain_loop(Stmt *loop);  /* is its round all that uses the budget in it? */
 int cb_spends_only_rounds(Stmt *loop);  /* does nothing in the loop use the budget but its rounds and those of loops in it? */
 char *cb_schema_text(Program *p);

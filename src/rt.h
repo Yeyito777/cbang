@@ -706,6 +706,27 @@ static inline void cb_short_to(CbSlice s, int32_t at, int32_t v) {
     uint8_t *p = (uint8_t *)s.p + at;
     p[0] = (uint8_t)v; p[1] = (uint8_t)((uint32_t)v >> 8);
 }
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "the low byte comes first"
+#endif
+static inline int64_t cb_long_at(CbSlice s, int32_t at) {
+    int64_t v;
+    memcpy(&v, (const uint8_t *)s.p + at, 8);
+    return v;
+}
+static inline void cb_long_to(CbSlice s, int32_t at, int64_t v) { memcpy((uint8_t *)s.p + at, &v, 8); }
+static inline int cb_get_long(CbCtx *c, CbSlice src, int32_t at, int64_t *out) {
+    (void)c;
+    if (at < 0 || (int64_t)at + 8 > (int64_t)src.n) return CB_E_BOUNDS;
+    *out = cb_long_at(src, at);
+    return 0;
+}
+static inline int cb_put_long(CbCtx *c, CbSlice dst, int32_t at, int64_t v) {
+    (void)c;
+    if (at < 0 || (int64_t)at + 8 > (int64_t)dst.n) return CB_E_BOUNDS;
+    cb_long_to(dst, at, v);
+    return 0;
+}
 static inline int cb_put_float(CbCtx *c, CbSlice dst, int32_t at, float v) { return cb_put_int(c, dst, at, cb_float_bits(v)); }
 static inline int cb_get_float(CbCtx *c, CbSlice src, int32_t at, float *out) {
     int32_t bits = 0;

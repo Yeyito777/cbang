@@ -277,6 +277,7 @@ try put_short(buf, 8, 65535);       // 2 bytes: 0 to 65535
 int s = try get_int(buf, 0);
 float f = try get_float(buf, 4);
 int h = try get_short(buf, 8);
+try put_long(buf, 10, id);          // 8 bytes; get_long reads them, in one load
 int bits = float_bits(1.0);         // a float's 32 bits as an int, and back:
 float one = bits_float(bits);       // double_bits and bits_double do so for a double and a long
 ```

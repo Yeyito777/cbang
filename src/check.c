@@ -157,6 +157,8 @@ static const Builtin builtins[] = {
     { "get_int", "isi", NULL, "cb_get_int", 1, .pure = 1 },
     { "put_short", "vSii", NULL, "cb_put_short", 1, .pure = 1 },
     { "get_short", "isi", NULL, "cb_get_short", 1, .pure = 1 },
+    { "put_long", "vSil", NULL, "cb_put_long", 1, .pure = 1 },
+    { "get_long", "lsi", NULL, "cb_get_long", 1, .pure = 1 },
     { "put_float", "vSif", NULL, "cb_put_float", 1, .pure = 1 },
     { "get_float", "fsi", NULL, "cb_get_float", 1, .pure = 1 },
     { "blit", "vIiiii", NULL, "blit", 1 },
