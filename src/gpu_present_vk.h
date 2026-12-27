@@ -248,7 +248,6 @@ static void wsi_barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout old, V
                          0, 0, NULL, 0, NULL, 1, &b);
 }
 
-#ifndef _WIN32
 /* The single-queue SDL path and direct Vulkan presenter use the same pixels. */
 int movie_overlay(int w, int h, int vw, int vh, uint32_t *px, int rgba, int *left, int *top) {
     MovieBadge b = movie_badge(w, h, vw, vh);
@@ -268,7 +267,6 @@ int movie_overlay(int w, int h, int vw, int vh, uint32_t *px, int rgba, int *lef
         }
     return scale;
 }
-#endif
 
 /* Aspect-fit the canvas into either a swapchain image or a recording. */
 static void wsi_fit(VkCommandBuffer cmd, VkImage src, VkImage dst, int pw, int ph, int w, int h, int canvas_frame, int display) {
@@ -295,9 +293,6 @@ static void wsi_fit(VkCommandBuffer cmd, VkImage src, VkImage dst, int pw, int p
     if (canvas_frame)
         wsi_barrier(cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
                     VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-#ifdef _WIN32
-    (void)display;
-#else
     if (display && movie_badge_ns) {
         uint32_t pixels[62 * 15];
         int left, top;
@@ -312,7 +307,6 @@ static void wsi_fit(VkCommandBuffer cmd, VkImage src, VkImage dst, int pw, int p
         VkBufferImageCopy copy = { .imageSubresource = layer, .imageOffset = { left, top, 0 }, .imageExtent = { bw, bh, 1 } };
         vkCmdCopyBufferToImage(cmd, wsi.badge.buffer, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
     }
-#endif
 }
 
 /* The front image is always in GENERAL between submissions. canvas_mu keeps
@@ -355,10 +349,8 @@ int gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
         if (vkResetFences(dev, 1, &wsi.fence) != VK_SUCCESS) goto error;
     }
     if (vkResetCommandPool(dev, wsi.pool, 0) != VK_SUCCESS) goto error;
-#ifndef _WIN32
     if (movie_badge_ns && !wsi.badge.buffer &&
         !make_buffer(&wsi.badge, 62 * 15 * 8 * 8 * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1)) free_buffer(&wsi.badge);
-#endif
     if (!show_canvas && !wsi_upload(fb, fbw, fbh)) goto error;
 
     /* Wait on the presenter itself. Even a queue-side semaphore wait here

@@ -2653,7 +2653,7 @@ static void show_again(void) {
     pthread_mutex_unlock(&shown_mu);
 }
 
-#if defined(__linux__) && defined(CB_NATIVE_GPU)
+#if (defined(__linux__) || defined(_WIN32)) && defined(CB_NATIVE_GPU)
 /* Refresh the timer even when a paused game keeps the same canvas. */
 void floor_movie_redraw(void) {
     if (direct) show_again();
@@ -3443,7 +3443,7 @@ void floor_window_loop(int *quit) {
                 SDL_RenderClear(ren);
                 if (is_boot) boot_render();
                 else SDL_RenderCopy(ren, cur_tex, NULL, NULL);
-#if defined(__linux__) && defined(CB_NATIVE_GPU)
+#if (defined(__linux__) || defined(_WIN32)) && defined(CB_NATIVE_GPU)
                 if (movie_recording()) {
                     static SDL_Texture *badge;
                     uint32_t px[62 * 15];

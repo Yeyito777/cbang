@@ -1,5 +1,8 @@
 /* Included by gpu_vulkan.c. One writer, one staging buffer. A busy
  * encoder simply leaves gaps between video timestamps. */
+#ifdef _WIN32
+#include "winfs.h"
+#else
 #include <endian.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -9,6 +12,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 static struct {
     VkCommandPool pool;
@@ -16,7 +20,9 @@ static struct {
     VkFence fence;
     Image target;
     Buffer pixels;
+#ifndef _WIN32
     FILE *pipe;
+#endif
     char *path;
     int start_fd, stop_fd;
     ShotReply start_reply, stop_reply;
@@ -66,6 +72,9 @@ static int movie_capture(void) {
     return ok && !vkWaitForFences(dev, 1, &movie.fence, VK_TRUE, UINT64_MAX) ? 1 : -1;
 }
 
+#ifdef _WIN32
+#include "movie_win.h"
+#else
 /* A single streaming Matroska pipe carries timestamped RGBA and stereo
  * float PCM. No temporary files or second pipe to block behind the first.
  * EBML elements here have a four-byte size and integers are big endian. */
@@ -197,8 +206,15 @@ static int movie_write(int output) {
     return !ferror(movie.pipe);
 }
 
+#endif
+
 static void *movie_worker(void *unused) {
     (void)unused;
+#ifdef _WIN32
+    wchar_t *wide = cb_wpath(movie.path);
+    int ok = wide && movie_target() && movie_windows(wide);
+    free(wide);
+#else
     int output = open(movie.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
     pid_t pid = output >= 0 && movie_target() ? movie_encoder(output) : -1;
     int ok = pid > 0 && movie_write(output);
@@ -223,6 +239,7 @@ static void *movie_worker(void *unused) {
         close(output);
         if (!ok && movie.start_reply) unlink(movie.path);
     }
+#endif
     free_image(&movie.target);
     free_buffer(&movie.pixels);
     vkDestroyCommandPool(dev, movie.pool, NULL);

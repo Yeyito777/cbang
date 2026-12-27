@@ -171,7 +171,7 @@ void movie_stop(int fd, ShotReply reply);
 void movie_audio(const float *samples, uint32_t frames);
 int movie_recording(void);
 void movie_shutdown(void);
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
 #ifdef CB_SDL
 void floor_movie_redraw(void);
 #else

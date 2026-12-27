@@ -2048,14 +2048,6 @@ const uint8_t *gpu_capture(int *w, int *h, int wait_ms) {
     return readback.map;
 }
 
-#ifdef _WIN32
-/* Recording needs the Unix ffmpeg pipe. Screenshots use gpu_capture. */
-void movie_start(const char *path, int fd, ShotReply reply) { if (reply) reply(fd, path, 1); }
-void movie_stop(int fd, ShotReply reply) { if (reply) reply(fd, "", 1); }
-void movie_audio(const float *samples, uint32_t frames) { (void)samples; (void)frames; }
-int movie_recording(void) { return 0; }
-void movie_shutdown(void) {}
-#else
 #define NSEC_PER_SEC 1000000000ULL
 #define MIN(a,b) ((a) < (b) ? (a) : (b))
 #define MAX(a,b) ((a) > (b) ? (a) : (b))
@@ -2065,11 +2057,8 @@ static uint64_t movie_now(void) {
     return (uint64_t)t.tv_sec * NSEC_PER_SEC + t.tv_nsec;
 }
 #include "movie_common.h"
-#endif
 #include "gpu_present_vk.h"
-#ifndef _WIN32
 #include "movie_vk.h"
-#endif
 
 void gpu_picture_size(int show_canvas, int fbw, int fbh, int *w, int *h) {
     pthread_mutex_lock(&canvas_mu);

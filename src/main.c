@@ -65,7 +65,7 @@ static void usage(void) {
         "  cbang perf DIR [reset] how long ticks, frames and swaps take\n"
         "  cbang step DIR N       run N ticks (with --paused)\n"
         "  cbang shot DIR FILE    write the pixel buffer to FILE as PPM\n"
-#if defined(CB_NATIVE_GPU) && !defined(_WIN32)
+#ifdef CB_NATIVE_GPU
         "  cbang record DIR FILE  start a GPU canvas and stereo sound recording (MP4)\n"
         "  cbang record-stop DIR  finish the current recording\n"
 #endif
@@ -636,7 +636,7 @@ int cb_main(int argc, char **argv) {
     }
 #ifdef _WIN32
     if (!strcmp(cmd, "--main") || !strcmp(cmd, "--run-main") || !strcmp(cmd, "upgrade") ||
-        !strcmp(cmd, "--receive-upgrade") || !strcmp(cmd, "record") || !strcmp(cmd, "record-stop")) {
+        !strcmp(cmd, "--receive-upgrade")) {
         fprintf(stderr, "cbang: %s is unavailable on Windows\n", cmd);
         return 1;
     }
