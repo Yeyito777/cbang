@@ -11,6 +11,17 @@
  *   H.o     compiled code or memory
  * and beside each library, binary/CODE.cstate: what a program that runs it has
  * in memory. */
+#ifdef _WIN32
+#include "cfiles.h"
+
+/* The driver refuses C files and includes before calling the preprocessor.
+ * Keep the rest of the C name checker available to the C! compiler. */
+int cfb_names(CfBuild *b, const char *bin, int n, const char *const *paths, char **texts, int jobs) {
+    (void)b; (void)bin; (void)n; (void)paths; (void)texts; (void)jobs;
+    diag((Loc){ 0 }, "C headers are not supported on Windows");
+    return -1;
+}
+#else
 #include "cfront.h"
 #include "clayout.h"
 #include "cfiles.h"
@@ -985,4 +996,5 @@ long cfb_tls(const char *lib) {
 }
 #else
 long cfb_tls(const char *lib) { (void)lib; return 0; }
+#endif
 #endif
