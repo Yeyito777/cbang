@@ -14,5 +14,11 @@ $(VK_HEADERS)/.ready: $(VULKAN_INCLUDE)/vulkan/vulkan_core.h scripts/windows-gpu
 	cp -R "$(VULKAN_INCLUDE)/vulkan" "$(VULKAN_INCLUDE)/vk_video" $(VK_HEADERS)/
 	touch $@
 
+# A packager may remap paths with Rust flags after a regular CLI build.
+# Let Cargo recheck its fingerprints even when no sources have changed.
+ifneq ($(WIN_APP),)
+$(SHADER_LIB): FORCE
+endif
+
 $(SHADER_LIB): native-shader/Cargo.toml native-shader/Cargo.lock $(wildcard native-shader/src/*.rs) scripts/native-cargo.sh
 	sh scripts/native-cargo.sh build --release --target x86_64-pc-windows-gnu
