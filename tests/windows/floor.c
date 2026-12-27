@@ -7,7 +7,8 @@
  *
  * SDL's dummy audio output still runs the device callback. Also set
  * CBANG_TEST_REFRESH=1 on a display that supports DXGI WaitForVBlank.
- * Run again with CBANG_PRESENT=copy to test SDL's fallback renderer. */
+ * Run again with CBANG_PRESENT=copy to test SDL's fallback renderer.
+ * CBANG_TEST_CLIPBOARD=1 overwrites this desktop's clipboard. */
 #include <assert.h>
 const char *cb_bundle(void) { return "Window test"; }
 #include "../../src/floor.c"
@@ -22,7 +23,17 @@ void cb_leave_game_group(void) {}
 int cb_waiting(void) { return 0; }
 int term_in_use(void) { return 0; }
 int mic_shutdown(void) { return 1; }
-void buf_printf(Buf *b, const char *fmt, ...) { (void)b; (void)fmt; }
+void buf_printf(Buf *b, const char *fmt, ...) {
+    va_list args;
+    char buf[160];
+    va_start(args, fmt);
+    int n = vsnprintf(buf, sizeof buf, fmt, args);
+    va_end(args);
+    assert(n > 0 && n < (int)sizeof buf);
+    b->p = realloc(b->p, b->n + n + 1);
+    memcpy(b->p + b->n, buf, n + 1);
+    b->n += n;
+}
 void buf_puts(Buf *b, const char *s) { (void)b; (void)s; }
 char *xstrdup(const char *s) { return strdup(s); }
 int cb_load_bundle(const char *dir, CompileResult *res, char id[17]) {
@@ -87,6 +98,32 @@ static void enter(int down, int repeat, int mods) {
     assert(SDL_PushEvent(&e) == 1);
 }
 
+#define BYTES(s) ((CbSlice){(void *)(s), sizeof(s) - 1})
+static void clipboard(CbCtx *c) {
+    CbHost h = {0};
+    desk_fill_host(&h);
+    assert(h.clip_request(c, 0, BYTES("text/plain")) == CB_E_NOTALLOWED);
+    desk_allow(1);
+    CbSlice types[] = { BYTES("text/plain"), BYTES("text/html"), BYTES("application/test") };
+    CbSlice values[] = { BYTES("á\n世界"), BYTES("<b>✓</b>"), BYTES("a\0b\0c") };
+    int before = h.clip_version(c);
+    for (int i = 0; i < 3; i++) assert(!h.clip_write(c, 0, types[i], values[i], values[i].n));
+    desk_after_tick();
+    WAIT(h.clip_version(c) != before);
+    for (int i = 0; i < 4; i++) {
+        assert(!h.clip_request(c, 0, i == 3 ? BYTES("") : types[i]));
+        WAIT(h.clip_state(c) != 1);
+        assert(h.clip_state(c) == 2);
+        char bytes[128] = {0};
+        int n = h.clip_read(c, 0, (CbSlice){bytes, sizeof bytes});
+        if (i == 3) {
+            assert(strstr(bytes, "text/plain") && strstr(bytes, "text/html") && strstr(bytes, "application/test"));
+        } else assert(n == (int)values[i].n && !memcmp(bytes, values[i].p, n));
+    }
+    assert(IsClipboardFormatAvailable(CF_UNICODETEXT));
+    assert(IsClipboardFormatAvailable(RegisterClipboardFormatW(L"HTML Format")));
+}
+
 static void *game(void *arg) {
     (void)arg;
     CbCtx c = {0};
@@ -98,6 +135,7 @@ static void *game(void *arg) {
     assert(f_audio_push(&c, (CbSlice){ samples, 4096 }) == 2048);
     WAIT(__atomic_load_n(&au_state, __ATOMIC_ACQUIRE) == AU_OPEN && !f_audio_queued(&c));
     assert(f_audio_rate(&c) == 48000);
+    if (getenv("CBANG_TEST_CLIPBOARD")) clipboard(&c);
     if (!direct) {
         int before = __atomic_load_n(&shown, __ATOMIC_ACQUIRE);
         assert(!floor_wait_vblank(100) || floor_refresh_ms() > 0);
@@ -148,6 +186,12 @@ static void *game(void *arg) {
     WAIT((floor_input_tick(), f_key(&c, 13)));
     f_mouse_capture(&c, 1);
     WAIT(SDL_GetRelativeMouseMode());
+    /* SetRelativeMouseMode flushes motion on the way out. Let the
+     * window finish that call before supplying a movement. */
+    enter(0, 0, 0);
+    WAIT((floor_input_tick(), f_key_released(&c, 13)));
+    enter(1, 0, 0);
+    WAIT((floor_input_tick(), f_key(&c, 13)));
     SDL_Event move = { .motion = { .type = SDL_MOUSEMOTION, .xrel = 19, .yrel = -9 } };
     assert(SDL_PushEvent(&move) == 1);
     WAIT((floor_input_tick(), f_mouse_dx(&c) == 19 && f_mouse_dy(&c) == -9));

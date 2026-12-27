@@ -82,6 +82,25 @@ static int64_t mono_ns(void) {
     return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
 
+#ifdef _WIN32
+/* The driver or clipboard can be blocked in SendMessage on this very
+ * thread. Keep servicing sent messages until it is out. At process exit
+ * a desktop service that never comes back can be left behind. */
+void floor_win_join(pthread_t thread, uint32_t timeout) {
+    HANDLE th = pthread_gethandle(thread);
+    ULONGLONG start = GetTickCount64();
+    while (th) {
+        ULONGLONG elapsed = GetTickCount64() - start;
+        DWORD remaining = timeout == INFINITE ? INFINITE : elapsed < timeout ? timeout - (DWORD)elapsed : 0;
+        DWORD rc = MsgWaitForMultipleObjectsEx(1, &th, remaining, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE);
+        if (rc == WAIT_TIMEOUT) { pthread_detach(thread); return; }
+        if (rc != WAIT_OBJECT_0 + 1) break;
+        MSG msg;
+        PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+    }
+    pthread_join(thread, NULL);
+}
+#endif
 
 #ifdef CB_SDL
 static SDL_Window *win;
@@ -1728,6 +1747,7 @@ int floor_init(RunOpts *o, const char *title) {
     /* A copying renderer may have recreated the window. */
     if (SDL_GetWindowWMInfo(win, &wm) && wm.subsystem == SDL_SYSWM_WINDOWS) {
         window_number = HandleToLong(wm.info.win.window);
+        desk_start(3, HandleToULong(wm.info.win.window));
         if (want_pacing) start_dxgi_link(wm.info.win.window);
     }
 #endif
@@ -2182,6 +2202,7 @@ static void *dxgi_main(void *arg) {
             }
         }
         HRESULT result = out ? IDXGIOutput_WaitForVBlank(out) : E_FAIL;
+        if (__atomic_load_n(&dxgi_stop, __ATOMIC_RELAXED)) break;
         int ok = SUCCEEDED(result);
         int64_t at = ok && primary ? dxgi_stamp(frequency.QuadPart, &us) : 0;
         int64_t now = mono_ns();
@@ -2221,10 +2242,10 @@ static void start_dxgi_link(HWND hwnd) {
 static void stop_dxgi_link(void) {
     if (!link_on) return;
     pthread_mutex_lock(&vb_mu);
-    dxgi_stop = 1;
+    __atomic_store_n(&dxgi_stop, 1, __ATOMIC_RELAXED);
     pthread_cond_broadcast(&vb_cv);
     pthread_mutex_unlock(&vb_mu);
-    pthread_join(dxgi_thread, NULL);
+    floor_win_join(dxgi_thread, 1000);
 }
 #endif
 
@@ -2621,6 +2642,7 @@ static void in_compose(const char *text, int at) {
 static void handle_event(SDL_Event *ev, int *quit) {
     if (ev->type == SDL_QUIT) { __atomic_store_n(quit, 1, __ATOMIC_RELAXED); return; }
 #ifdef _WIN32
+    if (ev->type == SDL_CLIPBOARDUPDATE) { cb_notify(); return; }
     /* On a bundled game Alt+Enter belongs to the window. Consume the key
      * through release even if Alt comes up first (Enter can submit a form). */
     static int fullscreen_key;
@@ -3212,7 +3234,14 @@ void floor_window_loop(int *quit) {
             handle_event(&ev, quit);
             got = SDL_PollEvent(&ev);
         }
-        if (busy0 - checked > 1000) { update_display_period(); update_window_pixels(); checked = busy0; }
+        if (busy0 - checked > 1000) {
+            update_display_period();
+            update_window_pixels();
+#ifdef _WIN32
+            desk_poll();
+#endif
+            checked = busy0;
+        }
 #ifdef _WIN32
         int raise_now = __atomic_exchange_n(&want_raise, 0, __ATOMIC_ACQUIRE);
 #endif
@@ -3356,14 +3385,10 @@ void floor_window_loop(int *quit) {
     if (presenting) {
         show_again();
 #ifdef _WIN32
-        /* The Vulkan driver can be waiting in SendMessage on this very
-         * thread. Keep servicing sent messages until it is out. */
-        HANDLE th = pthread_gethandle(present_thread);
-        MSG msg;
-        while (th && MsgWaitForMultipleObjects(1, &th, FALSE, INFINITE, QS_SENDMESSAGE) == WAIT_OBJECT_0 + 1)
-            PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
-#endif
+        floor_win_join(present_thread, INFINITE);
+#else
         pthread_join(present_thread, NULL);
+#endif
     }
 #else
     (void)quit;

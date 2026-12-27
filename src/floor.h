@@ -26,6 +26,9 @@ int floor_init(RunOpts *o, const char *title);
 void floor_publish(void);
 void floor_wake(void);
 void floor_window_loop(int *quit);
+#ifdef _WIN32
+void floor_win_join(pthread_t thread, uint32_t timeout);
+#endif
 void floor_displayed(double begun, double at);           /* when the display showed a picture */
 void floor_slide(double later, int steady);              /* seconds by which each refresh is told of later than the last one was, or QUEUE_HOME (queue.h); not steady: none */
 int floor_headless(void);                                 /* there is no window */
@@ -137,6 +140,9 @@ int mic_shutdown(void);
 /* desk.c */
 void desk_allow(int on);
 void desk_start(int kind, unsigned long window);
+#ifdef _WIN32
+void desk_poll(void);
+#endif
 void desk_after_tick(void);
 void desk_prop(char *arg, Buf *reply);
 int desk_prop_at(int i, const char **name, const char **text);
