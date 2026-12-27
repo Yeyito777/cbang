@@ -504,7 +504,10 @@ static int stage(const void *src, size_t n, VkBuffer *buffer, VkDeviceSize *offs
         } else if (!(k = take_spare(n))) {
             k = calloc(1, sizeof *k);
             if (!k) return 0;
-            k->size = n < CHUNK ? CHUNK : (n + 15) & ~(size_t)15;
+            /* A long run of uploads can otherwise exhaust Vulkan's limit
+             * on simultaneous memory allocations before it runs out of bytes. */
+            size_t minimum = active->stage_bytes >= 16 * 1024 * 1024 ? 4 * CHUNK : CHUNK;
+            k->size = n < minimum ? minimum : (n + 15) & ~(size_t)15;
             if (!make_buffer(&k->staging, k->size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1)) { free_chunk(k); return 0; }
         }
         k->next = active->chunks;
@@ -1976,8 +1979,14 @@ void gpu_tick_end(int patient) {
     if (!patient && !tick_drew && pending >= 2) {
         pump();
         if (lost) return;
-        if (pending >= 2 && active && active->stage_bytes < 16 * 1024 * 1024 &&
-            active->joined_ticks < 32) {
+        /* On a slow device the first two frames can stay in flight for
+         * seconds. No further frame can start until one completes, but
+         * uploads for it must still fit. Use larger batches only while
+         * both frames are outstanding. As soon as a fence retires the
+         * next frame can submit the accumulated work as usual. */
+        int behind = frames_sent - frames_finished >= 2;
+        if (pending >= 2 && active && active->stage_bytes < (behind ? 128 : 16) * 1024 * 1024 &&
+            active->joined_ticks < (behind ? 1024u : 32u)) {
             active->joined_ticks++;
             return;
         }
