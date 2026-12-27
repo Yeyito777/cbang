@@ -5,7 +5,8 @@
  *   $CC $FLAGS -Isrc tests/windows/floor.c src/{desk,sound,speaker,keys}.c \
  *       -lSDL2 -lbcrypt -ldxgi -ldxguid -ldwmapi -luser32 -pthread -o floor.exe
  *
- * SDL's dummy audio output still runs the device callback. */
+ * SDL's dummy audio output still runs the device callback. Also set
+ * CBANG_TEST_REFRESH=1 on a display that supports DXGI WaitForVBlank. */
 #include <assert.h>
 const char *cb_bundle(void) { return "Window test"; }
 #include "../../src/floor.c"
@@ -96,6 +97,30 @@ static void *game(void *arg) {
     assert(f_audio_push(&c, (CbSlice){ samples, 4096 }) == 2048);
     WAIT(__atomic_load_n(&au_state, __ATOMIC_ACQUIRE) == AU_OPEN && !f_audio_queued(&c));
     assert(f_audio_rate(&c) == 48000);
+    int64_t deadline = sound_ms() + 1500;
+    while (link_on && !floor_refresh_ms() && sound_ms() < deadline) SDL_Delay(1);
+    if (floor_refresh_ms() > 0) {
+        floor_skip_refreshes();
+        assert(floor_wait_vblank(100));
+        double t = floor_refresh_at();
+        int n = 0;
+        while (n < 60) {
+            int frames = floor_wait_vblank(100);
+            assert(frames > 0);
+            n += frames;
+        }
+        double interval = (floor_refresh_at() - t) / n;
+        printf("refresh measured %.3f ms, mode %.3f ms\n", interval, floor_refresh_ms());
+        assert(fabs(interval - floor_refresh_ms()) < floor_refresh_ms() * 0.05);
+        floor_link_rest(1);
+        floor_skip_refreshes();
+        assert(floor_wait_vblank(100) < 3);
+        floor_link_rest(0);
+        assert(floor_wait_vblank(100));
+    } else {
+        puts("No vblank available, using timer");
+        assert(!getenv("CBANG_TEST_REFRESH"));
+    }
     int w = __atomic_load_n(&win_pw, __ATOMIC_RELAXED), h = __atomic_load_n(&win_ph, __ATOMIC_RELAXED);
     printf("window %dx%d, desktop %dx%d, refresh %.3f ms\n", w, h, f_screen_width(&c), f_screen_height(&c), floor_refresh_ms());
     assert(f_screen_width(&c) == GetSystemMetrics(SM_CXVIRTUALSCREEN));
@@ -143,7 +168,18 @@ static void *game(void *arg) {
     return NULL;
 }
 
+static void *watchdog(void *arg) {
+    (void)arg;
+    Sleep(30000);
+    fputs("Timed out in Windows floor\n", stderr);
+    _Exit(124);
+}
+
 int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    pthread_t timeout;
+    assert(!pthread_create(&timeout, NULL, watchdog, NULL));
+    pthread_detach(timeout);
     SDL_setenv("SDL_AUDIODRIVER", "dummy", 1);
     RunOpts o = { .width = 320, .height = 200, .scale = 2, .fps = 120 };
     assert(!floor_init(&o, ".") && window);

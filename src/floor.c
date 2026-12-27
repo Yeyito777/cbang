@@ -11,10 +11,15 @@
 #include <signal.h>
 #include <errno.h>
 #ifdef _WIN32
+#define COBJMACROS
 #include <windows.h>
 #undef MOD_SHIFT
 #undef MOD_ALT
 #include <bcrypt.h>
+#ifdef CB_SDL
+#include <dxgi.h>
+#include <dwmapi.h>
+#endif
 #include "winfs.h"
 #else
 #include <sys/random.h>          /* getentropy */
@@ -104,6 +109,9 @@ static void watch_wheel(void);
 #ifdef CB_DRMLINK
 static void start_drm_link(void);
 #endif
+#ifdef _WIN32
+static void start_dxgi_link(HWND hwnd);
+#endif
 #ifdef __APPLE__
 static void start_display_link(void);
 static void stop_display_link(void);
@@ -113,7 +121,7 @@ static void stop_display_link(void);
 #ifdef CB_SDL
 static int vsync_on;
 #ifndef __APPLE__
-static int link_on;                     /* a thread of its own hears the display's refreshes (Linux); presenting then never paces */
+static int link_on;                     /* a thread of its own hears the display's refreshes; presenting then never paces */
 #endif
 #endif
 
@@ -1699,6 +1707,9 @@ int floor_init(RunOpts *o, const char *title) {
 #ifdef CB_DRMLINK
         if (direct && want_pacing) start_drm_link();
 #endif
+#ifdef _WIN32
+        if (direct && want_pacing) start_dxgi_link(wm.info.win.window);
+#endif
     }
 #endif
     if (!direct) {
@@ -2068,6 +2079,154 @@ static void stop_drm_link(void) {
 }
 #endif
 
+#ifdef _WIN32
+/* DXGI can wait for a particular monitor, independently of drawing or
+ * presenting anything to it. Everything that may wait on the driver stays
+ * on this thread. The window thread tells it which monitor to follow. */
+static pthread_t dxgi_thread;
+static HWND dxgi_window;
+static HMONITOR dxgi_want;
+static int dxgi_stop, dxgi_rest;
+
+static IDXGIOutput *dxgi_output(HMONITOR monitor) {
+    IDXGIFactory1 *factory;
+    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory))) return NULL;
+    IDXGIOutput *match = NULL;
+    IDXGIAdapter1 *adapter;
+    for (UINT i = 0; !match && SUCCEEDED(IDXGIFactory1_EnumAdapters1(factory, i, &adapter)); i++) {
+        IDXGIOutput *out;
+        for (UINT j = 0; SUCCEEDED(IDXGIAdapter1_EnumOutputs(adapter, j, &out)); j++) {
+            DXGI_OUTPUT_DESC desc;
+            if (SUCCEEDED(IDXGIOutput_GetDesc(out, &desc)) && desc.Monitor == monitor) { match = out; break; }
+            IDXGIOutput_Release(out);
+        }
+        IDXGIAdapter1_Release(adapter);
+    }
+    IDXGIFactory1_Release(factory);
+    return match;
+}
+
+/* EnumDisplaySettings rounds 59.94 Hz to 59. Use the target's ratio when
+ * available, including on monitors DWM gives no timing information for. */
+static uint32_t dxgi_period(HMONITOR monitor, int *primary) {
+    MONITORINFOEXW info = { .cbSize = sizeof info };
+    if (!GetMonitorInfoW(monitor, (MONITORINFO *)&info)) return 0;
+    *primary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
+    UINT32 np, nm;
+    uint32_t us = 0;
+    if (!GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm)) {
+        DISPLAYCONFIG_PATH_INFO *paths = calloc(np, sizeof *paths);
+        DISPLAYCONFIG_MODE_INFO *modes = calloc(nm, sizeof *modes);
+        if (paths && modes && !QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths, &nm, modes, NULL)) {
+            for (UINT32 i = 0; i < np; i++) {
+                DISPLAYCONFIG_PATH_SOURCE_INFO s = paths[i].sourceInfo;
+                DISPLAYCONFIG_SOURCE_DEVICE_NAME src = { .header = { DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof src, s.adapterId, s.id } };
+                if (DisplayConfigGetDeviceInfo(&src.header) || wcscmp(src.viewGdiDeviceName, info.szDevice)) continue;
+                DISPLAYCONFIG_RATIONAL hz = paths[i].targetInfo.refreshRate;
+                double period = hz.Numerator ? 1e6 * hz.Denominator / hz.Numerator : 0;
+                if (period >= 1000 && period <= 100000) us = (uint32_t)llround(period);
+                break;
+            }
+        }
+        free(paths);
+        free(modes);
+    }
+    DEVMODEW mode = { .dmSize = sizeof mode };
+    if (!us && EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency >= 10)
+        us = (1000000u + mode.dmDisplayFrequency / 2) / mode.dmDisplayFrequency;
+    return us;
+}
+
+/* DWM's time stamp belongs to the desktop, not the individual window.
+ * Use it on the primary display only, on the same clock as the game.
+ * Where there is none use the return from WaitForVBlank, as for SDL. */
+static int64_t dxgi_stamp(int64_t frequency, uint32_t *us) {
+    DWM_TIMING_INFO t = { .cbSize = sizeof t };
+    if (FAILED(DwmGetCompositionTimingInfo(NULL, &t)) || !t.qpcVBlank) return 0;
+    int64_t period = (int64_t)t.qpcRefreshPeriod;
+    if (period < frequency / 1000 || period > frequency / 10) return 0;
+    LARGE_INTEGER qpc;
+    QueryPerformanceCounter(&qpc);
+    int64_t now = mono_ns(), delta = qpc.QuadPart - (int64_t)t.qpcVBlank;
+    if (delta < -period || delta > 2 * period) return 0;
+    *us = (uint32_t)llround((double)period * 1e6 / frequency);
+    /* The stamp can refer to an adjacent refresh. */
+    delta -= llround((double)delta / period) * period;
+    return now - (int64_t)((double)delta * 1e9 / frequency);
+}
+
+static void *dxgi_main(void *arg) {
+    (void)arg;
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    HMONITOR current = NULL;
+    IDXGIOutput *out = NULL;
+    int primary = 0, n = 0;
+    int64_t last = 0;
+    uint32_t us = 0;
+    for (;;) {
+        pthread_mutex_lock(&vb_mu);
+        while (dxgi_rest && !dxgi_stop) { last = 0; pthread_cond_wait(&vb_cv, &vb_mu); }
+        int stop = dxgi_stop;
+        pthread_mutex_unlock(&vb_mu);
+        if (stop) break;
+        HMONITOR want = __atomic_load_n(&dxgi_want, __ATOMIC_RELAXED);
+        if (current != want || !out || n >= 120) {
+            n = 0;
+            us = dxgi_period(want, &primary);
+            if (current != want || !out) {
+                if (out) IDXGIOutput_Release(out);
+                out = dxgi_output(current = want);
+                last = 0;
+            }
+        }
+        HRESULT result = out ? IDXGIOutput_WaitForVBlank(out) : E_FAIL;
+        int ok = SUCCEEDED(result);
+        int64_t at = ok && primary ? dxgi_stamp(frequency.QuadPart, &us) : 0;
+        int64_t now = mono_ns();
+        if (!at) at = now;
+        /* Remote desktops and virtual outputs may return at once. Leave
+         * pacing to the clock instead of spinning or making the game run fast. */
+        if (!ok || !us || (last && at - last < (int64_t)us * 250)) {
+            if (out) IDXGIOutput_Release(out);
+            out = NULL;
+            __atomic_store_n(&display_us, 0, __ATOMIC_RELAXED);
+            if (result == E_NOTIMPL) break;
+            struct timespec until;
+            clock_gettime(CLOCK_REALTIME, &until);
+            until.tv_sec++;
+            pthread_mutex_lock(&vb_mu);
+            if (!dxgi_stop && !dxgi_rest) pthread_cond_timedwait(&vb_cv, &vb_mu, &until);
+            pthread_mutex_unlock(&vb_mu);
+            continue;
+        }
+        if (!last && !n) { last = at; continue; }    /* check one interval before offering refreshes */
+        n++;
+        __atomic_store_n(&display_us, us, __ATOMIC_RELAXED);
+        int64_t passed = (at - last + us * 500) / (us * 1000);
+        vblank_signal(last && passed > 0 && passed < 1000 ? (int)passed : 1, at, now);
+        last = at;
+    }
+    if (out) IDXGIOutput_Release(out);
+    return NULL;
+}
+
+static void start_dxgi_link(HWND hwnd) {
+    dxgi_window = hwnd;
+    dxgi_want = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    link_on = pthread_create(&dxgi_thread, NULL, dxgi_main, NULL) == 0;
+}
+
+static void stop_dxgi_link(void) {
+    if (!link_on) return;
+    pthread_mutex_lock(&vb_mu);
+    dxgi_stop = 1;
+    pthread_cond_broadcast(&vb_cv);
+    pthread_mutex_unlock(&vb_mu);
+    pthread_join(dxgi_thread, NULL);
+}
+#endif
+
 #endif
 
 /* When the display last refreshed, in ms by the clock, for a program that has not listened for a while; 0 if nobody
@@ -2111,6 +2270,12 @@ void floor_doze(int on) {
 void floor_link_rest(int on) {
 #ifdef CB_SDL
     if (headless) return;
+#ifdef _WIN32
+    pthread_mutex_lock(&vb_mu);
+    dxgi_rest = on;
+    pthread_cond_broadcast(&vb_cv);
+    pthread_mutex_unlock(&vb_mu);
+#endif
 #ifdef CB_DISPLAYLINK
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -2131,6 +2296,12 @@ void floor_link_rest(int on) {
 
 #ifdef CB_SDL
 static void update_display_period(void) {
+#ifdef _WIN32
+    if (link_on) {
+        __atomic_store_n(&dxgi_want, MonitorFromWindow(dxgi_window, MONITOR_DEFAULTTONEAREST), __ATOMIC_RELAXED);
+        return;
+    }
+#endif
 #ifdef CB_DRMLINK
     if (link_on) {      /* the link's thread keeps the period itself; tell it which display the window is on */
         SDL_Rect r;
@@ -3228,6 +3399,9 @@ void floor_after_tick(int patient) {
 }
 
 void floor_shutdown(void) {
+#if defined(_WIN32) && defined(CB_SDL)
+    stop_dxgi_link();
+#endif
     desk_shutdown();
 #ifdef CB_NATIVE_GPU
     movie_shutdown();
