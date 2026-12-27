@@ -131,6 +131,10 @@ if [ "$(uname -s)" = Linux ]; then
 case "$*" in
     *.u0.c*)
         echo try >> "$TRACK/tries"
+        if [ "$FAULT" = filled ]; then
+            cp -R "$TRACK/seed"/?? "$CBANG_CACHE/" || exit 1
+            exit 137
+        fi
         if [ "$FAULT" = gcc ]; then
             echo "cc: fatal error: Killed signal terminated program cc1" >&2
             exit 1
@@ -150,8 +154,13 @@ exec $REAL_CC "$@"
 X
     mkdir "$t/retry"
     cp -R "$d/changeable" "$t/retry/"
-    FAULT=signal "$CB" build "$t/retry" >/dev/null || fail 'retry killed compiler'
+    CBANG_CACHE="$t/seed" FAULT=signal "$CB" build "$t/retry" >/dev/null || fail 'retry killed compiler'
     [ "$(wc -l < "$t/tries")" = 2 ] && [ "$(wc -l < "$t/other")" = 1 ] || fail 'wrong retry count'
+    rm -rf "$t/retry/binary" "$t/tries"
+    # Another build can finish this piece while the killed compiler drains.
+    CBANG_CACHE="$t/late" FAULT=filled "$CB" build "$t/retry" >/dev/null || fail 'retry from cache'
+    [ "$(wc -l < "$t/tries")" = 1 ] || fail 'missed cache on retry'
+    if ls "$t/retry/binary" | grep -q '\.u0\.'; then fail 'killed compiler left temporary files'; fi
     rm -rf "$t/retry/binary" "$t/tries"
     if FAULT=gcc "$CB" "$t/retry" --headless --ticks 1 >"$t/out" 2>&1; then fail 'ignored repeated kill'; fi
     [ "$(wc -l < "$t/tries")" = 2 ] && grep -q 'out of memory' "$t/out" || { cat "$t/out"; fail 'repeated kill'; }

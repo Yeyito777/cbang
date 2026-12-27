@@ -128,9 +128,9 @@ typedef struct {
     HANDLE process;
 #else
     pid_t pid;
-    int retried;
 #endif
     int slot;
+    int retried;              /* a late cache hit can still have files from the killed attempt */
 } CcJob;
 
 /* MinGW tools do not all read Unicode paths. On Windows run them inside
@@ -1132,7 +1132,7 @@ again:
         }
     }
     for (int k = 0; k < nobj; k++) {
-        if (!cj[k].cached_su) {
+        if (!cj[k].cached_su || cj[k].retried) {
             if (cj[k].text.n) unlink(cj[k].c);
             unlink(cj[k].su);
             unlink(cj[k].err);
