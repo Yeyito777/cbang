@@ -68,6 +68,21 @@ C
 "$CB" "$d" --headless --allow unsafe --ticks 1 >"$d/out" 2>"$d/err" || { cat "$d/err"; exit 1; }
 same "9 8" "$(cat "$d/out")"
 
+# The table and both struct names share an ending. Drum is needed only
+# through Album's declaration, and must come first in the generated C.
+clear
+echo '#define STEP 1' > "$src/step.h"
+cat > "$src/main.cbang" <<'C'
+include "step.h";
+struct Drum { int n = 6; }
+struct Album { Drum d; }
+const int sum[2] = { 3, 4 };
+void init() { Album a; print(a.d.n + try sum[STEP]); }
+void tick() {}
+C
+"$CB" "$d" --headless --allow unsafe --ticks 1 >"$d/out" 2>"$d/err" || { cat "$d/err"; exit 1; }
+same "10" "$(cat "$d/out")"
+
 # Fields are looked up after reading every file. Keep the first file's
 # anonymous types and macro values even after its tokens are gone.
 clear

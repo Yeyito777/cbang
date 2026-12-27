@@ -1526,12 +1526,21 @@ static void emit_laid(StructDecl *sd) {
     free(f);
 }
 
-typedef struct { const char *name; size_t at, end; int want; } Told;      /* where a declaration is in the text */
+typedef struct { const char *name; size_t at, end, len; int want, next; } Told;      /* where a declaration is in the text */
 static Told *told;
 static int ntold;
+/* These names all end in identifiers, and even the shortest starts with
+ * a prefix like cx_. Group them by their last two bytes so a large piece
+ * needs only one scan to find the declarations it uses. */
+static int endings[64][64];
+static int *ending(const char *end) { return &endings[end[-2] & 63][end[-1] & 63]; }
+
 static void tell(const char *name, size_t at) {
-    Told t = { name, at, out->n, 0 };
+    size_t len = strlen(name);
+    int *head = ending(name + len);
+    Told t = { name, at, out->n, len, 0, *head };
     PUSH(told, ntold, t);
+    *head = ntold;
 }
 
 static void emit_struct(StructDecl *sd) {
@@ -2051,15 +2060,14 @@ static void assign_units(Program *p, Buf *texts, int n, int units, int *unit_of)
  * then the headers as the file includes them, then its functions. */
 #define ABROAD "\n# 1 \"<cbang>\" 3\n"
 static void want(const char *text, size_t n) {
-    for (int i = 0; i < ntold; i++) {
-        if (told[i].want) continue;
-        size_t len = strlen(told[i].name);
-        for (const char *s = text, *end = text + n; (s = memmem(s, (size_t)(end - s), told[i].name, len)); s += len)
-            if (s + len == end || !(isalnum((unsigned char)s[len]) || s[len] == '_')) {
-                told[i].want = 1;
-                want(out->p + told[i].at, told[i].end - told[i].at);
-                break;
-            }
+    for (size_t i = 2; i <= n; i++) {
+        if (i != n && (isalnum((unsigned char)text[i]) || text[i] == '_')) continue;
+        for (int k = *ending(text + i); k; k = told[k - 1].next) {
+            Told *d = &told[k - 1];
+            if (d->want || d->len > i || memcmp(text + i - d->len, d->name, d->len)) continue;
+            d->want = 1;
+            want(out->p + d->at, d->end - d->at);
+        }
     }
 }
 static void finish_border(Program *p, CInc *c, Buf *all, Buf *piece) {
@@ -2113,6 +2121,7 @@ static void emit_types(Program *p) {
         if (p->old->state) p->old->state->emitted = 0;
     }
     ntold = 0;
+    if (p->nincs) memset(endings, 0, sizeof endings);
     for (int i = 0; i < p->nstructs; i++) emit_struct(p->structs[i]);
     emit_struct(p->state);
     if (p->old && (p->nmigrates || p->nrenames)) {
