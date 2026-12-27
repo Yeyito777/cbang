@@ -430,6 +430,7 @@ long cb_stack_bound(Program *p, const char *su_text);
 
 /* ---------- driver ---------- */
 int cb_light_build(void);
+int cb_target_windows(void);    /* native or cross-compiling for x86-64 Windows */
 typedef struct {
     int ok;
     char code_hash[17];
