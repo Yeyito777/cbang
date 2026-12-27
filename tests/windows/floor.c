@@ -8,7 +8,8 @@
  * SDL's dummy audio output still runs the device callback. Also set
  * CBANG_TEST_REFRESH=1 on a display that supports DXGI WaitForVBlank.
  * Run again with CBANG_PRESENT=copy to test SDL's fallback renderer.
- * CBANG_TEST_CLIPBOARD=1 overwrites this desktop's clipboard. */
+ * CBANG_TEST_CLIPBOARD=1 overwrites this desktop's clipboard.
+ * CBANG_TEST_AUDIO=1 tries the actual audio output with silence. */
 #include <assert.h>
 const char *cb_bundle(void) { return "Window test"; }
 #include "../../src/floor.c"
@@ -124,23 +125,15 @@ static void clipboard(CbCtx *c) {
     assert(IsClipboardFormatAvailable(RegisterClipboardFormatW(L"HTML Format")));
 }
 
-static void *game(void *arg) {
-    (void)arg;
-    CbCtx c = {0};
-    f_clear(&c, 0x112233);
-    floor_publish();
-    WAIT(__atomic_load_n(&shown, __ATOMIC_ACQUIRE));
-    WAIT((floor_input_tick(), f_window_focused(&c)));
-    float samples[4096] = {0};
-    assert(f_audio_push(&c, (CbSlice){ samples, 4096 }) == 2048);
-    WAIT(__atomic_load_n(&au_state, __ATOMIC_ACQUIRE) == AU_OPEN && !f_audio_queued(&c));
-    assert(f_audio_rate(&c) == 48000);
-    if (getenv("CBANG_TEST_CLIPBOARD")) clipboard(&c);
-    if (!direct) {
-        int before = __atomic_load_n(&shown, __ATOMIC_ACQUIRE);
-        assert(!floor_wait_vblank(100) || floor_refresh_ms() > 0);
-        assert(__atomic_load_n(&shown, __ATOMIC_ACQUIRE) - before < 3);
-    }
+static BOOL CALLBACK check_display(HMONITOR monitor, HDC dc, RECT *r, LPARAM arg) {
+    (void)dc;
+    CbCtx *c = (CbCtx *)arg;
+    int w = 640, h = 400;
+    if (r->right - r->left <= w || r->bottom - r->top <= h) return TRUE;
+    printf("monitor (%ld,%ld) %ldx%ld\n", r->left, r->top, r->right-r->left, r->bottom-r->top);
+    f_window_move(c, r->left + (r->right-r->left-w)/2, r->top + (r->bottom-r->top-h)/2);
+    WAIT(MonitorFromWindow(window, MONITOR_DEFAULTTONULL) == monitor);
+    if (link_on) WAIT(__atomic_load_n(&dxgi_want, __ATOMIC_RELAXED) == monitor);
     int64_t deadline = sound_ms() + 1500;
     while (link_on && !floor_refresh_ms() && sound_ms() < deadline) SDL_Delay(1);
     if (floor_refresh_ms() > 0) {
@@ -165,23 +158,56 @@ static void *game(void *arg) {
         puts("No vblank available, using timer");
         assert(!getenv("CBANG_TEST_REFRESH"));
     }
-    int w = __atomic_load_n(&win_pw, __ATOMIC_RELAXED), h = __atomic_load_n(&win_ph, __ATOMIC_RELAXED);
-    printf("window %dx%d, desktop %dx%d, refresh %.3f ms\n", w, h, f_screen_width(&c), f_screen_height(&c), floor_refresh_ms());
-    assert(f_screen_width(&c) == GetSystemMetrics(SM_CXVIRTUALSCREEN));
-    assert(f_screen_height(&c) == GetSystemMetrics(SM_CYVIRTUALSCREEN));
-    assert(w == 640 && h == 400);
     MONITORINFO m = { .cbSize = sizeof m };
-    assert(GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &m));
+    assert(GetMonitorInfoW(monitor, &m));
     enter(1, 0, KMOD_LALT);
     enter(1, 1, KMOD_LALT);
     enter(0, 0, 0);
     WAIT(__atomic_load_n(&win_pw, __ATOMIC_RELAXED) == m.rcMonitor.right - m.rcMonitor.left &&
          __atomic_load_n(&win_ph, __ATOMIC_RELAXED) == m.rcMonitor.bottom - m.rcMonitor.top);
     floor_input_tick();
-    assert(!f_key_pressed(&c, 13) && !f_key_released(&c, 13));
+    assert(!f_key_pressed(c, 13) && !f_key_released(c, 13));
     enter(1, 0, KMOD_LALT);
     enter(0, 0, 0);
     WAIT(__atomic_load_n(&win_pw, __ATOMIC_RELAXED) == w && __atomic_load_n(&win_ph, __ATOMIC_RELAXED) == h);
+    return TRUE;
+}
+
+static int raw_mouse(void) {
+    RAWINPUTDEVICE devices[32];
+    UINT n = 32;
+    UINT count = GetRegisteredRawInputDevices(devices, &n, sizeof devices[0]);
+    assert(count <= 32);
+    for (UINT i = 0; i < count; i++)
+        if (devices[i].usUsagePage == 1 && devices[i].usUsage == 2) return 1;
+    return 0;
+}
+
+static void *game(void *arg) {
+    (void)arg;
+    CbCtx c = {0};
+    f_clear(&c, 0x112233);
+    floor_publish();
+    WAIT(__atomic_load_n(&shown, __ATOMIC_ACQUIRE));
+    WAIT((floor_input_tick(), f_window_focused(&c)));
+    float samples[4096] = {0};
+    assert(f_audio_push(&c, (CbSlice){ samples, 4096 }) == 2048);
+    WAIT(!f_audio_queued(&c));
+    if (__atomic_load_n(&au_state, __ATOMIC_ACQUIRE) == AU_OPEN) printf("audio: %s\n", SDL_GetCurrentAudioDriver());
+    else { assert(getenv("CBANG_TEST_AUDIO")); puts("no default audio output, drained virtually"); }
+    assert(f_audio_rate(&c) == 48000);
+    if (getenv("CBANG_TEST_CLIPBOARD")) clipboard(&c);
+    if (!direct) {
+        int before = __atomic_load_n(&shown, __ATOMIC_ACQUIRE);
+        assert(!floor_wait_vblank(100) || floor_refresh_ms() > 0);
+        assert(__atomic_load_n(&shown, __ATOMIC_ACQUIRE) - before < 3);
+    }
+    int w = __atomic_load_n(&win_pw, __ATOMIC_RELAXED), h = __atomic_load_n(&win_ph, __ATOMIC_RELAXED);
+    printf("window %dx%d, desktop %dx%d, refresh %.3f ms\n", w, h, f_screen_width(&c), f_screen_height(&c), floor_refresh_ms());
+    assert(f_screen_width(&c) == GetSystemMetrics(SM_CXVIRTUALSCREEN));
+    assert(f_screen_height(&c) == GetSystemMetrics(SM_CYVIRTUALSCREEN));
+    assert(w == 640 && h == 400);
+    assert(EnumDisplayMonitors(NULL, NULL, check_display, (LPARAM)&c));
     enter(1, 0, 0);
     WAIT((floor_input_tick(), f_key(&c, 13)));
     f_mouse_capture(&c, 1);
@@ -192,6 +218,7 @@ static void *game(void *arg) {
     WAIT((floor_input_tick(), f_key_released(&c, 13)));
     enter(1, 0, 0);
     WAIT((floor_input_tick(), f_key(&c, 13)));
+    assert(raw_mouse());
     SDL_Event move = { .motion = { .type = SDL_MOUSEMOTION, .xrel = 19, .yrel = -9 } };
     assert(SDL_PushEvent(&move) == 1);
     WAIT((floor_input_tick(), f_mouse_dx(&c) == 19 && f_mouse_dy(&c) == -9));
@@ -232,9 +259,15 @@ int main(void) {
     pthread_t timeout;
     assert(!pthread_create(&timeout, NULL, watchdog, NULL));
     pthread_detach(timeout);
-    SDL_setenv("SDL_AUDIODRIVER", "dummy", 1);
+    if (!getenv("CBANG_TEST_AUDIO")) SDL_setenv("SDL_AUDIODRIVER", "dummy", 1);
     RunOpts o = { .width = 320, .height = 200, .scale = 2, .fps = 120 };
     assert(!floor_init(&o, "."));
+    if (VkKeyScanW(L'!') == ('1' | 0x100)) {    /* US keyboard */
+        SDL_KeyboardEvent k = { .keysym = { SDL_SCANCODE_1, SDLK_1, KMOD_LSHIFT | KMOD_LCTRL } };
+        int plain, typed;
+        key_types(&k, &plain, &typed);
+        assert(plain == '1' && typed == '!');
+    }
     if (!window) {
         assert(!direct && getenv("CBANG_PRESENT") && !strcmp(getenv("CBANG_PRESENT"), "copy"));
         window = LongToHandle(f_window_id(NULL));

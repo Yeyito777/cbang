@@ -2290,7 +2290,7 @@ void floor_doze(int on) {
 
 /* Nobody listens for the display's refreshes, or somebody does again. */
 void floor_link_rest(int on) {
-#ifdef CB_SDL
+#if defined(CB_DISPLAYLINK) || defined(CB_DRMLINK) || (defined(CB_SDL) && defined(_WIN32))
     if (headless) return;
 #ifdef _WIN32
     pthread_mutex_lock(&vb_mu);
@@ -2500,6 +2500,26 @@ static int mac_types(SDL_Scancode sc, int mod) {
 static void key_types(const SDL_KeyboardEvent *k, int *plain, int *typed) {
     int sym = k->keysym.sym;
     *plain = sym >= 32 && sym != 127 && sym < 0x110000 ? sym : 0;
+#ifdef _WIN32
+    if (*plain && *plain <= 0xffff) {
+        HKL layout = GetKeyboardLayout(0);
+        SHORT key = VkKeyScanExW((wchar_t)*plain, layout);
+        if (key != -1) {
+            UINT vk = LOBYTE(key), scan = MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, layout);
+            int mods = k->keysym.mod;
+            BYTE state[256] = { 0 };
+            if (mods & KMOD_SHIFT) state[VK_SHIFT] = 0x80;
+            if (mods & KMOD_CAPS) state[VK_CAPITAL] = 1;
+            if (mods & KMOD_RALT) state[VK_CONTROL] = state[VK_MENU] = 0x80; /* AltGr */
+            /* Flag 4 leaves the keyboard's dead-key state to SDL's text input. */
+            WCHAR w[4];
+            int n = ToUnicodeEx(vk, scan, state, w, 4, 4, layout);
+            *typed = n > 0 ? w[0] : 0;
+            if (n >= 2 && IS_SURROGATE_PAIR(w[0], w[1])) *typed = 0x10000 + (w[0] - 0xd800) * 1024 + w[1] - 0xdc00;
+            return;
+        }
+    }
+#endif
 #ifdef __APPLE__
     *typed = mac_types(k->keysym.scancode, k->keysym.mod);
     if (*typed || mac_key(k->keysym.scancode) >= 0) return;
