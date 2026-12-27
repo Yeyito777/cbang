@@ -1,7 +1,9 @@
 /* From the repository root with MinGW-w64 (or its cross compiler):
  * gcc -std=gnu11 -D_WIN32_WINNT=0x0A00 -Isrc -static tests/windows/files.c src/winfs.c src/util.c src/assets.c -lshell32 -lole32 -luuid -lbcrypt -o files.exe
  * Run files.exe on Windows, or wine64 ./files.exe. Use a writable directory
- * on a local volume. Each run uses its own directory and LocalAppData name. */
+ * on a local volume. Each run uses its own directory and LocalAppData name.
+ * To interrupt more saves with randomized timing, pass a count and seed,
+ * for example files.exe --kills 32 1234. */
 #include "cbang.h"
 #include "winfs.h"
 #include "winspawn.h"
@@ -14,9 +16,18 @@
     __LINE__, #e, errno, GetLastError()); exit(1); } } while (0)
 
 static void rmdir_at(const char *dir, const char *name) {
-    wchar_t *w = cb_wpath(*name ? xfmt("%s/%s", dir, name) : dir);
+    char *path = *name ? xfmt("%s/%s", dir, name) : NULL;
+    wchar_t *w = cb_wpath(path ? path : dir);
     check(w && RemoveDirectoryW(w));
     free(w);
+    free(path);
+}
+
+static void contents(const char *path, const char *expected) {
+    size_t n;
+    char *data = read_file(path, &n);
+    check(data && n == strlen(expected) && !memcmp(data, expected, n));
+    free(data);
 }
 
 static void snapshot(const char *dir) {
@@ -90,9 +101,7 @@ static void sharing(const char *dir) {
     check(!write_file(path, "third", 5));
     finish_scan(&s);
     scan(&s, wide, 0);
-    char *text = read_file(path, NULL);
-    check(text && !strcmp(text, "third"));
-    free(text);
+    contents(path, "third");
     finish_scan(&s);
     scan(&s, wide, 0);
     fd = cb_disk_open(path, &size);
@@ -136,6 +145,7 @@ static void paths(const char *dir) {
     check(deny != INVALID_HANDLE_VALUE);
     check(cb_game_put(dir, save, "different", 9) < 0);
     CloseHandle(deny);
+    contents(path, "new");
     /* As a virus scanner does: it has the save open for a moment, or for
      * longer but with others free to delete it (NTFS on Windows 10). */
     pthread_t scanner;
@@ -151,12 +161,20 @@ static void paths(const char *dir) {
     pthread_join(scanner, NULL);
     deny = CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
     check(deny != INVALID_HANDLE_VALUE);
-    if (cb_game_put(dir, save, "new", 3)) puts("a save others read cannot be replaced here");
+    int replaced = !cb_game_put(dir, save, "new", 3);
+    if (!replaced) puts("a save others read cannot be replaced here");
+    /* A reader already inside the old file keeps seeing those bytes. */
+    char held_bytes[4];
+    DWORD got;
+    check(ReadFile(deny, held_bytes, sizeof held_bytes, &got, NULL) && got == 4 && !memcmp(held_bytes, "held", 4));
     CloseHandle(deny);
+    contents(path, replaced ? "new" : "held");
     /* A save made read-only is refused at once, not waited for. */
     check(!cb_game_put(dir, save, "new", 3) && SetFileAttributesW(wide, FILE_ATTRIBUTE_READONLY));
     ULONGLONG began = GetTickCount64();
     check(cb_game_put(dir, save, "different", 9) < 0 && GetTickCount64() - began < 500);
+    DWORD attrs = GetFileAttributesW(wide);
+    check(attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY));
     check(SetFileAttributesW(wide, FILE_ATTRIBUTE_NORMAL));
     char bytes[4] = { 0 };
     int fd = cb_disk_open(path, &size);
@@ -199,8 +217,8 @@ static void paths(const char *dir) {
     rmdir_at(dir, "data");
 }
 
-/* The writer keeps the lock until forcibly stopped. The lock must be
- * available afterwards, and the published file must be one entire save. */
+/* Publish each generation before the byte that names it. After a kill the
+ * world can be one generation ahead, but never torn or behind that byte. */
 enum { SAVE_SIZE = 4 * 1024 * 1024 };
 static void writer(const char *app) {
     check(!cb_win_data(app));
@@ -208,28 +226,33 @@ static void writer(const char *app) {
     check(dir && cb_game_lock(dir, "data/lock") >= 0);
     unsigned char *bytes = xalloc(SAVE_SIZE);
     for (int i = 1; i <= 64; i++) {
-        memset(bytes, i, SAVE_SIZE);
-        check(!cb_game_put(dir, "data/world", bytes, SAVE_SIZE));
+        memset(bytes, i, SAVE_SIZE - i);
+        check(!cb_game_put(dir, "data/world", bytes, SAVE_SIZE - i));
+        check(!cb_game_put(dir, "data/latest", bytes, 1));
     }
 }
 
-static void interrupt(const char *app) {
+static int interrupt(const char *app, DWORD delay) {
     PWSTR base = NULL;
     check(SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, NULL, &base)));
-    char *dir = xfmt("%s/%s", cb_utf8(base), app);
+    char *root = cb_utf8(base);
     CoTaskMemFree(base);
+    check(root);
+    char *dir = xfmt("%s/%s", root, app);
+    free(root);
     check(!file_exists(dir));
     const char *args[] = { self_path(), "--writer", app, NULL };
     HANDLE job = cb_job();
     check(job);
     HANDLE child = cb_spawn(self_path(), args, NULL, NULL, NULL, job);
     check(child);
-    char *path = xfmt("%s/data/world", dir);
+    char *path = xfmt("%s/data/world", dir), *latest = xfmt("%s/data/latest", dir);
     ULONGLONG end = GetTickCount64() + 15000;
-    while (!file_exists(path)) {
+    while (!file_exists(latest)) {
         check(GetTickCount64() < end && WaitForSingleObject(child, 1) == WAIT_TIMEOUT);
     }
     check(cb_game_lock(dir, "data/lock") < 0 && errno == EAGAIN);
+    check(WaitForSingleObject(child, delay) == WAIT_TIMEOUT);
     check(TerminateProcess(child, 99) && WaitForSingleObject(child, 5000) == WAIT_OBJECT_0);
     CloseHandle(child);
     CloseHandle(job);
@@ -237,10 +260,16 @@ static void interrupt(const char *app) {
     check(fd >= 0);
     _close(fd);
     size_t n;
+    char *mark = read_file(latest, &n);
+    check(mark && n == 1 && mark[0] > 0 && mark[0] <= 64);
     char *data = read_file(path, &n);
-    check(data && n == SAVE_SIZE && data[0] > 0 && data[0] <= 64);
+    check(data && n && (data[0] == mark[0] || data[0] == mark[0] + 1));
+    check(data[0] <= 64 && n == (size_t)(SAVE_SIZE - data[0]));
     for (size_t i = 1; i < n; i++) check(data[i] == data[0]);
+    int ahead = data[0] != mark[0];
+    free(mark);
     free(data);
+    check(!cb_game_remove(dir, "data/latest"));
     check(!cb_game_remove(dir, "data/lock") && !cb_game_remove(dir, "data/world"));
     /* A crash at creation or rename can leave an unpublished dot file. */
     CbDir *d = cb_game_dir(dir, "data/");
@@ -251,10 +280,19 @@ static void interrupt(const char *app) {
     cb_closedir(d);
     rmdir_at(dir, "data");
     rmdir_at(dir, "");
+    free(latest);
+    free(path);
+    free(dir);
+    return ahead;
 }
 
 int main(int argc, char **argv) {
-    if (argc > 1) {
+    unsigned long rounds = 1;
+    if (argc == 4 && !strcmp(argv[1], "--kills")) {
+        rounds = strtoul(argv[2], NULL, 10);
+        check(rounds > 0 && rounds <= 1000);
+        srand((unsigned)strtoul(argv[3], NULL, 10));
+    } else if (argc > 1) {
         check(argc == 3 && !strcmp(argv[1], "--writer") && !strncmp(argv[2], "cbang-files-", 12));
         writer(argv[2]);
         return 0;
@@ -266,7 +304,9 @@ int main(int argc, char **argv) {
     paths(dir);
     snapshot(dir);
     rmdir_at(dir, "");
-    interrupt(app);
+    int ahead = 0;
+    for (unsigned long i = 0; i < rounds; i++) ahead += interrupt(app, i ? rand() % 32 : 0);
+    if (rounds > 1) printf("%lu interrupted saves passed (%d between publications)\n", rounds, ahead);
     puts("Windows files passed");
     return 0;
 }
