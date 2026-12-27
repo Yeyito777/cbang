@@ -186,6 +186,18 @@ void init() { int x = 1 }
 void tick() { }
 X
 
+reject "a comparison written as assignment" "main.cbang:3:11: error: .*'=='" <<'X'
+void init() { }
+void tick() { int n;
+    if (n = 1) { quit(); }
+}
+X
+
+reject "no second error for assignment in a condition" "1 error" <<'X'
+void init() { }
+void tick() { int n; while (n = 1) {} }
+X
+
 accept "constant index and divisor need no handling" <<'X'
 const int N = 8;
 int a[N];

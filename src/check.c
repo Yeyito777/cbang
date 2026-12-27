@@ -89,7 +89,7 @@ const char *type_str(Type *t) {
     case TY_SLICE:
         if (t->readonly && !t->one && t->elem->kind == TY_PTR && t->elem->readonly) return xfmt("%s const[]", type_str(t->elem));
         return xfmt(t->one ? "%s%s&" : "%s%s[]", t->readonly ? "const " : "", type_str(t->elem));
-    case TY_NAMED: return t->name;
+    case TY_NAMED: return t->is_handle ? xfmt("%s@", t->name) : t->name;
     default: return "<error>";
     }
 }

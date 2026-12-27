@@ -179,11 +179,14 @@ static Type *parse_base_type(void) {
     return ty;
 }
 
-/* `T[] name` outside a parameter list: say why, instead of a syntax error */
+/* Views and references outside a parameter list. */
 static int reject_view_here(Type *ty) {
-    if (!(at("[") && is_tok(peekn(1), "]"))) return 0;
-    diag(peek()->loc, "a view like `%s[]` exists only as a function parameter; memory holds arrays of a fixed length, written `%s name[N]`",
-         ty->kind == TY_NAMED ? ty->name : "int", ty->kind == TY_NAMED ? ty->name : "int");
+    if (panic_stop) return 1;
+    if (at("&")) diag(peek()->loc, "a reference like `%s&` exists only as a function parameter", type_str(ty));
+    else if (at("[") && is_tok(peekn(1), "]"))
+        diag(peek()->loc, "a view like `%s[]` exists only as a function parameter; memory holds arrays of a fixed length, written `%s name[N]`",
+             type_str(ty), type_str(ty));
+    else return 0;
     panic_stop = 1;
     return 1;
 }
@@ -716,8 +719,18 @@ static Stmt *parse_block(void) {
     return b;
 }
 
+static Expr *parse_condition(void) {
+    Expr *e = parse_expr();
+    if (!panic_stop && at("=")) {
+        diag(peek()->loc, "assignment is a statement. Use '==' to compare values");
+        panic_stop = 1;
+    }
+    return e;
+}
+
 static Stmt *parse_stmt(void) {
     Token *t = peek();
+    if (panic_stop) return new_stmt(ST_BLOCK, t->loc);
     if (accept("parallel")) {
         /* parallel for (...) body   or   parallel { job; job; } */
         if (!at("for") && !at("{")) {
@@ -750,7 +763,7 @@ static Stmt *parse_stmt(void) {
     if (accept("if")) {
         Stmt *s = new_stmt(ST_IF, t->loc);
         expect("(");
-        s->e = parse_expr();
+        s->e = parse_condition();
         expect(")");
         s->then = parse_stmt();
         if (accept("else")) s->els = parse_stmt();
@@ -759,7 +772,7 @@ static Stmt *parse_stmt(void) {
     if (accept("while")) {
         Stmt *s = new_stmt(ST_WHILE, t->loc);
         expect("(");
-        s->e = parse_expr();
+        s->e = parse_condition();
         expect(")");
         s->then = parse_stmt();
         return s;
@@ -789,9 +802,9 @@ static Stmt *parse_stmt(void) {
         Stmt *s = new_stmt(ST_FOR, t->loc);
         if (!at(";")) s->init = parse_handled(0);
         expect(";");
-        if (!at(";")) s->e = parse_expr();
+        if (!at(";")) s->e = parse_condition();
         expect(";");
-        if (!at(")")) s->step = parse_handled(0);
+        if (!panic_stop && !at(")")) s->step = parse_handled(0);
         expect(")");
         s->then = parse_stmt();
         return s;
@@ -1142,13 +1155,18 @@ static void parse_toplevel(void) {
                     ref->readonly = is_const;
                     ref->loc = advance()->loc;
                     pt = ref;
-                } else if (is_const && !make_readonly(pt)) {
-                    diag(peek()->loc, "'const' applies to array views only: write `const %s[] name`", pt->kind == TY_NAMED ? pt->name : "T");
-                    panic_stop = 1;
                 }
                 Token *pn = peek();
                 const char *pname = expect_ident("a parameter name");
-                if (at("[")) { diag(pn->loc, "to take an array, write the parameter as a view: `%s[] %s`", pt->kind == TY_NAMED ? pt->name : "int", pname); panic_stop = 1; }
+                if (panic_stop) return;
+                if (at("[")) {
+                    diag(peek()->loc, "to take an array, write the parameter as a view: `%s%s[] %s`", is_const ? "const " : "", type_str(pt), pname);
+                    panic_stop = 1;
+                } else if (is_const && pt->kind != TY_SLICE && !make_readonly(pt)) {
+                    diag(pt->loc, "a value parameter is already a copy. For a read-only reference write `const %s& %s`, for a view `const %s[] %s`",
+                         type_str(pt), pname, type_str(pt), pname);
+                    panic_stop = 1;
+                }
                 Var *v = new_var(pname, pt, pn->loc);
                 PUSH(f->params, f->nparams, v);
             } while (!panic_stop && accept(","));
