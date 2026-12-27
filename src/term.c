@@ -17,6 +17,45 @@
 #include "cbang.h"
 #include "rt.h"
 #include "floor.h"
+#ifdef _WIN32
+
+/* No raw terminal here. A program without --terminal sees the same answers
+ * as on a machine where the terminal belongs to the shell. */
+int term_open(const char *dir) {
+    (void)dir;
+    fprintf(stderr, "cbang: --terminal is unavailable on Windows\n");
+    return -1;
+}
+
+int term_in_use(void) { return 0; }
+void term_shutdown(void) { }
+void term_stats(Buf *b) { buf_puts(b, "terminal: unavailable on Windows\n"); }
+
+static int32_t t_ok(CbCtx *c) { (void)c; return 0; }
+static int32_t t_cols(CbCtx *c) { (void)c; return 0; }
+static int32_t t_rows(CbCtx *c) { (void)c; return 0; }
+static int32_t t_width(CbCtx *c) { (void)c; return 0; }
+static int32_t t_height(CbCtx *c) { (void)c; return 0; }
+static int32_t t_queued(CbCtx *c) { (void)c; return 0; }
+static int32_t t_resumes(CbCtx *c) { (void)c; return 0; }
+static void t_suspend(CbCtx *c) { (void)c; }
+
+static int t_read(CbCtx *c, CbSlice dst, int32_t *out) {
+    (void)c; (void)dst; (void)out;
+    return CB_E_BADHANDLE;
+}
+
+static int t_write(CbCtx *c, CbSlice data, int32_t n, int32_t *out) {
+    (void)c; (void)data; (void)n; (void)out;
+    return CB_E_BADHANDLE;
+}
+
+static int t_at_end(CbCtx *c, CbSlice data, int32_t n) {
+    (void)c; (void)data; (void)n;
+    return CB_E_BADHANDLE;
+}
+
+#else
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -379,6 +418,8 @@ void term_stats(Buf *b) {
     buf_printf(b, "terminal: %dx%d cells, %dx%d pixels; %llu KB read, %llu KB written, %d bytes waiting\n", size_part(0), size_part(1),
                size_part(2), size_part(3), (unsigned long long)(bytes_in / 1024), (unsigned long long)(bytes_out / 1024), t_queued(NULL));
 }
+
+#endif
 
 void term_fill_host(CbHost *h) {
     h->term_ok = t_ok;
