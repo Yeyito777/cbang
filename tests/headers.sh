@@ -127,6 +127,14 @@ same "399 4
 $rc"
 same 3 "$(grep -c 'called from C' "$d/err")"
 
+# The third argument of main is the environment. Other tests here use
+# no arguments and two: the caller's function type must match each one.
+cat > "$d/env.c" <<'C'
+#include <stdio.h>
+int main(int argc, char **argv, char **env) { printf("%d %s %d\n", argc, argv[1], env && env[0] != 0); return 0; }
+C
+same "2 arg 1" "$("$CB" --main "$d/env.c" "$d" -- arg 2>"$d/err")"
+
 # ---- what is beside the program comes before what the program has, unless it says itself that it is weak
 cat > "$src/e.c" <<'C'
 int given(void) { return 1; }

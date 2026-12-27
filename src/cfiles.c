@@ -669,7 +669,12 @@ static char *stubs(CfBuild *b, const char *code, const char *from, LProg *was) {
     }
     buf_printf(&s, "\t.globl cb_cfiles\n\t.type cb_cfiles, %%object\n\t.size cb_cfiles, %d\ncb_cfiles:\n\t.quad %d, .Lcode, .Lfrom, %d, .Lslots, %d, .Limages, %d, .Lctors, %d, .Llibs, %d, .Lown, cb_export_env, %d, .Lcarry\n",
                (int)sizeof(CbCFiles), CB_CFILES, slots, images, ctors, p->nlibs, own, p->ncarry);
-    if (b->nextra) buf_puts(&s, "\t.globl cbang_main\n\t.type cbang_main, %object\n\t.size cbang_main, 8\ncbang_main:\n\t.quad main\n");
+    if (b->nextra) {
+        const LFunc *m = nmap_get(&p->fmap, "main");
+        int args = 0;
+        for (const char *q = m->sig; *q; q++) if (*q == '|' && q[1] != '?') args++;
+        buf_printf(&s, "\t.globl cbang_main\n\t.type cbang_main, %%object\n\t.size cbang_main, 16\ncbang_main:\n\t.quad main, %d\n", args);
+    }
     buf_printf(&s, "\t.globl cb_code_id\n\t.type cb_code_id, %%object\n\t.size cb_code_id, 17\ncb_code_id:\n.Lcode:\t.asciz \"%s\"\n.Lfrom:\t.asciz \"%s\"\n\t.section .note.GNU-stack, \"\", %%progbits\n", code, from ? from : "");
     return s.p;
 }
