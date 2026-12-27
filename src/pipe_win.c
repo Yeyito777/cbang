@@ -14,6 +14,8 @@ static BYTE device_id[512], loaded[32];
 static DATA_BLOB device;
 static int hit;
 
+int cb_pipe_cache_enabled(void) { return device.cbData != 0; }
+
 void cb_stage_close(void) {
     device.cbData = 0;
     hit = 0;
@@ -79,7 +81,10 @@ void cb_pipe_cache_write(const void *data, size_t n) {
         if (buf) {
             memcpy(buf, sum, 32);
             memcpy(buf + 32, blob.pbData, blob.cbData);
-            cb_game_put(cb_win_appdir(), file, buf, blob.cbData + 32);
+            if (!cb_game_put(cb_win_appdir(), file, buf, blob.cbData + 32)) {
+                memcpy(loaded, sum, 32);
+                hit = 1;
+            }
             free(buf);
         }
     }

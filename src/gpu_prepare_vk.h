@@ -38,6 +38,8 @@ static void *prepare_worker(void *unused) {
     /* nice applies to this thread on Linux. Leave the game responsive. */
     int priority = nice(5);
     (void)priority;
+#elif defined(_WIN32)
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 #endif
     pthread_mutex_lock(&prepare_mu);
     int i = 0;

@@ -22,11 +22,13 @@ static void check_cache(const char *name) {
     _putenv_s("CBANG_CACHE", "");
     _putenv_s("CBANG_STAGE_CACHE", "");
     cb_stage_open(".", CB_SPV, gpu, sizeof gpu);
+    assert(!cb_pipe_cache_enabled());
     miss();                          /* No private directory outside a bundle. */
     assert(cb_win_data(name) == 0);
     const char *root = cb_win_appdir();
     cb_stage_open(".", CB_SPV, gpu, sizeof gpu);
     miss();
+    assert(cb_pipe_cache_enabled());
     cb_pipe_cache_write(payload, sizeof payload);
     cb_stage_close();
 
@@ -44,6 +46,7 @@ static void check_cache(const char *name) {
     unsigned char buf[4096];
     assert(_read(fd, buf, sizeof buf) == bytes);
     _close(fd);
+    assert(cb_pipe_cache_enabled());
     cb_pipe_cache_write(payload, sizeof payload);
     fd = cb_game_open(root, file, &bytes);
     unsigned char check[4096];
