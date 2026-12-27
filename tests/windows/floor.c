@@ -11,6 +11,24 @@
  * CBANG_TEST_CLIPBOARD=1 overwrites this desktop's clipboard.
  * CBANG_TEST_AUDIO=1 tries the actual audio output with silence. */
 #include <assert.h>
+#include <SDL.h>
+static int hold_upload, uploading, canvas_width;
+static uint8_t canvas_pixels[64 * 16 * 4];
+static int SDLCALL upload(SDL_Texture *t, const SDL_Rect *r, const void *p, int pitch) {
+    if (__atomic_load_n(&hold_upload, __ATOMIC_ACQUIRE)) {
+        /* A slow driver upload must not block the game's next frame. */
+        uint8_t first = *(const uint8_t *)p;
+        __atomic_store_n(&uploading, 1, __ATOMIC_RELEASE);
+        Uint32 start = SDL_GetTicks();
+        while (__atomic_load_n(&hold_upload, __ATOMIC_ACQUIRE)) {
+            assert(SDL_GetTicks() - start < 2000);
+            SDL_Delay(1);
+        }
+        assert(*(const uint8_t *)p == first);
+    }
+    return SDL_UpdateTexture(t, r, p, pitch);
+}
+#define SDL_UpdateTexture upload
 const char *cb_bundle(void) { return "Window test"; }
 #include "../../src/floor.c"
 
@@ -70,7 +88,11 @@ void gpu_shutdown(void) {}
 void gpu_restart(void) {}
 void gpu_tick_end(int patient) { (void)patient; }
 uint64_t gpu_frame_count(void) { return 0; }
-const uint8_t *gpu_capture(int *w, int *h, int wait_ms) { (void)w; (void)h; (void)wait_ms; return NULL; }
+const uint8_t *gpu_capture(int *w, int *h, int wait_ms) {
+    (void)wait_ms; *w = canvas_width; *h = 16;
+    memset(canvas_pixels, *w, sizeof canvas_pixels);
+    return canvas_pixels;
+}
 void gpu_window_size(int w, int h) { (void)w; (void)h; }
 void gpu_picture_size(int canvas, int w, int h, int *pw, int *ph) { (void)canvas; *pw = w; *ph = h; }
 int gpu_window_attach(int kind, void *instance, void *hwnd, int hidden) {
@@ -214,6 +236,20 @@ static void *game(void *arg) {
         int before = __atomic_load_n(&shown, __ATOMIC_ACQUIRE);
         assert(!floor_wait_vblank(100) || floor_refresh_ms() > 0);
         assert(__atomic_load_n(&shown, __ATOMIC_ACQUIRE) - before < 3);
+        for (int gpu = 0; gpu < 2; gpu++) {
+            before = __atomic_load_n(&shown, __ATOMIC_ACQUIRE);
+            floor_show_gpu(gpu);
+            canvas_width = 32;
+            __atomic_store_n(&uploading, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&hold_upload, 1, __ATOMIC_RELEASE);
+            floor_publish();
+            WAIT(__atomic_load_n(&uploading, __ATOMIC_ACQUIRE));
+            if (gpu) canvas_width = 64;
+            else f_clear(&c, 0x332211);
+            floor_publish();
+            __atomic_store_n(&hold_upload, 0, __ATOMIC_RELEASE);
+            WAIT(__atomic_load_n(&shown, __ATOMIC_ACQUIRE) >= before + 2);
+        }
     }
     int w = __atomic_load_n(&win_pw, __ATOMIC_RELAXED), h = __atomic_load_n(&win_ph, __ATOMIC_RELAXED);
     printf("window %dx%d, desktop %dx%d, refresh %.3f ms\n", w, h, f_screen_width(&c), f_screen_height(&c), floor_refresh_ms());

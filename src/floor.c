@@ -177,6 +177,12 @@ static uint32_t *shown_fb;              /* the frame handed over: pixel buffer .
 static uint8_t *shown_gpu;              /* ... or GPU canvas */
 static int shown_gw, shown_gh, shown_is_gpu;
 static size_t shown_gpu_cap;
+#ifdef _WIN32
+static int copy_pending;               /* a fresh frame, as distinct from a redraw of an existing texture */
+static uint32_t *upload_fb;
+static uint8_t *upload_gpu;
+static size_t upload_gpu_cap;
+#endif
 static int shown_kind;                  /* 1 while the picture on the window is the GPU's; read by the window thread */
 static int win_pw, win_ph;              /* the window in real pixels, kept by the window thread */
 static uint64_t pictures;               /* of the presents: a boot picture, or one the program drew; not the empty window */
@@ -1745,6 +1751,7 @@ int floor_init(RunOpts *o, const char *title) {
     shown_fb = calloc((size_t)fbw * (size_t)fbh, sizeof *shown_fb);
     if (!shown_fb) return -1;
 #ifdef _WIN32
+    if (!direct && !(upload_fb = malloc((size_t)fbw * fbh * sizeof *upload_fb))) return -1;
     /* A copying renderer may have recreated the window. */
     if (SDL_GetWindowWMInfo(win, &wm) && wm.subsystem == SDL_SYSWM_WINDOWS) {
         window_number = HandleToLong(wm.info.win.window);
@@ -3065,12 +3072,18 @@ void floor_publish(void) {
             shown_gh = gh;
             shown_is_gpu = 1;
         }
+#ifdef _WIN32
+        else { pthread_mutex_unlock(&shown_mu); return; }
+#endif
     } else {
         memcpy(shown_fb, fb, (size_t)fbw * (size_t)fbh * sizeof *fb);
         shown_is_gpu = 0;
     }
     shown_boot = 0;
     int was_dirty = shown_dirty;
+#ifdef _WIN32
+    copy_pending = 1;
+#endif
     shown_dirty = 1;
     pthread_mutex_unlock(&shown_mu);
     if (!was_dirty) floor_wake();
@@ -3244,6 +3257,24 @@ static void boot_render(void) {
     SDL_RenderCopy(ren, t, &src, NULL);
 }
 
+static inline void upload_picture(int canvas, int w, int h, const uint8_t *rgba, const uint32_t *pixels) {
+    if (canvas) {
+        if (!tex_gpu || w != tex_gpu_w || h != tex_gpu_h) {
+            if (tex_gpu) SDL_DestroyTexture(tex_gpu);
+            tex_gpu = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, w, h);
+            tex_gpu_w = w;
+            tex_gpu_h = h;
+        }
+        if (tex_gpu) { SDL_UpdateTexture(tex_gpu, NULL, rgba, w * 4); cur_tex = tex_gpu; }
+#ifdef _WIN32
+        else cur_tex = tex;
+#endif
+    } else {
+        SDL_UpdateTexture(tex, NULL, pixels, fbw * (int)sizeof *pixels);
+        cur_tex = tex;
+    }
+}
+
 /* The window thread's wait. SDL's wakes itself through the X server for every event it finds while waiting, so that
  * each key makes it go round twice. */
 static int wait_event(SDL_Event *ev, int ms) {
@@ -3363,22 +3394,31 @@ void floor_window_loop(int *quit) {
 
         pthread_mutex_lock(&shown_mu);
         int dirty = shown_dirty, is_boot = shown_boot;
-        if (dirty && !is_boot) {
-            if (shown_is_gpu) {
-                if (!tex_gpu || shown_gw != tex_gpu_w || shown_gh != tex_gpu_h) {
-                    if (tex_gpu) SDL_DestroyTexture(tex_gpu);
-                    tex_gpu = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, shown_gw, shown_gh);
-                    tex_gpu_w = shown_gw;
-                    tex_gpu_h = shown_gh;
-                }
-                if (tex_gpu) { SDL_UpdateTexture(tex_gpu, NULL, shown_gpu, shown_gw * 4); cur_tex = tex_gpu; }
-            } else {
-                SDL_UpdateTexture(tex, NULL, shown_fb, fbw * (int)sizeof *shown_fb);
-                cur_tex = tex;
-            }
+#ifdef _WIN32
+        /* Even a texture upload can wait on the display driver. Trade
+         * buffers with the game and drop its lock before touching SDL. */
+        int fresh = copy_pending, canvas = shown_is_gpu, w = shown_gw, h = shown_gh;
+        if (fresh && canvas) {
+            uint8_t *p = upload_gpu;
+            size_t n = upload_gpu_cap;
+            upload_gpu = shown_gpu;
+            upload_gpu_cap = shown_gpu_cap;
+            shown_gpu = p;
+            shown_gpu_cap = n;
+        } else if (fresh) {
+            uint32_t *p = upload_fb;
+            upload_fb = shown_fb;
+            shown_fb = p;
         }
+        copy_pending = 0;
+#else
+        if (dirty && !is_boot) upload_picture(shown_is_gpu, shown_gw, shown_gh, shown_gpu, shown_fb);
+#endif
         shown_dirty = 0;
         pthread_mutex_unlock(&shown_mu);
+#ifdef _WIN32
+        if (fresh) upload_picture(canvas, w, h, upload_gpu, upload_fb);
+#endif
 
         int presented = 0;
 #if defined(CB_DISPLAYLINK) || defined(_WIN32)
@@ -3511,6 +3551,12 @@ void floor_shutdown(void) {
         if (metal_view) SDL_Metal_DestroyView(metal_view);
         if (win) SDL_DestroyWindow(win);
         SDL_Quit();
+#ifdef _WIN32
+        free(upload_fb);
+        free(upload_gpu);
+        free(shown_fb);
+        free(shown_gpu);
+#endif
     }
 #endif
     free(fb);
