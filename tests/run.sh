@@ -2276,7 +2276,8 @@ start "$d" && {
         "$CB" shot "$d" "$d/s.ppm" >/dev/null
         has "a 3D texture: the front slice" "$(pixel "$d/s.ppm" 8 8)" "255 0 0"
         has "a 3D texture: the back slice" "$(pixel "$d/s.ppm" 24 8)" "0 0 255"
-        has "a 3D texture: blended between slices" "$(pixel "$d/s.ppm" 40 8)" "128 0 128"
+        # Halfway gives 127.5 in each channel. Vulkan drivers round either way.
+        has "a 3D texture: blended between slices" "$(pixel "$d/s.ppm" 40 8)" "12[78] 0 12[78]"
         has "a 3D texture of bytes, filled whole" "$(pixel "$d/s.ppm" 8 24)" "170 0 0"
         has "a 3D texture of floats" "$(pixel "$d/s.ppm" 24 24)" "128 255 0"
     else
@@ -2397,7 +2398,12 @@ start "$d" && {
         "$CB" shot "$d" "$d/s.ppm" >/dev/null
         has "a frame that does not clear keeps what was painted: the first square" "$(pixel "$d/s.ppm" 8 8)" "51 255 0"
         has "the second" "$(pixel "$d/s.ppm" 24 8)" "64 255 255"
-        has "the last two" "$(pixel "$d/s.ppm" 40 56) $(pixel "$d/s.ppm" 56 56)" "229 255 0 *242 255 255"
+        # The red of square 14 is 0.9, or 229.5 in the captured bytes.
+        case "$(pixel "$d/s.ppm" 40 56)" in
+            "229 255 0"|"230 255 0") ok ;;
+            *) bad "the next to last square" "$(pixel "$d/s.ppm" 40 56)" ;;
+        esac
+        has "the last square" "$(pixel "$d/s.ppm" 56 56)" "242 255 255"
     else
         echo "    (no GPU: painting checks skipped)"
     fi
