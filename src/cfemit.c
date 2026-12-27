@@ -604,7 +604,7 @@ char *cf_memory(CUnit *unit, const CEmit *opt) {
 /* ---------- the summary ---------- */
 /* One line for each type, variable and function of the program that this file
  * knows, tabs between the fields. A type is written as a signature:
- *   v b i1..i16 u1..u16 f2..f16 c<sig> L      void, bool, numbers, complex, va_list
+ *   v b i1..i16 u1..u16 b2 f1..f16 c<sig> L   void, bool, numbers, complex, va_list
  *   *<sig>  [N]<sig>  V<bytes>:<sig>          pointer, array, vector
  *   (<ret>|<params>)                          function
  *   e<bytes>{key}  {key}  S<bytes>:<align>{name}      enum, struct or union, one of a system header

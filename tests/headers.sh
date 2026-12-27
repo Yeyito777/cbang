@@ -853,4 +853,18 @@ C
 141 32
 255 32" "$(cat "$d/out")"
 fi
+# The two-byte __bf16 has its own signature, distinct from bool both
+# alone and before another field.
+if printf '__bf16 v;\n' | ${CBANG_CC:-cc} -x c -fsyntax-only - >/dev/null 2>&1; then
+    clear
+    echo '__bf16 weight, weights[1]; struct Sample { __bf16 value; char tag; } sample;' > "$src/sample.c"
+    start --allow unsafe --paused
+    # Ten more need twenty bytes, more than the sixteen in reserve.
+    echo '_Bool weight; __bf16 weights[11]; struct Sample { _Bool value; char tag; } sample;' > "$src/sample.c"
+    if out=$("$CB" apply "$d" --quick 2>&1); then echo 'changed __bf16 to bool'; exit 1; fi
+    has "$out" 'Sample.value cannot change from __bf16 to bool'
+    has "$out" "global 'weight' cannot change from __bf16 to bool"
+    has "$out" "global 'weights' cannot change"
+    stop
+fi
 echo 'C headers passed'
