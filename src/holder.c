@@ -3190,7 +3190,10 @@ static int prepare_code(const char *dir, CompileResult *res) {
         char *argv[] = { (char *)self_path(), "--cbang", "compile", (char *)dir, NULL };
         pid_t pid;
         if (!posix_spawn(&pid, self_path(), NULL, NULL, argv, environ)) {
-            while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) { }
+            int status = 0;
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) { }
+            /* It already retried alone and reported the failure. */
+            if (WIFEXITED(status) && WEXITSTATUS(status) == CB_CC_KILLED) return 1;
             cached = !cb_compile_cached(dir, res);
         }
 #endif

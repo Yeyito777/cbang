@@ -1517,7 +1517,11 @@ or `CBANG_LIGHT=1` takes precedence. To prebuild a light test, set
 
 `CBANG_JOBS=N` sets the parallelism of a build and the number of groups
 to try even for a small ordinary build. By default a light build uses up
-to half the logical CPUs, rounded up. Builds sharing a cache also share
+to half the logical CPUs, rounded up. On Linux, unless `CBANG_JOBS` is set,
+the compiler also estimates how many pieces fit in the available memory,
+including a cgroup v2 limit. This changes only how many run at once.
+A compiler killed by SIGKILL gets one more try alone.
+Builds sharing a cache also share
 a limit of one compiler per logical CPU for generated C, up to 64.
 Set `CBANG_TOTAL_JOBS=N` alike for all those builds to choose another limit.
 Turning off the cache disables the shared limit.
