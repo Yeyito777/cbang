@@ -3162,6 +3162,7 @@ echo
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ] || exit 1
 also() { "$@" || { FAIL=$((FAIL + 1)); echo "FAIL: $*"; }; }
+also env CBANG="$CB" sh tests/crc.sh
 export CBANG="$CB"
 also sh tests/features.sh
 for each in cfiles headers modules bytes tables references wakes light incremental bare; do also sh "tests/$each.sh"; done
