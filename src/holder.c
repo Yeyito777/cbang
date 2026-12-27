@@ -13,6 +13,13 @@
 #include "winspawn.h"
 #else
 #include <dirent.h>
+#ifdef __linux__
+#include <sys/vfs.h>
+#include <linux/magic.h>
+#ifndef EXFAT_SUPER_MAGIC
+#define EXFAT_SUPER_MAGIC 0x2011BAB0
+#endif
+#endif
 #include <dlfcn.h>
 #include <poll.h>
 #include <pwd.h>
@@ -981,21 +988,127 @@ static Later *later_first, **later_end = &later_first;
 static size_t later_bytes;
 static int later_left, later_failed, later_running;
 
+#ifndef _WIN32
+static int sync_save(int fd) {
+#ifdef __APPLE__
+    if (!fcntl(fd, F_FULLFSYNC)) return 0;
+    if (errno != ENOTSUP && errno != EINVAL && errno != ENOTTY) return -1;
+#endif
+    return fsync(fd);
+}
+
+enum { WRITE_BATCH = 64 };
+typedef struct Staged { char tmp[2100]; int fd, old; } Staged;
+
+static int stage_file(Staged *s, const char *dir, Later *l) {
+    // A short, exclusive name also fits one exFAT filename entry.
+    snprintf(s->tmp, sizeof s->tmp, "%s/cXXXXXX.tmp", dir);
+    int fd = mkstemps(s->tmp, 4);
+    if (fd < 0) return -1;
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    for (size_t put = 0; put < l->n;) {
+        ssize_t n = write(fd, l->data + put, l->n - put);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { close(fd); unlink(s->tmp); return -1; }
+        put += n;
+    }
+    return fd;
+}
+
+// Stage several files in one directory before asking for a flush. Journaling
+// filesystems can then commit them together. Publish them in request order.
+static int put_batch(Later *first, int count) {
+    Staged files[WRITE_BATCH];
+    char dir[2048];
+    strcpy(dir, first->path);
+    *strrchr(dir, '/') = 0;
+    make_parents(first->path, strlen(prog_dir));
+    int failed = 0;
+    Later *l = first;
+    for (int i = 0; i < count; i++) {
+        if (i) l = l->next;
+        Staged *s = &files[i];
+        s->old = -1;
+        s->fd = stage_file(s, dir, l);
+#ifdef __linux__
+        // Start data writeback for all of them before waiting on the first.
+        if (s->fd >= 0 && count > 1) sync_file_range(s->fd, 0, 0, SYNC_FILE_RANGE_WRITE);
+#endif
+    }
+    l = first;
+    for (int i = 0; i < count; i++) {
+        if (i) l = l->next;
+        Staged *s = &files[i];
+        if (s->fd < 0 || sync_save(s->fd)) { failed = 1; continue; }
+#ifdef __linux__
+        // FAT can free the old cluster chain before the directory points
+        // at the new one. Keep the old inode alive through the directory sync.
+        struct statfs fs;
+        int fat = !fstatfs(s->fd, &fs) && (fs.f_type == MSDOS_SUPER_MAGIC || fs.f_type == EXFAT_SUPER_MAGIC);
+        if (fat) {
+            s->old = open(l->path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+            if (s->old < 0 && errno != ENOENT) { failed = 1; continue; }
+        }
+#endif
+        if (rename(s->tmp, l->path)) { failed = 1; continue; }
+        s->tmp[0] = 0;
+#ifdef __linux__
+        if (fat && sync_save(s->fd)) failed = 1; // FAT writes the directory entry through the inode
+#endif
+    }
+    // Sync the directory and its ancestors: even a lock taken earlier
+    // may have made part of the path for the first time.
+    for (;;) {
+        int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0) failed = 1;
+        else {
+            if (sync_save(fd)) failed = 1;
+            close(fd);
+        }
+        if (strlen(dir) == strlen(prog_dir)) break;
+        *strrchr(dir, '/') = 0;
+    }
+    for (int i = 0; i < count; i++) {
+        Staged *s = &files[i];
+        if (s->old >= 0) close(s->old);
+        if (s->fd < 0) continue;
+        if (close(s->fd)) failed = 1;
+        if (s->tmp[0]) unlink(s->tmp);
+    }
+    return failed ? CB_E_IO : 0;
+}
+#endif
+
 static void *later_main(void *arg) {
     (void)arg;
     pthread_mutex_lock(&later_mu);
     for (;;) {
         while (!later_first) pthread_cond_wait(&later_more, &later_mu);
         Later *l = later_first;
+        int count = 1;
+#ifndef _WIN32
+        size_t prefix = (size_t)(strrchr(l->path, '/') - l->path) + 1;
+        for (Later *p = l->next; p && count < WRITE_BATCH; p = p->next) {
+            if (strncmp(p->path, l->path, prefix) || strchr(p->path + prefix, '/')) break;
+            count++;
+        }
+#endif
         pthread_mutex_unlock(&later_mu);
+#ifdef _WIN32
         int e = put_file(l->path, strlen(prog_dir), l->data, l->n);
+#else
+        int e = put_batch(l, count);
+#endif
         pthread_mutex_lock(&later_mu);
         if (e) later_failed = e;
-        later_first = l->next;
+        for (int i = 0; i < count; i++) {
+            l = later_first;
+            later_first = l->next;
+            later_bytes -= l->n;
+            free(l);
+        }
         if (!later_first) later_end = &later_first;
-        later_bytes -= l->n;
-        free(l);
-        if (!__atomic_sub_fetch(&later_left, 1, __ATOMIC_RELEASE)) pthread_cond_broadcast(&later_none);
+        if (!__atomic_sub_fetch(&later_left, count, __ATOMIC_RELEASE)) pthread_cond_broadcast(&later_none);
     }
     return NULL;
 }
@@ -1018,7 +1131,7 @@ static int write_name(const char *sub, CbSlice name, CbSlice src, int32_t n, cha
     if (cb_bundle() && strcmp(sub, "data")) return CB_E_NOTALLOWED;
     snprintf(path, 2048, "%s/%s", sub, rel);
 #else
-    snprintf(path, 2048, "%s/%s/%s", prog_dir, sub, rel);
+    if (snprintf(path, 2048, "%s/%s/%s", prog_dir, sub, rel) >= 2048) return CB_E_BADNAME;
 #endif
     return 0;
 }
@@ -1043,7 +1156,7 @@ static int h_file_write_later(CbCtx *c, CbSlice name, CbSlice src, int32_t n) {
     if (!later_running && !pthread_create(&t, NULL, later_main, NULL)) { pthread_detach(t); later_running = 1; }
     int runs = later_running, full = later_bytes + (size_t)n > LATER_BYTES;
     pthread_mutex_unlock(&later_mu);
-    if (!runs) return write_under(c, "data", name, src, n);
+    if (!runs) return CB_E_IO;
     if (full) later_settle();
     Later *l = malloc(sizeof *l + (size_t)n);
     if (!l) return CB_E_NOMEM;

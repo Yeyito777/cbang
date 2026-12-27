@@ -92,4 +92,47 @@ writer=$!
 "$cb" "$d/swap" --headless --fps 0 >"$d/log" 2>&1 || true
 rm "$d/going"; wait "$writer"
 grep -q "^whole true" "$d/log" || { echo "a read while the file was replaced was not whole"; cat "$d/log"; exit 1; }
+# A delayed write error can surface only at fsync. Never replace the
+# original on that error, and report directory sync failures too.
+if [ "$(uname -s)" = Linux ]; then
+    mkdir -p "$d/sync/changeable" "$d/sync/data/sub"
+    cat >"$d/sync/changeable/main.cbang" <<'GAME'
+byte got[4];
+void init() { try file_write_later("sub/a", "new", 3); }
+void tick() {
+    int left = file_writes_left() catch (e) {
+        if (e != IoError) { fail e; }
+        try file_read("sub/a", got);
+        print("sync failed", got[0] == 'o', try file_writes_left());
+        quit(); return;
+    }
+    if (left == 0) { quit(); }
+}
+GAME
+    cat >"$d/fail.c" <<'C'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+int fsync(int fd) {
+    struct stat st;
+    if (!fstat(fd, &st) && S_ISDIR(st.st_mode) == (getenv("FAIL_DIR") != NULL)) {
+        errno = ENOSPC;
+        return -1;
+    }
+    return ((int (*)(int))dlsym(RTLD_NEXT, "fsync"))(fd);
+}
+C
+    cc -shared -fPIC -o "$d/fail.so" "$d/fail.c" -ldl
+    asan=$(ldd "$cb" | awk '$1 ~ /^lib(asan|clang_rt\.asan-[^.]+)\.so/ {print $3 ":"}')
+    "$cb" build "$d/sync" >/dev/null
+    printf old >"$d/sync/data/sub/a"
+    LD_PRELOAD="$asan$d/fail.so" "$cb" "$d/sync" --headless --ticks 60 >"$d/log" 2>&1
+    grep -q "^sync failed true 0" "$d/log" || { cat "$d/log"; exit 1; }
+    FAIL_DIR=1 LD_PRELOAD="$asan$d/fail.so" "$cb" "$d/sync" --headless --ticks 60 >"$d/log" 2>&1
+    grep -q "^sync failed false 0" "$d/log" || { cat "$d/log"; exit 1; }
+fi
 echo "files written later passed"
