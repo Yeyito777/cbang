@@ -2276,9 +2276,10 @@ start "$d" && {
         "$CB" shot "$d" "$d/s.ppm" >/dev/null
         has "a 3D texture: the front slice" "$(pixel "$d/s.ppm" 8 8)" "255 0 0"
         has "a 3D texture: the back slice" "$(pixel "$d/s.ppm" 24 8)" "0 0 255"
-        has "a 3D texture: blended between slices" "$(pixel "$d/s.ppm" 40 8)" "128 0 128"
+        # At 0.5 the two nearest RGBA8 values are 127 (NVIDIA) and 128.
+        has "a 3D texture: blended between slices" "$(pixel "$d/s.ppm" 40 8)" "^\(12[78]\) 0 \1$"
         has "a 3D texture of bytes, filled whole" "$(pixel "$d/s.ppm" 8 24)" "170 0 0"
-        has "a 3D texture of floats" "$(pixel "$d/s.ppm" 24 24)" "128 255 0"
+        has "a 3D texture of floats" "$(pixel "$d/s.ppm" 24 24)" "^12[78] 255 0$"
     else
         echo "    (no GPU: 3D texture checks skipped)"
     fi
@@ -2469,7 +2470,7 @@ start "$d" && {
         out=$("$CB" apply "$d" 2>&1)
         "$CB" step "$d" 3 >/dev/null
         "$CB" shot "$d" "$d/c.ppm" >/dev/null
-        has "a new shader file is in use" "$(pixel "$d/c.ppm" 400 300)" "128 0 0"
+        has "a new shader file is in use" "$(pixel "$d/c.ppm" 400 300)" "^12[78] 0 0$"
         has "and was compiled ahead too" "$("$CB" gpu "$d")" "2 changed shader files were compiled ahead"
         # a shader that does not compile is not counted, and changes nothing
         echo "this is not a shader" > "$d/changeable/assets/fill.wgsl"
