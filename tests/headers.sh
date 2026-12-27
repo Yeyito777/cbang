@@ -50,6 +50,24 @@ for speed in 7 8; do
     same "$(cat "$d/out")" "$speed 0"
 done
 
+# A small function may be copied into a caller's file only if it has
+# no use for its own C headers. The caller can know another macro by
+# the same name, or none at all.
+clear
+echo '#define ADD_BIAS(x) ((int)((x) + 1))' > "$src/one.h"
+echo '#define ADD_BIAS(x) ((int)((x) + 2))' > "$src/two.h"
+cat > "$src/main.cbang" <<'C'
+include "one.h";
+void init() { unsafe { print(other(7), (int)ADD_BIAS(7)); } }
+void tick() {}
+C
+cat > "$src/other.cbang" <<'C'
+include "two.h";
+unsafe int other(int x) { return (int)ADD_BIAS(x); }
+C
+"$CB" "$d" --headless --allow unsafe --ticks 1 >"$d/out" 2>"$d/err" || { cat "$d/err"; exit 1; }
+same "9 8" "$(cat "$d/out")"
+
 # An export alone also needs its C translation unit.
 clear
 cat > "$src/main.cbang" <<'C'

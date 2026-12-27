@@ -285,7 +285,10 @@ void cfb_global(CfBuild *b, const char *path, const char *name, const Type *t, i
 }
 
 uint64_t cfb_hash(const CfBuild *b) {
-    uint64_t h = fnv1a(CF_VERSION, strlen(CF_VERSION), b->names);
+    /* Rebuild libraries which could have expanded a macro in another file.
+     * The C layout records of running programs are still compatible. */
+    static const char version[] = CF_VERSION "/local-macros";
+    uint64_t h = fnv1a(version, sizeof version - 1, b->names);
     for (int i = 0; i < b->nsrc; i++) h = fnv1a(&b->src[i].hash, sizeof b->src[i].hash, h);
     return h;
 }

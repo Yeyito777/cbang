@@ -510,6 +510,7 @@ static void emit_call(Expr *e) {
         return;
     }
     if (e->special == SP_MACRO) {
+        names_c = 1;    /* the same macro in a caller's header may mean something else */
         O("%s(", e->name);
         for (int i = 0; i < e->nargs; i++) {
             if (i) O(", ");
