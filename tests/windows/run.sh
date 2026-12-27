@@ -20,6 +20,7 @@ adapt() {
         cuda) sed '/^cc=/,/^# Frustum/d; /^if .*uname -s/,/^fi$/c\
 check_result -1' ;;
         crc) sed '/^# a program.s C files/,$d' ;;
+        minmax) sed '/^# a program.s C files/,$d; s/^for cc in .* clang; do/for cc in "${CBANG_CC:-}"; do/' ;;
         pointers) sed "s/its memory holds pointers/upgrade is unavailable on Windows/" ;;
         gpu-backends) sed '/^    # Resume with/,$d'; echo done ;;
         composition) sed '/^"\$cb" upgrade/,/^pid=$/d; s/^for log in .*/for log in "$d\/log"; do/;s/ and upgrade passed/ passed/' ;;
@@ -50,7 +51,7 @@ features=$(sed -n 's/^for feature in \(.*\); do/\1/p' tests/features.sh)
 extra=$(sed -n 's/^for each in \(.*\); do also sh .*/\1/p' tests/run.sh)
 light=$(sed -n 's/^for each in \(.*\); do also env CBANG_LIGHT=1 .*/\1/p' tests/run.sh)
 [[ -n $features && -n $extra && -n $light ]] || { echo "cannot find tests in run.sh and features.sh"; exit 1; }
-scripts=(core crc)
+scripts=(core crc minmax)
 for name in $features $extra; do
     case "$name" in terminal|upgrade|sound|cfiles|headers|bare|x11|gpu-backlog) continue ;; esac
     scripts+=("$name")

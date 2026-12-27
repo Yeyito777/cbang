@@ -11,7 +11,10 @@ without Vulkan. The target is 64-bit Windows 10 and 11 on x86-64.
 Use GNU make, a host C compiler and MinGW-w64 GCC with POSIX threads.
 On Ubuntu install `build-essential pkg-config gcc-mingw-w64-x86-64-posix
 binutils-mingw-w64-x86-64 curl ca-certificates libvulkan-dev`, plus Rust
-1.87 or newer and Cargo. From the C! root run
+1.87 or newer and Cargo from rustup. GPU builds use its bundled LLD
+for correct thread-local storage when Windows relocates the executable.
+To use a system LLD, set `WIN_LLD` to the absolute path of `ld.lld`.
+From the C! root run
 
 ```sh
 rustup target add x86_64-pc-windows-gnu

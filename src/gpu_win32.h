@@ -24,6 +24,7 @@
     X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceProperties2) X(GetPipelineCacheData) X(GetPhysicalDeviceQueueFamilyProperties) \
     X(GetPhysicalDeviceSurfaceCapabilitiesKHR) X(GetPhysicalDeviceSurfaceFormatsKHR) \
     X(GetPhysicalDeviceSurfacePresentModesKHR) X(GetPhysicalDeviceSurfaceSupportKHR) \
+    X(GetPhysicalDeviceWin32PresentationSupportKHR) \
     X(GetQueryPoolResults) X(GetSwapchainImagesKHR) X(MapMemory) \
     X(QueuePresentKHR) X(QueueSubmit) X(QueueWaitIdle) X(ResetCommandPool) X(ResetFences) X(UnmapMemory) \
     X(UpdateDescriptorSets) X(WaitForFences)
@@ -32,12 +33,37 @@
 VK_COMMANDS(DECLARE)
 #undef DECLARE
 
-static int load_vulkan(void) {
+static const char *load_vulkan(void) {
     HMODULE dll = LoadLibraryExW(L"vulkan-1.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!dll) return 0;
-#define LOAD(name) if (!(vk##name = (PFN_vk##name)(void *)GetProcAddress(dll, "vk" #name))) { FreeLibrary(dll); return 0; }
+    if (!dll) return "Windows could not load the system Vulkan loader (vulkan-1.dll).";
+#define LOAD(name) if (!(vk##name = (PFN_vk##name)(void *)GetProcAddress(dll, "vk" #name))) { \
+        FreeLibrary(dll); return "The system Vulkan loader lacks vk" #name "."; }
     VK_COMMANDS(LOAD)
 #undef LOAD
-    return 1;
+    return NULL;
 }
 #undef VK_COMMANDS
+
+/* Keep the reason for skipping a discrete GPU even when an integrated one
+ * works. Append only whole lines so a UTF-8 device name is never split. */
+static char rejected[768];
+static int reject_adapter(const VkPhysicalDeviceProperties *p, const char *why) {
+    char line[512];
+    int n = snprintf(line, sizeof line, "\n  %s (Vulkan %u.%u). %s", p->deviceName,
+                     VK_API_VERSION_MAJOR(p->apiVersion), VK_API_VERSION_MINOR(p->apiVersion), why);
+    size_t used = strlen(rejected);
+    if (n > 0 && (size_t)n < sizeof line && used + n < sizeof rejected) memcpy(rejected + used, line, n + 1);
+    return 0;
+}
+
+static const char *driver_error(VkResult r) {
+    switch (r) {
+    case VK_ERROR_INCOMPATIBLE_DRIVER: return "No compatible Vulkan driver was found.";
+    case VK_ERROR_OUT_OF_DEVICE_MEMORY: return "Out of graphics memory. Close other games and try again.";
+    case VK_ERROR_OUT_OF_HOST_MEMORY: return "Out of system memory. Close other programs and try again.";
+    case VK_ERROR_DEVICE_LOST: return "The graphics device was lost.";
+    case VK_ERROR_FEATURE_NOT_PRESENT: return "The driver refused a required feature.";
+    case VK_ERROR_EXTENSION_NOT_PRESENT: return "A required Vulkan extension is missing.";
+    default: return "Vulkan initialization failed.";
+    }
+}

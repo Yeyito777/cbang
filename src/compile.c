@@ -797,9 +797,18 @@ again:
 #ifdef _WIN32
     work = cc_directory(bin, me);
     if (!work) { diag(none, "cannot create a compiler directory for %s: check TEMP", bin); return -1; }
+#else
+    /* MinGW records the DLL basename in the export table and the C file
+     * names in its symbols. Put the unique part in a private directory. */
+    if (packaging) {
+        work = mkdtemp(xfmt("%s/.win-XXXXXX", bin));
+        if (!work) { diag(none, "cannot create a compiler directory in %s", bin); return -1; }
+        me = "win";
+    }
 #endif
     char *err_path = xfmt("%s/%s.%s.err", work, res->code_hash, me);
-    char *tmp_lib = xfmt("%s/%s%s.tmp%s", work, res->code_hash, suffix(), me);
+    char *tmp_lib = packaging && work != bin ? xfmt("%s/%s.dll", work, res->code_hash)
+                                            : xfmt("%s/%s%s.tmp%s", work, res->code_hash, suffix(), me);
     char *rt_path = xfmt("%s/rt.h", bin);
     char *head_path = xfmt("%s/%s.%s.h", work, res->code_hash, me);
     const char *target = "-D_WIN32_WINNT=0x0a00 -c", *extra = "";
@@ -810,12 +819,10 @@ again:
                              light ? "-O1" : "-O2", target, extra);
     int nobj = 1, bad = write_file(rt_path, (const char *)cb_rt_h, cb_rt_h_len);
     if (cb_target_windows()) bad |= write_file(xfmt("%s/rt_win.h", bin), (const char *)cb_rt_win_h, strlen((const char *)cb_rt_win_h));
-#ifdef _WIN32
     if (work != bin) {
         bad |= write_file(xfmt("%s/rt.h", work), (const char *)cb_rt_h, cb_rt_h_len);
         bad |= write_file(xfmt("%s/rt_win.h", work), (const char *)cb_rt_win_h, strlen((const char *)cb_rt_win_h));
     }
-#endif
     CcJob *cj = NULL;
     Span head = { 0 };
     if (light) {
@@ -922,7 +929,11 @@ again:
         if (write_file(list, objs.p, objs.n)) { diag(none, "cannot write into %s", bin); bad = 1; }
         else if (cb_target_windows()) {
             CcJob link = { .err = err_path };
-            mingw_args(&link, cc, "-shared -static-libgcc -lm", xfmt("@%s", cc_path(list)), tmp_lib);
+            /* The automatic preferred image base depends on the full output
+             * path. Use the normal DLL base instead. ASLR stays enabled. */
+            const char *flags = packaging ? "-shared -static-libgcc -lm -Wl,--no-insert-timestamp,--disable-auto-image-base"
+                                          : "-shared -static-libgcc -lm";
+            mingw_args(&link, cc, flags, xfmt("@%s", cc_path(list)), tmp_lib);
             bad = run_cc_jobs(&link, 1, 1, work);
         }
 #ifndef _WIN32
@@ -987,15 +998,17 @@ again:
     unlink(head_path);
     unlink(err_path);
     unlink(tmp_lib);
-#ifdef _WIN32
     if (work != bin) {
         unlink(xfmt("%s/rt.h", work));
         unlink(xfmt("%s/rt_win.h", work));
+#ifdef _WIN32
         wchar_t *dir = cb_wpath(work);
         if (dir) RemoveDirectoryW(dir);
         free(dir);
-    }
+#else
+        rmdir(work);
 #endif
+    }
     if (retry_whole && (light || jobs > 1)) {
         if (!light) jobs = 1;
         light = 0;

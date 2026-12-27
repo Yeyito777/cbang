@@ -4,9 +4,11 @@
 #define CBANG_RT_H
 /* gcc 15 looks for loops that compute a CRC and puts a table in their place. Of a loop left from its middle, as
  * C!'s are, it makes one that never ends or falls through into what follows (tests/crc.sh; cfiles.c says it for C files).
- * clang has the same since 22, gets the count of the rounds wrong, and is told by an option (cb_cc_no_crc in cccache.c). */
+ * clang has the same since 22, gets the count of the rounds wrong, and is told by an option (cb_cc_no_crc in cccache.c).
+ * gcc 15 and 16 also hand a function max(x, 0) and min(x, -5) as if x had the other sign, where they know x from the
+ * calls (gcc.gnu.org/PR128092, tests/minmax.sh). */
 #if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 15
-#pragma GCC optimize ("no-optimize-crc")
+#pragma GCC optimize ("no-optimize-crc", "no-ipa-bit-cp")
 #endif
 #include <stdint.h>
 #include <stddef.h>

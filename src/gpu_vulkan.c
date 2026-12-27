@@ -635,28 +635,71 @@ static int has_ext(const VkExtensionProperties *list, uint32_t n, const char *na
     return 0;
 }
 
+#ifdef _WIN32
+static int unavailable(const char *reason) {
+    snprintf(gpu_msg, sizeof gpu_msg, "%s Vulkan 1.3 is required. Install the latest graphics driver from your PC or GPU manufacturer.%s",
+             reason, rejected);
+    return 0;
+}
+
+/* An adapter is usable only after its first canvas has been allocated.
+ * At this point no commands have been submitted and no caches are open. */
+static void discard_adapter(void) {
+    if (active) { free_batch(active); active = NULL; }
+    while (retired) {
+        Res *r = retired;
+        retired = retired->next;
+        release(r);
+    }
+    if (timestamps) vkDestroyQueryPool(dev, timestamps, NULL);
+    timestamps = VK_NULL_HANDLE;
+    vkDestroyDevice(dev, NULL);
+    dev = VK_NULL_HANDLE;
+}
+#define REJECT(why) reject_adapter(&p, why)
+#else
+#define REJECT(why) 0
+#endif
+
 static int open_device(VkPhysicalDevice candidate, int rank) {
     VkPhysicalDeviceProperties p;
     vkGetPhysicalDeviceProperties(candidate, &p);
     int score = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 0 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 1 : 2;
-    if (score != rank || p.apiVersion < VK_API_VERSION_1_3 || p.limits.maxImageDimension2D < MAX_CANVAS
-        || p.limits.maxFramebufferWidth < MAX_CANVAS || p.limits.maxFramebufferHeight < MAX_CANVAS) return 0;
+#ifdef _WIN32
+    if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) score = 3;
+#endif
+    if (score != rank) return 0;
+    if (p.apiVersion < VK_API_VERSION_1_3) return REJECT("The reported Vulkan version is too old.");
+    if (p.limits.maxImageDimension2D < MAX_CANVAS || p.limits.maxFramebufferWidth < MAX_CANVAS ||
+        p.limits.maxFramebufferHeight < MAX_CANVAS) return REJECT("The canvas limit is below 8192 pixels.");
     VkPhysicalDeviceDynamicRenderingFeatures dynamic = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES };
     VkPhysicalDeviceFeatures2 f = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &dynamic };
     vkGetPhysicalDeviceFeatures2(candidate, &f);
-    if (!dynamic.dynamicRendering || !f.features.robustBufferAccess) return 0;
+    if (!dynamic.dynamicRendering || !f.features.robustBufferAccess)
+        return REJECT(!dynamic.dynamicRendering ? "Missing dynamic rendering." : "Missing robust buffer access.");
     VkQueueFamilyProperties qp[64];
     uint32_t n = 64;
     vkGetPhysicalDeviceQueueFamilyProperties(candidate, &n, qp);
     VkQueueFlags both = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
     for (family = 0; family < n; family++) if ((qp[family].queueFlags & both) == both) break;
-    if (family == n) return 0;
+    if (family == n) return REJECT("No combined graphics and compute queue.");
     present_family = family;
+#ifdef _WIN32
+    /* Presentation support can be queried before there is a window. A
+     * compute queue need not be able to present, even on a desktop GPU. */
+    int second = swapchain_ok && qp[family].queueCount > 1 && vkGetPhysicalDeviceWin32PresentationSupportKHR(candidate, family);
+    if (swapchain_ok && !second) {
+        for (uint32_t i = 0; i < n; i++)
+            if (i != family && vkGetPhysicalDeviceWin32PresentationSupportKHR(candidate, i)) { present_family = i; break; }
+    }
+#else
     if (qp[family].queueCount == 1) {
         for (uint32_t i = 0; i < n; i++) if (i != family && (qp[i].queueFlags & both)) { present_family = i; break; }
     }
+    int second = family == present_family && qp[family].queueCount > 1;
+#endif
     float priorities[] = { 1, 1 };
-    int same = family == present_family, second = same && qp[family].queueCount > 1;
+    int same = family == present_family;
     VkDeviceQueueCreateInfo q[] = {
         { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = family, .queueCount = 1 + second, .pQueuePriorities = priorities },
         { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = present_family, .queueCount = 1, .pQueuePriorities = priorities }
@@ -669,7 +712,8 @@ static int open_device(VkPhysicalDevice candidate, int rank) {
     VkDeviceCreateInfo di = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &dynamic,
         .pEnabledFeatures = &f.features, .queueCreateInfoCount = same ? 1 : 2, .pQueueCreateInfos = q,
         .enabledExtensionCount = sw, .ppEnabledExtensionNames = &name };
-    if (vkCreateDevice(candidate, &di, NULL, &dev)) { dev = VK_NULL_HANDLE; return 0; }
+    err = vkCreateDevice(candidate, &di, NULL, &dev);
+    if (err) { dev = VK_NULL_HANDLE; return REJECT(driver_error(err)); }
     if (qp[family].timestampValidBits) {
         timestamp_mask = UINT64_MAX >> (64 - qp[family].timestampValidBits);
         VkQueryPoolCreateInfo info = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
@@ -686,6 +730,31 @@ static int open_device(VkPhysicalDevice candidate, int rank) {
     vkGetDeviceQueue(dev, present_family, second, &present_queue);
     return 1;
 }
+#undef REJECT
+
+#ifdef _WIN32
+static int select_adapter(void) {
+    VkPhysicalDevice gpus[32];
+    uint32_t n = 32;
+    VkResult result = vkEnumeratePhysicalDevices(inst, &n, gpus);
+    /* Even a partial list contains valid handles. */
+    if (result != VK_SUCCESS && result != VK_INCOMPLETE) return unavailable(driver_error(result));
+    if (!n) return unavailable("The Vulkan driver reported no graphics devices.");
+
+    /* Preserve the loader's order within each class. Try software last. */
+    int can_present = swapchain_ok;
+    for (int rank = 0; rank < 4; rank++) {
+        for (uint32_t i = 0; i < n; i++) {
+            if (!open_device(gpus[i], rank)) continue;
+            if (!make_canvas(canvas_w, canvas_h)) { gpu_msg[0] = 0; return 1; }
+            reject_adapter(&props, "Canvas allocation failed. Close other games and try again.");
+            discard_adapter();
+            swapchain_ok = can_present;
+        }
+    }
+    return unavailable("No usable graphics device was found.");
+}
+#endif
 
 /* The outer checksum also covers the exact device and driver. Check
  * Vulkan's own header before handing opaque data back to the driver.
@@ -756,10 +825,8 @@ static int gpu_start(void) {
     if (state) return state == 1 && !lost;
     state = -1;
 #ifdef _WIN32
-    if (!load_vulkan()) {
-        fail(CB_E_NOGPU, "Vulkan 1.3 is unavailable. Install a current graphics driver.");
-        return 0;
-    }
+    const char *problem = load_vulkan();
+    if (problem) return unavailable(problem);
 #endif
     VkExtensionProperties list[128];
     uint32_t n = 128, count = 0;
@@ -779,6 +846,16 @@ static int gpu_start(void) {
     VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "cbang", .apiVersion = VK_API_VERSION_1_3 };
     VkInstanceCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
         .enabledExtensionCount = count, .ppEnabledExtensionNames = extensions };
+#ifdef _WIN32
+    VkResult result = vkCreateInstance(&ci, NULL, &inst);
+    if (result) { inst = VK_NULL_HANDLE; return unavailable(driver_error(result)); }
+    if (!select_adapter()) return 0;
+    open_stage_cache();
+    open_pipeline_cache();
+    state = 1;
+    gpu_prepare_begin();
+    return 1;
+#else
     if (!vkCreateInstance(&ci, NULL, &inst)) {
         VkPhysicalDevice gpus[32];
         n = 32;
@@ -796,6 +873,7 @@ static int gpu_start(void) {
     else inst = VK_NULL_HANDLE;
     fail(CB_E_NOGPU, "Vulkan 1.3 with dynamic rendering and robust buffer access is unavailable");
     return 0;
+#endif
 }
 
 static int32_t g_vendor(CbCtx *c) { (void)c; return gpu_start() ? (int)props.vendorID : 0; }
@@ -2216,6 +2294,15 @@ static void g_stats(Buf *b) {
     buf_printf(b, "GPU: canvas %dx%d, %llu frames drawn, %llu refused as busy, %llu draws, %llu compute steps, %d objects, %lld KB%s\n", canvas_w, canvas_h,
                (unsigned long long)frames_sent, (unsigned long long)frames_refused, (unsigned long long)draws, (unsigned long long)computes, live,
                (long long)(total_bytes / 1024), lost ? ", DEVICE LOST" : "");
+#ifdef _WIN32
+    buf_printf(b, "  adapter: %s, Vulkan %u.%u.%u (vendor %04x, device %04x)\n", props.deviceName,
+               VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion), VK_API_VERSION_PATCH(props.apiVersion),
+               props.vendorID, props.deviceID);
+    if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) buf_puts(b, "  rendering on the CPU\n");
+    if (!swapchain_ok) buf_puts(b, "  no Vulkan swapchain support\n");
+    else if (queue == present_queue) buf_puts(b, "  no separate Windows presentation queue\n");
+    if (*rejected) buf_printf(b, "  skipped adapters:%s\n", rejected);
+#endif
     if (surface_ok) {
         uint64_t shown = __atomic_load_n(&presents, __ATOMIC_RELAXED), skipped = __atomic_load_n(&present_skips, __ATOMIC_RELAXED),
                  errors = __atomic_load_n(&present_errors, __ATOMIC_RELAXED);
