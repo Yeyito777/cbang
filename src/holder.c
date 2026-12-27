@@ -3155,6 +3155,9 @@ static void *game_main(void *arg) {
             double p0 = now_ms();
             floor_publish();
             if (due > 0) stat_add(&st_handover, handover + now_ms() - p0, 2.0);
+        } else if (paused) {
+            /* A manual step has no next tick or doze to collect a late copy. */
+            floor_retry_picture();
         }
         if (due > 0 && !paused && cb_waiting() && wake_ready()) {
             if (o->ticks && tick_no >= o->ticks) break;

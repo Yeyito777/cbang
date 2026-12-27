@@ -203,17 +203,20 @@ C
 ${CC:-cc} -shared -fPIC "$(dirname "$0")/gpu-fences.c" -ldl -o "$d/fences.so"
 ${CC:-cc} "$d/pixel.c" -lX11 -o "$d/pixel"
 asan=$(ldd "$cb" | awk '$1 ~ /^lib(asan|clang_rt\.asan-[^.]+)\.so/ {print $3 ":"}')
-touch "$d/release"
-SDL_VIDEODRIVER=x11 CBANG_PRESENT=copy LIBGL_ALWAYS_SOFTWARE=1 CB_RELEASE="$d/release" \
-    timeout 40 sh -c 'echo $$ >"$1"; shift; exec "$@"' sh "$d/pid" \
-        env LD_PRELOAD="$asan$d/fences.so" "$cb" "$d" --hidden --size 160x120 --scale 1 >"$d/log" 2>&1 &
-pid=$!
-i=0
-until [ "$(shown)" -gt 0 ] 2>/dev/null; do
-    i=$((i+1)); kill -0 "$pid" && [ "$i" -lt 250 ] || fail "no initial picture"
-    sleep .02
-done
-id=$(value wid)
+start_copy() {
+    touch "$d/release"
+    SDL_VIDEODRIVER=x11 CBANG_PRESENT=copy LIBGL_ALWAYS_SOFTWARE=1 CB_RELEASE="$d/release" \
+        timeout 40 sh -c 'echo $$ >"$1"; shift; exec "$@"' sh "$d/pid" \
+            env LD_PRELOAD="$asan$d/fences.so" "$cb" "$d" --hidden --size 160x120 --scale 1 "$@" >"$d/log" 2>&1 &
+    pid=$!
+    i=0
+    until [ "$(shown)" -gt 0 ] 2>/dev/null; do
+        i=$((i+1)); kill -0 "$pid" && [ "$i" -lt 250 ] || fail "no initial picture"
+        sleep .02
+    done
+    id=$(value wid)
+}
+start_copy
 draw() {
     rm -f "$d/release"
     "$cb" key "$d" "KEY_$1" 1 >/dev/null
@@ -278,5 +281,15 @@ fi
 "$d/pixel" "$id" ff8000 120 48 || fail "the pixel buffer did not come back"
 "$d/pixel" "$id" 000000 4 4 || fail "the pixel buffer was stretched"
 "$cb" quit "$d" >/dev/null && wait "$pid" || fail "the program did not exit cleanly"
+pid=
+# A paused program has no tick_wait loop. A late manual step still
+# has to reach the window without stepping it a second time.
+start_copy --paused
+rm -f "$d/release"
+"$cb" key "$d" KEY_R 1 >/dev/null
+"$cb" step "$d" 1 >/dev/null
+[ "$(value drawn)" = 1 ] || fail "step did not draw"
+check ff0000
+"$cb" quit "$d" >/dev/null && wait "$pid" || fail "the paused program did not exit cleanly"
 pid=
 echo "X11: late GPU copies, resized canvases and pointer positions passed"
