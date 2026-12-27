@@ -157,12 +157,13 @@ static void vk_present_shutdown(void) {
 }
 
 int gpu_window_attach(int kind, void *a, void *b, int hidden) {
+    if (surface_ok ||
 #ifdef _WIN32
-    if (kind != 4) return 0;
+        kind != 4 ||
 #else
-    if (kind != 2 && kind != 3) return 0;
+        (kind != 2 && kind != 3) ||
 #endif
-    if (surface_ok || !a || !b || !gpu_start() || !swapchain_ok ||
+        !a || !b || !gpu_start() || !swapchain_ok ||
         !present_queue || present_queue == queue ||
         !wsi_blit_format(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ||
         !wsi_blit_format(VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_FEATURE_BLIT_SRC_BIT)) return 0;
