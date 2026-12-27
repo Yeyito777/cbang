@@ -21,6 +21,7 @@ int floor_init(RunOpts *o, const char *title);
 #include <signal.h>
 void floor_publish(void);
 void floor_wake(void);
+int cb_quitting(void);
 void floor_window_loop(int *quit);
 void floor_displayed(double begun, double at);           /* when the display showed a picture */
 void floor_slide(double later, int steady);              /* seconds by which each refresh is told of later than the last one was, or QUEUE_HOME (queue.h); not steady: none */

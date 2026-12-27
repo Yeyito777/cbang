@@ -45,6 +45,9 @@ static void *prepare_worker(void *unused) {
         Prepared *job = requested;
         requested = NULL;
         if (!job) {
+            /* The holder can still be draining files, sound and a last
+             * closing tick before gpu_shutdown. Stop issuing work now. */
+            if (cb_quitting()) break;
             while (i < nprepared && prepared[i].started) i++;
             if (i == nprepared) break;
             job = &prepared[i++];
@@ -64,7 +67,7 @@ static void *prepare_worker(void *unused) {
         job->ok = ok;
         remaining--;
         pthread_cond_broadcast(&prepare_ready);
-        if (!remaining && !stopping) {
+        if (!remaining && !stopping && !cb_quitting()) {
             pthread_mutex_unlock(&prepare_mu);
             save_pipeline_cache();
             return NULL;
@@ -119,7 +122,10 @@ static int take_prepared(Pipeline *out, const char *source) {
     for (int i = 0; i < nprepared; i++) {
         Prepared *job = &prepared[i];
         if (!job->source || memcmp(&job->desc, &out->desc, sizeof job->desc) || strcmp(job->source, source)) continue;
-        if (!job->started) requested = job;
+        if (!job->started) {
+            if (cb_quitting()) break;
+            requested = job;
+        }
         while (!job->done && !lost) pthread_cond_wait(&prepare_ready, &prepare_mu);
         if (!job->done) break;
         if (job->ok) {
