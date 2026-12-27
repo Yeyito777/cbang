@@ -175,6 +175,33 @@ static char *windows_cc(void) {
     return cc;
 }
 
+/* Even with a long-path-aware manifest a child process cannot always
+ * start in a long current directory. Stage just the compiler's own files
+ * under TEMP then, leaving publication to write_file on the original drive. */
+static const char *cc_directory(const char *bin, const char *me) {
+    char *full = cb_abspath(bin);
+    if (!full) return NULL;
+    int fits = strlen(full) + 64 < MAX_PATH;   /* room for a generated file name */
+    free(full);
+    if (fits) return bin;
+    wchar_t path[MAX_PATH];
+    DWORD n = GetTempPathW(MAX_PATH, path);
+    if (!n || n >= MAX_PATH) return NULL;
+    char *temp = cb_utf8(path);
+    if (!temp) return NULL;
+    char *dir = xfmt("%scbang-%s", temp, me);
+    free(temp);
+    return cb_mkdir(dir) ? NULL : dir;
+}
+
+static int publish_dll(const char *dest, const char *from) {
+    size_t n;
+    char *bytes = read_file(from, &n);
+    int rc = bytes && n ? write_file(dest, bytes, n) : -1;
+    free(bytes);
+    return rc;
+}
+
 typedef struct { HANDLE job; char *cwd; } CcGroup;
 
 static void begin_cc(CcJob *job, CcGroup *group) {
@@ -765,14 +792,25 @@ again:
     /* the compiler's own files are this process's: two builds of one version at once (a start and
      * `cbang build`) each make their own, and the library is moved into place whole */
     const char *me = process_name();
-    char *err_path = xfmt("%s/%s.%s.err", bin, res->code_hash, me);
-    char *tmp_lib = xfmt("%s.tmp%s", res->lib_path, me);
+    const char *work = bin;
+#ifdef _WIN32
+    work = cc_directory(bin, me);
+    if (!work) { diag(none, "cannot create a compiler directory for %s: check TEMP", bin); return -1; }
+#endif
+    char *err_path = xfmt("%s/%s.%s.err", work, res->code_hash, me);
+    char *tmp_lib = xfmt("%s/%s%s.tmp%s", work, res->code_hash, suffix(), me);
     char *rt_path = xfmt("%s/rt.h", bin);
-    char *head_path = xfmt("%s/%s.%s.h", bin, res->code_hash, me);
+    char *head_path = xfmt("%s/%s.%s.h", work, res->code_hash, me);
     const char *flags = xfmt(" -std=gnu11 %s -falign-functions=64 %s -fwrapv -fno-strict-aliasing -fno-math-errno -w -fstack-usage",
                              light ? "-O1" : "-O2", cb_target_windows() ? "-D_WIN32_WINNT=0x0a00 -c" : "-fPIC");
     int nobj = 1, bad = write_file(rt_path, (const char *)cb_rt_h, cb_rt_h_len);
     if (cb_target_windows()) bad |= write_file(xfmt("%s/rt_win.h", bin), (const char *)cb_rt_win_h, strlen((const char *)cb_rt_win_h));
+#ifdef _WIN32
+    if (work != bin) {
+        bad |= write_file(xfmt("%s/rt.h", work), (const char *)cb_rt_h, cb_rt_h_len);
+        bad |= write_file(xfmt("%s/rt_win.h", work), (const char *)cb_rt_win_h, strlen((const char *)cb_rt_win_h));
+    }
+#endif
     CcJob *cj = NULL;
     Span head = { 0 };
     if (light) {
@@ -791,7 +829,8 @@ again:
         if (nobj < 2) nobj = 1;         /* one piece: the whole file is compiled as it is */
         cj = xalloc(sizeof *cj * (size_t)nobj);
         if (nobj == 1) {
-            cj[0].c = c_path;
+            if (work == bin) cj[0].c = c_path;
+            else cj[0].text = (Buf){ .p = c_src, .n = strlen(c_src) };
             head = (Span){ c_src, strlen(c_src) };
         } else {
             for (int k = 0; k < nobj; k++) {
@@ -835,10 +874,10 @@ again:
 #endif
     for (int k = 0; k < nobj; k++) {
         CcJob *u = &cj[k];
-        if (!u->c) u->c = xfmt("%s/%s.%s.u%d.c", bin, res->code_hash, me, k);
-        u->o = xfmt("%s/%s.%s.u%d.o", bin, res->code_hash, me, k);
-        u->su = xfmt("%s/%s.%s.u%d.su", bin, res->code_hash, me, k);
-        u->err = xfmt("%s/%s.%s.u%d.err", bin, res->code_hash, me, k);
+        if (!u->c) u->c = xfmt("%s/%s.%s.u%d.c", work, res->code_hash, me, k);
+        u->o = xfmt("%s/%s.%s.u%d.o", work, res->code_hash, me, k);
+        u->su = xfmt("%s/%s.%s.u%d.su", work, res->code_hash, me, k);
+        u->err = xfmt("%s/%s.%s.u%d.err", work, res->code_hash, me, k);
         if (cb_target_windows()) {
             mingw_args(u, cc, flags, cc_path(u->c), u->o);
             continue;
@@ -855,7 +894,7 @@ again:
     if (bad) diag(none, "cannot write into %s", bin);
     int parallel = jobs;
     if (light && !getenv("CBANG_JOBS") && jobs > 1) parallel = (jobs + 1) / 2;
-    if (!bad) bad = run_cc_jobs(cj, nobj, parallel, bin);
+    if (!bad) bad = run_cc_jobs(cj, nobj, parallel, work);
     if (!bad) {
         Buf objs = { 0 };
         buf_puts(&objs, "");
@@ -871,7 +910,7 @@ again:
         }
         for (int k = 0; k < p->nlinks; k++) buf_printf(&objs, " -l%s", p->links[k]);
         /* in a file: one argument of a command, as sh has them all, is limited to 128 KB on Linux */
-        const char *list = xfmt("%s/%s.%s.objs", bin, res->code_hash, me);
+        const char *list = xfmt("%s/%s.%s.objs", work, res->code_hash, me);
 #ifndef _WIN32
         const char *from_list = xfmt(" '@%s'", list);
 #endif
@@ -879,7 +918,7 @@ again:
         else if (cb_target_windows()) {
             CcJob link = { .err = err_path };
             mingw_args(&link, cc, "-shared -static-libgcc -lm", xfmt("@%s", cc_path(list)), tmp_lib);
-            bad = run_cc_jobs(&link, 1, 1, bin);
+            bad = run_cc_jobs(&link, 1, 1, work);
         }
 #ifndef _WIN32
         else if (cfiles) {
@@ -924,9 +963,13 @@ again:
             diag(none, "this program can need up to %ld KB of stack, more than the %ld KB available: lower a `depth(...)` limit or move large locals into globals or pooled structs",
                  res->stack_bound / 1024, stack_limit(holder_level) / 1024);
             bad = 1;
-        } else if (rename(tmp_lib, res->lib_path)) {
-            diag(none, "cannot write %s", res->lib_path);
-            bad = 1;
+        } else {
+#ifdef _WIN32
+            if (work != bin) bad = publish_dll(res->lib_path, tmp_lib);
+            else
+#endif
+            bad = rename(tmp_lib, res->lib_path);
+            if (bad) diag(none, "cannot write %s", res->lib_path);
         }
     }
     for (int k = 0; k < nobj; k++) {
@@ -939,6 +982,15 @@ again:
     unlink(head_path);
     unlink(err_path);
     unlink(tmp_lib);
+#ifdef _WIN32
+    if (work != bin) {
+        unlink(xfmt("%s/rt.h", work));
+        unlink(xfmt("%s/rt_win.h", work));
+        wchar_t *dir = cb_wpath(work);
+        if (dir) RemoveDirectoryW(dir);
+        free(dir);
+    }
+#endif
     if (retry_whole && (light || jobs > 1)) {
         if (!light) jobs = 1;
         light = 0;

@@ -116,6 +116,14 @@ def check(root, cross, native):
         part.write_bytes(b"long answer() { return 5000000003L; }\r\n")
         out = run(native, app, "--headless", "--ticks", "1")
         assert "result 5000000003" in out, out
+        # CreateProcessW may refuse a directory longer than MAX_PATH even
+        # when the compiler only receives relative file names.
+        far = Path(app, *["x" * 200] * 3)
+        long_src = root / far / "changeable"
+        long_src.mkdir(parents=True)
+        (long_src / "main.cbang").write_text("void init() {} void tick() {}")
+        run(native, "build", far, CBANG_JOBS="1")
+        run(native, "build", far, CBANG_LIGHT="1")
 
     # Refuse a new C file even when the same C! source was already built.
     extra_c = src / "math" / "extra.c"
