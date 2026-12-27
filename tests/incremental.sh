@@ -130,6 +130,38 @@ echo 'migrate Leaf(old, new) { new.extra = try 16 / old.n; }' > "$d/changeable/m
 "$CB" quit "$d" >/dev/null
 wait "$pid"
 
+# When the default groups would run into megabytes, split the work
+# further. Check both the number of pieces and a change to a shared
+# helper: it need not be compiled again in every piece.
+cores=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 0)
+if [ "$cores" -ge 2 ] && [ "$cores" -le 32 ]; then (
+    unset CBANG_JOBS
+    export CBANG_TOTAL_JOBS=2
+    g=$t/big
+    mkdir -p "$g/changeable"
+    cp "$d/changeable/unused.cbang" "$g/changeable/"
+    head -c 524288 /dev/zero | tr '\000' x > "$t/pad"
+    {
+        for i in $(seq $((3 * cores))); do
+            printf 'void f%s(int n) { if (n == 0) { print("' "$i"
+            cat "$t/pad"
+            echo '"); } try shared(n); }'
+        done
+        echo 'void init() {'
+        for i in $(seq $((3 * cores))); do echo "try f$i(1);"; done
+        echo '} void tick() {}'
+    } > "$g/changeable/main.cbang"
+    { printf 'void shared(int n) { if (n == 2) { print("'; head -c 3000 "$t/pad"; echo '"); } }'; } > "$g/changeable/share.cbang"
+    : > "$t/jobs"
+    "$CB" build "$g" >/dev/null
+    [ "$(wc -l < "$t/jobs")" -gt $((cores + 1)) ] || fail 'a small edit still rebuilds a full group'
+    sed 's/n == 2/n == 3/' "$g/changeable/share.cbang" > "$t/new"
+    mv "$t/new" "$g/changeable/share.cbang"
+    : > "$t/jobs"
+    "$CB" build "$g" >/dev/null
+    [ "$(wc -l < "$t/jobs")" -eq 2 ] || fail 'editing a shared helper rebuilt its callers'
+); fi
+
 # No overlap even with different compilations and a four-way split.
 export CBANG_TOTAL_JOBS=1
 for i in 1 2; do

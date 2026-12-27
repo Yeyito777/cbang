@@ -1493,11 +1493,13 @@ be started: the start then loads it at once instead of compiling. Builds of one
 program take turns.
 
 Ordinary builds compile C at `-O2`, in pieces of about 256 KB or more,
-up to one group per logical CPU. Functions from a file stay together where
-they fit. Small functions are copied into the groups that call them for
-inlining. Large programs without C includes give each group just the
-declarations and copies it uses. A small function that would bring many
-more along may be compiled just once. With many files, their paths give
+normally one group per logical CPU where there is enough code. Very large
+programs can use two or three groups per CPU so a small edit rebuilds
+less. Functions from a file stay together where they fit. Small functions
+are copied into the groups that call them for inlining. Large programs
+without C includes give each group just the declarations and copies it
+uses. A helper that would be copied many times or bring many others
+along may be compiled just once. With many files, their paths give
 the initial groups, so a small edit usually leaves unrelated groups in
 the cache. If one group has much more C to compile than others, cbang
 moves files to even out the work, counting the copies they would need.
