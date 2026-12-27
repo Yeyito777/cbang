@@ -405,14 +405,14 @@ static const char *pp_path(const CfBuild *b, const Unit *u) { return xfmt("%s/%s
 
 static const char *gen_path(const CfBuild *b, const Unit *u) { return xfmt("%s/%s.gen.c", b->tmp, hex(fnv1a(u->path, strlen(u->path), FNV_SEED))); }
 static int preprocess(CfBuild *b, Unit *u, int i) {
+    const char *cc = xfmt("%s -E -D__CBANG__=1 -include '%s/cbang_char.h'", cc_name(), b->cache);
     if (u->gen) {
         const char *slash = strrchr(u->path, '/'), *src = gen_path(b, u);
         if (write_file(src, u->gen, strlen(u->gen))) return -1;
-        return sh(xfmt("cd '%s' && %s -E -D__CBANG__=1 -iquote '%.*s' %s -isystem '%s' '%s' -o '%s' 2> '%s/%d.err'", b->dir, cc_name(), slash ? (int)(slash - u->path) : 1, slash ? u->path : ".",
+        return sh(xfmt("cd '%s' && %s -iquote '%.*s' %s -isystem '%s' '%s' -o '%s' 2> '%s/%d.err'", b->dir, cc, slash ? (int)(slash - u->path) : 1, slash ? u->path : ".",
                        u->flags, b->cache, src, pp_path(b, u), b->tmp, i));
     }
-    if (!sh(xfmt("cd '%s' && %s -E -D__CBANG__=1 %s '%s' -o '%s' 2> '%s/%d.err'", b->dir, cc_name(), u->flags, u->path, pp_path(b, u), b->tmp, i))) return 0;
-    return -1;
+    return sh(xfmt("cd '%s' && %s %s '%s' -o '%s' 2> '%s/%d.err'", b->dir, cc, u->flags, u->path, pp_path(b, u), b->tmp, i));
 }
 
 static int write_dep(CfBuild *b, Unit *u, const char *text, size_t n, int i) {
@@ -747,6 +747,17 @@ static int job_names(CfBuild *b, int i) {
     u->pp = 1;
     return write_dep(b, u, text, n, i) || write_file(kept_text(b, u), text, n);
 }
+/* A changed header compiles everything including it again, so leave it
+ * alone when its contents are the same. */
+static int cache_header(const char *path, const char *text, size_t len) {
+    size_t n;
+    char *was = read_file(path, &n);
+    int same = was && n == len && !memcmp(was, text, n);
+    free(was);
+    if (!same && write_file(path, text, len)) { diag(nowhere, "cannot write %s", path); return -1; }
+    return 0;
+}
+
 static int make_cache(CfBuild *b, const char *bin) {
     char root[4096];
     mkdir(bin, 0755);
@@ -755,11 +766,10 @@ static int make_cache(CfBuild *b, const char *bin) {
     mkdir(b->cache, 0755);
     b->tmp = xfmt("%s/.tmp%s", b->cache, process_name());
     if (mkdir(b->tmp, 0700) && errno != EEXIST) { diag(nowhere, "cannot write into %s", b->cache); return -1; }
-    size_t n;           /* for what cfb_add gives; as it was, if it is the same: everything that includes it is compiled again otherwise */
-    char *rt = xfmt("%s/cbang_rt.h", b->cache), *was = read_file(rt, &n);
-    if ((!was || n != cb_rt_h_len || memcmp(was, cb_rt_h, n)) && write_file(rt, (const char *)cb_rt_h, cb_rt_h_len)) { diag(nowhere, "cannot write %s", rt); return -1; }
-    free(was);
-    return 0;
+    /* Ask the preprocessor for each file: c.flags may change char's sign. */
+    static const char probe[] = "#ifdef __CHAR_UNSIGNED__\n#pragma " CF_CHAR "1\n#else\n#pragma " CF_CHAR "0\n#endif\n";
+    if (cache_header(xfmt("%s/cbang_char.h", b->cache), probe, sizeof probe - 1)) return -1;
+    return cache_header(xfmt("%s/cbang_rt.h", b->cache), (const char *)cb_rt_h, cb_rt_h_len);
 }
 int cfb_names(CfBuild *b, const char *bin, int n, const char *const *paths, char **texts, int jobs) {
     if (read_flags(b) || make_cache(b, bin)) return -1;

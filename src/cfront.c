@@ -161,6 +161,7 @@ static void lex(void) {
                 q += 6;
                 while (q < e && *q == ' ') q++;
                 if (!strncmp(q, CF_NEON, sizeof CF_NEON - 1)) u->neon = 1;
+                else if (!strncmp(q, CF_CHAR, sizeof CF_CHAR - 1)) u->unsigned_char = q[sizeof CF_CHAR - 1] == '1';
                 else if (!strncmp(q, "weak ", 5)) {
                     q += 5;
                     while (q < e && *q == ' ') q++;
@@ -450,7 +451,7 @@ static CTy *arith(CTy *a, CTy *b) {
 }
 static int is_unsigned(CTy *t) {
     if (t->kind == K_ENUM) return t->tag && t->tag->ety ? is_unsigned(t->tag->ety) : 1;
-    if (t->kind == K_CHAR) return CHAR_MIN == 0;
+    if (t->kind == K_CHAR) return u->unsigned_char;
     return t->kind == K_BOOL || t->kind == K_UCHAR || t->kind == K_USHORT || t->kind == K_UINT || t->kind == K_ULONG || t->kind == K_ULLONG || t->kind == K_UINT128 || t->kind == K_PTR;
 }
 static int64_t fit(int64_t v, CTy *t) {
@@ -1386,7 +1387,7 @@ static CEx *primary(void) {
         if (k->p[0] == '\'') {
             int n = 0;
             while (s < k->p + k->n - 1) { v = v << 8 | (char_at(&s) & 255); n++; }
-            v = n == 1 ? (int64_t)(char)v : (int64_t)(int)v;
+            v = n == 1 ? fit(v, B(K_CHAR)) : (int64_t)(int)v;
         } else utf8_next(&s, &v);
         P++;
         return num(v, t, t0);
@@ -2742,6 +2743,7 @@ CUnit *cf_parse(const char *path, const char *src, size_t n, void (*done)(CUnit 
     for (size_t i = 0; i < sizeof kws / sizeof *kws; i++) intern(kws[i].s, (int)strlen(kws[i].s))->kw = kws[i].kw;
     for (int i = 0; i <= K_VALIST; i++) ty_basic[i].kind = (uint8_t)i;
     u = NEW(CUnit);
+    u->unsigned_char = CHAR_MIN == 0;
     u->path = path;
     u->src = src;
     u->n = n;

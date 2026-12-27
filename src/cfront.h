@@ -14,6 +14,7 @@ typedef struct CDecl CDecl;
 
 /* ---------- tokens ---------- */
 #define CF_NEON "GCC aarch64 \"arm_neon.h\""
+#define CF_CHAR "cbang unsigned_char "
 enum { CT_EOF, CT_ID, CT_NUM, CT_CHR, CT_STR, CT_P };
 typedef struct {
     const char *p;          /* in the source text; what lies between two tokens is copied as it is */
@@ -195,6 +196,7 @@ typedef struct {
     CPlace *places; int nplaces;    /* in lists for structs that were laid out by hand */
     CSym **syms; int nsyms;         /* all of the file's scope */
     int neon;                       /* GCC's pragma declared the NEON tuples */
+    int unsigned_char;              /* plain char in this translation unit */
     int nerr;
     char err[512];
 } CUnit;

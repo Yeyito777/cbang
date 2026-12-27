@@ -867,4 +867,30 @@ if printf '__bf16 v;\n' | ${CBANG_CC:-cc} -x c -fsyntax-only - >/dev/null 2>&1; 
     has "$out" "global 'weights' cannot change"
     stop
 fi
+# Plain char in C follows the C compiler's flags, including in character
+# constants and array bounds. A C! character is a byte either way.
+clear
+cat > "$src/codes.h" <<'C'
+#define HIGH ((char)255)
+enum { ESC = '\x80' };
+static inline int high(void) { return (char)255; }
+C
+cat > "$src/main.cbang" <<'C'
+include "codes.h";
+void init() { unsafe { print(HIGH, high(), ESC, '\xff'); } }
+void tick() {}
+C
+cat > "$src/codes.c" <<'C'
+int values['\xff' < 0 ? 128 : 8];
+C
+echo '-funsigned-char' > "$src/c.flags"
+start --allow unsafe --paused
+has "$(cat "$d/out")" '255 255 128 255'
+echo '-fsigned-char' > "$src/c.flags"
+if out=$("$CB" apply "$d" --quick 2>&1); then echo 'missed growth of values'; exit 1; fi
+has "$out" "global 'values' cannot change"
+stop
+"$CB" "$d" --headless --allow unsafe --ticks 1 >"$d/out" 2>"$d/err" || { cat "$d/err"; exit 1; }
+has "$(cat "$d/out")" '-1 -1 -128 255'
+
 echo 'C headers passed'
