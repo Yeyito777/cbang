@@ -88,7 +88,7 @@ done
 # Both builds should give one é, one e, and only one ordinary E press.
 if command -v xdotool >/dev/null && command -v setxkbmap >/dev/null; then
     setxkbmap -layout es
-    xdotool windowfocus --sync "$id" key dead_acute e e
+    xdotool windowfocus --sync "$id" keydown dead_acute key e keyup dead_acute key e
     i=0
     until [ "$(value letters)" = "$((233 * 256 + 101))" ]; do
         i=$((i+1)); [ "$i" -lt 100 ] || fail "wrong committed text ($(value letters))"

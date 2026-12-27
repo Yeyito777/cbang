@@ -2508,7 +2508,7 @@ static int mods_of(int k) {
  * 0 where it types nothing. The window system only says so by its own means;
  * elsewhere the second is guessed from the first. */
 #ifdef CB_X11
-static int x_keys, x_press;
+static int x_native, x_press;
 static KeySym x_sym;                    /* SDL forwards the X11 key right before its own event */
 static int x_altgr;                     /* which of SDL's Alt bits are really level switches */
 
@@ -2522,10 +2522,10 @@ static int keysym_char(KeySym k) {
 static void see_x_event(const SDL_Event *ev) {
     if (!ev->syswm.msg || ev->syswm.msg->subsystem != SDL_SYSWM_X11) return;
     const XEvent *x = &ev->syswm.msg->msg.x11.event;
+    x_native = 1;
     x_press = 0;
     x_sym = NoSymbol;
     if ((x->type != KeyPress && x->type != KeyRelease) || !x->xkey.keycode) return;
-    x_keys = 1;
     x_press = x->type == KeyPress;
     XKeyEvent k = x->xkey;
     k.state &= ~(unsigned)(ControlMask | Mod1Mask | Mod4Mask);
@@ -2805,8 +2805,8 @@ static void handle_event(SDL_Event *ev, int *quit) {
 #ifdef CB_X11
         /* SDL2 sends the physical press even when XFilterEvent consumed it,
          * before the X event could be forwarded. Only infer that once we
-         * have actually seen native keys from this driver. */
-        if (key && down && x_keys && !x_press) key->v[8] = 1;
+         * have seen native X events from this driver. */
+        if (key && down && x_native && !x_press) key->v[8] = 1;
         x_press = 0;
 #else
         (void)key;
