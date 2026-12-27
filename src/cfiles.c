@@ -304,10 +304,10 @@ uint64_t cfb_hash(const CfBuild *b) {
 }
 
 /* ---------- many at once ---------- */
-/* Runs job(b, i) for i in [0, n) in processes of their own, `jobs` at a time;
+/* Runs job(b, todo[i]) for i in [0, n) in processes of their own, `jobs` at a time;
  * a process does a few and ends, which gives back what it took. A job that
  * fails says why in tmp/i.err. */
-static int in_parallel(CfBuild *b, int n, int jobs, int (*job)(CfBuild *, int)) {
+static int in_parallel(CfBuild *b, const int *todo, int n, int jobs, int (*job)(CfBuild *, int)) {
     if (n <= 0) return 0;
     int *next = mmap(NULL, sizeof *next, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (next == MAP_FAILED) return -1;
@@ -323,7 +323,7 @@ static int in_parallel(CfBuild *b, int n, int jobs, int (*job)(CfBuild *, int)) 
                 for (int k = 0; k < 12; k++) {
                     int i = __atomic_fetch_add(next, 1, __ATOMIC_RELAXED);
                     if (i >= n) break;
-                    failed |= job(b, i);
+                    failed |= job(b, todo[i]);
                 }
                 _exit(failed ? 1 : 0);
             }
@@ -428,19 +428,18 @@ static uint64_t unit_key(const CfBuild *b, const Unit *u) {
 }
 
 /* Hundreds of files include the same headers: each is looked at once, unless that says no. */
-static int is_still(const char *path, uint64_t want) {
-    static NameMap seen;
-    uint64_t *was = nmap_get(&seen, path);
+static int is_still(NameMap *seen, const char *path, uint64_t want) {
+    uint64_t *was = nmap_get(seen, path);
     if (was && *was == want) return 1;
     struct stat st;
     if (stat(path, &st) || stamp(&st) != want) return 0;
-    if (!was) { was = xalloc(sizeof *was); nmap_put(&seen, xstrdup(path), was); }
+    if (!was) { was = xalloc(sizeof *was); nmap_put(seen, xstrdup(path), was); }
     *was = want;
     return 1;
 }
 
 /* is what the file was made of unchanged? Its hash, or 0 */
-static uint64_t read_dep(const CfBuild *b, const Unit *u) {
+static uint64_t read_dep(const CfBuild *b, const Unit *u, NameMap *seen) {
     char *text = read_file(u->dep, NULL);
     uint64_t pp = 0;
     if (!text) return 0;
@@ -459,7 +458,7 @@ static uint64_t read_dep(const CfBuild *b, const Unit *u) {
             Src *f = nmap_get(&b->by_path, s);
             if (!f || f->hash != want) { pp = 0; break; }
         } else {
-            if (!is_still(s, want)) { pp = 0; break; }
+            if (!is_still(seen, s, want)) { pp = 0; break; }
         }
         s = eol + 1;
     }
@@ -543,7 +542,6 @@ static const char *sum_of(const CfBuild *b, const Unit *u, uint64_t pp) {
 
 static int job_read(CfBuild *b, int i) {
     Unit *u = &b->u[i];
-    if ((u->pp = read_dep(b, u)) && file_exists(sum_of(b, u, u->pp))) return 0;
     int tries = 0;
 again:;
     struct timespec began = clock_of_files();
@@ -631,9 +629,7 @@ static int compile(CfBuild *b, const Unit *u, int i, const char *text, const cha
     return 0;
 }
 
-static int *todo;
-static int job_write(CfBuild *b, int k) {
-    int i = todo[k];
+static int job_write(CfBuild *b, int i) {
     Unit *u = &b->u[i];
     if (!file_exists(pp_path(b, u)) && preprocess(b, u, i)) return 1;
     size_t n;
@@ -911,9 +907,24 @@ int cfb_turn(const char *bin, const char *slot) {
 
 /* What the C! files see of C: each text as the C preprocessor leaves it, kept as long as nothing it was made of changes. */
 static const char *kept_text(const CfBuild *b, const Unit *u) { return xfmt("%s/%s.names", b->cache, hex(unit_key(b, u))); }
+
+/* A fork copies the page tables of the whole compiler. On an edit most
+ * files need only a look at their dependencies. Send only misses to the
+ * workers, and share the lookups of common headers within this pass. */
+static int unread(CfBuild *b, int *todo, int names) {
+    NameMap seen = { 0 };
+    int n = 0;
+    for (int i = 0; i < b->nu; i++) {
+        Unit *u = &b->u[i];
+        uint64_t pp = read_dep(b, u, &seen);
+        if (!pp || !file_exists(names ? kept_text(b, u) : sum_of(b, u, pp))) todo[n++] = i;
+    }
+    nmap_clear(&seen);
+    return n;
+}
+
 static int job_names(CfBuild *b, int i) {
     Unit *u = &b->u[i];
-    if (read_dep(b, u) && file_exists(kept_text(b, u))) return 0;
     if (preprocess(b, u, i)) return 1;
     size_t n;
     char *text = read_file(pp_path(b, u), &n);
@@ -957,7 +968,9 @@ int cfb_names(CfBuild *b, const char *bin, int n, const char *const *paths, char
         if (!(u->flags = flags_of(b, u->path))) u->flags = "-std=gnu11 -I.";
         u->dep = xfmt("%s/%s.dep", b->cache, hex(unit_key(b, u)));
     }
-    int bad = in_parallel(&x, n, jobs, job_names);
+    int *todo = xalloc(sizeof(int) * (size_t)n);
+    int ntodo = unread(&x, todo, 1);
+    int bad = in_parallel(&x, todo, ntodo, jobs, job_names);
     if (bad) say_failures(&x, n);
     for (int i = 0; i < n && !bad; i++) {
         const char *kept = kept_text(b, &x.u[i]);
@@ -981,10 +994,6 @@ static int one_at_a_time(CfBuild *b) {
     int fd = open(xfmt("%s/lock", b->cache), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd >= 0) flock(fd, LOCK_EX);
     return fd;
-}
-static int all_read(CfBuild *b, int n) {
-    for (int i = 0; i < n; i++) { uint64_t pp = read_dep(b, &b->u[i]); if (!pp || !file_exists(sum_of(b, &b->u[i], pp))) return 0; }
-    return 1;
 }
 static void took(const char *what) {
     static double last;
@@ -1015,10 +1024,15 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
     /* read what changed */
     for (int i = 0; i < b->nu; i++) b->u[i].dep = xfmt("%s/%s.dep", b->cache, hex(unit_key(b, &b->u[i])));
     int own = b->nu - b->nextra, lock = -1;
-    if (b->nextra && !all_read(b, own)) lock = one_at_a_time(b);
-    int failed = in_parallel(b, b->nu, jobs, job_read);
+    int *todo = xalloc(sizeof(int) * (size_t)b->nu);
+    int ntodo = unread(b, todo, 0);
+    if (b->nextra && ntodo && todo[0] < own) {
+        lock = one_at_a_time(b);
+        ntodo = unread(b, todo, 0);     /* another build may have done it */
+    }
+    int failed = in_parallel(b, todo, ntodo, jobs, job_read);
     if (failed) { say_failures(b, b->nu); goto out; }
-    took("reading");
+    took(xfmt("reading %d", ntodo));
     b->prog = xalloc(sizeof *b->prog);
     b->prog->cbang = b->cbang;
     b->prog->ncbang = b->ncbang;
@@ -1027,15 +1041,17 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
     b->prog->ours = b->ours;
     b->prog->nours = b->nours;
     for (int i = 0; i < b->nclearing; i++) nmap_put(&b->prog->clears, b->clearing[i], "!");
+    NameMap seen = { 0 };
     for (int i = 0; i < b->nu; i++) {
         Unit *u = &b->u[i];
-        u->pp = read_dep(b, u);
+        u->pp = read_dep(b, u, &seen);
         u->sum = u->pp ? read_file(sum_of(b, u, u->pp), NULL) : NULL;
         if (!u->sum) { diag(nowhere, "%s changed while it was compiled; run this again", u->path); goto out; }
         used(u->dep);
         used(sum_of(b, u, u->pp));
         if (i < own) cl_read(b->prog, u->sum);
     }
+    nmap_clear(&seen);
     for (int i = 0; i < b->nours; i++) {
         LType *t = nmap_get(&b->prog->tmap, b->ours[i].name);
         if (t && t->nf) diag(b->ours[i].loc, "a C file still knows what is in struct %s, which C! has now: they would not agree on it", b->ours[i].name);
@@ -1081,8 +1097,7 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
     took("comparing");
 
     /* compile what is not there yet */
-    todo = xalloc(sizeof(int) * (size_t)(b->nu + 1));
-    int ntodo = 0;
+    ntodo = 0;
     for (int i = 0; i < b->nu; i++) {
         plan_unit(b, &b->u[i]);
         if (b->u[i].need_code || b->u[i].need_mem) todo[ntodo++] = i;
@@ -1098,7 +1113,7 @@ int cfb_build(CfBuild *b, const char *bin, const char *code, const char *from, i
         }
     }
     took("planning");
-    if (in_parallel(b, ntodo, jobs, job_write)) { say_failures(b, b->nu); goto out; }
+    if (in_parallel(b, todo, ntodo, jobs, job_write)) { say_failures(b, b->nu); goto out; }
     took(xfmt("compiling %d", ntodo));
     if (lock >= 0) close(lock);
     lock = -1;
