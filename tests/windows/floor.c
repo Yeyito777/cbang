@@ -30,6 +30,12 @@ static int SDLCALL upload(SDL_Texture *t, const SDL_Rect *r, const void *p, int 
     return SDL_UpdateTexture(t, r, p, pitch);
 }
 #define SDL_UpdateTexture upload
+static int slow_present;
+static void SDLCALL present(SDL_Renderer *r) {
+    if (__atomic_exchange_n(&slow_present, 0, __ATOMIC_ACQUIRE)) SDL_Delay(120);
+    SDL_RenderPresent(r);
+}
+#define SDL_RenderPresent present
 const char *cb_bundle(void) { return "Window test"; }
 #include "../../src/floor.c"
 
@@ -290,6 +296,9 @@ static void *game(void *arg) {
             if (gpu) canvas_width = 64;
             else f_clear(&c, 0x332211);
             floor_publish();
+            /* Force the display holdoff. The second picture must still
+             * reach the window if the game draws nothing more. */
+            __atomic_store_n(&slow_present, 1, __ATOMIC_RELEASE);
             __atomic_store_n(&hold_upload, 0, __ATOMIC_RELEASE);
             WAIT(__atomic_load_n(&shown, __ATOMIC_ACQUIRE) >= before + 2);
         }

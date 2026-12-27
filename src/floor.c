@@ -3459,9 +3459,7 @@ static int wait_event(SDL_Event *ev, int ms) {
 void floor_window_loop(int *quit) {
 #ifdef CB_SDL
     double holdoff = 0, checked = 0, stalled = 0;
-#if !defined(CB_DISPLAYLINK) && !defined(_WIN32)
     int retry = 0;
-#endif
     int have_capture = 0, have_cursor = 1, have_shown = !(SDL_GetWindowFlags(win) & SDL_WINDOW_HIDDEN);
     pthread_t present_thread;
     int presenting = direct && pthread_create(&present_thread, NULL, present_main, quit) == 0;
@@ -3480,7 +3478,9 @@ void floor_window_loop(int *quit) {
             stalled = wall_ms();
         }
 #if defined(CB_DISPLAYLINK) || defined(_WIN32)
-        int got = wait_event(&ev, veiled ? 20 : __atomic_load_n(&event_wait, __ATOMIC_RELAXED));
+        int ms = veiled ? 20 : __atomic_load_n(&event_wait, __ATOMIC_RELAXED);
+        if (retry) ms = (int)fmax(0, fmin(ms, ceil(holdoff - wall_ms())));
+        int got = wait_event(&ev, ms);
 #else
         int resting = !direct && !retry && __atomic_load_n(&copy_rest, __ATOMIC_ACQUIRE);
         int got = direct || resting ? wait_event(&ev, __atomic_load_n(&event_wait, __ATOMIC_RELAXED)) : SDL_PollEvent(&ev);
@@ -3588,15 +3588,13 @@ void floor_window_loop(int *quit) {
 
         int presented = 0;
 #if defined(CB_DISPLAYLINK) || defined(_WIN32)
-        int want = dirty;               /* nothing new, nothing to show */
+        int want = dirty || retry;      /* nothing new, nothing to show */
 #else
         int want = dirty || !resting;   /* presenting is also how we learn the display refreshed */
 #endif
         if (want) {
             double p0 = wall_ms();
-#if !defined(CB_DISPLAYLINK) && !defined(_WIN32)
             retry = visible && p0 < holdoff;    /* even if the program sleeps before we can show this picture */
-#endif
             if (p0 < holdoff || !visible) {
                 pthread_mutex_lock(&stats_mu);
                 skipped_presents++;
