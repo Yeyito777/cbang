@@ -62,7 +62,7 @@ VkResult vkCreateComputePipelines(VkDevice d, VkPipelineCache cache, uint32_t co
 }
 C
 ${CC:-cc} -shared -fPIC "$d/driver.c" -ldl -o "$d/driver.so"
-asan=$(ldd "$cb" | awk '/libasan\.so/ {print $3 ":"}')
+asan=$(ldd "$cb" | awk '$1 ~ /^lib(asan|clang_rt\.asan-[^.]+)\.so/ {print $3 ":"}')
 wait_for() {
     i=0
     until "$@"; do

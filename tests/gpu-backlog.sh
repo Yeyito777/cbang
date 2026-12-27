@@ -48,7 +48,7 @@ GAME
 if grep -q 'no Vulkan' "$d/log"; then echo 'Vulkan backlog test skipped'; exit 0; fi
 ${CC:-cc} -shared -fPIC "$(dirname "$0")/gpu-fences.c" -ldl -o "$d/fences.so"
 # Keep the sanitizer runtime first in the loader's list.
-asan=$(ldd "$cb" | awk '/libasan\.so/ {print $3 ":"}')
+asan=$(ldd "$cb" | awk '$1 ~ /^lib(asan|clang_rt\.asan-[^.]+)\.so/ {print $3 ":"}')
 CB_RELEASE="$d/data/release" LD_PRELOAD="$asan$d/fences.so" \
     "$cb" "$d" --headless --ticks 14500 --fps 7200 >"$d/log" 2>&1 || { cat "$d/log"; exit 1; }
 grep -q 'all uploads arrived' "$d/log" || { cat "$d/log"; exit 1; }

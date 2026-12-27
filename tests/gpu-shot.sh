@@ -24,7 +24,7 @@ void tick() {
 GAME
 ${CC:-cc} -shared -fPIC "$(dirname "$0")/gpu-fences.c" -ldl -o "$d/fences.so"
 # Keep the sanitizer runtime first in the loader's list.
-asan=$(ldd "$cb" | awk '/libasan\.so/ {print $3 ":"}')
+asan=$(ldd "$cb" | awk '$1 ~ /^lib(asan|clang_rt\.asan-[^.]+)\.so/ {print $3 ":"}')
 CB_RELEASE="$d/release" CB_PATIENT="$d/patient" LD_PRELOAD="$asan$d/fences.so" \
     "$cb" "$d" --headless --paused --size 320x200 >"$d/log" 2>&1 &
 pid=$!

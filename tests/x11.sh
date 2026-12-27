@@ -172,7 +172,7 @@ int main(int argc, char **argv) {
 C
 ${CC:-cc} -shared -fPIC "$(dirname "$0")/gpu-fences.c" -ldl -o "$d/fences.so"
 ${CC:-cc} "$d/pixel.c" -lX11 -o "$d/pixel"
-asan=$(ldd "$cb" | awk '/libasan\.so/ {print $3 ":"}')
+asan=$(ldd "$cb" | awk '$1 ~ /^lib(asan|clang_rt\.asan-[^.]+)\.so/ {print $3 ":"}')
 touch "$d/release"
 SDL_VIDEODRIVER=x11 CBANG_PRESENT=copy LIBGL_ALWAYS_SOFTWARE=1 CB_RELEASE="$d/release" \
     timeout 40 sh -c 'echo $$ >"$1"; shift; exec "$@"' sh "$d/pid" \
