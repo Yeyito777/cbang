@@ -1,5 +1,5 @@
 //! Cbang's WGSL front end for the two native graphics devices. See src/gpu_shader.h.
-#![cfg(any(test, target_os = "linux", target_os = "macos"))]
+#![cfg(any(test, target_os = "linux", target_os = "windows", target_os = "macos"))]
 
 use naga::{
     proc::{BoundsCheckPolicies, BoundsCheckPolicy},
@@ -9,7 +9,7 @@ use naga::{
 };
 
 use std::ffi::{c_char, c_int, c_void};
-use std::{panic, ptr, slice, str};
+use std::{cell::Cell, panic, ptr, rc::Rc, slice, str};
 
 // Keep in sync with src/gpu_shader.h.
 const SPV: c_int = 1;
@@ -66,6 +66,26 @@ struct Shader {
     info: ModuleInfo,
 }
 
+// A shader is normally validated and then translated once per stage on
+// the same thread. Keep at most one checked module through the vertex
+// stage. The loader and game have separate slots. Compare the full text
+// because the caller can reuse its source buffer for the next shader.
+thread_local! {
+    static LAST_SHADER: Cell<Option<(Box<str>, Rc<Shader>)>> = const { Cell::new(None) };
+}
+
+fn validated(source: &str, keep: bool) -> Result<Rc<Shader>> {
+    let (text, shader) = match LAST_SHADER.take() {
+        Some((text, shader)) if text.as_ref() == source => (text, shader),
+        _ if keep => (source.into(), Rc::new(parse(source)?)),
+        _ => return parse(source).map(Rc::new),
+    };
+    if keep {
+        LAST_SHADER.set(Some((text, Rc::clone(&shader))));
+    }
+    Ok(shader)
+}
+
 fn parse(source: &str) -> Result<Shader> {
     let module = naga::front::wgsl::parse_str(source).map_err(|e| e.emit_to_string(source))?;
     // Naga's validator indexes a bit set by @location. Reject impossible
@@ -111,7 +131,7 @@ fn bounds() -> BoundsCheckPolicies {
     }
 }
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
 fn spirv(module: &Module, info: &ModuleInfo, points: bool) -> Result<Vec<u32>> {
     use naga::back::spv;
 
@@ -155,7 +175,7 @@ fn spirv(module: &Module, info: &ModuleInfo, points: bool) -> Result<Vec<u32>> {
 // vecNu upper bound it emits for textureLoad with unsigned coordinates.
 // SPIR-V requires the component type to match exactly. Fix just that
 // declaration, keeping the bounds check and all instruction uses intact.
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
 fn unsigned_image_bounds(words: &mut Vec<u32>) {
     use spirv::Op;
     let (mut sint, mut uint) = (0, 0);
@@ -466,7 +486,7 @@ fn translate(source: &str, target: c_int, stage: c_int, out: &mut CbShader) -> R
         COMPUTE => (ShaderStage::Compute, "cs_main"),
         _ => return Err("invalid shader stage".into()),
     };
-    let shader = parse(source)?;
+    let shader = validated(source, kind == ShaderStage::Vertex)?;
     let ep = entry(&shader.module, kind, name)?;
     check_io(&shader.module, ep, out)?;
     let (module, info) = naga::back::pipeline_constants::process_overrides(
@@ -487,7 +507,7 @@ fn translate(source: &str, target: c_int, stage: c_int, out: &mut CbShader) -> R
     }
     let points = stage == POINT_VERTEX;
     match target {
-        #[cfg(any(test, target_os = "linux"))]
+        #[cfg(any(test, target_os = "linux", target_os = "windows"))]
         SPV => {
             resources(&module, &info, SPV, out)?;
             let words = spirv(&module, &info, points)?;
@@ -584,7 +604,7 @@ pub unsafe extern "C" fn cb_shader_validate(
     err: *mut c_char,
     cap: usize,
 ) -> c_int {
-    checked(wgsl, bytes, err, cap, |source| parse(source).map(|_| ()))
+    checked(wgsl, bytes, err, cap, |source| validated(source, true).map(|_| ()))
 }
 
 /// # Safety

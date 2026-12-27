@@ -387,6 +387,7 @@ static const Builtin builtins[] = {
     { "window_is_fullscreen", "b", NULL, "window_is_fullscreen", 0, 37 },
     { "file_lock_at", "bis", NULL, "file_lock_at", 1, 38 },
     { "file_unlock_at", "vi", NULL, "file_unlock_at", 1, 38 },
+    { "gpu_preparing", "i", NULL, "gpu_preparing", 0, 39 },
     { NULL, NULL, NULL }
 };
 
@@ -1375,6 +1376,12 @@ static void warm_forbid(const char *what) {
 static void check_warm(Func *f) {
     if (f->warm_checked) return;
     f->warm_checked = 1;
+    /* Older holders have gpu_backend in live code but not in the
+     * private host that runs an asset recipe. */
+    if (f->warm_backend && P->floor_needed < 39) {
+        P->floor_needed = 39;
+        P->floor_needed_by = "gpu_backend in cbang_prewarm";
+    }
     if (f->warm_forbidden)
         diag(f->loc, "cbang_prewarm cannot use %s (in %s)", f->warm_forbidden, f->name);
     for (int i = 0; i < f->ncallees; i++) check_warm(f->callees[i]);
@@ -1677,6 +1684,8 @@ static Type *check_call(Expr *e, int cov) {
     for (int i = 0; !fn && builtins[i].name; i++) {
         if (strcmp(builtins[i].name, e->name)) continue;
         const Builtin *b = &builtins[i];
+        if (!strcmp(b->name, "tick_wait_fd") && cb_target_windows())
+            diag(e->loc, "tick_wait_fd needs a POSIX file descriptor and is not supported on Windows");
         int np = (int)strlen(b->sig) - 1;
         e->bi = b;
         if (b->host || strstr(b->cfmt, "c->")) context(2);
@@ -1692,10 +1701,11 @@ static Type *check_call(Expr *e, int cov) {
             game_only(e->loc, b->name);
         /* The prewarm entry has a private host. Admit only inline operations,
          * asset reads and pipeline construction, including through helpers. */
+        if (F && !strcmp(b->name, "gpu_backend")) F->warm_backend = 1;
         if (!(b->cfmt && !strstr(b->cfmt, "c->host")) && !(b->host && !strncmp(b->host, "cb_", 3))
             && strcmp(b->name, "asset_read") && strcmp(b->name, "asset_size") && strcmp(b->name, "asset_version")
             && strcmp(b->name, "gpu_shader") && strcmp(b->name, "gpu_pipeline_with") && strcmp(b->name, "gpu_compute")
-            && strcmp(b->name, "gpu_message") && strcmp(b->name, "gpu_free"))
+            && strcmp(b->name, "gpu_backend") && strcmp(b->name, "gpu_message") && strcmp(b->name, "gpu_free"))
             warm_forbid(b->name);
         if (b->level > P->floor_needed) { P->floor_needed = b->level; P->floor_needed_by = b->name; }
         if (b->fallible) need(cov, e->loc, xfmt("%s", b->name));
@@ -3315,15 +3325,16 @@ typedef struct {
 } StackGroup;
 
 static long scc_bound(Program *p, int id, const StackGroup *groups, const int *next) {
-    long self = 0, out = 0;
+    int64_t self = 0, out = 0;
     for (int i = groups[id].first; i >= 0; i = next[i]) {
         Func *f = p->funcs[i];
         /* Some .su reports exclude by-value arguments placed on the
          * caller's stack. In recursion each live frame may require a
          * separate copy, even when the compiler optimized this test case. */
-        long frame = f->frame;
+        int64_t frame = f->frame;
         if (f->recursive) {
-            long args = 0;
+            /* Each struct fits in a long even on Windows, their sum need not. */
+            int64_t args = 0;
             for (int j = 0; j < f->nparams; j++) {
                 Type *t = f->params[j]->type;
                 if (t->kind == TY_STRUCT) args += cb_type_bytes(t);
@@ -3372,7 +3383,8 @@ long cb_stack_bound(Program *p, const char *su_text) {
         line = nl ? nl + 1 : NULL;
     }
     nmap_clear(&by_name);
-    if (!p->nscc) return other;
+    /* A very large frame may already have saturated strtol. Do not add to it. */
+    if (!p->nscc || other >= (long)CB_THREAD_STACK) return other;
     /* Tarjan numbers each group when it finishes, so the groups called
      * from it already have smaller numbers. Visit each function just once. */
     StackGroup *groups = xalloc(sizeof *groups * (size_t)p->nscc);

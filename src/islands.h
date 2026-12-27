@@ -86,14 +86,22 @@ static void *island_main(void *arg) {
     CbCtx *c = &w->c;
     w->used = 0;
     if (reset_memory(m, c, &w->used)) w->error = CB_E_NOMEM;
+#ifdef _WIN32
+    HANDLE timer = tick_timer_new();
+#endif
     w->due = w->start = now_ms();
     while (!w->error && !__atomic_load_n(&w->stop, __ATOMIC_ACQUIRE)) {
         double now = now_ms();
         if (now < w->due) {
             /* Sleep only here, never on the game thread. Check cancellation
              * even at 1 Hz. Drop missed periods instead of building debt. */
+#ifdef _WIN32
+            HANDLE events[1];
+            wait_ms(timer, fmin(5, w->due - now), events, 0);
+#else
             struct timespec ts = { 0, (long)(fmin(5, w->due - now) * 1e6) };
             nanosleep(&ts, NULL);
+#endif
             continue;
         }
         w->due = now;
@@ -104,6 +112,9 @@ static void *island_main(void *arg) {
         w->error = w->tick(c);
         w->due += 1000.0 / w->hz;
     }
+#ifdef _WIN32
+    if (timer) CloseHandle(timer);
+#endif
     release_memory(m, c, &w->used);
     __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);  /* last access, even to the library */
     cb_notify();
@@ -156,7 +167,7 @@ static int h_island_start(CbCtx *c, int32_t id, int (*tick)(CbCtx *), int32_t hz
     pthread_attr_t attr;
     if (pthread_attr_init(&attr)) return CB_E_NOMEM;
     w->tick = tick;
-    int failed = pthread_attr_setstacksize(&attr, CB_THREAD_STACK)
+    int failed = game_stack(&attr)
               || pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED)
               || pthread_create(&thread, &attr, island_main, w);
     pthread_attr_destroy(&attr);

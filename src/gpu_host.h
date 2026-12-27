@@ -16,7 +16,10 @@ int gpu_configure(void) {
     return -1;
 }
 
-static int32_t g_backend(CbCtx *c) { (void)c; return GPU_CODE; }
+int32_t gpu_backend_code(CbCtx *c) { (void)c; return GPU_CODE; }
+#if !defined(CB_NATIVE_GPU) || defined(__APPLE__)
+static int32_t g_preparing(CbCtx *c) { (void)c; return 0; }
+#endif
 
 /* copies the text of the last GPU error into dst; returns its length */
 static int32_t g_message(CbCtx *c, CbSlice dst) {
@@ -44,7 +47,8 @@ static int32_t g_window_height(CbCtx *c) {
 }
 
 void gpu_fill_host(CbHost *h) {
-    h->gpu_backend = g_backend;
+    h->gpu_backend = gpu_backend_code;
+    h->gpu_preparing = g_preparing;
     h->gpu_vendor = g_vendor;
     h->gpu_frame_us = g_frame_us;
     h->gpu_ok = g_ok;

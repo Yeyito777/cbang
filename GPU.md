@@ -8,6 +8,7 @@ canvas, draw calls, compute passes, readbacks, live swaps and recovery hooks.
 | Platform | Default native graphics and compute | Additional compute |
 | --- | --- | --- |
 | macOS | Metal, with WGSL translated to Metal Shading Language | |
+| Windows x64 | Vulkan, with WGSL translated to SPIR-V | |
 | Linux with AMD or Intel | Vulkan, with WGSL translated to SPIR-V | |
 | Linux with NVIDIA | Vulkan, with WGSL translated to SPIR-V | CUDA via the driver API, including checked WGSL translated to PTX |
 
@@ -27,10 +28,23 @@ Run `make` with a C compiler. The native drivers also need Rust 1.87 or
 later and Cargo. The first build downloads the crates pinned in
 `native-shader/Cargo.lock`. macOS needs the Apple developer tools.
 Linux needs pkg-config, Vulkan 1.3 headers and loader, and GNU binutils.
-SDL2 adds window support. The Linux driver requires dynamic rendering,
-robust buffer access and a combined graphics and compute queue.
-Direct X11 or Wayland presentation also needs a separate presentation
-queue and compatible surface. SDL can display a copied frame otherwise.
+SDL2 adds window support. On Linux and Windows the GPU must support
+Vulkan 1.3, dynamic rendering, robust buffer access and a combined graphics
+and compute queue. Direct X11, Wayland or Win32 presentation also needs a
+separate presentation queue and a compatible surface. SDL can display
+a copied frame otherwise.
+
+For `make windows` on Linux, install the Vulkan headers (Ubuntu
+`libvulkan-dev`) and run `rustup target add x86_64-pc-windows-gnu`.
+Set `VULKAN_INCLUDE` if the `vulkan` and `vk_video` header directories are
+outside `/usr/include`. The Windows build loads `vulkan-1.dll` from the
+system directory at first use. The graphics driver supplies it. There is
+no SDK to install on the player's PC or loader to ship with the game.
+Without Vulkan, the compiler and pixel-buffer programs still work.
+Windows uses mailbox presentation when available, then FIFO. Both avoid
+tearing. The count of frames handed to the compositor can exceed the
+monitor refresh rate. Screenshots work on Windows. MP4 recording requires
+Media Foundation with H.264 and AAC encoders. CUDA is unavailable.
 
 - `make NATIVE=1` requires the native build. By default, make detects
   its toolchain and Vulkan headers where applicable.
@@ -46,9 +60,21 @@ queue and compatible surface. SDL can display a copied frame otherwise.
 
 ## Reusing WGSL stages
 
-Vulkan builds keep successful validation results and translated stages
-between launches. The driver still creates the device's libraries and
-pipelines. CUDA kernels use their own compiler.
+Linux Vulkan builds keep successful validation results and translated stages
+between launches. A background worker also stores the driver's pipeline
+cache after startup preparation. On clean exit the holder saves changes
+since then. Vulkan keeps this cache in `pipelines@1` (one file, up to 64 MiB plus a checksum).
+The checksum covers the payload and the device and driver identity.
+The driver gets a cache only if its Vulkan header matches the current
+device too. CUDA kernels use their own compiler.
+
+Windows checks and translates the WGSL afresh. Packaged applications
+can keep one pipeline cache in `%LOCALAPPDATA%\<app>\cache\pipelines@1`.
+Windows Data Protection binds the SHA-256 digest to the user and the
+device key. The holder checks the digest and driver header before reuse. A missing
+or incompatible file, or a driver that supplies no data, is a cache miss.
+Windows currently skips disk reuse for development builds and when
+either cache environment variable below has a nonempty value.
 
 Metal builds use the original translator path by default. The adapter
 is untested on macOS. To include it for testing, build with
@@ -113,6 +139,37 @@ reports CPU timings. A tick can skip a draw, for example when `gpu_busy()`
 is true. A headless benchmark can opt into real elapsed work budgets with
 `CBANG_PROFILE_CLOCK=1`. This changes `tick_us()` while preserving virtual
 `time_ms()`. Headless tests normally get zero from `tick_us()`.
+
+### Check Vulkan on Windows and Linux
+
+Run `python3 tests/windows/gpu.py ./cbang` on Linux. To test a packaged
+Windows program without a compiler on the destination PC, prepare it on
+Linux from the repository root.
+
+```sh
+make
+make windows
+make windows WIN_APP=tests/windows/app.c WIN_EXE=build/windows/fixture.exe
+mkdir -p build/windows/gpu
+cp -R tests/windows/gpu/changeable build/windows/gpu/
+./cbang build-windows build/windows/gpu
+cp build/windows/fixture.exe build/windows/gpu/
+```
+
+Take `tests/windows/gpu.py` and the `gpu` directory, `cbang.exe` and
+`SDL2.dll` from `build/windows` to Windows. From their common
+directory run `python gpu.py cbang.exe --bundle gpu --direct`.
+Alternatively, from Linux with Wine use
+`python3 tests/windows/gpu.py build/windows/cbang.exe --bundle build/windows/gpu --wine wine64`.
+
+The test starts a private copy, checks compute readback and every pixel of
+two canvas sizes, then reports the frame hashes and GPU timestamp samples
+after warm-up. Use `--direct` on a GPU with two queues to require fresh
+presentations of both pictures. Omit it for a single queue. Use
+`--headless` for a comparison without the window system. Divide `totalUs`
+by `timed` for mean GPU time in microseconds when timestamps are available.
+The test steps frames one at a time and waits for completion. Measure
+real play separately with `cbang perf` and `cbang gpu`.
 
 ## CUDA in C!
 

@@ -840,20 +840,38 @@ and copy the latest one with `cuda_read_ints` or `cuda_read_floats`.
 diagnostic, and `cuda_free` retires a kernel or buffer. See the
 [operation table and example](GPU.md#cuda-in-c) for the call signatures.
 
-On Metal, an optional `void cbang_prewarm()` can build shaders made from
-several assets or specialized at runtime. On an asset swap the loader calls
-it with fresh default globals and empty pools. In this entry only,
+An optional `void cbang_prewarm()` can build shaders made from several
+assets or specialized at runtime. The holder calls it on Vulkan at startup
+and on Metal before an asset swap, with fresh default globals and empty
+pools. All assets count as new at startup. In this entry only,
 `asset_version(name)` is zero for unchanged assets. Read the incoming
 snapshot with `asset_read` and `asset_size` and call the same `gpu_shader`,
 `gpu_pipeline_with` and `gpu_compute` helpers that the game uses. Diagnostics
 (`print`, `gpu_message`) and `gpu_free` are allowed. Other devices,
-parallel work and tick phases are unavailable.
+parallel work and tick phases are unavailable. From floor 39 a recipe
+can also call `gpu_backend()` to select the same variants as live code.
 
 The entry is a hint and may be skipped. Its handles are private, its
 memory is discarded and a failure leaves ordinary shader construction
 available. Up to 256 shader and 256 pipeline requests are accepted per
 entry. A tick can reuse a prepared pipeline once when all source bytes
 and the layout match. `cbang gpu DIR` reports the reuse count.
+
+On Vulkan, the holder records the recipes before `init`, discards the
+private memory and builds them in order on up to sixteen background threads
+once the device is open. Printed messages from this private run are
+discarded. An ordinary pipeline call waits for an exact build in progress
+or promotes the matching queued build. The default reserves one logical
+CPU for the game. Software Vulkan on four or fewer logical CPUs uses one
+worker. `CBANG_GPU_JOBS=1` through `16` overrides
+the worker count, and `0` disables startup preparation.
+
+From floor 39, `gpu_preparing()` returns the number of Vulkan startup
+builds queued or in progress. Call `gpu_ok()` first to open the device.
+A loading screen can keep drawing until the count reaches zero. The query
+never waits for a compiler and returns zero on other backends. A finished
+recipe is a hint, so still handle ordinary pipeline creation errors.
+
 With older Metal holders, `apply` runs the entry over all assets to
 include generated WGSL under `.cbang/prewarm/` in the swap snapshot only.
 The first apply establishes the source hashes for matching live layouts

@@ -10,7 +10,21 @@
 #include <pthread.h>
 #include <signal.h>
 #include <errno.h>
+#ifdef _WIN32
+#define COBJMACROS
+#include <windows.h>
+#undef MOD_SHIFT
+#undef MOD_ALT
+#include <bcrypt.h>
+#ifdef CB_SDL
+#include <commctrl.h>
+#include <dxgi.h>
+#include <dwmapi.h>
+#endif
+#include "winfs.h"
+#else
 #include <sys/random.h>          /* getentropy */
+#endif
 #ifdef CB_SDL
 #include <SDL.h>
 #include <SDL_syswm.h>
@@ -69,6 +83,30 @@ static int64_t mono_ns(void) {
     return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
 
+#ifdef _WIN32
+/* The driver or clipboard can be blocked in SendMessage on this very
+ * thread. Keep servicing sent messages until it is out. At process exit
+ * a desktop service that never comes back can be left behind. */
+int floor_win_wait(void *thread, uint32_t timeout) {
+    HANDLE th = thread;
+    ULONGLONG start = GetTickCount64();
+    while (th) {
+        ULONGLONG elapsed = GetTickCount64() - start;
+        DWORD remaining = timeout == INFINITE ? INFINITE : elapsed < timeout ? timeout - (DWORD)elapsed : 0;
+        DWORD rc = MsgWaitForMultipleObjectsEx(1, &th, remaining, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE);
+        if (rc == WAIT_TIMEOUT) return 0;
+        if (rc != WAIT_OBJECT_0 + 1) break;
+        MSG msg;
+        PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+    }
+    return 1;
+}
+
+void floor_win_join(pthread_t thread, uint32_t timeout) {
+    if (floor_win_wait(pthread_gethandle(thread), timeout)) pthread_join(thread, NULL);
+    else pthread_detach(thread);
+}
+#endif
 
 #ifdef CB_SDL
 static SDL_Window *win;
@@ -96,6 +134,9 @@ static void watch_wheel(void);
 #ifdef CB_DRMLINK
 static void start_drm_link(void);
 #endif
+#ifdef _WIN32
+static void start_dxgi_link(HWND hwnd);
+#endif
 #ifdef __APPLE__
 static void start_display_link(void);
 static void stop_display_link(void);
@@ -106,7 +147,7 @@ static void stop_display_link(void);
 static int vsync_on;
 #ifndef __APPLE__
 static int copy_rest;                   /* the SDL renderer need not present just to hear the refresh */
-static int link_on;                     /* a thread of its own hears the display's refreshes (Linux); presenting then never paces */
+static int link_on;                     /* a thread of its own hears the display's refreshes; presenting then never paces */
 #endif
 #endif
 
@@ -142,6 +183,12 @@ static uint32_t *shown_fb;              /* the frame handed over: pixel buffer .
 static uint8_t *shown_gpu;              /* ... or GPU canvas */
 static int shown_gw, shown_gh, shown_is_gpu;
 static size_t shown_gpu_cap;
+#ifdef _WIN32
+static int copy_pending;               /* a fresh frame, as distinct from a redraw of an existing texture */
+static uint32_t *upload_fb;
+static uint8_t *upload_gpu;
+static size_t upload_gpu_cap;
+#endif
 static int shown_kind;                  /* 1 while the picture on the window is the GPU's; read by the window thread */
 static int win_pw, win_ph;              /* the window in real pixels, kept by the window thread */
 static uint64_t pictures;               /* of the presents: a boot picture, or one the program drew; not the empty window */
@@ -701,7 +748,11 @@ void floor_audio_stats(Buf *b) {
 
 /* writes the last few seconds that were pushed as a 16-bit WAV */
 int floor_audio_wav(const char *path) {
+#ifdef _WIN32
+    FILE *f = cb_fopen(path, "wb");
+#else
     FILE *f = fopen(path, "wb");
+#endif
     if (!f || !au_keep) { if (f) fclose(f); return -1; }
     uint64_t n = au_pushed < AU_KEEP ? au_pushed : AU_KEEP, first = au_pushed - n;
     uint32_t bytes = (uint32_t)n * 4, u32;
@@ -990,6 +1041,9 @@ enum { ASK_SIZE = 1, ASK_MOVE = 2, ASK_FIXED = 4, ASK_MIN = 8, ASK_CLASS = 16, A
 typedef struct { int what, w, h, x, y, fixed, min_w, min_h, step_w, step_h, option, clear, fullscreen; int32_t area[4]; char instance[64], kind[64]; } Asks;
 static Asks asks;                       /* guarded by title_mu; `what` says which the window thread has yet to do */
 static int want_shown = 1;
+#if defined(CB_SDL) && defined(_WIN32)
+static int want_raise;
+#endif
 static int in_fullscreen;               /* last reported by the window thread */
 static int seen = 1;                    /* whether any of the window can be seen, as far as the window system says */
 
@@ -1112,7 +1166,7 @@ void floor_ask_again(int i, const char *text) {
     if (option) f_option_is_alt(NULL, 1);
 }
 
-/* the number other programs know the window by (X11, macOS); 0 if there is none */
+/* the number other programs know the window by (X11, macOS, Windows); 0 if there is none */
 static int32_t window_number;
 static int32_t f_window_id(CbCtx *c) { (void)c; return window_number; }
 
@@ -1282,11 +1336,28 @@ static int ppm_number(const unsigned char *d, size_t n, size_t *at) {
     return digits && (*at >= n || !(d[*at] >= '0' && d[*at] <= '9')) ? (int)v : -1;
 }
 
+static char *boot_path(const char *dir) {
+#ifdef _WIN32
+    if (cb_bundle()) {
+        CompileResult res = { 0 };
+        char id[17];
+        if (cb_load_bundle(dir, &res, id)) return NULL;
+        Manifest *m = cb_manifest_load(dir, id);
+        const Asset *a = cb_manifest_find(m, "boot.ppm");
+        char *path = a && strspn(a->hash, "0123456789abcdef") == 32 ? xfmt("%s/binary/assets/%s", dir, a->hash) : NULL;
+        cb_manifest_free(m);
+        return path;
+    }
+#endif
+    return xfmt("%s/changeable/assets/boot.ppm", dir);
+}
+
 static void boot_load(const char *dir) {
-    char *path = xfmt("%s/changeable/assets/boot.ppm", dir);
+    char *path = boot_path(dir);
+    if (!path) return;
     size_t n = 0;
     unsigned char *d = (unsigned char *)read_file(path, &n);
-    if (!d) return;
+    if (!d) { free(path); return; }
     size_t at = 2;
     int w = -1, h = -1, max = -1;
     if (n > 2 && d[0] == 'P' && d[1] == '6') {
@@ -1297,9 +1368,11 @@ static void boot_load(const char *dir) {
     at++;                               /* the one whitespace character before the pixels */
     if (w < 1 || h < 1 || w > 8192 || h > 8192 || max != 255 || at > n || n - at < (size_t)w * (size_t)h * 3) {
         fprintf(stderr, "cbang: %s is not a binary 8-bit PPM (P6, 255) of at most 8192x8192; the window stays black until the first frame\n", path);
+        free(path);
         free(d);
         return;
     }
+    free(path);
     boot_px = malloc((size_t)w * (size_t)h * sizeof *boot_px);
     if (boot_px) {
         const unsigned char *p = d + at;
@@ -1349,7 +1422,11 @@ static void f_local_time(CbCtx *c, CbSlice dst) {
     time_t now = time(NULL);
     struct tm t;
     memset(&t, 0, sizeof t);
+#ifdef _WIN32
+    if (localtime_s(&t, &now)) memset(&t, 0, sizeof t);
+#else
     if (!localtime_r(&now, &t)) memset(&t, 0, sizeof t);
+#endif
     int32_t v[6] = { t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec };
     int32_t *out = dst.p;
     for (uint32_t i = 0; i < dst.n && i < 6; i++) out[i] = v[i];
@@ -1367,6 +1444,12 @@ static int64_t f_utc_ms(CbCtx *c) {
 static int f_random_bytes(CbCtx *c, CbSlice dst) {
     uint8_t *p = dst.p;
     c->budget -= dst.n / 64 + 20;
+#ifdef _WIN32
+    if (dst.n && BCryptGenRandom(NULL, p, dst.n, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) {
+        memset(p, 0, dst.n);
+        return CB_E_IO;
+    }
+#else
     for (uint32_t at = 0; at < dst.n; ) {
         size_t n = dst.n - at < 256 ? dst.n - at : 256;     /* what getentropy gives at once */
         if (getentropy(p + at, n)) {
@@ -1375,6 +1458,7 @@ static int f_random_bytes(CbCtx *c, CbSlice dst) {
         }
         at += (uint32_t)n;
     }
+#endif
     return 0;
 }
 
@@ -1502,6 +1586,41 @@ static void step_forward(int focus) {
 
 #ifdef CB_SDL
 static void window_asks(const Asks *a);
+#ifdef _WIN32
+/* A bundle has a default size, which can be larger than the desktop. Keep
+ * the title bar and all of the picture in the work area, in real pixels. */
+static void fit_window(void) {
+    int w, h, t, l, b, r;
+    SDL_Rect work;
+    SDL_GetWindowSize(win, &w, &h);
+    if (SDL_GetDisplayUsableBounds(SDL_GetWindowDisplayIndex(win), &work) ||
+        SDL_GetWindowBordersSize(win, &t, &l, &b, &r) || w < 1 || h < 1) return;
+    /* SDL centers the client on the whole display, including the taskbar.
+     * The frame may need moving even when it needn't shrink. */
+    int x, y;
+    SDL_GetWindowPosition(win, &x, &y);
+    if (x - l >= work.x && y - t >= work.y && x + w + r <= work.x + work.w && y + h + b <= work.y + work.h) return;
+    double scale = fmin((double)(work.w - l - r) / w, (double)(work.h - t - b) / h);
+    if (scale <= 0) return;
+    if (scale < 1) {
+        w = (int)(scale * w);
+        h = (int)(scale * h);
+        SDL_SetWindowSize(win, w, h);
+    }
+    SDL_SetWindowPosition(win, work.x + l + (work.w - w - l - r) / 2, work.y + t + (work.h - h - t - b) / 2);
+}
+#endif
+
+#ifdef _WIN32
+/* Signing out, shutting down or restarting for an update never closes the
+ * window: Windows ends the process once this message is answered. */
+static LRESULT CALLBACK win_session(HWND hwnd, UINT msg, WPARAM ending, LPARAM data, UINT_PTR id, DWORD_PTR ref) {
+    (void)ref;
+    if (msg == WM_NCDESTROY) RemoveWindowSubclass(hwnd, win_session, id);
+    if (msg == WM_ENDSESSION && ending) { cb_session_end(); return 0; }
+    return DefSubclassProc(hwnd, msg, ending, data);
+}
+#endif
 
 static void open_window(int hidden) {
     if (!hidden) SDL_ShowWindow(win);
@@ -1542,8 +1661,17 @@ int floor_init(RunOpts *o, const char *title) {
     if (!rng) rng = 1;
 #ifdef CB_SDL
     SDL_SetMainReady();
+#ifdef _WIN32
+    SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
+    SDL_SetHint(SDL_HINT_WINDOWS_DPI_SCALING, "0");   /* use real pixels even across monitors with different scale factors */
+    SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_MODE_WARP, "0");
+    SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SCALING, "0"); /* raw counts even with the copying renderer */
+    SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1");
+    if (cb_bundle()) title = cb_bundle();
+#else
     const char *comma = o->class ? strchr(o->class, ',') : NULL, *class = comma ? comma + 1 : o->class;
     if (class) setenv("SDL_VIDEO_X11_WMCLASS", class, 1), setenv("SDL_VIDEO_WAYLAND_WMCLASS", class, 1);
+#endif
     if (o->bare) {                      /* what a game asks of the desktop, and an ordinary window does not */
         SDL_SetHint("SDL_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR", "0");
         SDL_SetHint("SDL_VIDEO_ALLOW_SCREENSAVER", "1");
@@ -1580,10 +1708,15 @@ int floor_init(RunOpts *o, const char *title) {
 #endif
     win = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, fbw * fbscale, fbh * fbscale, flags | SDL_WINDOW_HIDDEN);
     if (!win) { fprintf(stderr, "cbang: SDL: %s\n", SDL_GetError()); return -1; }
+#ifndef _WIN32
     if (class) unsetenv("SDL_VIDEO_X11_WMCLASS"), unsetenv("SDL_VIDEO_WAYLAND_WMCLASS");        /* not for the programs it starts */
+#endif
     SDL_SysWMinfo wm;
     SDL_VERSION(&wm.version);
     int have_wm = SDL_GetWindowWMInfo(win, &wm) == SDL_TRUE, x11 = 0;
+#ifdef _WIN32
+    if (cb_bundle()) fit_window();
+#endif
 #ifdef CB_X11
     if (have_wm && wm.subsystem == SDL_SYSWM_X11) {
         x11 = 1;
@@ -1612,6 +1745,9 @@ int floor_init(RunOpts *o, const char *title) {
     }
 #else
     if (want_direct && have_wm) {
+#ifdef _WIN32
+        if (wm.subsystem == SDL_SYSWM_WINDOWS) direct = gpu_window_attach(4, wm.info.win.hinstance, wm.info.win.window, hidden);
+#endif
 #if defined(SDL_VIDEO_DRIVER_X11)
         if (wm.subsystem == SDL_SYSWM_X11) {
             void *d = wm.info.x11.display;
@@ -1635,7 +1771,7 @@ int floor_init(RunOpts *o, const char *title) {
     }
 #endif
     if (!direct) {
-#ifdef CB_DISPLAYLINK
+#if defined(CB_DISPLAYLINK) || defined(_WIN32)
         /* presenting must return at once, so the main thread stays in the event loop */
         ren = SDL_CreateRenderer(win, -1, 0);
 #else
@@ -1666,6 +1802,16 @@ int floor_init(RunOpts *o, const char *title) {
 #endif
     shown_fb = calloc((size_t)fbw * (size_t)fbh, sizeof *shown_fb);
     if (!shown_fb) return -1;
+#ifdef _WIN32
+    if (!direct && !(upload_fb = malloc((size_t)fbw * fbh * sizeof *upload_fb))) return -1;
+    /* A copying renderer may have recreated the window. */
+    if (SDL_GetWindowWMInfo(win, &wm) && wm.subsystem == SDL_SYSWM_WINDOWS) {
+        window_number = HandleToLong(wm.info.win.window);
+        desk_start(3, HandleToULong(wm.info.win.window));
+        SetWindowSubclass(wm.info.win.window, win_session, 2, 0);
+        if (want_pacing) start_dxgi_link(wm.info.win.window);
+    }
+#endif
 #ifdef __APPLE__
     if (nswindow) {
         CFNotificationCenterAddObserver(CFNotificationCenterGetLocalCenter(), &win, on_occlusion, CFSTR("NSWindowDidChangeOcclusionStateNotification"), NULL,
@@ -2015,6 +2161,159 @@ static void stop_drm_link(void) {
 }
 #endif
 
+#ifdef _WIN32
+/* DXGI can wait for a particular monitor, independently of drawing or
+ * presenting anything to it. Everything that may wait on the driver stays
+ * on this thread. The window thread tells it which monitor to follow. */
+static pthread_t dxgi_thread;
+static HWND dxgi_window;
+static HMONITOR dxgi_want;
+static int dxgi_stop, dxgi_rest;
+
+static IDXGIOutput *dxgi_output(HMONITOR monitor) {
+    IDXGIFactory1 *factory;
+    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory))) return NULL;
+    IDXGIOutput *match = NULL;
+    IDXGIAdapter1 *adapter;
+    for (UINT i = 0; !match && SUCCEEDED(IDXGIFactory1_EnumAdapters1(factory, i, &adapter)); i++) {
+        IDXGIOutput *out;
+        for (UINT j = 0; SUCCEEDED(IDXGIAdapter1_EnumOutputs(adapter, j, &out)); j++) {
+            DXGI_OUTPUT_DESC desc;
+            if (SUCCEEDED(IDXGIOutput_GetDesc(out, &desc)) && desc.Monitor == monitor) { match = out; break; }
+            IDXGIOutput_Release(out);
+        }
+        IDXGIAdapter1_Release(adapter);
+    }
+    IDXGIFactory1_Release(factory);
+    return match;
+}
+
+/* EnumDisplaySettings rounds 59.94 Hz to 59. Use the target's ratio when
+ * available, including on monitors DWM gives no timing information for. */
+static uint32_t dxgi_period(HMONITOR monitor, int *primary) {
+    MONITORINFOEXW info = { .cbSize = sizeof info };
+    if (!GetMonitorInfoW(monitor, (MONITORINFO *)&info)) return 0;
+    *primary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
+    UINT32 np, nm;
+    uint32_t us = 0;
+    if (!GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm)) {
+        DISPLAYCONFIG_PATH_INFO *paths = calloc(np, sizeof *paths);
+        DISPLAYCONFIG_MODE_INFO *modes = calloc(nm, sizeof *modes);
+        if (paths && modes && !QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths, &nm, modes, NULL)) {
+            for (UINT32 i = 0; i < np; i++) {
+                DISPLAYCONFIG_PATH_SOURCE_INFO s = paths[i].sourceInfo;
+                DISPLAYCONFIG_SOURCE_DEVICE_NAME src = { .header = { DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof src, s.adapterId, s.id } };
+                if (DisplayConfigGetDeviceInfo(&src.header) || wcscmp(src.viewGdiDeviceName, info.szDevice)) continue;
+                DISPLAYCONFIG_RATIONAL hz = paths[i].targetInfo.refreshRate;
+                double period = hz.Numerator ? 1e6 * hz.Denominator / hz.Numerator : 0;
+                if (period >= 1000 && period <= 100000) us = (uint32_t)llround(period);
+                break;
+            }
+        }
+        free(paths);
+        free(modes);
+    }
+    DEVMODEW mode = { .dmSize = sizeof mode };
+    if (!us && EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency >= 10)
+        us = (1000000u + mode.dmDisplayFrequency / 2) / mode.dmDisplayFrequency;
+    return us;
+}
+
+/* DWM's time stamp belongs to the desktop, not the individual window.
+ * Use it on the primary display only, on the same clock as the game.
+ * Where there is none use the return from WaitForVBlank, as for SDL. */
+static int64_t dxgi_stamp(int64_t frequency, uint32_t *us) {
+    DWM_TIMING_INFO t = { .cbSize = sizeof t };
+    if (FAILED(DwmGetCompositionTimingInfo(NULL, &t)) || !t.qpcVBlank) return 0;
+    int64_t period = (int64_t)t.qpcRefreshPeriod;
+    if (period < frequency / 1000 || period > frequency / 10) return 0;
+    /* On a mixed-adapter desktop even the primary can have a different
+     * rate from DWM. Never drive a 60 Hz output with a 64 Hz clock. */
+    uint32_t dwm_us = (uint32_t)llround((double)period * 1e6 / frequency);
+    if (*us && abs((int)*us - (int)dwm_us) > (int)*us / 50) return 0;
+    LARGE_INTEGER qpc;
+    QueryPerformanceCounter(&qpc);
+    int64_t now = mono_ns(), delta = qpc.QuadPart - (int64_t)t.qpcVBlank;
+    if (delta < -period || delta > 2 * period) return 0;
+    if (!*us) *us = dwm_us;
+    /* The stamp can refer to an adjacent refresh. */
+    delta -= llround((double)delta / period) * period;
+    return now - (int64_t)((double)delta * 1e9 / frequency);
+}
+
+static void *dxgi_main(void *arg) {
+    (void)arg;
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    HMONITOR current = NULL;
+    IDXGIOutput *out = NULL;
+    int primary = 0, n = 0;
+    int64_t last = 0;
+    uint32_t us = 0;
+    for (;;) {
+        pthread_mutex_lock(&vb_mu);
+        while (dxgi_rest && !dxgi_stop) { last = 0; pthread_cond_wait(&vb_cv, &vb_mu); }
+        int stop = dxgi_stop;
+        pthread_mutex_unlock(&vb_mu);
+        if (stop) break;
+        HMONITOR want = __atomic_load_n(&dxgi_want, __ATOMIC_RELAXED);
+        if (current != want || !out || n >= 120) {
+            n = 0;
+            us = dxgi_period(want, &primary);
+            if (current != want || !out) {
+                if (out) IDXGIOutput_Release(out);
+                out = dxgi_output(current = want);
+                last = 0;
+            }
+        }
+        HRESULT result = out ? IDXGIOutput_WaitForVBlank(out) : E_FAIL;
+        if (__atomic_load_n(&dxgi_stop, __ATOMIC_RELAXED)) break;
+        int ok = SUCCEEDED(result);
+        int64_t at = ok && primary ? dxgi_stamp(frequency.QuadPart, &us) : 0;
+        int64_t now = mono_ns();
+        if (!at) at = now;
+        /* Remote desktops and virtual outputs may return at once. Leave
+         * pacing to the clock instead of spinning or making the game run fast. */
+        if (!ok || !us || (last && at - last < (int64_t)us * 250)) {
+            if (out) IDXGIOutput_Release(out);
+            out = NULL;
+            __atomic_store_n(&display_us, 0, __ATOMIC_RELAXED);
+            if (result == E_NOTIMPL) break;
+            struct timespec until;
+            clock_gettime(CLOCK_REALTIME, &until);
+            until.tv_sec++;
+            pthread_mutex_lock(&vb_mu);
+            if (!dxgi_stop && !dxgi_rest) pthread_cond_timedwait(&vb_cv, &vb_mu, &until);
+            pthread_mutex_unlock(&vb_mu);
+            continue;
+        }
+        if (!last && !n) { last = at; continue; }    /* check one interval before offering refreshes */
+        n++;
+        __atomic_store_n(&display_us, us, __ATOMIC_RELAXED);
+        int64_t passed = (at - last + us * 500) / (us * 1000);
+        vblank_signal(last && passed > 0 && passed < 1000 ? (int)passed : 1, at, now);
+        last = at;
+    }
+    if (out) IDXGIOutput_Release(out);
+    return NULL;
+}
+
+static void start_dxgi_link(HWND hwnd) {
+    dxgi_window = hwnd;
+    dxgi_want = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    link_on = pthread_create(&dxgi_thread, NULL, dxgi_main, NULL) == 0;
+}
+
+static void stop_dxgi_link(void) {
+    if (!link_on) return;
+    pthread_mutex_lock(&vb_mu);
+    __atomic_store_n(&dxgi_stop, 1, __ATOMIC_RELAXED);
+    pthread_cond_broadcast(&vb_cv);
+    pthread_mutex_unlock(&vb_mu);
+    floor_win_join(dxgi_thread, 1000);
+}
+#endif
+
 #endif
 
 /* When the display last refreshed, in ms by the clock, for a program that has not listened for a while; 0 if nobody
@@ -2058,6 +2357,12 @@ void floor_doze(int on) {
 void floor_link_rest(int on) {
 #ifdef CB_SDL
     if (headless) return;
+#ifdef _WIN32
+    pthread_mutex_lock(&vb_mu);
+    dxgi_rest = on;
+    pthread_cond_broadcast(&vb_cv);
+    pthread_mutex_unlock(&vb_mu);
+#endif
 #ifdef CB_DISPLAYLINK
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -2083,6 +2388,12 @@ void floor_link_rest(int on) {
 
 #ifdef CB_SDL
 static void update_display_period(void) {
+#ifdef _WIN32
+    if (link_on) {
+        __atomic_store_n(&dxgi_want, MonitorFromWindow(dxgi_window, MONITOR_DEFAULTTONEAREST), __ATOMIC_RELAXED);
+        return;
+    }
+#endif
 #ifdef CB_DRMLINK
     if (link_on) {      /* the link's thread keeps the period itself; tell it which display the window is on */
         SDL_Rect r;
@@ -2157,6 +2468,11 @@ static void update_window_pixels(void) {
     int full = (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN) != 0;
     changed |= __atomic_exchange_n(&in_fullscreen, full, __ATOMIC_RELAXED) != full;
     if (ww > 0 && w > 0) __atomic_store_n(&window_scale, (int32_t)((int64_t)w * 1000 / ww), __ATOMIC_RELAXED);
+#ifdef _WIN32
+    /* The virtual screen includes displays to the left of or above the primary. */
+    __atomic_store_n(&screen_w, GetSystemMetrics(SM_CXVIRTUALSCREEN), __ATOMIC_RELAXED);
+    __atomic_store_n(&screen_h, GetSystemMetrics(SM_CYVIRTUALSCREEN), __ATOMIC_RELAXED);
+#else
     int right = 0, bottom = 0;
     for (int i = 0; i < SDL_GetNumVideoDisplays(); i++) {
         SDL_Rect r;
@@ -2167,6 +2483,7 @@ static void update_window_pixels(void) {
     int32_t scale = __atomic_load_n(&window_scale, __ATOMIC_RELAXED);
     __atomic_store_n(&screen_w, (int32_t)((int64_t)right * scale / 1000), __ATOMIC_RELAXED);
     __atomic_store_n(&screen_h, (int32_t)((int64_t)bottom * scale / 1000), __ATOMIC_RELAXED);
+#endif
     gpu_window_size(w, h);
     if (changed) cb_notify();
 }
@@ -2255,6 +2572,26 @@ static int mac_types(SDL_Scancode sc, int mod) {
 static void key_types(const SDL_KeyboardEvent *k, int *plain, int *typed) {
     int sym = k->keysym.sym;
     *plain = sym >= 32 && sym != 127 && sym < 0x110000 ? sym : 0;
+#ifdef _WIN32
+    if (*plain && *plain <= 0xffff) {
+        HKL layout = GetKeyboardLayout(0);
+        SHORT key = VkKeyScanExW((wchar_t)*plain, layout);
+        if (key != -1) {
+            UINT vk = LOBYTE(key), scan = MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, layout);
+            int mods = k->keysym.mod;
+            BYTE state[256] = { 0 };
+            if (mods & KMOD_SHIFT) state[VK_SHIFT] = 0x80;
+            if (mods & KMOD_CAPS) state[VK_CAPITAL] = 1;
+            if (mods & KMOD_RALT) state[VK_CONTROL] = state[VK_MENU] = 0x80; /* AltGr */
+            /* Flag 4 leaves the keyboard's dead-key state to SDL's text input. */
+            WCHAR w[4];
+            int n = ToUnicodeEx(vk, scan, state, w, 4, 4, layout);
+            *typed = n > 0 ? w[0] : 0;
+            if (n >= 2 && IS_SURROGATE_PAIR(w[0], w[1])) *typed = 0x10000 + (w[0] - 0xd800) * 1024 + w[1] - 0xdc00;
+            return;
+        }
+    }
+#endif
 #ifdef __APPLE__
     *typed = mac_types(k->keysym.scancode, k->keysym.mod);
     if (*typed || mac_key(k->keysym.scancode) >= 0) return;
@@ -2376,7 +2713,7 @@ static void show_again(void) {
     pthread_mutex_unlock(&shown_mu);
 }
 
-#if defined(__linux__) && defined(CB_NATIVE_GPU)
+#if (defined(__linux__) || defined(_WIN32)) && defined(CB_NATIVE_GPU)
 /* Refresh the timer even when a paused game keeps the same canvas. */
 void floor_movie_redraw(void) {
     show_again();
@@ -2397,6 +2734,27 @@ static void in_compose(const char *text, int at) {
 
 static void handle_event(SDL_Event *ev, int *quit) {
     if (ev->type == SDL_QUIT) { __atomic_store_n(quit, 1, __ATOMIC_RELAXED); return; }
+#ifdef _WIN32
+    if (ev->type == SDL_CLIPBOARDUPDATE) { cb_notify(); return; }
+    /* On a bundled game Alt+Enter belongs to the window. Consume the key
+     * through release even if Alt comes up first (Enter can submit a form). */
+    static int fullscreen_key;
+    if (ev->type == SDL_WINDOWEVENT && ev->window.event == SDL_WINDOWEVENT_FOCUS_LOST) fullscreen_key = 0;
+    if ((ev->type == SDL_KEYDOWN || ev->type == SDL_KEYUP) && ev->key.keysym.sym == SDLK_RETURN && cb_bundle()) {
+        if (ev->type == SDL_KEYDOWN && !ev->key.repeat) {
+            fullscreen_key = (ev->key.keysym.mod & KMOD_ALT) != 0;
+            if (fullscreen_key) SDL_SetWindowFullscreen(win, SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+        }
+        if (fullscreen_key) {
+            if (ev->type == SDL_KEYUP) fullscreen_key = 0;
+            return;
+        }
+    }
+    if (ev->type == SDL_DISPLAYEVENT || (ev->type == SDL_WINDOWEVENT && ev->window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED)) {
+        update_display_period();
+        update_window_pixels();
+    }
+#endif
     if (ev->type == SDL_WINDOWEVENT && (ev->window.event == SDL_WINDOWEVENT_SIZE_CHANGED || ev->window.event == SDL_WINDOWEVENT_EXPOSED)) {
         update_window_pixels();
         show_again();
@@ -2441,6 +2799,11 @@ static void handle_event(SDL_Event *ev, int *quit) {
         break;
 #endif
     case SDL_MOUSEMOTION: {
+#ifdef _WIN32
+        /* Motion outside capture can be an absolute move to or from another
+         * application. Do not turn that into a look around on refocusing. */
+        if (__atomic_load_n(&want_capture, __ATOMIC_RELAXED) && (!pending.focused || !SDL_GetRelativeMouseMode())) break;
+#endif
         /* the event carries whole buffer pixels; ask for the exact place */
         int wx, wy;
         float lx = (float)ev->motion.x, ly = (float)ev->motion.y;
@@ -2481,6 +2844,10 @@ static void handle_event(SDL_Event *ev, int *quit) {
         else if (ev->window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
             /* key-ups that happen elsewhere never reach us: let everything go */
             pending.focused = 0;
+#ifdef _WIN32
+            pending.dx = pending.dy = 0;
+            pending.ncompose = pending.compose_at = 0;
+#endif
             for (int w = 0; w < 2; w++)
                 for (int k = 0; k < CBK_COUNT; k++)
                     if (pending.held[w][k]) in_key(w, k, 0, 0);
@@ -2582,6 +2949,35 @@ static void show_window(void) {
     SDL_ShowWindow(win);
 }
 
+#ifdef _WIN32
+/* SDL reports a drag when it is over. Windows asks first, in WM_SIZING,
+ * which lets us adjust just the edges being dragged. Rectangles include
+ * the window frame, increments are counted in client pixels. */
+static int stepped(int n, int base, int step) {
+    int count = n > base ? (n - base + step / 2) / step : 0;
+    return base || count ? base + count * step : step;
+}
+
+static LRESULT CALLBACK win_sizing(HWND hwnd, UINT msg, WPARAM edge, LPARAM data, UINT_PTR id, DWORD_PTR ref) {
+    if (msg == WM_NCDESTROY) RemoveWindowSubclass(hwnd, win_sizing, id);
+    if (msg == WM_SIZING) {
+        const Asks *a = (const Asks *)ref;
+        RECT frame, client, *r = (RECT *)data;
+        if (r && GetWindowRect(hwnd, &frame) && GetClientRect(hwnd, &client)) {
+            int bx = frame.right - frame.left - client.right, by = frame.bottom - frame.top - client.bottom;
+            int w = bx + stepped(r->right - r->left - bx, a->min_w, a->step_w);
+            int h = by + stepped(r->bottom - r->top - by, a->min_h, a->step_h);
+            if (edge == WMSZ_LEFT || edge == WMSZ_TOPLEFT || edge == WMSZ_BOTTOMLEFT) r->left = r->right - w;
+            if (edge == WMSZ_RIGHT || edge == WMSZ_TOPRIGHT || edge == WMSZ_BOTTOMRIGHT) r->right = r->left + w;
+            if (edge == WMSZ_TOP || edge == WMSZ_TOPLEFT || edge == WMSZ_TOPRIGHT) r->top = r->bottom - h;
+            if (edge == WMSZ_BOTTOM || edge == WMSZ_BOTTOMLEFT || edge == WMSZ_BOTTOMRIGHT) r->bottom = r->top + h;
+            return TRUE;
+        }
+    }
+    return DefSubclassProc(hwnd, msg, edge, data);
+}
+#endif
+
 static void window_asks(const Asks *all) {
     Asks left = *all, *a = &left;
 #ifdef CB_X11
@@ -2600,6 +2996,11 @@ static void window_asks(const Asks *all) {
     }
     if (a->what & ASK_MIN) SDL_SetWindowMinimumSize(win, points(a->min_w), points(a->min_h));
     if (a->step_w && a->what & (ASK_STEPS | ASK_MIN)) {     /* counted from the least size */
+#ifdef _WIN32
+        static Asks sizing;             /* only the window thread reads or writes this */
+        sizing = *a;
+        if (window_number) SetWindowSubclass(LongToHandle(window_number), win_sizing, 1, (DWORD_PTR)&sizing);
+#endif
 #ifdef CB_X11
         SDL_SysWMinfo wm;
         SDL_VERSION(&wm.version);
@@ -2739,12 +3140,18 @@ void floor_publish(void) {
             shown_gh = gh;
             shown_is_gpu = 1;
         }
+#ifdef _WIN32
+        else { pthread_mutex_unlock(&shown_mu); return; }
+#endif
     } else {
         memcpy(shown_fb, fb, (size_t)fbw * (size_t)fbh * sizeof *fb);
         shown_is_gpu = 0;
     }
     shown_boot = 0;
     int was_dirty = shown_dirty;
+#ifdef _WIN32
+    copy_pending = 1;
+#endif
     shown_dirty = 1;
     pthread_mutex_unlock(&shown_mu);
     if (!was_dirty) floor_wake();
@@ -2756,6 +3163,11 @@ int floor_window_show(int show) {
 #ifdef CB_SDL
     if (headless || !win) return -1;
     __atomic_store_n(&want_shown, show, __ATOMIC_RELAXED);
+#ifdef _WIN32
+    /* A second launch of a bundle asks its first window to come forward,
+     * even if it was never hidden with window_show. */
+    __atomic_store_n(&want_raise, show, __ATOMIC_RELEASE);
+#endif
     floor_wake();
     return 0;
 #else
@@ -2913,6 +3325,24 @@ static void boot_render(void) {
     SDL_RenderCopy(ren, t, &src, NULL);
 }
 
+static inline void upload_picture(int canvas, int w, int h, const uint8_t *rgba, const uint32_t *pixels) {
+    if (canvas) {
+        if (!tex_gpu || w != tex_gpu_w || h != tex_gpu_h) {
+            if (tex_gpu) SDL_DestroyTexture(tex_gpu);
+            tex_gpu = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, w, h);
+            tex_gpu_w = w;
+            tex_gpu_h = h;
+        }
+        if (tex_gpu) { SDL_UpdateTexture(tex_gpu, NULL, rgba, w * 4); cur_tex = tex_gpu; }
+#ifdef _WIN32
+        else cur_tex = tex;
+#endif
+    } else {
+        SDL_UpdateTexture(tex, NULL, pixels, fbw * (int)sizeof *pixels);
+        cur_tex = tex;
+    }
+}
+
 /* The window thread's wait. SDL's wakes itself through the X server for every event it finds while waiting, so that
  * each key makes it go round twice. */
 static int wait_event(SDL_Event *ev, int ms) {
@@ -2935,7 +3365,7 @@ static int wait_event(SDL_Event *ev, int ms) {
 void floor_window_loop(int *quit) {
 #ifdef CB_SDL
     double holdoff = 0, checked = 0, stalled = 0;
-#ifndef CB_DISPLAYLINK
+#if !defined(CB_DISPLAYLINK) && !defined(_WIN32)
     int retry = 0;
 #endif
     int have_capture = 0, have_cursor = 1, have_shown = !(SDL_GetWindowFlags(win) & SDL_WINDOW_HIDDEN), boot_logical = 0;
@@ -2955,7 +3385,7 @@ void floor_window_loop(int *quit) {
             SDL_Delay((Uint32)stall_ms);
             stalled = wall_ms();
         }
-#ifdef CB_DISPLAYLINK
+#if defined(CB_DISPLAYLINK) || defined(_WIN32)
         int got = wait_event(&ev, veiled ? 20 : __atomic_load_n(&event_wait, __ATOMIC_RELAXED));
 #else
         int resting = !direct && !retry && __atomic_load_n(&copy_rest, __ATOMIC_ACQUIRE);
@@ -2966,7 +3396,17 @@ void floor_window_loop(int *quit) {
             handle_event(&ev, quit);
             got = SDL_PollEvent(&ev);
         }
-        if (busy0 - checked > 1000) { update_display_period(); update_window_pixels(); checked = busy0; }
+        if (busy0 - checked > 1000) {
+            update_display_period();
+            update_window_pixels();
+#ifdef _WIN32
+            desk_poll();
+#endif
+            checked = busy0;
+        }
+#ifdef _WIN32
+        int raise_now = __atomic_exchange_n(&want_raise, 0, __ATOMIC_ACQUIRE);
+#endif
         int shown_now = __atomic_load_n(&want_shown, __ATOMIC_RELAXED);
         window_wishes();                /* before it is shown: window managers look then */
         /* one asked for but not on the screen yet cannot be taken off it: when it is */
@@ -2991,6 +3431,12 @@ void floor_window_loop(int *quit) {
 #endif
             have_shown = shown_now;
         }
+#ifdef _WIN32
+        if (raise_now && shown_now) {
+            if (SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED) SDL_RestoreWindow(win);
+            SDL_RaiseWindow(win);
+        }
+#endif
 #ifdef __APPLE__
         if (veiled) {
             pthread_mutex_lock(&stats_mu);
@@ -3004,48 +3450,57 @@ void floor_window_loop(int *quit) {
 #endif
         int visible = window_visible(), was = __atomic_exchange_n(&win_visible, visible, __ATOMIC_RELAXED);
         if (visible && !was) show_again();      /* what was drawn meanwhile was not shown */
+        int capture = __atomic_load_n(&want_capture, __ATOMIC_RELAXED), cursor = __atomic_load_n(&want_cursor, __ATOMIC_RELAXED);
+#ifdef _WIN32
+        if (!visible || SDL_GetKeyboardFocus() != win) { capture = 0; cursor = 1; }
+#endif
+        if (capture != have_capture) { SDL_SetRelativeMouseMode(capture ? SDL_TRUE : SDL_FALSE); have_capture = capture; }
+        if (cursor != have_cursor) { SDL_ShowCursor(cursor ? SDL_ENABLE : SDL_DISABLE); have_cursor = cursor; }
         if (direct) {
-            int capture = __atomic_load_n(&want_capture, __ATOMIC_RELAXED), cursor = __atomic_load_n(&want_cursor, __ATOMIC_RELAXED);
-            if (capture != have_capture) { SDL_SetRelativeMouseMode(capture ? SDL_TRUE : SDL_FALSE); have_capture = capture; }
-            if (cursor != have_cursor) { SDL_ShowCursor(cursor ? SDL_ENABLE : SDL_DISABLE); have_cursor = cursor; }
             double away = wall_ms() - busy0;
             pthread_mutex_lock(&stats_mu);
             if (away > window_busy_max) window_busy_max = away;
             pthread_mutex_unlock(&stats_mu);
             continue;
         }
-        int capture = __atomic_load_n(&want_capture, __ATOMIC_RELAXED), cursor = __atomic_load_n(&want_cursor, __ATOMIC_RELAXED);
-        if (capture != have_capture) { SDL_SetRelativeMouseMode(capture ? SDL_TRUE : SDL_FALSE); have_capture = capture; }
-        if (cursor != have_cursor) { SDL_ShowCursor(cursor ? SDL_ENABLE : SDL_DISABLE); have_cursor = cursor; }
 
         pthread_mutex_lock(&shown_mu);
         int dirty = shown_dirty, is_boot = shown_boot;
-        if (dirty && !is_boot) {
-            if (shown_is_gpu) {
-                if (!tex_gpu || shown_gw != tex_gpu_w || shown_gh != tex_gpu_h) {
-                    if (tex_gpu) SDL_DestroyTexture(tex_gpu);
-                    tex_gpu = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, shown_gw, shown_gh);
-                    tex_gpu_w = shown_gw;
-                    tex_gpu_h = shown_gh;
-                }
-                if (tex_gpu) { SDL_UpdateTexture(tex_gpu, NULL, shown_gpu, shown_gw * 4); cur_tex = tex_gpu; }
-            } else {
-                SDL_UpdateTexture(tex, NULL, shown_fb, fbw * (int)sizeof *shown_fb);
-                cur_tex = tex;
-            }
+#ifdef _WIN32
+        /* Even a texture upload can wait on the display driver. Trade
+         * buffers with the game and drop its lock before touching SDL. */
+        int fresh = copy_pending, canvas = shown_is_gpu, w = shown_gw, h = shown_gh;
+        if (fresh && canvas) {
+            uint8_t *p = upload_gpu;
+            size_t n = upload_gpu_cap;
+            upload_gpu = shown_gpu;
+            upload_gpu_cap = shown_gpu_cap;
+            shown_gpu = p;
+            shown_gpu_cap = n;
+        } else if (fresh) {
+            uint32_t *p = upload_fb;
+            upload_fb = shown_fb;
+            shown_fb = p;
         }
+        copy_pending = 0;
+#else
+        if (dirty && !is_boot) upload_picture(shown_is_gpu, shown_gw, shown_gh, shown_gpu, shown_fb);
+#endif
         shown_dirty = 0;
         pthread_mutex_unlock(&shown_mu);
+#ifdef _WIN32
+        if (fresh) upload_picture(canvas, w, h, upload_gpu, upload_fb);
+#endif
 
         int presented = 0;
-#ifdef CB_DISPLAYLINK
+#if defined(CB_DISPLAYLINK) || defined(_WIN32)
         int want = dirty;               /* nothing new, nothing to show */
 #else
         int want = dirty || !resting;   /* presenting is also how we learn the display refreshed */
 #endif
         if (want) {
             double p0 = wall_ms();
-#ifndef CB_DISPLAYLINK
+#if !defined(CB_DISPLAYLINK) && !defined(_WIN32)
             retry = visible && p0 < holdoff;    /* even if the program sleeps before we can show this picture */
 #endif
             if (p0 < holdoff || !visible) {
@@ -3063,7 +3518,7 @@ void floor_window_loop(int *quit) {
                 SDL_RenderClear(ren);
                 if (is_boot) boot_render();
                 else SDL_RenderCopy(ren, cur_tex, NULL, NULL);
-#if defined(__linux__) && defined(CB_NATIVE_GPU)
+#if (defined(__linux__) || defined(_WIN32)) && defined(CB_NATIVE_GPU)
                 if (movie_recording()) {
                     static SDL_Texture *badge;
                     uint32_t px[62 * 15];
@@ -3090,7 +3545,7 @@ void floor_window_loop(int *quit) {
                 presented = 1;
             }
         }
-#ifndef CB_DISPLAYLINK
+#if !defined(CB_DISPLAYLINK) && !defined(_WIN32)
         if (presented && vsync_on) vblank_signal(1, 0, mono_ns());
         if (!resting && wall_ms() - busy0 < 2) SDL_Delay(presented ? 2 : 8);    /* presenting did not wait: do not spin */
 #else
@@ -3103,7 +3558,11 @@ void floor_window_loop(int *quit) {
     }
     if (presenting) {
         show_again();
+#ifdef _WIN32
+        floor_win_join(present_thread, INFINITE);
+#else
         pthread_join(present_thread, NULL);
+#endif
     }
 #else
     (void)quit;
@@ -3139,7 +3598,17 @@ void floor_after_tick(int patient) {
     desk_after_tick();
 }
 
-void floor_shutdown(void) {
+void floor_shutdown(int exiting) {
+    /* The game and its pending writes have finished. The driver may
+     * still be compiling, but the window no longer answers input. */
+#ifdef CB_SDL
+    if (exiting && !headless && win) SDL_HideWindow(win);
+#else
+    (void)exiting;
+#endif
+#if defined(_WIN32) && defined(CB_SDL)
+    stop_dxgi_link();
+#endif
     desk_shutdown();
 #ifdef CB_NATIVE_GPU
     movie_shutdown();
@@ -3164,6 +3633,12 @@ void floor_shutdown(void) {
         if (metal_view) SDL_Metal_DestroyView(metal_view);
         if (win) SDL_DestroyWindow(win);
         SDL_Quit();
+#ifdef _WIN32
+        free(upload_fb);
+        free(upload_gpu);
+        free(shown_fb);
+        free(shown_gpu);
+#endif
     }
 #endif
     free(fb);
@@ -3197,7 +3672,11 @@ void floor_set_virtual_ms(int64_t ms) {
 /* Pack RGB a row at a time. Metal supplies padded RGBA rows. Software
  * frames are 0xAARRGGBB words and are only read on the game thread. */
 static int write_ppm(const char *path, int w, int h, const uint8_t *rgba, size_t stride, const uint32_t *words) {
+#ifdef _WIN32
+    FILE *f = cb_fopen(path, "wb");
+#else
     FILE *f = fopen(path, "wb");
+#endif
     if (!f) return -1;
     size_t bytes = (size_t)w * 3;
     uint8_t *row = malloc(bytes);

@@ -91,6 +91,54 @@ const GRAPHICS: &str = r#"
 "#;
 
 #[test]
+fn consecutive_stages_reuse_only_the_same_text() {
+    for target in [SPV, MSL] {
+        // Get each stage from a fresh parse, then repeat in the order
+        // used by gpu_shader followed by gpu_pipeline.
+        LAST_SHADER.set(None);
+        let (_, vertex) = compile(GRAPHICS, target, VERTEX).unwrap();
+        LAST_SHADER.set(None);
+        let (_, fragment) = compile(GRAPHICS, target, FRAGMENT).unwrap();
+        let mut text = GRAPHICS.to_owned();
+        unsafe {
+            assert_eq!(
+                cb_shader_validate(text.as_ptr(), text.len(), ptr::null_mut(), 0),
+                1
+            );
+        }
+        let (key, checked) = LAST_SHADER.take().unwrap();
+        LAST_SHADER.set(Some((key, Rc::clone(&checked))));
+        assert_eq!(compile(&text, target, VERTEX).unwrap().1, vertex);
+        assert_eq!(Rc::strong_count(&checked), 2);
+        assert_eq!(compile(&text, target, FRAGMENT).unwrap().1, fragment);
+        assert!(LAST_SHADER.take().is_none());
+
+        // Same address and length, different shader. An invalid edit
+        // must still be diagnosed and a subsequent repair must work.
+        compile(&text, target, VERTEX).unwrap();
+        let at = text.find("struct").unwrap();
+        text.replace_range(at..at + 1, "?");
+        assert!(compile(&text, target, FRAGMENT).is_err());
+        text.replace_range(at..at + 1, "s");
+        assert_eq!(compile(&text, target, FRAGMENT).unwrap().1, fragment);
+    }
+}
+
+#[test]
+fn private_stage_slots() {
+    let checked = validated(GRAPHICS, true).unwrap();
+    std::thread::spawn(|| {
+        assert!(LAST_SHADER.take().is_none());
+        validated(COMPUTE_SHADER, true).unwrap();
+        compile(COMPUTE_SHADER, SPV, COMPUTE).unwrap();
+        assert!(LAST_SHADER.take().is_none());
+    })
+    .join()
+    .unwrap();
+    assert!(Rc::ptr_eq(&checked, &validated(GRAPHICS, false).unwrap()));
+}
+
+#[test]
 fn entry_points() {
     for target in [MSL, SPV] {
         let (vs, code) = compile(GRAPHICS, target, VERTEX).unwrap();

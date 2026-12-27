@@ -1,0 +1,11 @@
+// Saves only when told that it is ending, and only later: see ../../session.c.
+byte world[8000000];
+void init() { try file_write("ready", "1", 1); }
+void tick() {
+    clear(0x204060);
+    if (closing()) {
+        fill(world, (byte)7);
+        for (int i = 0; i < 8; i++) { try file_write_later("world", world, len(world)); }
+        try file_write_later("last", "saved", 5);
+    }
+}

@@ -326,7 +326,7 @@ static void dump_begin(int fd, char *names) {
     pthread_t thread;
     pthread_attr_t attr;
     if (!pthread_attr_init(&attr)) {
-        int failed = pthread_attr_setstacksize(&attr, CB_THREAD_STACK)
+        int failed = game_stack(&attr)
                   || pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED)
                   || pthread_create(&thread, &attr, dump_main, d);
         pthread_attr_destroy(&attr);

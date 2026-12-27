@@ -82,8 +82,20 @@ int sound_open(const char *name, int mic, const SDL_AudioSpec *want, SDL_AudioDe
     if (sound_ms() - __atomic_load_n(&plugged[mic], __ATOMIC_ACQUIRE) < SETTLE) return SOUND_EARLY;
     __atomic_store_n(&unplugged[mic], 0, __ATOMIC_RELEASE);
     SDL_AudioSpec have;
+#ifdef _WIN32
+    /* With no endpoint at all, SDL's WASAPI open waits eight seconds
+     * for one to appear. Keep listening for device notifications. */
+    const char *driver = SDL_GetCurrentAudioDriver();
+    int wasapi = driver && !strcmp(driver, "wasapi");
+    if (wasapi && !name && SDL_GetNumAudioDevices(mic) == 0) { *dev = 0; return SOUND_NONE; }
+#endif
     *dev = SDL_OpenAudioDevice(name, mic, want, &have, 0);
     if (*dev) { users++; by_choice[mic] = !name; return SOUND_OPEN; }
+#ifdef _WIN32
+    /* Windows can deny capture while playback works. Restarting SDL
+     * would interrupt the speakers or delay their first open by SETTLE. */
+    if (wasapi && mic) return SOUND_NONE;
+#endif
     /* SDL does not notice when the system's sound is started, or started again. And it says there is no
      * choice when it missed that one was made of what was plugged in since it started. */
     if (!users || (!name && __atomic_load_n(&plugged[mic], __ATOMIC_ACQUIRE) > __atomic_load_n(&started, __ATOMIC_ACQUIRE))) lost = 1;

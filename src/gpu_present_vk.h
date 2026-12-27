@@ -30,6 +30,11 @@ static int wsi_blit_format(VkFormat format, VkFormatFeatureFlags flags) {
 
 static int wsi_open(void) {
     VkResult r;
+#ifdef _WIN32
+    VkWin32SurfaceCreateInfoKHR ci = { .sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
+        .hinstance = wsi.display, .hwnd = wsi.window };
+    r = vkCreateWin32SurfaceKHR(inst, &ci, NULL, &wsi.surface);
+#else
     if (wsi.kind == 2) {
 #ifdef VK_USE_PLATFORM_XLIB_KHR
         PFN_vkCreateXlibSurfaceKHR create = (PFN_vkCreateXlibSurfaceKHR)vkGetInstanceProcAddr(inst, "vkCreateXlibSurfaceKHR");
@@ -47,6 +52,7 @@ static int wsi_open(void) {
             .display = wsi.display, .surface = wsi.window };
         r = create(inst, &ci, NULL, &wsi.surface);
     }
+#endif
     if (r != VK_SUCCESS) { wsi.surface = VK_NULL_HANDLE; return 0; }
     VkBool32 supported = 0;
     VkSurfaceCapabilitiesKHR caps;
@@ -93,6 +99,25 @@ static void wsi_drop_chain(void) {
     wsi.chain = VK_NULL_HANDLE;
 }
 
+#ifdef _WIN32
+static _Atomic int mailbox;
+
+/* When ticks outrun the desktop, replace the queued picture with the newest
+ * one at the next refresh. FIFO is guaranteed on every surface. */
+static VkPresentModeKHR wsi_present_mode(void) {
+    uint32_t n = 0;
+    VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
+    if (vkGetPhysicalDeviceSurfacePresentModesKHR(phys, wsi.surface, &n, NULL) != VK_SUCCESS || !n) return mode;
+    VkPresentModeKHR *modes = calloc(n, sizeof *modes);
+    if (!modes) return mode;
+    if (vkGetPhysicalDeviceSurfacePresentModesKHR(phys, wsi.surface, &n, modes) == VK_SUCCESS)
+        for (uint32_t i = 0; i < n; i++)
+            if (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR) mode = modes[i];
+    free(modes);
+    return mode;
+}
+#endif
+
 static int wsi_resize(int w, int h) {
     wsi_drop_chain();
     VkSurfaceCapabilitiesKHR caps;
@@ -115,6 +140,9 @@ static int wsi_resize(int w, int h) {
         .queueFamilyIndexCount = 2, .pQueueFamilyIndices = families, .preTransform = caps.currentTransform,
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE };
     if (caps.maxImageCount && ci.minImageCount > caps.maxImageCount) ci.minImageCount = caps.maxImageCount;
+#ifdef _WIN32
+    ci.presentMode = wsi_present_mode();
+#endif
     VkSwapchainKHR chain;
     if (vkCreateSwapchainKHR(dev, &ci, NULL, &chain) != VK_SUCCESS) return 0;
     wsi.chain = chain;
@@ -131,6 +159,9 @@ static int wsi_resize(int w, int h) {
     wsi.requested_w = w ? w : (int)size.width;
     wsi.requested_h = h ? h : (int)size.height;
     wsi.size = size;
+#ifdef _WIN32
+    mailbox = ci.presentMode == VK_PRESENT_MODE_MAILBOX_KHR;
+#endif
     return 1;
 fail:
     wsi_drop_chain();
@@ -151,7 +182,13 @@ static void vk_present_shutdown(void) {
 }
 
 int gpu_window_attach(int kind, void *a, void *b, int hidden) {
-    if (surface_ok || (kind != 2 && kind != 3) || !a || !b || !gpu_start() || !swapchain_ok ||
+    if (surface_ok ||
+#ifdef _WIN32
+        kind != 4 ||
+#else
+        (kind != 2 && kind != 3) ||
+#endif
+        !a || !b || !gpu_start() || !swapchain_ok ||
         !present_queue || present_queue == queue ||
         !wsi_blit_format(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ||
         !wsi_blit_format(VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_FEATURE_BLIT_SRC_BIT)) return 0;
@@ -163,7 +200,7 @@ int gpu_window_attach(int kind, void *a, void *b, int hidden) {
     VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     /* Probe the actual swapchain before floor.c commits to direct output.
      * Some compositors advertise formats but cannot import the images.
-     * Until SDL reports the pixel size, use the X11 extent or Wayland minimum. */
+     * Until SDL reports the pixel size, use the window extent or Wayland minimum. */
     if (!wsi_open() || !wsi_resize(0, 0)) goto fail;
     if (hidden) wsi_drop_chain();       /* it will have another size by the time it is shown */
     if (vkCreateCommandPool(dev, &pi, NULL, &wsi.pool) != VK_SUCCESS) { wsi.pool = VK_NULL_HANDLE; goto fail; }

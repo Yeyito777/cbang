@@ -7,7 +7,7 @@ publish = false
 [lib]
 crate-type = ["staticlib"]
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 naga = { version = "29", features = ["wgsl-in", "spv-out"] }
 spirv = "0.4"
 

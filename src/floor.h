@@ -2,7 +2,11 @@
 #define CBANG_FLOOR_H
 #include "cbang.h"
 #include "rt.h"
+#ifdef _WIN32
+struct pollfd;
+#else
 #include <poll.h>
+#endif
 #include <pthread.h>
 
 /* The numbers needed to resume without reusing a stale device handle. */
@@ -21,7 +25,13 @@ int floor_init(RunOpts *o, const char *title);
 #include <signal.h>
 void floor_publish(void);
 void floor_wake(void);
+int cb_quitting(void);
 void floor_window_loop(int *quit);
+#ifdef _WIN32
+int floor_win_wait(void *thread, uint32_t timeout);      /* its handle; 0 if it still runs after so many ms */
+void floor_win_join(pthread_t thread, uint32_t timeout);
+void cb_session_end(void);                               /* the last tick and its saves, now (holder.c) */
+#endif
 void floor_displayed(double begun, double at);           /* when the display showed a picture */
 void floor_slide(double later, int steady);              /* seconds by which each refresh is told of later than the last one was, or QUEUE_HOME (queue.h); not steady: none */
 int floor_headless(void);                                 /* there is no window */
@@ -34,7 +44,7 @@ void cb_refreshed(void);                /* the display refreshed (holder.c) */
 void cb_pictured(void);                 /* a picture of the program's own is on the window (holder.c) */
 void floor_window_stats(Buf *b, double frame);
 void floor_window_stats_reset(void);
-void floor_shutdown(void);
+void floor_shutdown(int exiting);
 void floor_restart(void);
 void floor_set_key(int code, int down);
 void floor_set_mouse(float x, float y);
@@ -76,6 +86,9 @@ void net_shutdown(void);
 void net_restart(void);
 
 int net_poll(struct pollfd *p, int max, int *held);
+#ifdef _WIN32
+void *net_event(void);
+#endif
 void net_wakes(const struct pollfd *p, int n);
 int cb_waiting(void);                   /* the program asked to sleep until something happens (holder.c) */
 void floor_doze(int on);
@@ -130,6 +143,9 @@ int mic_shutdown(void);
 /* desk.c */
 void desk_allow(int on);
 void desk_start(int kind, unsigned long window);
+#ifdef _WIN32
+void desk_poll(void);
+#endif
 void desk_after_tick(void);
 void desk_prop(char *arg, Buf *reply);
 int desk_prop_at(int i, const char **name, const char **text);
@@ -146,6 +162,10 @@ void desk_fill_host(CbHost *h);
 /* Graphics driver and CUDA */
 int gpu_configure(void);
 void gpu_fill_host(CbHost *h);
+#ifdef CB_APP
+int cb_bundle_graphics(CbHost *h);
+#endif
+int32_t gpu_backend_code(CbCtx *c);
 void gpu_set_default_size(int w, int h);
 void gpu_tick_end(int patient);
 void gpu_prepare_begin(void);
@@ -158,7 +178,7 @@ void movie_stop(int fd, ShotReply reply);
 void movie_audio(const float *samples, uint32_t frames);
 int movie_recording(void);
 void movie_shutdown(void);
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
 #ifdef CB_SDL
 void floor_movie_redraw(void);
 #else

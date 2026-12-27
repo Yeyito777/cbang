@@ -1,6 +1,12 @@
 #include "cbang.h"
+#ifdef _WIN32
+#include "winfs.h"
+#include <windows.h>
+#include <bcrypt.h>
+#else
 #include <sys/random.h>          /* getentropy */
 #include <sys/stat.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -70,11 +76,18 @@ void buf_printf(Buf *b, const char *fmt, ...) {
 }
 
 char *read_file(const char *path, size_t *len) {
+#ifdef _WIN32
+    FILE *f = cb_fopen(path, "rb");
+    if (!f) return NULL;
+    int64_t n;
+    if (_fseeki64(f, 0, SEEK_END) || (n = _ftelli64(f)) < 0 || _fseeki64(f, 0, SEEK_SET)) { fclose(f); return NULL; }
+#else
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
     fseek(f, 0, SEEK_END);
     long n = ftell(f);
     fseek(f, 0, SEEK_SET);
+#endif
     char *p = xalloc((size_t)n + 1);
     if (n > 0 && fread(p, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(p); return NULL; }
     fclose(f);
@@ -87,13 +100,18 @@ char *process_name(void) {
     static uint32_t some;
     uint32_t mine = __atomic_load_n(&some, __ATOMIC_RELAXED), none = 0;
     if (!mine) {
+#ifdef _WIN32
+        if (BCryptGenRandom(NULL, (PUCHAR)&mine, sizeof mine, BCRYPT_USE_SYSTEM_PREFERRED_RNG)) mine = (uint32_t)time(NULL);
+#else
         if (getentropy(&mine, sizeof mine)) mine = (uint32_t)time(NULL);
+#endif
         mine |= 1;
         if (!__atomic_compare_exchange_n(&some, &none, mine, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) mine = none;
     }
     return xfmt("%d-%08x", (int)getpid(), mine);
 }
 
+#ifndef _WIN32     /* winfs.c on Windows */
 /* whole or not at all: the file is written beside its place and moved in, so a
  * process stopped half-way (a window closed during the compile) leaves no part of one */
 int write_file(const char *path, const char *data, size_t len) {
@@ -113,6 +131,8 @@ int file_exists(const char *path) {
     struct stat st;
     return stat(path, &st) == 0;
 }
+
+#endif
 
 uint64_t fnv1a(const void *data, size_t n, uint64_t h) {
     const unsigned char *p = data;
@@ -173,6 +193,17 @@ void hash_hex(uint64_t h, char out[17]) {
 int cb_nerrors;
 /* the path of the cbang that is running, to start another of */
 const char *self_path(void) {
+#ifdef _WIN32
+    static char *path;
+    if (!path) {
+        wchar_t *w = xalloc(32768 * sizeof *w);
+        DWORD n = GetModuleFileNameW(NULL, w, 32768);
+        if (n && n < 32768) path = cb_utf8(w);
+        free(w);
+        if (!path) { fprintf(stderr, "cbang: cannot determine executable path\n"); exit(2); }
+        for (char *s = path; *s; s++) if (*s == '\\') *s = '/';
+    }
+#else
     static char path[4096];
     if (path[0]) return path;
 #ifdef __APPLE__
@@ -183,6 +214,7 @@ const char *self_path(void) {
     path[n > 0 ? n : 0] = 0;
 #endif
     if (!path[0]) snprintf(path, sizeof path, "cbang");
+#endif
     return path;
 }
 

@@ -1,4 +1,4 @@
-/* Included by holder.c on Metal. Run a program's optional shader recipes
+/* Included by holder.c with native graphics. Run a program's optional shader recipes
  * with private, default-initialized memory and the incoming asset snapshot.
  * The checker admits only these host calls in the entry and its callees. */
 
@@ -27,7 +27,11 @@ static int warm_read(CbCtx *c, CbSlice name, CbSlice dst, int32_t *out) {
     if (!take_name(name, rel)) return CB_E_BADNAME;
     const Asset *a = cb_manifest_find(w->after, rel);
     if (!a) return CB_E_NOTFOUND;
+#ifdef _WIN32
+    snprintf(path, sizeof path, "binary/assets/%s", a->hash);
+#else
     snprintf(path, sizeof path, "%s/binary/assets/%s", w->dir, a->hash);
+#endif
     return read_into(c, path, dst, out);
 }
 
@@ -53,7 +57,12 @@ static int warm_shader(CbCtx *c, CbSlice src, int32_t *out) {
     if (!src.n || src.n > 1024 * 1024) return CB_E_BOUNDS;
     if (w->shaders == 256) return CB_E_TOOMANY;
     c->budget -= src.n / 4 + 1000;
+#ifdef _WIN32
+    char *s = malloc((size_t)src.n + 1);
+    if (s) { memcpy(s, src.p, src.n); s[src.n] = 0; }
+#else
     char *s = strndup(src.p, src.n);
+#endif
     if (!s) return CB_E_NOMEM;
     w->sources[w->shaders++] = s;
     *out = w->shaders;
@@ -100,17 +109,30 @@ static int32_t warm_message(CbCtx *c, CbSlice dst) {
     return 0;
 }
 
+#ifdef __APPLE__
+#define warm_print h_print
+#else
+/* A diagnostic printed by a shared builder belongs to its live call. */
+static void warm_print(CbCtx *c, const char *fmt, ...) {
+    (void)fmt;
+    c->budget -= 64;
+}
+#endif
+
 static int run_warm(Lib lib, const char *dir, const Manifest *before, const Manifest *after) {
     int (*entry)(CbCtx *) = (int (*)(CbCtx *))dlsym(lib.dl, "cbang_prewarm_v1");
     if (!entry) return 0;
-    CbHost h = { .alloc = warm_alloc, .free_ = h_free, .errname = warm_errname, .print = h_print,
+    CbHost h = { .alloc = warm_alloc, .free_ = h_free, .errname = warm_errname, .print = warm_print,
                  .asset_read = warm_read, .asset_size = warm_size, .asset_version = warm_version,
+                 .gpu_backend = gpu_backend_code,
                  .gpu_shader = warm_shader, .gpu_pipeline_with = warm_draw, .gpu_compute = warm_compute,
                  .gpu_free = warm_free, .gpu_message = warm_message };
     Warm w = { .c = { .host = &h, .budget = 20000000 }, .m = lib.m, .dir = dir,
                .before = before, .after = after };
     if (reset_memory(w.m, &w.c, &w.used)) return 0;
+#ifdef __APPLE__
     if (before) gpu_prepare_begin();
+#endif
     int e = entry(&w.c);
     if (e) fprintf(stderr, "cbang: shader prewarm incomplete: %s in %s line %d\n",
                    err_name(w.m, e), w.c.err_fn ?: "cbang_prewarm", w.c.err_line);
@@ -119,6 +141,7 @@ static int run_warm(Lib lib, const char *dir, const Manifest *before, const Mani
     return w.pipes;
 }
 
+#ifdef __APPLE__
 static void *legacy_warm(void *arg) {
     Warm *w = arg;
     w->pipes = run_warm(cur, w->dir, NULL, w->after);
@@ -143,3 +166,4 @@ void cb_prewarm_legacy(const char *dir, const char *path, char id[17]) {
     dlclose(cur.dl);
     cur = (Lib){0};
 }
+#endif

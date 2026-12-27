@@ -3,20 +3,23 @@
  *
  * Other programs answer clipboard requests when they please, so everything
  * that talks to them happens on a thread of its own: an X11 connection of our
- * own on Linux, a serial queue on macOS. A program asks, goes on ticking, and
+ * own on Linux, a serial queue on macOS, a worker on Windows. A program asks, goes on ticking, and
  * finds the answer in a later tick. Without a window (tests, servers) the
  * clipboard is the program's own and never touches the user's. */
 #include "cbang.h"
 #include "rt.h"
 #include "floor.h"
+#include <pthread.h>
+#include <time.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+#ifdef CB_X11
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
-#include <pthread.h>
-#include <time.h>
 #include <unistd.h>
-#ifdef CB_X11
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -39,7 +42,7 @@ typedef struct { char type[TYPE_LEN]; uint8_t *p; size_t n; } Item;
 typedef struct { Item item[MAX_TYPES]; int n; } Offer;
 
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-static int allowed, backend;                            /* backend: 0 our own memory, 1 X11, 2 macOS */
+static int allowed, backend;                            /* backend: 0 our own memory, 1 X11, 2 macOS, 3 Windows */
 static Offer staged[CLIPS];                             /* written this tick (game thread only) */
 static Offer own[CLIPS];                                /* what we offer other programs; guarded by mu */
 static int state;                                       /* of the last request: 0 none, 1 waiting, 2 here, 3 not there */
@@ -554,9 +557,220 @@ extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *);
 #endif
 
+#ifdef _WIN32
+/* ---- Windows ----
+ * An owner can take a long time to render what it put on the clipboard.
+ * The window and the game must not wait for it. The worker takes ownership
+ * of an offer under mu, and holds no locks while talking to Windows. */
+static HWND clip_window;
+static pthread_t clip_thread;
+static pthread_cond_t clip_cv = PTHREAD_COND_INITIALIZER;
+static int clip_stop, clip_asked;
+static char clip_type[TYPE_LEN];
+static ULONGLONG clip_due;
+static UINT win_html, win_png;
+
+static int win_open(void) {
+    ULONGLONG end = GetTickCount64() + 250;
+    while (!OpenClipboard(clip_window)) {
+        if (GetTickCount64() >= end) return 0;
+        Sleep(5);
+    }
+    return 1;
+}
+
+/* UTF-8 in programs, UTF-16 with CRLF and a terminator for CF_UNICODETEXT. */
+static HGLOBAL win_text(const Item *it) {
+    const char *s = (const char *)it->p;
+    int n = (int)it->n;
+    int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, n, NULL, 0);
+    if (n && !count) return NULL;
+    int lines = 0;
+    for (int i = 0; i < n; i++) if (s[i] == '\n' && (!i || s[i-1] != '\r')) lines++;
+    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (count + lines + 1) * sizeof(wchar_t));
+    wchar_t *w = h ? GlobalLock(h) : NULL;
+    if (!w) { GlobalFree(h); return NULL; }
+    if (count) MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, n, w, count);
+    int at = count + lines;
+    w[at] = 0;
+    for (int i = count; i-- > 0 && at > i + 1; ) {
+        w[--at] = w[i];
+        if (w[i] == '\n' && (!i || w[i-1] != '\r')) w[--at] = '\r';
+    }
+    GlobalUnlock(h);
+    return h;
+}
+
+static uint8_t *win_utf8(const wchar_t *w, size_t size, size_t *len) {
+    size_t n = 0;
+    while (n < size / sizeof *w && n <= MAX_CLIP && w[n]) n++;
+    if (n > MAX_CLIP || n == size / sizeof *w) return NULL;
+    int count = WideCharToMultiByte(CP_UTF8, 0, w, (int)n, NULL, 0, NULL, NULL);
+    if ((n && !count) || count > (int)MAX_CLIP) return NULL;
+    uint8_t *p = malloc(count ? (size_t)count : 1);
+    if (!p) return NULL;
+    if (count) WideCharToMultiByte(CP_UTF8, 0, w, (int)n, (char *)p, count, NULL, NULL);
+    size_t at = 0;
+    for (int i = 0; i < count; i++) if (p[i] != '\r' || i+1 == count || p[i+1] != '\n') p[at++] = p[i];
+    *len = at;
+    return p;
+}
+
+/* Native HTML carries byte offsets to the UTF-8 fragment. Other byte
+ * strings have a length word since GlobalSize may include padding. */
+static HGLOBAL win_pack(const Item *it, UINT *format) {
+    if (is_text(it->type)) { *format = CF_UNICODETEXT; return win_text(it); }
+    char header[192];
+    const char *tail = "";
+    int head = 0;
+    if (!strcmp(it->type, "text/html")) {
+        *format = win_html;
+        const char *spec = "Version:1.0\r\nStartHTML:%010d\r\nEndHTML:%010d\r\nStartFragment:%010d\r\nEndFragment:%010d\r\n";
+        const char *start = "<html><body><!--StartFragment-->";
+        tail = "<!--EndFragment--></body></html>";
+        int first = snprintf(header, sizeof header, spec, 0, 0, 0, 0);
+        head = first + (int)strlen(start);
+        int end = head + (int)it->n;
+        snprintf(header, sizeof header, spec, first, end + (int)strlen(tail), head, end);
+        strcpy(header + first, start);
+    } else if (!strcmp(it->type, "image/png")) *format = win_png;
+    else {
+        char name[TYPE_LEN + 3];
+        snprintf(name, sizeof name, "C! %s", it->type);
+        *format = RegisterClipboardFormatA(name);
+        uint32_t n = (uint32_t)it->n;
+        memcpy(header, &n, sizeof n);
+        head = sizeof n;
+    }
+    if (!*format) return NULL;
+    size_t extra = *tail ? strlen(tail) + 1 : 0;
+    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, head + it->n + extra);
+    uint8_t *p = h ? GlobalLock(h) : NULL;
+    if (!p) { GlobalFree(h); return NULL; }
+    memcpy(p, header, head);
+    memcpy(p + head, it->p, it->n);
+    if (extra) memcpy(p + head + it->n, tail, extra);
+    GlobalUnlock(h);
+    return h;
+}
+
+static void win_write(const Offer *o) {
+    HGLOBAL data[MAX_TYPES];
+    UINT formats[MAX_TYPES];
+    int any = 0;
+    for (int i = 0; i < o->n; i++) {
+        data[i] = win_pack(&o->item[i], &formats[i]);
+        if (data[i]) any = 1;
+    }
+    if (any && win_open()) {
+        if (EmptyClipboard()) for (int i = 0; i < o->n; i++)
+            if (data[i] && SetClipboardData(formats[i], data[i])) data[i] = NULL;
+        CloseClipboard();
+    }
+    for (int i = 0; i < o->n; i++) if (data[i]) GlobalFree(data[i]);
+}
+
+static uint8_t *win_unpack(UINT format, const uint8_t *p, size_t size, size_t *len) {
+    if (format == CF_UNICODETEXT) return win_utf8((const wchar_t *)p, size, len);
+    size_t at = 0, n = size;
+    if (format == win_html) {
+        char header[512];
+        size_t bytes = size < sizeof header ? size : sizeof header - 1;
+        memcpy(header, p, bytes);
+        header[bytes] = 0;
+        char *a = strstr(header, "StartFragment:"), *b = strstr(header, "EndFragment:");
+        if (!a || !b) return NULL;
+        at = strtoul(a + 14, NULL, 10);
+        size_t end = strtoul(b + 12, NULL, 10);
+        if (end < at || end > size) return NULL;
+        n = end - at;
+    } else if (format != win_png) {
+        uint32_t word;
+        if (size < sizeof word) return NULL;
+        memcpy(&word, p, sizeof word);
+        at = sizeof word;
+        n = word;
+    }
+    if (n > MAX_CLIP || n > size - at) return NULL;
+    *len = n;
+    return copy_bytes(p + at, n);
+}
+
+static uint8_t *win_read(const char *type, size_t *len) {
+    if (!win_open()) return NULL;
+    Buf list = { 0 };
+    uint8_t *p = NULL;
+    for (UINT id = 0; (id = EnumClipboardFormats(id)); ) {
+        char name[TYPE_LEN + 3];
+        const char *t;
+        if (id == CF_UNICODETEXT) t = "text/plain";
+        else if (id == win_html) t = "text/html";
+        else if (id == win_png) t = "image/png";
+        else if (GetClipboardFormatNameA(id, name, sizeof name) > 3 && !strncmp(name, "C! ", 3)) t = name + 3;
+        else continue;
+        if (!*type) { buf_printf(&list, "%s%s", list.n ? "\n" : "", t); continue; }
+        if (strcmp(type, t) && !(is_text(type) && is_text(t))) continue;
+        HGLOBAL h = GetClipboardData(id);
+        size_t size = h ? GlobalSize(h) : 0;
+        const uint8_t *src = size && size <= MAX_CLIP * 4 + 1024 ? GlobalLock(h) : NULL;
+        if (src) { p = win_unpack(id, src, size, len); GlobalUnlock(h); }
+        break;
+    }
+    CloseClipboard();
+    if (!*type) { *len = list.n; return (uint8_t *)list.p; }
+    return p;
+}
+
+static void *win_clipboard(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&mu);
+    for (;;) {
+        while (!clip_stop && !own[0].n && !clip_asked) pthread_cond_wait(&clip_cv, &mu);
+        if (clip_stop && !own[0].n) break;
+        Offer out = own[0];
+        memset(&own[0], 0, sizeof own[0]);
+        char type[TYPE_LEN];
+        memcpy(type, clip_type, sizeof type);
+        int read = clip_asked && !clip_stop;
+        uint32_t no = request_no;
+        clip_asked = 0;
+        pthread_mutex_unlock(&mu);
+        if (out.n) { win_write(&out); offer_clear(&out); }
+        if (read) {
+            size_t n = 0;
+            uint8_t *p = win_read(type, &n);
+            if (__atomic_load_n(&clip_stop, __ATOMIC_RELAXED)) free(p);
+            else answer(no, p, n);
+        }
+        pthread_mutex_lock(&mu);
+    }
+    pthread_mutex_unlock(&mu);
+    return NULL;
+}
+
+/* Another application's delayed rendering of a clipboard format can
+ * outlast our deadline, even while the game is asleep in tick_wait(). */
+void desk_poll(void) {
+    if (backend != 3) return;
+    pthread_mutex_lock(&mu);
+    int expired = state == 1 && clip_due && GetTickCount64() >= clip_due;
+    if (expired) { state = 3; clip_asked = 0; }
+    pthread_mutex_unlock(&mu);
+    if (expired) cb_notify();
+}
+#endif
+
 /* called once the window is open; without one the clipboard stays the program's own */
 void desk_start(int kind, unsigned long window) {
     (void)window;
+#ifdef _WIN32
+    if (kind == 3) {
+        clip_window = ULongToHandle(window);
+        win_html = RegisterClipboardFormatW(L"HTML Format");
+        win_png = RegisterClipboardFormatW(L"PNG");
+        if (!pthread_create(&clip_thread, NULL, win_clipboard, NULL)) backend = 3;
+    }
+#endif
 #ifdef CB_X11
     if (kind == 1 && x_start(window)) backend = 1;
 #endif
@@ -614,6 +828,9 @@ void desk_after_tick(void) {
         pthread_mutex_lock(&mu);
         offer_clear(&own[w]);
         own[w] = staged[w];
+#ifdef _WIN32
+        if (backend == 3 && !w) pthread_cond_signal(&clip_cv);
+#endif
 #ifdef CB_X11
         claim[w] = 1;
 #endif
@@ -643,6 +860,17 @@ static int k_request(CbCtx *c, int32_t which, CbSlice type) {
     free(got);
     got = NULL;
     got_n = 0;
+#ifdef _WIN32
+    clip_due = 0;
+    if (backend == 3 && which == 0) {
+        memcpy(clip_type, t, sizeof t);
+        clip_due = GetTickCount64() + ANSWER_MS;
+        clip_asked = 1;
+        pthread_cond_signal(&clip_cv);
+        pthread_mutex_unlock(&mu);
+        return 0;
+    }
+#endif
 #ifdef CB_X11
     if (backend == 1) {
         want.asked = 1;
@@ -675,6 +903,9 @@ static int k_request(CbCtx *c, int32_t which, CbSlice type) {
 
 static int32_t k_state(CbCtx *c) {
     (void)c;
+#ifdef _WIN32
+    desk_poll();
+#endif
     pthread_mutex_lock(&mu);
     int s = state;
     pthread_mutex_unlock(&mu);
@@ -684,6 +915,9 @@ static int32_t k_state(CbCtx *c) {
 /* A number that is another one whenever the clipboard was changed, by anybody. */
 static int32_t k_version(CbCtx *c) {
     c->budget -= 100;
+#ifdef _WIN32
+    if (backend == 3) return (int32_t)GetClipboardSequenceNumber();
+#endif
 #ifdef __APPLE__
     if (backend == 2) {
         void *pool = objc_autoreleasePoolPush();
@@ -852,6 +1086,9 @@ static int a_read(CbCtx *c, int32_t i, CbSlice dst, int32_t *out) {
 /* the program starts again: its requests and properties go, and what it copied stays for others to paste */
 void desk_restart(void) {
     pthread_mutex_lock(&mu);
+#ifdef _WIN32
+    clip_asked = 0;
+#endif
     request_no++;
     state = 0;
     free(got);
@@ -868,6 +1105,15 @@ void desk_restart(void) {
 }
 
 void desk_shutdown(void) {
+#ifdef _WIN32
+    if (backend == 3) {
+        pthread_mutex_lock(&mu);
+        __atomic_store_n(&clip_stop, 1, __ATOMIC_RELAXED);
+        pthread_cond_signal(&clip_cv);
+        pthread_mutex_unlock(&mu);
+        floor_win_join(clip_thread, 1000);
+    }
+#endif
 #ifdef CB_X11
     if (x_running) {
         __atomic_store_n(&x_stop, 1, __ATOMIC_RELEASE);

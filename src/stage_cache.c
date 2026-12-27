@@ -1,5 +1,5 @@
-/* Cache only the result of a successful checked translation or validation.
- * No GPU pointers, executable driver cache, WGSL source or file paths.
+/* Stage records contain only successful checked translations or validations.
+ * A separate record stores Vulkan's opaque pipeline cache for the same device.
  * A broken, busy, untrusted or unavailable cache is an ordinary miss. */
 #include "cbang.h"
 #include "cccache.h"
@@ -27,6 +27,7 @@ static __typeof__(&SHA256) system_sha;
 #endif
 
 static int directory = -1;
+static char loaded_pipeline[65];
 static int backend_id;
 static unsigned char device_id[512];
 static size_t device_bytes;
@@ -42,7 +43,7 @@ static int accelerated(const Part *parts, int count, unsigned char bytes[32]) {
 #ifdef CB_STAGE_OPENSSL
     if (!system_sha) return 0;
 #endif
-    /* At most one 1 MiB source or payload plus a small header. */
+    /* One bounded source, stage or driver payload and its header. */
     size_t n = 0;
     for (int i = 0; i < count; i++) n += sizeof(uint64_t) + parts[i].bytes;
     unsigned char *data = malloc(n), *p = data;
@@ -143,6 +144,7 @@ void cb_stage_open(const char *program, int backend, const void *device, size_t 
 void cb_stage_close(void) {
     if (directory >= 0) close(directory);
     directory = -1;
+    loaded_pipeline[0] = 0;
 }
 
 /* Each key has a small set of possible slots. Use an empty slot first,
@@ -221,25 +223,77 @@ static int lookup(const char key[65], int target, CbShader *out, char dest[32]) 
 
 /* Lock only writers, across threads and processes. After a crash the
  * next writer can safely remove the one unfinished file. No wait or fsync. */
+static int publish_record(const char *name, const void *header, size_t size, const void *data, size_t bytes) {
+    int lock = openat(directory,"stage@lock",O_WRONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK,0600);
+    if (lock < 0) return 0;
+    int published = 0;
+    if (!flock(lock,LOCK_EX|LOCK_NB)) {
+        const char *tmp = "stage@new";
+        unlinkat(directory,tmp,0);
+        int fd = openat(directory,tmp,O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600);
+        if (fd >= 0) {
+            int ok = write(fd,header,size) == (ssize_t)size &&
+                     (!bytes || write(fd,data,bytes) == (ssize_t)bytes);
+            if (close(fd) || !ok || renameat(directory,tmp,directory,name)) unlinkat(directory,tmp,0);
+            else published = 1;
+        }
+    }
+    close(lock);
+    return published;
+}
+
 static void publish(const char *name, const char key[65], const CbShader *s) {
     if (!*name || (s && (!s->bytes || s->bytes > LIMIT))) return;
     Record r = {0};
     memcpy(r.key,key,sizeof r.key);
     if (s) memcpy(r.info,(const char *)s + offsetof(CbShader,bytes),sizeof r.info);
     checksum(&r,s ? s->data : NULL,s ? s->bytes : 0,r.sum);
-    int lock = openat(directory,"stage@lock",O_WRONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK,0600);
-    if (lock < 0) return;
-    if (!flock(lock,LOCK_EX|LOCK_NB)) {
-        const char *tmp = "stage@new";
-        unlinkat(directory,tmp,0);
-        int fd = openat(directory,tmp,O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600);
-        if (fd >= 0) {
-            int ok = write(fd,&r,sizeof r) == sizeof r &&
-                     (!s || write(fd,s->data,s->bytes) == (ssize_t)s->bytes);
-            if (close(fd) || !ok || renameat(directory,tmp,directory,name)) unlinkat(directory,tmp,0);
+    publish_record(name,&r,sizeof r,s ? s->data : NULL,s ? s->bytes : 0);
+}
+
+/* One bounded file. device_id includes the vendor, device, driver and
+ * cache UUIDs as well as the enabled features. Never pass a partial or
+ * mismatched record to the driver, even after a concurrent replacement. */
+static const char pipe_name[] = "pipelines@1";
+static void pipe_digest(const void *data, size_t bytes, char sum[65]) {
+    const Part parts[] = { {pipe_name,sizeof pipe_name}, {device_id,device_bytes}, {data,bytes} };
+    digest(parts,3,sum);
+}
+
+int cb_pipe_cache_enabled(void) { return directory >= 0 && backend_id == CB_SPV; }
+
+void *cb_pipe_cache_read(size_t *bytes) {
+    *bytes = 0;
+    if (!cb_pipe_cache_enabled()) return NULL;
+    int fd = openat(directory,pipe_name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    if (fd < 0) return NULL;
+    struct stat st;
+    char sum[65], expected[65];
+    void *data = NULL;
+    if (!fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 077) &&
+        st.st_nlink == 1 && st.st_size > (off_t)sizeof sum &&
+        st.st_size <= (off_t)(sizeof sum + CB_PIPE_CACHE_LIMIT) && read_all(fd,expected,sizeof expected)) {
+        size_t n = st.st_size - sizeof sum;
+        data = malloc(n);
+        if (data && read_all(fd,data,n)) {
+            pipe_digest(data,n,sum);
+            if (!memcmp(sum,expected,sizeof sum)) {
+                memcpy(loaded_pipeline,sum,sizeof sum);
+                *bytes = n;
+            }
         }
+        if (!*bytes) { free(data); data = NULL; }
     }
-    close(lock);
+    close(fd);
+    return data;
+}
+
+void cb_pipe_cache_write(const void *data, size_t bytes) {
+    if (!cb_pipe_cache_enabled() || !data || !bytes || bytes > CB_PIPE_CACHE_LIMIT) return;
+    char sum[65];
+    pipe_digest(data,bytes,sum);
+    if (memcmp(sum,loaded_pipeline,sizeof sum) && publish_record(pipe_name,sum,sizeof sum,data,bytes))
+        memcpy(loaded_pipeline,sum,sizeof sum);
 }
 
 static int checked(const void *text, size_t n, int target, int stage, CbShader *out, char *err, size_t cap) {

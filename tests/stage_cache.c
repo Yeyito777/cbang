@@ -75,6 +75,46 @@ static int entries(char names[2][32]) {
     return n;
 }
 
+/* The file is opaque to this layer. Only a whole record from the
+ * same device may reach the Vulkan header check. */
+static void pipelines(const char *program) {
+    const char *name = "pipelines@1";
+    size_t n;
+    cb_stage_open(program,CB_SPV,"device A",8);
+    assert(!cb_pipe_cache_read(&n) && !n);
+    cb_pipe_cache_write("first",5);
+    cb_stage_close();
+    cb_stage_open(program,CB_SPV,"device B",8);
+    assert(!cb_pipe_cache_read(&n) && !n);
+    cb_stage_close();
+    cb_stage_open(program,CB_SPV,"device A",8);
+    char *p = cb_pipe_cache_read(&n);
+    assert(p && n == 5 && !memcmp(p,"first",5));
+    free(p);
+    int old = open(name,O_RDONLY);
+    assert(old >= 0);
+    cb_pipe_cache_write("replacement",11);
+    assert(lseek(old,-5,SEEK_END) > 0);
+    char bytes[5];
+    assert(read(old,bytes,5) == 5 && !memcmp(bytes,"first",5));
+    close(old);
+    p = cb_pipe_cache_read(&n);
+    assert(p && n == 11 && !memcmp(p,"replacement",11));
+    free(p);
+    int fd = open(name,O_RDWR);
+    assert(fd >= 0 && lseek(fd,-1,SEEK_END) > 0 && write(fd,"!",1) == 1);
+    assert(!cb_pipe_cache_read(&n) && !n);
+    assert(!ftruncate(fd,10));
+    assert(!cb_pipe_cache_read(&n) && !n);
+    assert(!ftruncate(fd,CB_PIPE_CACHE_LIMIT + 1024));
+    assert(!cb_pipe_cache_read(&n) && !n);
+    close(fd);
+    assert(!unlink(name) && !symlink("stage@lock",name));
+    assert(!cb_pipe_cache_read(&n) && !n);
+    assert(!unlink(name));
+    cb_stage_close();
+}
+
 int main(int argc, char **argv) {
     char program[4096], dir[4096], names[2][32], error[64];
     /* Both empty directories are owned by the test script. */
@@ -211,5 +251,6 @@ int main(int argc, char **argv) {
     wait_ok(writers[0]); wait_ok(writers[1]);
     int n = entries(names);
     assert(n > 100 && n <= 512);
+    pipelines(program);
     puts("Stage cache tests passed");
 }
