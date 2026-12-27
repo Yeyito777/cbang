@@ -683,6 +683,40 @@ has "the handler leaves a successful fail operand alone" "$out" "^third Found$"
 has "fail catches an Error computing its operand" "$out" "^caught Missing$"
 hasnt "the caught Error stays local" "$out" "^unexpected"
 
+# A large value can be passed by address when it is private to the caller.
+# Neither a later argument nor the function itself may change its value.
+d=$(mkprog struct_args)
+cat > "$d/changeable/main.cbang" <<'X'
+struct Row { int a[8]; }
+Row shared;
+int read_at(Row r, int i) { return try r.a[i]; }
+int forward(Row r) { return try read_at(r, 1); }
+int local() {
+    Row row;
+    row.a[1] = 9;
+    return try forward(row);
+}
+int put(int& n) { n = 17; return 1; }
+int write_part(int[] a) { try a[0] = 21; return 1; }
+int change() { shared.a[1] = 31; return 1; }
+int edit(Row r) { r.a[1] = 11; return try forward(r); }
+int sliced(Row r) { try write_part(r.a[1:]); return try forward(r); }
+void init() {}
+void tick() {
+    Row r;
+    r.a[1] = 5;
+    print("arguments", try local(), try read_at(r, try put(r.a[1])), r.a[1],
+          try read_at(r, try write_part(r.a[1:])), r.a[1]);
+    Row q; q.a[1] = 25;
+    print("copies", try edit(q), try sliced(q), q.a[1], try read_at(shared, try change()), shared.a[1]);
+}
+X
+out=$("$CB" emit "$d" 2>&1)
+has "a private struct reaches its reader by address" "$out" "fn_forward(c, &l_row_"
+out=$(CBANG_JOBS=3 "$CB" "$d" --headless --ticks 1 2>&1)
+has "struct arguments keep their earlier values" "$out" "^arguments 9 5 17 17 21$"
+has "struct writes belong to the copy" "$out" "^copies 11 21 25 0 31$"
+
 d=$(mkprog hang)
 cat > "$d/changeable/main.cbang" <<'X'
 struct Fat { int pad[20000]; }

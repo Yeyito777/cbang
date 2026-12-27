@@ -158,7 +158,7 @@ static int vnum(Var *v) {
 }
 
 static const char *vname(Var *v) {
-    if (v->is_ref) return xfmt("(*l_%s_%d)", v->name, vnum(v));
+    if (v->is_ref || v->borrowed) return xfmt("(*l_%s_%d)", v->name, vnum(v));
     return xfmt("l_%s_%d", v->name, vnum(v));
 }
 
@@ -588,11 +588,18 @@ static void emit_call(Expr *e) {
             buf_printf(&args, ", (%lld)", (long long)e->args[i]->ival);
             continue;
         }
-        O("%s __a%d_%d = ", ctype(e->args[i]->type), id, i);
-        ee(e->args[i]);
+        int borrow = e->fn && i < e->fn->nparams && e->fn->params[i]->borrowed;
+        Expr *a = e->args[i];
+        if (borrow && F && !F->wild && !F->is_migrate && a->kind == EX_IDENT && a->ident_kind == ID_VAR && !a->var->no_borrow) {
+            buf_printf(&args, ", &%s", vname(a->var));
+            continue;
+        }
+        O("%s __a%d_%d = ", ctype(a->type), id, i);
+        ee(a);
         O("; ");
+        if (borrow) takes_frame(a->type);
         int other = e->fn && e->fn->c && e->fn->is_extern && i < e->fn->nparams && e->fn->params[i]->type->kind == TY_PTR && (!border || !cinc_param_same(e->fn, i));
-        buf_printf(&args, "%s%s__a%d_%d", (i || e->fn) ? ", " : "", other ? "(void *)" : "", id, i);
+        buf_printf(&args, "%s%s__a%d_%d", (i || e->fn) ? ", " : "", other ? "(void *)" : borrow ? "&" : "", id, i);
     }
     if (e->bi && e->bi->cfmt) {
         char call[512];
@@ -1760,7 +1767,10 @@ static void emit_sig(Func *f) {
     int was = abroad;
     abroad = 1;
     O("%s fn_%s(CbCtx *c", f->is_unsafe ? ctype(f->ret) : by_pair(f) ? pair_type(f->ret) : "int", cb_cname(f->name));
-    for (int i = 0; i < f->nparams; i++) O(", %s", cdecl(f->params[i]->type, to_c(f->params[i]->type) ? xfmt("p%s", vname(f->params[i])) : vname(f->params[i])));
+    for (int i = 0; i < f->nparams; i++) {
+        Var *v = f->params[i];
+        O(", %s%s", v->borrowed ? "const " : "", cdecl(v->type, to_c(v->type) ? xfmt("p%s", vname(v)) : vname(v)));
+    }
     if (f->ret->kind != TY_VOID && !f->is_unsafe && !by_pair(f)) O(", %s *__ret", ctype(f->ret));
     O(")");
     abroad = was;

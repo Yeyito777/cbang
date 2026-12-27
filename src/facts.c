@@ -90,8 +90,20 @@ int cb_plain_loop(Stmt *loop) {
 /* ---------- what a call may free, and whether anything may happen in it ---------- */
 static Func *G;
 static uint64_t *own;
+
+/* A by-value struct argument must already have its value when the next
+ * argument is evaluated. We can give the callee a local's address only
+ * if no view or pointer to any part of it can change it, and the callee
+ * only reads its own parameter. Assignments are statements, so a direct
+ * assignment in the caller cannot intervene. */
+static void no_borrow(Expr *e, int write) {
+    while (e && (e->kind == EX_INDEX || e->kind == EX_FIELD)) e = e->a;
+    if (e && e->kind == EX_IDENT && e->ident_kind == ID_VAR && (!write || e->var->is_param)) e->var->no_borrow = 1;
+}
+
 static void see_expr(Expr *e) {
     if (!e) return;
+    if (e->kind == EX_VIEW || e->kind == EX_PART || e->kind == EX_ADDR) no_borrow(e->a, 0);
     see_expr(e->a); see_expr(e->b); see_expr(e->c);
     for (int i = 0; i < e->nargs; i++) see_expr(e->args[i]);
     if (e->kind == EX_CALLP || e->kind == EX_DEREF || e->via_ptr || (e->kind == EX_CALL && (e->special == SP_MACRO || (e->fn && e->fn->is_extern)))) G->wild = 1;
@@ -100,6 +112,9 @@ static void see_stmt(Stmt *s) {
     if (!s) return;
     if (s->kind == ST_BLOCK && s->is_unsafe) G->wild = 1;
     if (s->kind == ST_FREE && s->e->type && s->e->type->kind == TY_HANDLE) own[s->e->type->sd->index >> 6] |= 1ull << (s->e->type->sd->index & 63);
+    if (s->lhs) no_borrow(s->lhs, 1);
+    /* A parallel body already takes a copy under the same name. */
+    for (int i = 0; i < s->ncaps; i++) s->caps[i]->no_borrow = 1;
     see_expr(s->e); see_expr(s->lhs); see_expr(s->range_end);
     see_stmt(s->init); see_stmt(s->step); see_stmt(s->then); see_stmt(s->els); see_stmt(s->catch_block);
     for (int i = 0; i < s->nbody; i++) see_stmt(s->body[i]);
@@ -124,6 +139,16 @@ void cb_facts(Program *p) {
                 for (int w = 0; w < words && g->frees; w++)
                     if (g->frees[w] & ~f->frees[w]) { f->frees[w] |= g->frees[w]; changed = 1; }
             }
+        }
+    }
+    /* Small structs can travel in registers. Leave C and unsafe code alone. */
+    for (int i = 0; i < p->nfuncs; i++) {
+        Func *f = p->funcs[i];
+        if (f->is_export || f->wild) continue;
+        for (int j = 0; j < f->nparams; j++) {
+            Var *v = f->params[j];
+            int64_t align;
+            if (v->type->kind == TY_STRUCT && !v->no_borrow && !v->type->sd->c_key && cb_type_layout(v->type, &align) > 16) v->borrowed = 1;
         }
     }
 }

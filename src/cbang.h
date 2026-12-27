@@ -160,6 +160,8 @@ struct Var {
     int is_text;            /* an export's view that C gives as `const char *` alone */
     int is_param;           /* index + 1 among the function's parameters */
     int assigned;           /* reassigned somewhere after its declaration */
+    int no_borrow;          /* a view, address or parallel copy is taken, or it is a parameter that is written */
+    int borrowed;           /* a struct parameter passed by address instead of copied */
     int reused;             /* prove.c: the address of its object is kept beside this handle */
     Func *fn;               /* the function it was numbered in, and its number there (emit.c) */
     int num;
