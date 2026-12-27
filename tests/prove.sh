@@ -4,6 +4,7 @@
 set -eu
 CB=${CBANG:-"$PWD/cbang"}
 export CBANG_NO_BACKGROUND_BUILD=1
+export CBANG_PROVE=1            # as `use proofs;` in each program
 d=$(mktemp -d /tmp/cbang-prove.XXXXXX)
 mkdir "$d/changeable"
 trap 'rm -rf "$d"' EXIT
@@ -371,6 +372,14 @@ CBANG_PROVE=say "$CB" emit "$d" 2>&1 > /dev/null | grep '^ok_' > "$d/said"
 grep -v ', 0 left' "$d/said" && bad "a check stays that cannot fail"
 grep ': 0 proven' "$d/said" | grep -v '^ok_\(shift\|byte\|mod\|mask\):' && bad "nothing is proven"      # those check.c sees
 grep -q '^ok_shift' "$d/said" || bad "nothing is said"
+
+# ---------- only a program that asks for it is relied on to be proven ----------
+mkdir -p "$d/asks/changeable"
+checks() { (unset CBANG_PROVE; [ -z "${1:-}" ] || export CBANG_PROVE=$1; "$CB" emit "$d/asks" 2> /dev/null) | sed -n '/fn_sum(/,/^}/p' | grep -c 'CB_E_BOUNDS' || true; }
+echo 'int a[9]; int sum() { int s = 0; for (int i = 0; i < 9; i++) { s += try a[i]; } return s; } void init() { print(try sum()); } void tick() { }' > "$d/asks/changeable/main.cbang"
+[ "$(checks) $(checks 0) $(checks 1)" = "1 1 0" ] || bad "a program that does not say so: $(checks) $(checks 0) $(checks 1) checks"
+echo 'use proofs;' > "$d/asks/changeable/more.cbang"
+[ "$(checks) $(checks 0) $(checks 1)" = "0 1 0" ] || bad "use proofs: $(checks) $(checks 0) $(checks 1) checks"
 
 # ---------- a function that is copied into every call ----------
 mkdir -p "$d/i/changeable"

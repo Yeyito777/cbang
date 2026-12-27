@@ -942,9 +942,9 @@ static void parse_toplevel(void) {
         return;
     }
     Token *t = peek();
-    if (!scope && t->kind == T_IDENT && !strcmp(t->text, "use") && peekn(1)->kind == T_IDENT && !strcmp(peekn(1)->text, "scheduler") && is_tok(peekn(2), ";")) {
+    if (!scope && ident_is(t, "use") && (ident_is(peekn(1), "scheduler") || ident_is(peekn(1), "proofs")) && is_tok(peekn(2), ";")) {
+        if (ident_is(peekn(1), "scheduler")) prog->use_scheduler = 1; else prog->use_proofs = 1;
         advance(); advance(); advance();
-        prog->use_scheduler = 1;
         return;
     }
     /* Contextual words keep old types and bindings named module, registry or pub valid. */

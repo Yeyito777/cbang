@@ -1495,10 +1495,15 @@ a limit of one compiler per logical CPU for generated C, up to 64.
 Set `CBANG_TOTAL_JOBS=N` alike for all those builds to choose another limit.
 Turning off the cache disables the shared limit.
 
-A check that the compiler can prove cannot fail is not made. `CBANG_PROVE=0` makes
-them all, and `CBANG_PROVE=test` makes them too but ends the program with
-`unproven: file:line:column` if one fails that was proven, which is a bug of cbang.
-Both are versions of their own. `CBANG_PROVE=say cbang emit` lists the checks that stay.
+Every index, range, handle and divisor is checked as the program runs. With
+`use proofs;` once in the program, the compiler leaves out the checks that it
+can prove cannot fail, and counts the rounds of a loop before it where it knows
+them. The program does the same, somewhat faster, but relies on those proofs being
+right. `CBANG_PROVE=1` does this to a program that does not say so, `CBANG_PROVE=0`
+makes every check of one that does. `CBANG_PROVE=test` makes them all and ends the
+program with `unproven: file:line:column` if one fails that was proven, which is a
+bug of cbang: run a program's tests that way before it says `use proofs;`. Each is a
+version of its own. `CBANG_PROVE=say cbang emit` lists the checks that stay.
 
 What the C compiler makes is kept in `~/.cache/cbang/cc`, by the hash of the
 whole C text, the flags and the compiler, for every program and checkout on

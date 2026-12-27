@@ -1,4 +1,5 @@
 /* prove.c: which checks can never fail, so that the emitter leaves them out.
+ * Only for a program that says `use proofs;`.
  *
  * Each function is walked once more, as it would run, with what is known of its
  * integers in place of their values. An integer is a sum of symbols and a
@@ -1745,9 +1746,10 @@ static int by_order(const void *a, const void *b) {      /* callers first */
 
 void cb_prove(Program *p) {
     cb_facts(p);
-    const char *off = getenv("CBANG_PROVE");
-    cb_prove_test = off && !strcmp(off, "test");
-    if (off && !strcmp(off, "0")) return;
+    const char *how = getenv("CBANG_PROVE");             /* before what the program says: 0, 1, test or say */
+    if (!how) how = "";
+    cb_prove_test = !strcmp(how, "test");
+    if (*how ? !strcmp(how, "0") : !p->use_proofs) return;
     int n = p->nfuncs;
     Func **order = xalloc(sizeof *order * (size_t)(n + 1));
     memcpy(order, p->funcs, sizeof *order * (size_t)n);
@@ -1782,7 +1784,7 @@ void cb_prove(Program *p) {
         Range was = f->gives;
         int ok = !f->is_unsafe && walk(f);
         f->gives = was;                                  /* callers have used that */
-        if (off && !strcmp(off, "say")) {
+        if (!strcmp(how, "say")) {
             nsafe = nleft = 0;
             say_s(f->body);
             fprintf(stderr, "%s: %d proven, %d left%s, work %ld of %ld\n", f->name, nsafe, nleft, ok ? "" : ", given up", work, work_max);

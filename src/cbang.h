@@ -376,6 +376,7 @@ typedef struct {
 
 struct Program {
     int use_scheduler;
+    int use_proofs;         /* `use proofs;`: checks that cannot fail are left out (prove.c) */
     NameMap generics;          /* name to Generic (parse.c) */
     Instance **instances; int ninstances;
     Module **modules; int nmodules;
