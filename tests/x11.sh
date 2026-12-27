@@ -34,10 +34,17 @@ export DISPLAY XAUTHORITY="$d/auth"
 mkdir "$d/changeable"
 cat >"$d/changeable/main.cbang" <<'CB'
 int wid; int frames; int presses; int letters; int euro;
+int width; int mx; int dx; int dy;
 void init() { wid = window_id(); window_show(true); }
 void tick() {
+    width = window_width();
     int ev[9];
     while (input_next(ev)) {
+        if (ev[0] == INPUT_MOUSE) {
+            mx = mouse_inside() ? mouse_x() : -1;
+            dx = (int)mouse_dx();
+            dy = (int)mouse_dy();
+        }
         if (ev[0] == INPUT_KEY && ev[1] == KEY_E && ev[8] == 0) { presses++; }
         if (ev[0] == INPUT_KEY && ev[6] == 0x20ac && (ev[3] & MOD_ALT) == 0) { euro++; }
         if (ev[0] == INPUT_TEXT) { letters = letters * 256 + ev[1]; }
@@ -50,7 +57,7 @@ void tick() {
 CB
 "$cb" build "$d"
 echo '<dead_acute> <e> : "é"' >"$d/Compose"
-XCOMPOSEFILE="$d/Compose" LC_ALL=C.UTF-8 XMODIFIERS=@im=none SDL_VIDEODRIVER=x11 CBANG_PRESENT=copy LIBGL_ALWAYS_SOFTWARE=1 timeout 40 "$cb" "$d" --hidden --size 160x120 --class probe,Test >"$d/log" 2>&1 &
+XCOMPOSEFILE="$d/Compose" LC_ALL=C.UTF-8 XMODIFIERS=@im=none SDL_VIDEODRIVER=x11 CBANG_PRESENT=copy LIBGL_ALWAYS_SOFTWARE=1 timeout 40 "$cb" "$d" --hidden --size 160x120 --scale 2 --class probe,Test >"$d/log" 2>&1 &
 pid=$!
 fail() {
     echo "X11: $*"
@@ -84,6 +91,29 @@ until [ "$(value frames)" = 8 ] && [ "$(shown)" -gt "$last" ] 2>/dev/null; do
     i=$((i+1)); [ "$i" -lt 100 ] || fail "no refreshes after waking"
     sleep .02
 done
+# Movement is in buffer pixels. A single spare pixel goes on the
+# right, so the left edge is inside and the right bar is outside.
+if command -v xdotool >/dev/null; then
+    expect() {
+        i=0
+        until [ "$(value "$1")" = "$2" ]; do
+            i=$((i+1)); [ "$i" -lt 100 ] || fail "$1 should be $2, got $(value "$1")"
+            sleep .02
+        done
+    }
+    xdotool mousemove --window "$id" 10 10
+    expect mx 5
+    xdotool mousemove --window "$id" 110 60
+    expect mx 55
+    expect dx 50
+    expect dy 25
+    xdotool windowsize "$id" 321 240
+    expect width 321
+    xdotool mousemove --window "$id" 0 10
+    expect mx 0
+    xdotool mousemove --window "$id" 320 10
+    expect mx -1
+fi
 # Some SDL builds send the physical key even when XIM has taken it.
 # Both builds should give one é, one e, and only one ordinary E press.
 if command -v xdotool >/dev/null && command -v setxkbmap >/dev/null; then
