@@ -519,6 +519,38 @@ int cb(void) { P p = { 3 }; struct Q q = { 4 }; kept = &h; return kept->f(&p) + 
 C
 CBANG_CC="${CBANG_CC:-cc} -Werror=incompatible-pointer-types" "$CB" check "$d" || exit 1
 
+# An initialiser follows the declaration, even after a file move or a
+# reordering. The old values stay where they are and new ones get names.
+rm -rf "$src"
+mkdir -p "$src"
+echo 'extern int sample(); int v; void init() {} void tick() { unsafe { v = sample(); } }' > "$src/main.cbang"
+cat > "$src/a.c" <<'C'
+typedef struct { int x; int y; } Child;
+typedef struct { int n; Child child; } Parent;
+static Parent held = {1, {0, 0}};
+int sample(void) {
+    Parent p = {4, {5, 6}};
+    Parent q = {.n = 4, 5, 6};
+    if (q.n != p.n || q.child.x != p.child.x || q.child.y != p.child.y) return -1;
+    return held.n++ * 1000 + p.n * 100 + p.child.x * 10 + p.child.y;
+}
+C
+sample() {
+    "$CB" step "$d" 1 >/dev/null
+    [ "$(global v)" = "$1" ] || { echo "got $(global v), wanted $1"; exit 1; }
+}
+start --paused --allow unsafe
+sample 1456
+head -2 "$src/a.c" > "$src/types.h"
+{ echo '#include "types.h"'; tail -n +3 "$src/a.c"; } > "$src/b.c"
+rm "$src/a.c"
+"$CB" apply "$d" --quick >/dev/null
+sample 2456
+sed -i 's/int x; int y;/int y; int x;/' "$src/types.h"
+"$CB" apply "$d" --quick >/dev/null
+sample 3465
+stop
+
 # asleep until the C code's own descriptor has something
 rm -rf "$src"
 mkdir -p "$src"

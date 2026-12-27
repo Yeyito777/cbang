@@ -29,7 +29,7 @@ extern const unsigned char cb_rt_h[];
 extern const unsigned int cb_rt_h_len;
 
 /* raised with every change of what cfront.c, cfemit.c or clayout.c write */
-#define CF_VERSION "cf12.2"
+#define CF_VERSION "cf12.3"
 #define STATE "# " CF_VERSION "\n"
 
 typedef struct { const char *path; uint64_t hash; } Src;        /* path: within changeable/ */
