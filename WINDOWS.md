@@ -85,7 +85,9 @@ test results and saves out of the archive.
 
 `WIN_APP` is a C file defining `cb_app_start`. The [example](tests/windows/app.c)
 makes the directory of the EXE its first argument. A game can also set
-window dimensions and tick rate there. `WIN_RESOURCE` can name an object
+window dimensions and tick rate there. Call `cb_require_vulkan()` there if
+a graphical launch needs Vulkan. This keeps CPU-only applications and headless
+tools usable without a graphics driver. `WIN_RESOURCE` can name an object
 built with windres for the app icon. The GUI executable links SDL2 statically and looks up the
 packaged DLL and asset snapshot in `binary/windows.txt` beside the EXE,
 independent of the working directory. Each ID is sixteen lowercase hex

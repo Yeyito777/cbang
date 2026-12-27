@@ -3,6 +3,9 @@
  * application has a GUI entry and supplies its defaults in cb_app_start. */
 #include "cbang.h"
 #include "winfs.h"
+#ifdef CB_APP
+#include "floor.h"
+#endif
 #include <windows.h>
 
 static const char *bundle;
@@ -39,19 +42,51 @@ int cb_main(int argc, char **argv);
 #ifdef CB_APP
 int cb_app_start(const char *dir, int *argc, char ***argv);
 
+static const char *launch_error =
+    "The application files are missing or unreadable.\n\n"
+    "Right-click the ZIP, choose Extract All, then open the EXE in the extracted folder. "
+    "Keep the binary folder next to it. If you use OneDrive, make the entire folder available offline.";
+static int need_vulkan;
+
+void cb_require_vulkan(void) { need_vulkan = 1; }
+
+/* Called on the boot thread, after window attachment and before init.
+ * A pixel-buffer app can run normally without Vulkan. */
+int cb_bundle_graphics(CbHost *h) {
+    if (need_vulkan && !h->gpu_ok(NULL)) {
+        char detail[1024] = { 0 };
+        h->gpu_message(NULL, (CbSlice){ detail, sizeof detail - 1 });
+        launch_error = xfmt("%s needs Vulkan 1.3.\n\n"
+                            "Install the latest graphics driver for your Intel, AMD or NVIDIA GPU, "
+                            "then reopen %s. If the GPU cannot run Vulkan 1.3, use a newer GPU.%s%s",
+                            bundle, bundle, *detail ? "\n\n" : "", detail);
+        fprintf(stderr, "%s\n", launch_error);
+        return 1;
+    }
+    launch_error = NULL;
+    return 0;
+}
+
 static int bundled(int argc, char **argv) {
     const char *path = self_path(), *slash = strrchr(path, '/');
     if (!slash) return 1;
     const char *name = slash + 1, *ext = strrchr(name, '.');
     if (!ext || ext == name) return 1;
     bundle = xstrndup(name, ext - name);
+    char *dir = xstrndup(path, slash - path);
+    /* Explorer can unpack just the EXE into a temporary directory.
+     * Fail before opening a window, creating saves or touching the GPU. */
+    if (!file_exists(xfmt("%s/binary/windows.txt", dir))) {
+        fprintf(stderr, "%s\n", launch_error);
+        return 1;
+    }
     if (cb_win_data(bundle)) {
+        launch_error = "The local save folder could not be opened. Check that you can write to LocalAppData and have free disk space.";
         fprintf(stderr, "cbang: cannot open local application data for %s\n", bundle);
         return 1;
     }
     /* Explorer supplies no standard error stream. Leave a launch log
      * beside the data directory, never in the installation. */
-    char *dir = xstrndup(path, slash - path);
     HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
     /* A second launch just raises the existing window. Opening its log
      * for writing would truncate the original process's diagnostics. */
@@ -78,9 +113,12 @@ int wmain(int argc, wchar_t **wide) {
 #ifdef CB_APP
     if (argc <= 1 || strcmp(argv[1], "--cbang")) {
         int result = bundled(argc, argv);
-        if (result && argc == 1)
-            MessageBoxW(NULL, L"The application could not start. Extract the complete folder from the ZIP and check your graphics driver.",
-                        wide[0], MB_ICONERROR);
+        if (result && launch_error && argc == 1) {
+            wchar_t *message = cb_wide(launch_error), *title = bundle ? cb_wide(bundle) : NULL;
+            MessageBoxW(NULL, message, title, MB_ICONERROR);
+            free(message);
+            free(title);
+        }
         return result;
     }
 #endif

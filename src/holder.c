@@ -1365,6 +1365,9 @@ static int built_unsafe(const char *path) {
     size_t n = strlen(path);
     size_t suffix = sizeof MODULE_SUFFIX - 1;
     char *meta = n > suffix ? read_file(xfmt("%.*s.meta", (int)(n - suffix), path), NULL) : NULL;
+#ifdef _WIN32
+    if (cb_bundle() && (!meta || strncmp(meta, "schema=", 7))) { free(meta); return -1; }
+#endif
     int is = meta && strstr(meta, "\nunsafe=1\n");
     free(meta);
     return is;
@@ -1373,7 +1376,13 @@ static int built_unsafe(const char *path) {
 static int cfiles_open(Lib *l);
 static int lib_open(const char *path, Lib *l, Buf *why) {
     static const char refused[] = "this program has unsafe code, which can do anything you can: start it with --allow unsafe if you trust it";
-    if (!unsafe_allowed && built_unsafe(path)) { buf_puts(why, refused); return -1; }
+    if (!unsafe_allowed) {
+        int unsafe = built_unsafe(path);
+#ifdef _WIN32
+        if (unsafe < 0) { buf_printf(why, "cannot read packaged metadata for %s", path); return -1; }
+#endif
+        if (unsafe) { buf_puts(why, refused); return -1; }
+    }
 #ifdef _WIN32
     wchar_t *absolute = cb_wpath(path);
     if (!absolute) { buf_printf(why, "invalid library path %s", path); return -1; }
@@ -3186,6 +3195,9 @@ static int prepare(const char *dir) {
 
     fill_host();
     if (fresh_memory()) { fprintf(stderr, "cbang: out of memory\n"); return 1; }
+#ifdef CB_APP
+    if (cb_bundle() && !run_opts->headless && cb_bundle_graphics(&host)) return 1;
+#endif
     return 0;
 }
 
