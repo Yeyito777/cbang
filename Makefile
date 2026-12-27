@@ -3,6 +3,7 @@ CFLAGS ?= -O2 -g -Wall -Wextra -Wno-format-nonliteral -Wno-missing-field-initial
 
 # Optional parts are found at build time. FEATURES is kept apart from CFLAGS so
 # that overriding CFLAGS (as test-sanitize does) keeps them.
+ifneq ($(WINDOWS),1)
 UNAME_S := $(shell uname -s)
 FEATURES =
 LIBS = -lm -ldl -lpthread
@@ -37,7 +38,12 @@ FEATURES += -DCB_AVCODEC $(shell pkg-config --cflags libavcodec libavutil)
 endif
 endif
 
+endif
+
 SRC = src/main.c src/util.c src/lex.c src/parse.c src/modules.c src/check.c src/layout.c src/emit.c src/cfront.c src/cfemit.c src/clayout.c src/cfiles.c src/cinc.c src/cccache.c src/compile.c src/holder.c src/floor.c src/assets.c src/gpu_cuda.c src/net.c src/effects.c src/keys.c src/pty.c src/term.c src/desk.c src/decode.c src/opus.c src/sound.c src/speaker.c src/mic.c
+ifeq ($(WINDOWS),1)
+include scripts/windows.mk
+else
 ifeq ($(UNAME_S),Darwin)
 SRC += src/paste_mac.m src/menu_mac.m
 LIBS += -framework AppKit -framework ImageIO -framework CoreGraphics
@@ -107,17 +113,25 @@ build/gpu-config: FORCE
 	@printf '%s\n' '$(FEATURES)' '$(LIBS)' > $@.$$$$; \
 	  if cmp -s $@.$$$$ $@; then rm $@.$$$$; else mv $@.$$$$ $@; fi
 
-FORCE:
-
 build/translator/release/libcbshader.a: native-shader/Cargo.toml native-shader/Cargo.lock $(wildcard native-shader/src/*.rs) scripts/native-cargo.sh
 	sh scripts/native-cargo.sh build --release
 
+endif
+
+FORCE:
+
+.PHONY: windows
+windows:
+	$(MAKE) WINDOWS=1 windows-build
+
 # rt.h is embedded so the generated C can include it wherever cbang is installed
-build/rt_h.c: src/rt.h lib/scheduler.cbang
+build/rt_h.c: src/rt.h src/rt_win.h lib/scheduler.cbang
 	mkdir -p build
 	(echo 'const unsigned char cb_rt_h[] = {'; \
 	 od -An -v -tx1 src/rt.h | sed 's/ *\([0-9a-f][0-9a-f]\)/0x\1,/g'; echo '};'; \
 	 echo 'const unsigned int cb_rt_h_len = sizeof cb_rt_h;'; \
+	 echo 'const unsigned char cb_rt_win_h[] = {'; \
+	 od -An -v -tx1 src/rt_win.h | sed 's/ *\([0-9a-f][0-9a-f]\)/0x\1,/g'; echo '0};'; \
 	 echo 'const unsigned char cb_scheduler[] = {'; \
 	 od -An -v -tx1 lib/scheduler.cbang | sed 's/ *\([0-9a-f][0-9a-f]\)/0x\1,/g'; echo '0};') > $@
 
