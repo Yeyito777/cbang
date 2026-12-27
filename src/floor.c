@@ -2509,10 +2509,12 @@ static int mods_of(int k) {
  * elsewhere the second is guessed from the first. */
 #ifdef CB_X11
 static int x_keys, x_press;
-static int x_typed;                     /* of the X11 key press just seen, which SDL passes on right before its own event */
+static KeySym x_sym;                    /* SDL forwards the X11 key right before its own event */
+static int x_altgr;                     /* which of SDL's Alt bits are really level switches */
 
 static int keysym_char(KeySym k) {
-    if ((k >= 0x20 && k < 0x7F) || (k >= 0xA0 && k <= 0xFF)) return (int)k;
+    /* Latin-1 and the legacy EuroSign have their Unicode values directly. */
+    if ((k >= 0x20 && k < 0x7F) || (k >= 0xA0 && k <= 0xFF) || k == XK_EuroSign) return (int)k;
     if (k >= 0x01000100 && k <= 0x0110FFFF) return (int)(k - 0x01000000);
     return 0;
 }
@@ -2521,16 +2523,25 @@ static void see_x_event(const SDL_Event *ev) {
     if (!ev->syswm.msg || ev->syswm.msg->subsystem != SDL_SYSWM_X11) return;
     const XEvent *x = &ev->syswm.msg->msg.x11.event;
     x_press = 0;
-    x_typed = 0;
+    x_sym = NoSymbol;
     if ((x->type != KeyPress && x->type != KeyRelease) || !x->xkey.keycode) return;
     x_keys = 1;
     x_press = x->type == KeyPress;
     XKeyEvent k = x->xkey;
     k.state &= ~(unsigned)(ControlMask | Mod1Mask | Mod4Mask);
     char buf[32];
-    KeySym sym = NoSymbol;
-    XLookupString(&k, buf, sizeof buf, &sym, NULL);
-    x_typed = keysym_char(sym);
+    XLookupString(&k, buf, sizeof buf, &x_sym, NULL);
+}
+
+/* Classic SDL2 calls both Alt and AltGr Alt by position. Keep an actual
+ * Alt on either side, even when both keys are held together. */
+static void x_keymods(SDL_Keysym *key) {
+    if (x_sym == XK_ISO_Level3_Shift) {
+        if (key->scancode == SDL_SCANCODE_RALT) x_altgr |= KMOD_RALT;
+        if (key->scancode == SDL_SCANCODE_LALT) x_altgr |= KMOD_LALT;
+    }
+    x_altgr &= key->mod;
+    key->mod &= ~x_altgr;
 }
 #endif
 
@@ -2603,7 +2614,11 @@ static void key_types(const SDL_KeyboardEvent *k, int *plain, int *typed) {
     if (*typed || mac_key(k->keysym.scancode) >= 0) return;
 #endif
 #ifdef CB_X11
-    if (SDL_GetEventState(SDL_SYSWMEVENT) == SDL_ENABLE && x_typed) { *typed = x_typed; x_typed = 0; return; }
+    if (x_sym != NoSymbol) {
+        *typed = keysym_char(x_sym);
+        x_sym = NoSymbol;
+        if (*typed) return;
+    }
 #endif
     int upper = !(k->keysym.mod & KMOD_SHIFT) != !(k->keysym.mod & KMOD_CAPS);
     *typed = upper && *plain >= 'a' && *plain <= 'z' ? *plain - 32 : *plain;
@@ -2766,6 +2781,7 @@ static void handle_event(SDL_Event *ev, int *quit) {
     }
 #ifdef CB_X11
     if (ev->type == SDL_SYSWMEVENT) { see_x_event(ev); return; }
+    if (ev->type == SDL_KEYDOWN || ev->type == SDL_KEYUP) x_keymods(&ev->key.keysym);
 #endif
     /* ctrl+V or cmd+V: the clipboard comes as typed text, in the same tick as the key. Fetched before the
      * lock, since the program that holds it may be slow to answer. Not for a program that only takes

@@ -33,12 +33,13 @@ DISPLAY=:$(cat "$d/display")
 export DISPLAY XAUTHORITY="$d/auth"
 mkdir "$d/changeable"
 cat >"$d/changeable/main.cbang" <<'CB'
-int wid; int frames; int presses; int letters;
+int wid; int frames; int presses; int letters; int euro;
 void init() { wid = window_id(); window_show(true); }
 void tick() {
     int ev[9];
     while (input_next(ev)) {
         if (ev[0] == INPUT_KEY && ev[1] == KEY_E && ev[8] == 0) { presses++; }
+        if (ev[0] == INPUT_KEY && ev[6] == 0x20ac && (ev[3] & MOD_ALT) == 0) { euro++; }
         if (ev[0] == INPUT_TEXT) { letters = letters * 256 + ev[1]; }
     }
     clear(0xFF001100 + frames);
@@ -94,6 +95,12 @@ if command -v xdotool >/dev/null && command -v setxkbmap >/dev/null; then
         sleep .02
     done
     [ "$(value presses)" = 1 ] || fail "expected one unfiltered E press, got $(value presses)"
+    xdotool key ISO_Level3_Shift+e
+    i=0
+    until [ "$(value euro)" = 1 ]; do
+        i=$((i+1)); [ "$i" -lt 100 ] || fail "AltGr+E should give € without Alt"
+        sleep .02
+    done
 fi
 "$cb" quit "$d" >/dev/null && wait "$pid" || fail "the program did not exit cleanly"
 pid=
