@@ -86,13 +86,13 @@ done
 
 # a program's C files, and its C! files beside them
 [ "$(uname -s)" = Linux ] || { echo "crc: ok"; exit 0; }
-case ${CBANG_CC:-} in *clang*) echo "crc: ok"; exit 0;; esac      # clang does not take what cfiles.c gives it
 p=$d/prog
 mkdir -p "$p/changeable"
 cat > "$p/changeable/crc.h" <<'C'
 #include <stdint.h>
 extern uint32_t from_memory;
 uint32_t in_c(uint32_t c), in_c16(uint32_t c), want(uint32_t c, int rounds);
+int rounds(uint32_t *c);
 int in_cbang(int c), in_cbang16(int c), in_block(int c);
 C
 cat > "$p/changeable/crc.c" <<'C'
@@ -100,6 +100,7 @@ cat > "$p/changeable/crc.c" <<'C'
 uint32_t from_memory = 0xEDB88320;
 uint32_t in_c(uint32_t c) { int k = 0; for (;;) { if (!(k < 8)) break; c = (c >> 1) ^ ((c & 1) != 0 ? 0xEDB88320 : 0); k++; } return c; }
 uint32_t in_c16(uint32_t c) { int k = 0; for (;;) { if (!(k < 16)) break; c = (c >> 1) ^ ((c & 1) != 0 ? 0xEDB88320 : 0); k++; } return c; }
+int rounds(uint32_t *to) { uint32_t c = *to; int k = 0; for (;;) { if (!(k < 8)) break; c = (c & 1) ? (c >> 1) ^ 0xEDB88320u : c >> 1; k++; } *to = c; return k; }
 uint32_t want(uint32_t c, int rounds) { while (rounds-- > 0) c = (c >> 1) ^ ((c & 1) != 0 ? from_memory : 0); return c; }
 C
 cat > "$p/changeable/main.cbang" <<'CB'
@@ -116,13 +117,18 @@ cat > "$d/m.c" <<'C'
 int main(void) {
     int wrong = 0;
     for (uint32_t i = 0; i < 1000; i++) {
-        uint32_t x = i * 0x9E3779B1u, w = want(x, 8), w16 = want(x, 16);
+        uint32_t x = i * 0x9E3779B1u, w = want(x, 8), w16 = want(x, 16), y = x;
+        wrong += rounds(&y) != 8 || y != w;
         wrong += (in_c(x) != w) + (in_c16(x) != w16) + ((uint32_t)in_cbang((int)x) != w) + ((uint32_t)in_cbang16((int)x) != w16) + ((uint32_t)in_block((int)x) != w);
     }
     printf("%d wrong\n", wrong);
     return 0;
 }
 C
-CBANG_CACHE=$d/cache timeout 120 "$cb" --main "$d/m.c" "$p" > "$d/out" 2>&1 || fail "C files do not end"
-grep -qx '0 wrong' "$d/out" || fail "C files are wrong"
+for cc in "${CBANG_CC:-}" clang; do
+    [ -z "$cc" ] || command -v "${cc%% *}" > /dev/null || continue
+    ( [ -z "$cc" ] || { CBANG_CC=$cc; export CBANG_CC; }
+      CBANG_CACHE=$d/cache timeout 120 "$cb" --main "$d/m.c" "$p" ) > "$d/out" 2>&1 || fail "C files do not end (CBANG_CC=$cc)"
+    grep -qx '0 wrong' "$d/out" || fail "C files are wrong (CBANG_CC=$cc)"
+done
 echo "crc: ok"

@@ -14,6 +14,7 @@
 #include "cfront.h"
 #include "clayout.h"
 #include "cfiles.h"
+#include "cccache.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -555,7 +556,7 @@ static const char *cg_flags(const char *flags) {        /* without what the prep
 /* -falign-functions: which cache line a hot loop shares with what is chance otherwise, and chance is worth 3 % either way */
 #define CG "-w -fPIC -fno-semantic-interposition -ftls-model=initial-exec -falign-functions=64 -x cpp-output"
 
-/* rt.h says why. Not a flag: other compilers refuse one they do not know, and pass over this. */
+/* rt.h says why. Not a flag: other compilers refuse one they do not know, and pass over this. For clang see cb_cc_no_crc. */
 #define NO_CRC "#pragma GCC optimize (\"no-optimize-crc\")\n"
 
 /* what C!'s arithmetic and memory need besides (compile.c) */
@@ -598,7 +599,7 @@ static int compile(CfBuild *b, const Unit *u, int i, const char *text, const cha
     if (u->gen) text = xfmt("%s\nstatic __attribute__((used)) void cbang_unit(void) { }\n", text);     /* clang says nothing of the stack in a file without functions */
     text = xfmt(NO_CRC "%s", text);
     if (write_file(c, text, strlen(text))) { fail(b, i, xfmt("cannot write %s", c)); return 1; }
-    if (sh(xfmt("%s %s " CG "%s -c '%s' -o '%s' 2> '%s/%d.err'", cc_name(), cg_flags(u->flags), u->gen ? CG_GEN : "", c, tmp, b->tmp, i))) return 1;
+    if (sh(xfmt("%s %s " CG "%s%s -c '%s' -o '%s' 2> '%s/%d.err'", cc_name(), cg_flags(u->flags), u->gen ? CG_GEN : "", cb_cc_no_crc(cc_name()), c, tmp, b->tmp, i))) return 1;
     if (!getenv("CBANG_KEEP_C")) unlink(c);
     if (u->gen && o == u->code_o && rename(xfmt("%s/%d.su", b->tmp, i), u->su)) { fail(b, i, xfmt("cannot write %s", u->su)); return 1; }
     if (u->extra) not_weak(tmp, xfmt("\n%s", u->plan));
@@ -667,6 +668,7 @@ static void plan_unit(CfBuild *b, Unit *u) {
     u->mem_plan = mem.p;
     uint64_t h = fnv1a(&u->pp, sizeof u->pp, unit_key(b, u));
     h = fnv1a(NO_CRC CG, strlen(NO_CRC CG), fnv1a(code.p, code.n, h));
+    h = fnv1a(cb_cc_no_crc(cc_name()), strlen(cb_cc_no_crc(cc_name())), h);
     u->code_o = xfmt("%s/%s.o", b->cache, hex(h));
     u->su = u->gen ? xfmt("%s/%s.su", b->cache, hex(h)) : NULL;
     u->need_code = !file_exists(u->code_o) || (u->su && !file_exists(u->su));
