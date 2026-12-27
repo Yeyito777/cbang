@@ -454,5 +454,21 @@ for how in 0 1 test; do
 done
 
 # ---------- random programs, with and without ----------
-if command -v python3 > /dev/null; then python3 tests/prove_fuzz.py "$CB" 1 "${FUZZ:-6}" || bad "a random program differs"; fi
+# More of them: the counts, other seeds, C compilers and what each kind is, in tests/prove_run.py and prove_cases.py.
+if command -v python3 > /dev/null; then
+    JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN)} CC_plain=${CBANG_CC:-cc} CC_O0="sh $d/O0"
+    export JOBS CC_plain CC_O0
+    cat > "$d/O0" <<'X'
+for a; do shift; [ "$a" != -O2 ] || a=-O0; set -- "$@" "$a"; done
+exec $CC_plain "$@"
+X
+    fuzz() { python3 "$@" > "$d/out" 2>&1 || bad "$*"; tail -1 "$d/out"; }
+    fuzz tests/prove_fuzz.py "$CB" 1 "${FUZZ:-6}" test:O0 1:plain 0:O0
+    LIMIT=600 SIZE=50 fuzz tests/prove_cases.py "$CB" 2 1 test:O0 0:O0
+    KIND=loop SIZE=25 fuzz tests/prove_cases.py "$CB" 1 200 test:O0 0:O0 1:O0
+    KIND=calls SIZE=31 fuzz tests/prove_cases.py "$CB" 1 250 test:O0 0:O0
+    KIND=tick fuzz tests/prove_cases.py "$CB" 1 24 test:O0 0:O0
+    KIND=bits SIZE=20 fuzz tests/prove_cases.py "$CB" 1 160 1:plain 0:O0
+    ROUNDS=4 fuzz tests/prove_live.py "$CB" 1 5 test:O0 0:O0
+fi
 echo "proofs passed"
