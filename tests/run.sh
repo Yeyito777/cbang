@@ -2397,7 +2397,9 @@ start "$d" && {
         "$CB" shot "$d" "$d/s.ppm" >/dev/null
         has "a frame that does not clear keeps what was painted: the first square" "$(pixel "$d/s.ppm" 8 8)" "51 255 0"
         has "the second" "$(pixel "$d/s.ppm" 24 8)" "64 255 255"
-        has "the last two" "$(pixel "$d/s.ppm" 40 56) $(pixel "$d/s.ppm" 56 56)" "229 255 0 *242 255 255"
+        # Square 14 is red 0.9, halfway between 229 and 230 at 8 bits.
+        # Vulkan implementations differ in rounding that last bit.
+        has "the last two" "$(pixel "$d/s.ppm" 40 56) $(pixel "$d/s.ppm" 56 56)" "^\(229\|230\) 255 0 *242 255 255"
     else
         echo "    (no GPU: painting checks skipped)"
     fi
