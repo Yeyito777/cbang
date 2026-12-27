@@ -21,6 +21,9 @@ LIBS := $(WIN_SDL_LINK) -lwinpthread -lws2_32 -lshell32 -lole32 -luuid -lbcrypt 
 WIN_LINK := -municode -static -Wl,--stack,67108864 -Wl,--no-insert-timestamp
 ifneq ($(WIN_APP),)
 FEATURES += -DCB_APP
+ifneq ($(WIN_APP_NAME),)
+FEATURES += '-DCB_APP_NAME="$(WIN_APP_NAME)"'
+endif
 WIN_LINK += -mwindows
 endif
 ifeq ($(NATIVE),0)

@@ -97,9 +97,11 @@ independent of the working directory. Each ID is sixteen lowercase hex
 digits. Build-windows writes the index last. These are version identifiers.
 Only run packages from a trusted source.
 
-For `Dodge.exe`, saves go in `%LOCALAPPDATA%\Dodge\data` and an Explorer
+Set `WIN_APP_NAME=Dodge` when building a launcher to keep one save folder
+even if the EXE is moved or renamed. Without this setting the name comes
+from the EXE. For `Dodge`, saves go in `%LOCALAPPDATA%\Dodge\data` and an Explorer
 launch writes diagnostics to `%LOCALAPPDATA%\Dodge\last.log`. Use a simple
-ASCII basename of letters, digits, underscores and hyphens and keep it stable
+ASCII name of letters, digits, underscores and hyphens and keep it stable
 across versions. Paths to the folder may contain spaces and Unicode.
 A save replaces the old file whole. If a virus scanner has it open, the
 write waits up to a second, then reports an Error and leaves the old file.

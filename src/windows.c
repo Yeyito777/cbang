@@ -70,9 +70,13 @@ int cb_bundle_graphics(CbHost *h) {
 static int bundled(int argc, char **argv) {
     const char *path = self_path(), *slash = strrchr(path, '/');
     if (!slash) return 1;
+#ifdef CB_APP_NAME
+    bundle = CB_APP_NAME;
+#else
     const char *name = slash + 1, *ext = strrchr(name, '.');
     if (!ext || ext == name) return 1;
     bundle = xstrndup(name, ext - name);
+#endif
     char *dir = xstrndup(path, slash - path);
     /* Explorer can unpack just the EXE into a temporary directory.
      * Fail before opening a window, creating saves or touching the GPU. */
