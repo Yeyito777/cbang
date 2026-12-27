@@ -142,7 +142,7 @@ static Image canvas, front, canvas_depth, canvas_smooth;
 static _Atomic VkDeviceSize heap_used[VK_MAX_MEMORY_HEAPS];
 static int has_budget;
 static _Atomic uint32_t allocations;
-static uint32_t samplers;
+static uint32_t samplers, sampler_kinds;
 static int allocate(Allocation *mem, VkMemoryRequirements req, int host) {
     VkMemoryPropertyFlags need = host ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT : 0;
     VkMemoryPropertyFlags prefer = host ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
@@ -1099,6 +1099,11 @@ static int texture_init(Res *r, int w, int h, int format, int flags, int levels,
         .mipmapMode = linear ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST,
         .addressModeU = wrap, .addressModeV = wrap, .addressModeW = wrap, .anisotropyEnable = sharp,
         .maxAnisotropy = fminf(16, props.limits.maxSamplerAnisotropy), .compareEnable = depth, .compareOp = VK_COMPARE_OP_LESS_OR_EQUAL, .maxLod = 32 };
+    // Mesa's software renderer before 25 moves its table of sampler functions when a new kind of
+    // sampler is made, though pictures being drawn still read the old one.
+    uint32_t kind = 1u << (linear + 2 * !!(flags & 2) + 4 * depth + 8 * sharp);
+    if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU && !(sampler_kinds & kind)) vkDeviceWaitIdle(dev);
+    sampler_kinds |= kind;
     if (!new_image(&r->texture, w, h, format, depth && smooth ? 4 : 1, levels, dimension, layers)
         || (smooth && !depth && !new_image(&r->smooth, w, h, format, 4, 1, dimension, layers))
         || samplers >= props.limits.maxSamplerAllocationCount || vkCreateSampler(dev, &si, NULL, &r->sampler)) {
