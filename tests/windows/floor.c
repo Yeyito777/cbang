@@ -403,7 +403,7 @@ int main(void) {
         SDL_GameControllerClose(pad);
         assert(!SDL_JoystickDetachVirtual(index));
     }
-    floor_shutdown();
+    floor_shutdown(1);
     puts("Windows floor passed");
     return 0;
 }
