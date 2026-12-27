@@ -1001,11 +1001,17 @@ enum { WRITE_BATCH = 64 };
 typedef struct Staged { char tmp[2100]; int fd, old; } Staged;
 
 static int stage_file(Staged *s, const char *dir, Later *l) {
-    // A short, exclusive name also fits one exFAT filename entry.
-    snprintf(s->tmp, sizeof s->tmp, "%s/cXXXXXX.tmp", dir);
-    int fd = mkstemps(s->tmp, 4);
+    // A short name fits a single FAT entry. '~' cannot occur in a program's
+    // own file names. Use the same creation mode and umask as file_write.
+    int fd = -1;
+    for (int i = 0; i < 16; i++) {
+        unsigned id;
+        if (getentropy(&id, sizeof id)) return -1;
+        snprintf(s->tmp, sizeof s->tmp, "%s/~%07x.tmp", dir, id & 0xfffffff);
+        fd = open(s->tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+        if (fd >= 0 || errno != EEXIST) break;
+    }
     if (fd < 0) return -1;
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
     for (size_t put = 0; put < l->n;) {
         ssize_t n = write(fd, l->data + put, l->n - put);
         if (n < 0 && errno == EINTR) continue;
@@ -1062,7 +1068,7 @@ static int put_batch(Later *first, int count) {
         int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (fd < 0) failed = 1;
         else {
-            if (sync_save(fd)) failed = 1;
+            if (sync_save(fd) && errno != EINVAL && errno != ENOTSUP) failed = 1;
             close(fd);
         }
         if (strlen(dir) == strlen(prog_dir)) break;

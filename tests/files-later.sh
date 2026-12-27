@@ -106,7 +106,7 @@ void tick() {
         print("sync failed", got[0] == 'o', try file_writes_left());
         quit(); return;
     }
-    if (left == 0) { quit(); }
+    if (left == 0) { print("sync ok"); quit(); }
 }
 GAME
     cat >"$d/fail.c" <<'C'
@@ -120,7 +120,7 @@ GAME
 int fsync(int fd) {
     struct stat st;
     if (!fstat(fd, &st) && S_ISDIR(st.st_mode) == (getenv("FAIL_DIR") != NULL)) {
-        errno = ENOSPC;
+        errno = getenv("UNSUPPORTED") ? atoi(getenv("UNSUPPORTED")) : ENOSPC;
         return -1;
     }
     return ((int (*)(int))dlsym(RTLD_NEXT, "fsync"))(fd);
@@ -134,5 +134,15 @@ C
     grep -q "^sync failed true 0" "$d/log" || { cat "$d/log"; exit 1; }
     FAIL_DIR=1 LD_PRELOAD="$asan$d/fail.so" "$cb" "$d/sync" --headless --ticks 60 >"$d/log" 2>&1
     grep -q "^sync failed false 0" "$d/log" || { cat "$d/log"; exit 1; }
+    # A filesystem may have no directory fsync. Keep normal creation
+    # permissions and still reject an unsupported sync of the data itself.
+    for err in 22 95; do  # Linux EINVAL, ENOTSUP
+        (umask 027; FAIL_DIR=1 UNSUPPORTED=$err LD_PRELOAD="$asan$d/fail.so" "$cb" "$d/sync" --headless --ticks 60) >"$d/log" 2>&1
+        grep -q "^sync ok" "$d/log" || { cat "$d/log"; exit 1; }
+        [ "$(stat -c %a "$d/sync/data/sub/a")" = 640 ]
+        printf old >"$d/sync/data/sub/a"
+        UNSUPPORTED=$err LD_PRELOAD="$asan$d/fail.so" "$cb" "$d/sync" --headless --ticks 60 >"$d/log" 2>&1
+        grep -q "^sync failed true 0" "$d/log" || { cat "$d/log"; exit 1; }
+    done
 fi
 echo "files written later passed"
