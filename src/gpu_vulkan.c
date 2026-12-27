@@ -2117,6 +2117,9 @@ static void g_stats(Buf *b) {
         buf_printf(b, "  shown straight from the GPU: %llu frames, %llu skipped, window %dx%d pixels%s\n", (unsigned long long)shown, (unsigned long long)skipped,
                    __atomic_load_n(&window_w, __ATOMIC_RELAXED), __atomic_load_n(&window_h, __ATOMIC_RELAXED),
                    errors ? xfmt(", %llu display errors", (unsigned long long)errors) : "");
+#ifdef _WIN32
+        if (shown) buf_printf(b, "  presentation mode: %s\n", mailbox ? "mailbox" : "FIFO");
+#endif
     }
     pthread_mutex_lock(&recipe_mu);
     uint64_t ahead = warmed;

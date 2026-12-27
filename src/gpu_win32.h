@@ -23,7 +23,8 @@
     X(GetPhysicalDeviceImageFormatProperties) X(GetPhysicalDeviceMemoryProperties) \
     X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceQueueFamilyProperties) \
     X(GetPhysicalDeviceSurfaceCapabilitiesKHR) X(GetPhysicalDeviceSurfaceFormatsKHR) \
-    X(GetPhysicalDeviceSurfaceSupportKHR) X(GetQueryPoolResults) X(GetSwapchainImagesKHR) X(MapMemory) \
+    X(GetPhysicalDeviceSurfacePresentModesKHR) X(GetPhysicalDeviceSurfaceSupportKHR) \
+    X(GetQueryPoolResults) X(GetSwapchainImagesKHR) X(MapMemory) \
     X(QueuePresentKHR) X(QueueSubmit) X(QueueWaitIdle) X(ResetCommandPool) X(ResetFences) X(UnmapMemory) \
     X(UpdateDescriptorSets) X(WaitForFences)
 

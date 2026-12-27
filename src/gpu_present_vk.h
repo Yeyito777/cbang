@@ -99,6 +99,25 @@ static void wsi_drop_chain(void) {
     wsi.chain = VK_NULL_HANDLE;
 }
 
+#ifdef _WIN32
+static _Atomic int mailbox;
+
+/* When ticks outrun the desktop, replace the queued picture with the newest
+ * one at the next refresh. FIFO is guaranteed on every surface. */
+static VkPresentModeKHR wsi_present_mode(void) {
+    uint32_t n = 0;
+    VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
+    if (vkGetPhysicalDeviceSurfacePresentModesKHR(phys, wsi.surface, &n, NULL) != VK_SUCCESS || !n) return mode;
+    VkPresentModeKHR *modes = calloc(n, sizeof *modes);
+    if (!modes) return mode;
+    if (vkGetPhysicalDeviceSurfacePresentModesKHR(phys, wsi.surface, &n, modes) == VK_SUCCESS)
+        for (uint32_t i = 0; i < n; i++)
+            if (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR) mode = modes[i];
+    free(modes);
+    return mode;
+}
+#endif
+
 static int wsi_resize(int w, int h) {
     wsi_drop_chain();
     VkSurfaceCapabilitiesKHR caps;
@@ -121,6 +140,9 @@ static int wsi_resize(int w, int h) {
         .queueFamilyIndexCount = 2, .pQueueFamilyIndices = families, .preTransform = caps.currentTransform,
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE };
     if (caps.maxImageCount && ci.minImageCount > caps.maxImageCount) ci.minImageCount = caps.maxImageCount;
+#ifdef _WIN32
+    ci.presentMode = wsi_present_mode();
+#endif
     VkSwapchainKHR chain;
     if (vkCreateSwapchainKHR(dev, &ci, NULL, &chain) != VK_SUCCESS) return 0;
     wsi.chain = chain;
@@ -137,6 +159,9 @@ static int wsi_resize(int w, int h) {
     wsi.requested_w = w ? w : (int)size.width;
     wsi.requested_h = h ? h : (int)size.height;
     wsi.size = size;
+#ifdef _WIN32
+    mailbox = ci.presentMode == VK_PRESENT_MODE_MAILBOX_KHR;
+#endif
     return 1;
 fail:
     wsi_drop_chain();
