@@ -486,8 +486,9 @@ static const char *cg_flags(const char *flags) {        /* without what the prep
     return f.p;
 }
 
-/* -falign-functions: which cache line a hot loop shares with what is chance otherwise, and chance is worth 3 % either way */
-#define CG "-w -fPIC -fno-semantic-interposition -ftls-model=initial-exec -falign-functions=64 -x cpp-output"
+/* Clang still expands names like linux in preprocessed input without -undef.
+ * -falign-functions: which cache line a hot loop shares with what is chance otherwise, and chance is worth 3 % either way */
+#define CG "-w -fPIC -fno-semantic-interposition -ftls-model=initial-exec -falign-functions=64 -x cpp-output -undef"
 
 /* rt.h says why. Not a flag: other compilers refuse one they do not know, and pass over this. */
 #define NO_CRC "#pragma GCC optimize (\"no-optimize-crc\")\n"

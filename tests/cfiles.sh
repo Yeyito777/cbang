@@ -498,6 +498,8 @@ rm -rf "$src"
 mkdir -p "$src"
 echo 'extern int cb(); int v; void init() { unsafe { v = cb(); } } void tick() { }' > "$src/main.cbang"
 cat > "$src/named.c" <<'C'
+#undef linux
+int chosen(int linux) { return linux; }  /* must not expand again in the compiler */
 struct P;
 struct Q;
 typedef struct H { int (*f)(const struct P *p); int (*g)(struct Q *q); } H;
