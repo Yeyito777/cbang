@@ -65,6 +65,7 @@ static size_t mem_used, mem_limit = (size_t)1 << 30;
 static int want_quit;         /* set by a signal, a command, the window closing or the game ending; read by both threads */
 #define quitting() __atomic_load_n(&want_quit, __ATOMIC_RELAXED)
 #define set_quit() (__atomic_store_n(&want_quit, 1, __ATOMIC_RELAXED), wake_poke())
+int cb_quitting(void) { return quitting(); }
 static void wake_poke(void);
 static int paused;
 static long pending_steps;

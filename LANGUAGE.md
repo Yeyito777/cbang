@@ -853,10 +853,10 @@ CPU for the game. Software Vulkan on four or fewer logical CPUs uses one
 worker. `CBANG_GPU_JOBS=1` through `16` overrides
 the worker count, and `0` disables startup preparation.
 
-From floor 39, `gpu_preparing()` returns true while Vulkan startup builds
-are queued or in progress. Call `gpu_ok()` first to open the device. A
-loading screen can keep drawing until the query returns false. It never
-waits for a compiler and returns false on other backends. A finished
+From floor 39, `gpu_preparing()` returns the number of Vulkan startup
+builds queued or in progress. Call `gpu_ok()` first to open the device.
+A loading screen can keep drawing until the count reaches zero. The query
+never waits for a compiler and returns zero on other backends. A finished
 recipe is a hint, so still handle ordinary pipeline creation errors.
 
 With older Metal holders, `apply` runs the entry over all assets to

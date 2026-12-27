@@ -25,6 +25,7 @@ int floor_init(RunOpts *o, const char *title);
 #include <signal.h>
 void floor_publish(void);
 void floor_wake(void);
+int cb_quitting(void);
 void floor_window_loop(int *quit);
 #ifdef _WIN32
 void floor_win_join(pthread_t thread, uint32_t timeout);
