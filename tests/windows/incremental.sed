@@ -15,4 +15,6 @@ CBANG_LIGHT=0 "$CB" check "$d" >/dev/null\
 /expected four optimized pieces/c\
 grep -hc '@cbang-unit@' "$d"/binary/*.c | grep -Eq '^[2-9]$' || fail 'expected a split optimized build'
 /moving a helper recompiled/d
-/^# No overlap/,$d
+# Still build both projects at once. There is no shared Unix compiler pool.
+/^export CBANG_TOTAL_JOBS=1$/c\
+export CBANG_JOBS=1

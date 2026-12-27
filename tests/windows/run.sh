@@ -16,6 +16,7 @@ trap 'rm -rf "$root"' EXIT
 adapt() {
     case "$1" in
         core) sed -f tests/windows/core.sed ;;
+        # Keep the CUDA floor check without loading a Linux mock driver.
         cuda) sed '/^cc=/,/^# Frustum/d; /^if .*uname -s/,/^fi$/c\
 check_result -1' ;;
         crc) sed '/^# a program.s C files/,$d' ;;
@@ -33,22 +34,28 @@ for cc in "${CBANG_CC:-gcc.exe}"; do' ;;
         # compiler wrappers and shared-pool limits have no Windows counterpart.
         light) sed 's/^run() { /run() { CBANG_MERGE_OUTPUT=1 /
             /^real=/,/^compiled()/d
-            /^# Another compiler/,/^# While it runs/d
+            /^# Another compiler/,/^# Several at once/d
+            /^# Its size is limited/,/^# While it runs/d
+            /five builds at once compiled/d
+            /for k in 1 2 3 4 5;/s/1 2 3 4 5/1 2/
+            s/do "\$CB" build/do CBANG_JOBS=1 "$CB" build/
             /^compiled /d; /\$(compiled)/d; /\$n pieces were compiled/d
             s/\*\.so /*.dll /' ;;
         incremental) sed -f tests/windows/incremental.sed ;;
         *) cat ;;
     esac
 }
-# Keep the CUDA floor check without loading a Linux mock driver.
+# Use the same lists as the ordinary and light-build suites.
 features=$(sed -n 's/^for feature in \(.*\); do/\1/p' tests/features.sh)
+extra=$(sed -n 's/^for each in \(.*\); do also sh .*/\1/p' tests/run.sh)
+light=$(sed -n 's/^for each in \(.*\); do also env CBANG_LIGHT=1 .*/\1/p' tests/run.sh)
+[[ -n $features && -n $extra && -n $light ]] || { echo "cannot find tests in run.sh and features.sh"; exit 1; }
 scripts=(core crc)
-for name in $features; do
-    case "$name" in terminal|upgrade|sound) continue ;; esac
+for name in $features $extra; do
+    case "$name" in terminal|upgrade|sound|cfiles|headers|bare) continue ;; esac
     scripts+=("$name")
 done
-scripts+=(modules bytes tables references wakes light incremental)
-for name in migrations pointers islands generics modules recovery tables; do scripts+=("light-$name"); done
+for name in $light; do scripts+=("light-$name"); done
 if (($#)); then scripts=("$@"); fi
 failed=()
 for name in "${scripts[@]}"; do

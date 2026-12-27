@@ -6,6 +6,12 @@ for arg; do
     if [[ -n ${WINE:-} && $arg == /* ]]; then arg=Z:$arg; fi
     args+=("$arg")
 done
+# A status poll often starts Wine's desktop alongside the first holder.
+# Explorer can inherit stderr for the holder's lifetime. There is no text
+# to normalize when the caller has discarded both streams.
+if [[ -n ${WINE:-} && /dev/fd/1 -ef /dev/null && /dev/fd/2 -ef /dev/null ]]; then
+    exec "$WINE" "$CBANG_EXE" "${args[@]}"
+fi
 # A shared file or pipe must see the cross-stream ordering of the original.
 if [[ ${CBANG_MERGE_OUTPUT:-} == 1 ]]; then
     ${WINE:+"$WINE"} "$CBANG_EXE" "${args[@]}" 2>&1 | sed -u 's/\r$//'
