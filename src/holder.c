@@ -3,6 +3,7 @@
 #include "cbang.h"
 #include "rt.h"
 #include "floor.h"
+#include "pacing.h"
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -2910,7 +2911,8 @@ static void *game_main(void *arg) {
 
     double T = o->fps > 0 ? 1000.0 / o->fps : 0;
     if (T > 0) frame_ms = T;
-    double acc = 0, last = now_ms(), grid = last, timer_until = 0;
+    CbPacing pacing = {0};
+    double last = now_ms(), grid = last, timer_until = 0;
     int misses = 0, woken = 1, woken_by = 0;            /* the first tick follows at once */
     while (!quitting() && (!o->ticks || tick_no < o->ticks)) {
         /* wait for the display's next refresh, if a display is pacing us */
@@ -2934,29 +2936,13 @@ static void *game_main(void *arg) {
         apply_poll();
         if (__atomic_load_n(&want_restart, __ATOMIC_RELAXED) && !quitting()) do_restart();
 
-        int due = 0;
-        if (paused) {
-            last = loop0;
-        } else if (T <= 0) {
-            due = 1;
-        } else if (woken) {
-            due = 1;                    /* it slept until now, and its time starts over from here */
-            last = grid = loop0;
-            acc = 0;
-        } else {
-            double dt = loop0 - last;
-            last = loop0;
-            stat_add(&st_interval, dt, G * 1.5);
-            double k = floor(dt / G + 0.5);
-            /* Paced by the display, time is counted in its refreshes, not measured: a pass that began late
-             * because the last tick ran long is still one refresh's worth, and the next is not a short one. */
-            if (by_display && fabs(dt - by_display * display_ms) < 1.5 * display_ms) dt = by_display * display_ms;
-            else if (k >= 1 && fabs(dt - k * G) < 0.25 * G) dt = k * G;
-            if (dt > 250.0) dt = T;         /* after a long stall, carry on from here */
-            acc += dt;
-            due = (int)floor(acc / T + 1e-6);
-            if (due > 8) { due = 8; acc = 0; } else acc -= due * T;
+        double elapsed = loop0 - last;
+        last = loop0;
+        if (!paused && T > 0) {
+            if (woken) grid = loop0;
+            else stat_add(&st_interval, elapsed, G * 1.5);
         }
+        int due = pace_due(&pacing, elapsed, T, loop0 >= timer_until ? display_ms : 0, by_display, paused, woken);
         if (!woken) came_early = 0;
         woken = 0;
         int by_clock = frame_due > 0;       /* where a refresh would have been */
