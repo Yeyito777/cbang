@@ -7,9 +7,9 @@ WIN_DIR := build/windows
 WIN_SDL ?= $(WIN_DIR)/SDL2-2.32.10/x86_64-w64-mingw32
 WIN_EXE ?= $(WIN_DIR)/cbang.exe
 SRC += src/windows.c src/winfs.c $(WIN_APP)
-HDR += src/winfs.h src/winspawn.h scripts/windows.mk
+HDR += src/winfs.h src/winspawn.h src/wincontrol.h scripts/windows.mk
 FEATURES := -D_WIN32_WINNT=0x0A00 -DSDL_MAIN_HANDLED -DCB_SDL -I$(WIN_SDL)/include/SDL2 -Isrc
-LIBS := $(WIN_SDL)/lib/libSDL2.dll.a -lwinpthread -lws2_32 -lshell32 -lole32 -luuid -lbcrypt -ldwmapi -ldxgi -ldxguid -luser32 -lm
+LIBS := $(WIN_SDL)/lib/libSDL2.dll.a -lwinpthread -lws2_32 -lshell32 -lole32 -luuid -lbcrypt -ldwmapi -ldxgi -ldxguid -luser32 -ladvapi32 -lm
 # winpthreads takes the default stack reserve from the PE header.
 WIN_LINK := -municode -static -Wl,--stack,67108864 -Wl,--no-insert-timestamp
 ifneq ($(WIN_APP),)
