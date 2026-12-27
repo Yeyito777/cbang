@@ -2,7 +2,7 @@
 #include <windows.h>
 #include <assert.h>
 
-typedef struct { uint8_t mark; int64_t at; double value; int32_t index; } Sample;
+typedef struct { uint8_t mark; int64_t at; double value; int32_t index; float y, x, angle, slope; } Sample;
 
 static int64_t frame(CbCtx *c) { (void)c; return 0x123456789abcdef0LL; }
 
@@ -26,12 +26,27 @@ int main(int argc, char **argv) {
     const CbType *state = &m->types[m->state_type];
     assert(state->nfields == 1 && state->size == sizeof(Sample));
     const CbType *sample = &m->types[state->fields[0].ref];
-    assert(sample->nfields == 4 && sample->fields[1].offset == offsetof(Sample, at));
+    assert(sample->nfields == 8 && sample->fields[1].offset == offsetof(Sample, at));
     CbHost host = { .frame_us = frame, .disk_read = read_at };
     Sample s = { 0 };
     CbCtx ctx = { .budget = 10000, .host = &host, .state = &s };
     assert(!warm(&ctx) && !m->init(&ctx) && !m->tick(&ctx));
     assert(s.mark == 42 && s.at == frame(&ctx) && s.value == 1.25 && s.index == 7);
+    /* x86-64 glibc 2.39 results. Pass the arguments through the live
+     * state so the compiler cannot substitute its own constant folds. */
+    s.y = cb_bits_float(0x3fb7921b);
+    s.x = cb_bits_float(0x3fad7c72);
+    assert(!m->tick(&ctx) && cb_float_bits(s.angle) == 0x3f504a57);
+    s.x = 1;
+    s.y = -0.47f;
+    assert(!m->tick(&ctx) && (uint32_t)cb_float_bits(s.slope) == 0xbf020a0e);
+    s.y = 0.6875f;
+    assert(!m->tick(&ctx) && cb_float_bits(s.angle) == 0x3f1a2f81 && cb_float_bits(s.slope) == 0x3f52365a);
+    s.x = -1;
+    s.y = 0x1p25f;
+    assert(!m->tick(&ctx) && cb_float_bits(s.angle) == 0x3fc90fda);
+    s.x = s.y = -0.0f;
+    assert(!m->tick(&ctx) && (uint32_t)cb_float_bits(s.angle) == 0xc0490fdb && signbit(s.slope));
     uint8_t done = 0;
     assert(!restore(&ctx, &done) && done == 1);
     FreeLibrary(dll);

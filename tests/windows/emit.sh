@@ -8,7 +8,7 @@ d=$(mktemp -d "${TMPDIR:-/tmp}/cbang-dll.XXXXXX")
 trap 'rm -rf "$d"' EXIT
 mkdir "$d/changeable"
 cat >"$d/changeable/main.cbang" <<'CB'
-struct Sample { byte mark; long at; double value; int index; }
+struct Sample { byte mark; long at; double value; int index; float y; float x; float angle; float slope; }
 Sample s;
 void init() { s.mark = 42; s.at = frame_us(); s.value = 1.25d; }
 int locate(const byte[] b) { return find(b, "ab\0ab", 1); }
@@ -16,6 +16,8 @@ void tick() {
     byte b[12];
     int n = try disk_read("test", s.at, b);
     s.index = try locate(b[0:n]);
+    s.angle = atan2(s.y, s.x);
+    s.slope = tan(s.y);
 }
 void cbang_prewarm() {}
 bool cbang_restore() { return s.index == 7; }
