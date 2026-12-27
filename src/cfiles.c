@@ -559,7 +559,7 @@ static const char *cg_flags(const char *flags) {        /* without what the prep
 #define CG "-w -fPIC -fno-semantic-interposition -ftls-model=initial-exec -falign-functions=64 -x cpp-output -undef"
 
 /* rt.h says why. Not a flag: other compilers refuse one they do not know, and pass over this. For clang see cb_cc_no_crc. */
-#define NO_CRC "#pragma GCC optimize (\"no-optimize-crc\")\n"
+#define NOT_THESE "#pragma GCC optimize (\"no-optimize-crc\", \"no-ipa-bit-cp\")\n"
 
 /* What a file beside the program defines is there to be used, also where a header calls it weak.
    Only what it calls weak itself where it defines it gives way to the program's (`B` in its plan). */
@@ -596,7 +596,7 @@ static void not_weak(const char *o, const char *plan) { (void)o; (void)plan; }
 static const char *more_flags(const CfBuild *b, const Unit *u) { return u->gen ? b->gen_flags : cb_cc_no_crc(cc_name()); }
 static int compile(CfBuild *b, const Unit *u, int i, const char *text, const char *o) {
     char *c = xfmt("%s/%d.c", b->tmp, i), *tmp = xfmt("%s/%d.o", b->tmp, i);
-    text = xfmt(NO_CRC "%s", text);
+    text = xfmt(NOT_THESE "%s", text);
     if (u->gen) text = xfmt("%s\nstatic __attribute__((used)) void cbang_unit(void) { }\n", text);     /* clang says nothing of the stack in a file without functions */
     if (write_file(c, text, strlen(text))) { fail(b, i, xfmt("cannot write %s", c)); return 1; }
     if (sh(xfmt("%s %s " CG "%s -c '%s' -o '%s' 2> '%s/%d.err'", cc_name(), cg_flags(u->flags), more_flags(b, u), c, tmp, b->tmp, i))) return 1;
@@ -667,7 +667,7 @@ static void plan_unit(CfBuild *b, Unit *u) {
     u->plan = code.p;
     u->mem_plan = mem.p;
     uint64_t h = fnv1a(&u->pp, sizeof u->pp, unit_key(b, u));
-    h = fnv1a(NO_CRC CG, strlen(NO_CRC CG), fnv1a(code.p, code.n, h));
+    h = fnv1a(NOT_THESE CG, strlen(NOT_THESE CG), fnv1a(code.p, code.n, h));
     h = fnv1a(more_flags(b, u), strlen(more_flags(b, u)), h);
     u->code_o = xfmt("%s/%s.o", b->cache, hex(h));
     u->su = u->gen ? xfmt("%s/%s.su", b->cache, hex(h)) : NULL;

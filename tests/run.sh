@@ -349,6 +349,12 @@ X
 par_reject "parallel: drawing is shared" "writes the screen" <<'X'
 void tick() { parallel for (Body@ b in Body) { rect(0, 0, 1, 1, 0); } }
 X
+par_reject "parallel: lock slots are shared" "writes the data files" <<'X'
+void tick() { parallel for (Body@ b in Body) { try file_lock_at(1, "x"); } }
+X
+par_reject "parallel: unlocking a slot is shared" "writes the data files" <<'X'
+void tick() { parallel for (Body@ b in Body) { try file_unlock_at(1); } }
+X
 par_reject "parallel: new changes the pool" "the set of live Body objects" <<'X'
 void tick() { parallel for (Body@ b in Body) { Body@ c = try new Body; } }
 X
@@ -1138,6 +1144,73 @@ start "$d" && {
     "$CB" quit "$d" >/dev/null
 }
 
+# A short second lock does not release the first. Holders share data here,
+# so we can probe the operating system lock after each change.
+d=$(mkprog slots)
+other=$(mkprog slots-try)
+mkdir "$d/data"
+ln -s "$d/data" "$other/data"
+cat > "$d/changeable/main.cbang" <<'X'
+int ticks;
+void init() {}
+void tick() {
+    ticks += 1;
+    if (ticks == 1) {
+        file_lock_at(-1, "a") catch (e) { print("low", e); }
+        file_unlock_at(2) catch (e) { print("high", e); }
+        print("primary", try file_lock("a"), try file_lock_at(0, "a"), try file_lock_at(0, "b"));
+        print("secondary", try file_lock_at(1, "a"), try file_lock_at(1, "b"), try file_lock_at(1, "b"));
+    } else if (ticks == 2) {
+        try file_unlock_at(1);
+        try file_unlock_at(1);
+    } else if (ticks == 3) {
+        try file_lock_at(1, "b");
+        try file_unlock();
+    } else {
+        try file_lock_at(0, "a");
+        restart();
+    }
+}
+X
+cat > "$other/changeable/main.cbang" <<'X'
+void init() {}
+void tick() { print("probe", try file_lock("a"), try file_lock_at(1, "b")); }
+X
+start "$d" && {
+    "$CB" step "$d" 1 >/dev/null
+    out=$(cat "$d/out.txt")
+    has "negative slot" "$out" "low OutOfBounds"
+    has "absent slot" "$out" "high OutOfBounds"
+    has "slot 0 aliases file_lock" "$out" "primary true true false"
+    has "distinct files in two slots" "$out" "secondary false true true"
+    echo 'int more;' >> "$d/changeable/main.cbang"
+    "$CB" apply "$d" >/dev/null || bad "change with two slots held"
+    has "both locks survive apply" "$("$CB" "$other" --headless --ticks 1)" "probe false false"
+    "$CB" step "$d" 1 >/dev/null
+    has "release slot 1 alone" "$("$CB" "$other" --headless --ticks 1)" "probe false true"
+    "$CB" step "$d" 1 >/dev/null
+    has "release slot 0 alone" "$("$CB" "$other" --headless --ticks 1)" "probe true false"
+    has "slot 1 prevents upgrade" "$("$CB" upgrade "$d" 2>&1)" "refused: it holds a file lock"
+    "$CB" step "$d" 1 >/dev/null
+    has "restart releases both slots" "$("$CB" "$other" --headless --ticks 1)" "probe true true"
+    has "exit releases both slots" "$("$CB" "$other" --headless --ticks 1)" "probe true true"
+    "$CB" quit "$d" >/dev/null
+}
+
+d=$(mkprog slotsfloor)
+printf 'void init() {} void tick() {}\n' > "$d/changeable/main.cbang"
+export CBANG_TEST_FLOOR=37
+start "$d" && {
+    unset CBANG_TEST_FLOOR
+    for use in 'try file_lock_at(1,"x");' 'try file_unlock_at(1);'; do
+        printf 'void init() {} void tick() { %s }\n' "$use" > "$d/changeable/main.cbang"
+        out=$("$CB" apply "$d" --quick 2>&1)
+        has "a floor-37 holder refuses $use" "$out" "needs a newer cbang"
+    done
+    "$CB" quit "$d" >/dev/null
+}
+unset CBANG_TEST_FLOOR
+
 # restart(): after the tick, the same code starts again with new memory, and what it held is let go
 d=$(mkprog restart)
 cat > "$d/changeable/main.cbang" <<'X'
@@ -1828,6 +1901,56 @@ start "$d" && {
 }
 unset CBANG_TEST_FLOOR
 
+d=$(mkprog spaceandwindow)
+cat > "$d/changeable/main.cbang" <<'X'
+int wrong;
+int unavailable;
+void measure() {
+    for (int i = 0; i < 7500; i++) {
+        long bytes = file_space() catch -1;
+        if (bytes < 0) { unavailable++; }
+    }
+}
+void lengths() {
+    for (int i = 0; i < 16000; i++) {
+        int n = file_size("note") catch -1;
+        if (n != 4) { wrong++; }
+    }
+}
+void init() {}
+void tick() {
+    long before = try file_space();
+    try file_write("note","here",4);
+    long after = try file_space();
+    print("space",before >= 0,after >= 0);
+    parallel { try measure(); try lengths(); }
+    print("parallel",wrong,unavailable);
+    window_fullscreen(true);
+    print("window",window_is_fullscreen());
+    window_fullscreen(false);
+}
+X
+out=$("$CB" "$d" --headless --ticks 1 2>&1)
+has "parallel filesystem queries keep their own paths" "$out" "^parallel 0 0"
+has "available space before and after making the first data file" "$out" "^space true true"
+has "no window to put in fullscreen" "$out" "^window false"
+
+d=$(mkprog windowfloor)
+printf 'int n; void init() {} void tick() { n++; }\n' > "$d/changeable/main.cbang"
+export CBANG_TEST_FLOOR=36
+start "$d" && {
+    unset CBANG_TEST_FLOOR
+    for use in 'print(try file_space());' 'window_fullscreen(true);' 'print(window_is_fullscreen());'; do
+        printf 'int n; void init() {} void tick() { %s }\n' "$use" > "$d/changeable/main.cbang"
+        out=$("$CB" apply "$d" --quick 2>&1)
+        has "a floor-36 holder rejects $use" "$out" "needs a newer cbang"
+    done
+    "$CB" step "$d" 1 >/dev/null
+    has "the old code still runs" "$("$CB" dump "$d")" "n = 1"
+    "$CB" quit "$d" >/dev/null
+}
+unset CBANG_TEST_FLOOR
+
 d=$(mkprog countedfloor)
 printf 'void init() {} void tick() {}\n' > "$d/changeable/main.cbang"
 export CBANG_TEST_FLOOR=20
@@ -2279,7 +2402,7 @@ start "$d" && {
         # Halfway gives 127.5 in each channel. Vulkan drivers round either way.
         has "a 3D texture: blended between slices" "$(pixel "$d/s.ppm" 40 8)" "12[78] 0 12[78]"
         has "a 3D texture of bytes, filled whole" "$(pixel "$d/s.ppm" 8 24)" "170 0 0"
-        has "a 3D texture of floats" "$(pixel "$d/s.ppm" 24 24)" "128 255 0"
+        has "a 3D texture of floats" "$(pixel "$d/s.ppm" 24 24)" "^12[78] 255 0$"
     else
         echo "    (no GPU: 3D texture checks skipped)"
     fi
@@ -2473,7 +2596,7 @@ start "$d" && {
         out=$("$CB" apply "$d" 2>&1)
         "$CB" step "$d" 3 >/dev/null
         "$CB" shot "$d" "$d/c.ppm" >/dev/null
-        has "a new shader file is in use" "$(pixel "$d/c.ppm" 400 300)" "128 0 0"
+        has "a new shader file is in use" "$(pixel "$d/c.ppm" 400 300)" "^12[78] 0 0$"
         has "and was compiled ahead too" "$("$CB" gpu "$d")" "2 changed shader files were compiled ahead"
         # a shader that does not compile is not counted, and changes nothing
         echo "this is not a shader" > "$d/changeable/assets/fill.wgsl"
@@ -3169,6 +3292,7 @@ echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ] || exit 1
 also() { "$@" || { FAIL=$((FAIL + 1)); echo "FAIL: $*"; }; }
 also env CBANG="$CB" sh tests/crc.sh
+also env CBANG="$CB" sh tests/minmax.sh
 export CBANG="$CB"
 also sh tests/features.sh
 for each in cfiles main headers modules bytes tables prove references wakes light incremental bare; do also sh "tests/$each.sh"; done

@@ -4,9 +4,11 @@
 #define CBANG_RT_H
 /* gcc 15 looks for loops that compute a CRC and puts a table in their place. Of a loop left from its middle, as
  * C!'s are, it makes one that never ends or falls through into what follows (tests/crc.sh; cfiles.c says it for C files).
- * clang has the same since 22, gets the count of the rounds wrong, and is told by an option (cb_cc_no_crc in cccache.c). */
+ * clang has the same since 22, gets the count of the rounds wrong, and is told by an option (cb_cc_no_crc in cccache.c).
+ * gcc 15 and 16 also hand a function max(x, 0) and min(x, -5) as if x had the other sign, where they know x from the
+ * calls (gcc.gnu.org/PR128092, tests/minmax.sh). */
 #if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 15
-#pragma GCC optimize ("no-optimize-crc")
+#pragma GCC optimize ("no-optimize-crc", "no-ipa-bit-cp")
 #endif
 #include <stdint.h>
 #include <stddef.h>
@@ -374,6 +376,13 @@ typedef struct CbHost {
     /* floor level 36 */
     int (*file_lock)(CbCtx *, CbSlice name, int32_t *out);
     int (*file_unlock)(CbCtx *);
+    /* floor level 37 */
+    int (*file_space)(CbCtx *, int64_t *out);
+    void (*window_fullscreen)(CbCtx *, int32_t on);
+    int32_t (*window_is_fullscreen)(CbCtx *);
+    /* floor level 38 */
+    int (*file_lock_at)(CbCtx *, int32_t slot, CbSlice name, int32_t *out);
+    int (*file_unlock_at)(CbCtx *, int32_t slot);
 } CbHost;
 
 struct CbCtx {
