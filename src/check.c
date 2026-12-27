@@ -3290,15 +3290,16 @@ typedef struct {
 } StackGroup;
 
 static long scc_bound(Program *p, int id, const StackGroup *groups, const int *next) {
-    long self = 0, out = 0;
+    int64_t self = 0, out = 0;
     for (int i = groups[id].first; i >= 0; i = next[i]) {
         Func *f = p->funcs[i];
         /* Some .su reports exclude by-value arguments placed on the
          * caller's stack. In recursion each live frame may require a
          * separate copy, even when the compiler optimized this test case. */
-        long frame = f->frame;
+        int64_t frame = f->frame;
         if (f->recursive) {
-            long args = 0;
+            /* Each struct fits in a long even on Windows, their sum need not. */
+            int64_t args = 0;
             for (int j = 0; j < f->nparams; j++) {
                 Type *t = f->params[j]->type;
                 if (t->kind == TY_STRUCT) args += cb_type_bytes(t);
@@ -3347,7 +3348,8 @@ long cb_stack_bound(Program *p, const char *su_text) {
         line = nl ? nl + 1 : NULL;
     }
     nmap_clear(&by_name);
-    if (!p->nscc) return other;
+    /* A very large frame may already have saturated strtol. Do not add to it. */
+    if (!p->nscc || other >= (long)CB_THREAD_STACK) return other;
     /* Tarjan numbers each group when it finishes, so the groups called
      * from it already have smaller numbers. Visit each function just once. */
     StackGroup *groups = xalloc(sizeof *groups * (size_t)p->nscc);
