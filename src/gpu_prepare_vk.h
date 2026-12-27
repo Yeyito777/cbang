@@ -33,6 +33,10 @@ int gpu_prepare_pipeline(const char *text, size_t len, const CbSlice *options) {
 
 static void *prepare_worker(void *unused) {
     (void)unused;
+#ifdef __linux__
+    /* nice applies to this thread on Linux. Leave the game responsive. */
+    (void)nice(5);
+#endif
     pthread_mutex_lock(&prepare_mu);
     for (int i = 0; !stopping && !lost && i < nprepared; i++) {
         Prepared *job = &prepared[i];
@@ -52,6 +56,11 @@ static void *prepare_worker(void *unused) {
         job->ok = ok;
         remaining--;
         pthread_cond_broadcast(&prepare_ready);
+        if (!remaining && !stopping) {
+            pthread_mutex_unlock(&prepare_mu);
+            save_pipeline_cache();
+            return NULL;
+        }
     }
     pthread_mutex_unlock(&prepare_mu);
     return NULL;

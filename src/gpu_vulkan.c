@@ -703,9 +703,10 @@ static void open_pipeline_cache(void) {
     free(data);
 }
 
-/* The loader has stopped and no creation calls can race the snapshot. */
-static void close_pipeline_cache(void) {
-    if (!pipeline_cache) return;
+/* No EXTERNALLY_SYNCHRONIZED flag. Vulkan serializes access even when
+ * a live creation overlaps our snapshot. Ignore VK_INCOMPLETE if it grew. */
+static void save_pipeline_cache(void) {
+    if (!pipeline_cache || !cb_pipe_cache_enabled()) return;
     size_t n = 0;
     if (!lost && !vkGetPipelineCacheData(dev,pipeline_cache,&n,NULL) &&
         n > sizeof(VkPipelineCacheHeaderVersionOne) && n <= CB_PIPE_CACHE_LIMIT) {
@@ -714,6 +715,11 @@ static void close_pipeline_cache(void) {
             cb_pipe_cache_write(data,n);
         free(data);
     }
+}
+
+static void close_pipeline_cache(void) {
+    if (!pipeline_cache) return;
+    save_pipeline_cache();
     vkDestroyPipelineCache(dev,pipeline_cache,NULL);
     pipeline_cache = VK_NULL_HANDLE;
 }

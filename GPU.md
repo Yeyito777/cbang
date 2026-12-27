@@ -47,8 +47,9 @@ queue and compatible surface. SDL can display a copied frame otherwise.
 ## Reusing WGSL stages
 
 Vulkan builds keep successful validation results and translated stages
-between launches. On clean exit they can also store the Vulkan driver's
-pipeline cache in `pipelines@1` (one file, up to 64 MiB plus a checksum).
+between launches. A background worker also stores the driver's pipeline
+cache after startup preparation. On clean exit the holder saves changes
+since then. Vulkan keeps this cache in `pipelines@1` (one file, up to 64 MiB plus a checksum).
 The checksum covers the payload and the device and driver identity.
 The driver gets a cache only if its Vulkan header matches the current
 device too. CUDA kernels use their own compiler.

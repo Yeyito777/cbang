@@ -223,9 +223,10 @@ static int lookup(const char key[65], int target, CbShader *out, char dest[32]) 
 
 /* Lock only writers, across threads and processes. After a crash the
  * next writer can safely remove the one unfinished file. No wait or fsync. */
-static void publish_record(const char *name, const void *header, size_t size, const void *data, size_t bytes) {
+static int publish_record(const char *name, const void *header, size_t size, const void *data, size_t bytes) {
     int lock = openat(directory,"stage@lock",O_WRONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK,0600);
-    if (lock < 0) return;
+    if (lock < 0) return 0;
+    int published = 0;
     if (!flock(lock,LOCK_EX|LOCK_NB)) {
         const char *tmp = "stage@new";
         unlinkat(directory,tmp,0);
@@ -234,9 +235,11 @@ static void publish_record(const char *name, const void *header, size_t size, co
             int ok = write(fd,header,size) == (ssize_t)size &&
                      (!bytes || write(fd,data,bytes) == (ssize_t)bytes);
             if (close(fd) || !ok || renameat(directory,tmp,directory,name)) unlinkat(directory,tmp,0);
+            else published = 1;
         }
     }
     close(lock);
+    return published;
 }
 
 static void publish(const char *name, const char key[65], const CbShader *s) {
@@ -257,9 +260,11 @@ static void pipe_digest(const void *data, size_t bytes, char sum[65]) {
     digest(parts,3,sum);
 }
 
+int cb_pipe_cache_enabled(void) { return directory >= 0 && backend_id == CB_SPV; }
+
 void *cb_pipe_cache_read(size_t *bytes) {
     *bytes = 0;
-    if (directory < 0 || backend_id != CB_SPV) return NULL;
+    if (!cb_pipe_cache_enabled()) return NULL;
     int fd = openat(directory,pipe_name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
     if (fd < 0) return NULL;
     struct stat st;
@@ -284,10 +289,11 @@ void *cb_pipe_cache_read(size_t *bytes) {
 }
 
 void cb_pipe_cache_write(const void *data, size_t bytes) {
-    if (directory < 0 || backend_id != CB_SPV || !data || !bytes || bytes > CB_PIPE_CACHE_LIMIT) return;
+    if (!cb_pipe_cache_enabled() || !data || !bytes || bytes > CB_PIPE_CACHE_LIMIT) return;
     char sum[65];
     pipe_digest(data,bytes,sum);
-    if (memcmp(sum,loaded_pipeline,sizeof sum)) publish_record(pipe_name,sum,sizeof sum,data,bytes);
+    if (memcmp(sum,loaded_pipeline,sizeof sum) && publish_record(pipe_name,sum,sizeof sum,data,bytes))
+        memcpy(loaded_pipeline,sum,sizeof sum);
 }
 
 static int checked(const void *text, size_t n, int target, int stage, CbShader *out, char *err, size_t cap) {
