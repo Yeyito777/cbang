@@ -30,6 +30,11 @@ static int wsi_blit_format(VkFormat format, VkFormatFeatureFlags flags) {
 
 static int wsi_open(void) {
     VkResult r;
+#ifdef _WIN32
+    VkWin32SurfaceCreateInfoKHR ci = { .sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
+        .hinstance = wsi.display, .hwnd = wsi.window };
+    r = vkCreateWin32SurfaceKHR(inst, &ci, NULL, &wsi.surface);
+#else
     if (wsi.kind == 2) {
 #ifdef VK_USE_PLATFORM_XLIB_KHR
         PFN_vkCreateXlibSurfaceKHR create = (PFN_vkCreateXlibSurfaceKHR)vkGetInstanceProcAddr(inst, "vkCreateXlibSurfaceKHR");
@@ -47,6 +52,7 @@ static int wsi_open(void) {
             .display = wsi.display, .surface = wsi.window };
         r = create(inst, &ci, NULL, &wsi.surface);
     }
+#endif
     if (r != VK_SUCCESS) { wsi.surface = VK_NULL_HANDLE; return 0; }
     VkBool32 supported = 0;
     VkSurfaceCapabilitiesKHR caps;
@@ -151,7 +157,12 @@ static void vk_present_shutdown(void) {
 }
 
 int gpu_window_attach(int kind, void *a, void *b, int hidden) {
-    if (surface_ok || (kind != 2 && kind != 3) || !a || !b || !gpu_start() || !swapchain_ok ||
+#ifdef _WIN32
+    if (kind != 4) return 0;
+#else
+    if (kind != 2 && kind != 3) return 0;
+#endif
+    if (surface_ok || !a || !b || !gpu_start() || !swapchain_ok ||
         !present_queue || present_queue == queue ||
         !wsi_blit_format(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ||
         !wsi_blit_format(VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_FEATURE_BLIT_SRC_BIT)) return 0;
@@ -163,7 +174,7 @@ int gpu_window_attach(int kind, void *a, void *b, int hidden) {
     VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     /* Probe the actual swapchain before floor.c commits to direct output.
      * Some compositors advertise formats but cannot import the images.
-     * Until SDL reports the pixel size, use the X11 extent or Wayland minimum. */
+     * Until SDL reports the pixel size, use the window extent or Wayland minimum. */
     if (!wsi_open() || !wsi_resize(0, 0)) goto fail;
     if (hidden) wsi_drop_chain();       /* it will have another size by the time it is shown */
     if (vkCreateCommandPool(dev, &pi, NULL, &wsi.pool) != VK_SUCCESS) { wsi.pool = VK_NULL_HANDLE; goto fail; }
@@ -211,6 +222,7 @@ static void wsi_barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout old, V
                          0, 0, NULL, 0, NULL, 1, &b);
 }
 
+#ifndef _WIN32
 /* The single-queue SDL path and direct Vulkan presenter use the same pixels. */
 int movie_overlay(int w, int h, int vw, int vh, uint32_t *px, int rgba, int *left, int *top) {
     MovieBadge b = movie_badge(w, h, vw, vh);
@@ -230,6 +242,7 @@ int movie_overlay(int w, int h, int vw, int vh, uint32_t *px, int rgba, int *lef
         }
     return scale;
 }
+#endif
 
 /* Aspect-fit the canvas into either a swapchain image or a recording. */
 static void wsi_fit(VkCommandBuffer cmd, VkImage src, VkImage dst, int pw, int ph, int w, int h, int canvas_frame, int display) {
@@ -256,6 +269,9 @@ static void wsi_fit(VkCommandBuffer cmd, VkImage src, VkImage dst, int pw, int p
     if (canvas_frame)
         wsi_barrier(cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
                     VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+#ifdef _WIN32
+    (void)display;
+#else
     if (display && movie_badge_ns) {
         uint32_t pixels[62 * 15];
         int left, top;
@@ -270,6 +286,7 @@ static void wsi_fit(VkCommandBuffer cmd, VkImage src, VkImage dst, int pw, int p
         VkBufferImageCopy copy = { .imageSubresource = layer, .imageOffset = { left, top, 0 }, .imageExtent = { bw, bh, 1 } };
         vkCmdCopyBufferToImage(cmd, wsi.badge.buffer, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
     }
+#endif
 }
 
 /* The front image is always in GENERAL between submissions. canvas_mu keeps
@@ -312,8 +329,10 @@ int gpu_window_present(const uint32_t *fb, int fbw, int fbh, int show_canvas) {
         if (vkResetFences(dev, 1, &wsi.fence) != VK_SUCCESS) goto error;
     }
     if (vkResetCommandPool(dev, wsi.pool, 0) != VK_SUCCESS) goto error;
+#ifndef _WIN32
     if (movie_badge_ns && !wsi.badge.buffer &&
         !make_buffer(&wsi.badge, 62 * 15 * 8 * 8 * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1)) free_buffer(&wsi.badge);
+#endif
     if (!show_canvas && !wsi_upload(fb, fbw, fbh)) goto error;
 
     /* Wait on the presenter itself. Even a queue-side semaphore wait here
