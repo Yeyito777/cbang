@@ -104,7 +104,7 @@ static int32_t g_preparing(CbCtx *c) {
     (void)c;
     if (!nbuilders || lost) return 0;
     pthread_mutex_lock(&prepare_mu);
-    int busy = remaining > 0;
+    int busy = remaining;
     pthread_mutex_unlock(&prepare_mu);
     return busy;
 }
