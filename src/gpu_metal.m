@@ -2324,8 +2324,8 @@ double gpu_window_early(void) {
 /* the size of the picture being shown, for placing the pointer */
 void gpu_picture_size(int show_canvas, int fbw, int fbh, int *w, int *h) {
     pthread_mutex_lock(&canvas_mu);
-    *w = show_canvas && surface_ok ? canvas_w : fbw;
-    *h = show_canvas && surface_ok ? canvas_h : fbh;
+    *w = show_canvas ? canvas_w : fbw;
+    *h = show_canvas ? canvas_h : fbh;
     pthread_mutex_unlock(&canvas_mu);
 }
 

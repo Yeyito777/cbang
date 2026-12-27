@@ -1781,7 +1781,6 @@ int floor_init(RunOpts *o, const char *title) {
         if (!ren) ren = SDL_CreateRenderer(win, -1, 0);
 #endif
         if (!ren) { fprintf(stderr, "cbang: SDL: %s\n", SDL_GetError()); return -1; }
-        SDL_RenderSetLogicalSize(ren, fbw, fbh);
         tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, fbw, fbh);
         if (!tex) { fprintf(stderr, "cbang: SDL: %s\n", SDL_GetError()); return -1; }
         cur_tex = tex;
@@ -2677,7 +2676,6 @@ static void watch_option(void) {
 
 /* where a point of the window falls on the picture, in pixel-buffer units */
 static void window_to_picture(int wx, int wy, float *lx, float *ly) {
-    if (ren) { SDL_RenderWindowToLogical(ren, wx, wy, lx, ly); return; }
     int ww = 0, wh = 0, pw = fbw, ph = fbh;
     SDL_GetWindowSize(win, &ww, &wh);
     gpu_picture_size(__atomic_load_n(&shown_kind, __ATOMIC_RELAXED), fbw, fbh, &pw, &ph);
@@ -2812,8 +2810,7 @@ static void handle_event(SDL_Event *ev, int *quit) {
         in_move(lx, ly, (float)ev->motion.xrel, (float)ev->motion.yrel);
         pending.inside = lx >= 0 && ly >= 0 && lx < (float)fbw && ly < (float)fbh;
         int32_t px, py;
-        if (!ren) { wx = ev->motion.x; wy = ev->motion.y; }     /* where it was then; the copying renderer has made picture pixels of it */
-        window_pixel(wx, wy, &px, &py);
+        window_pixel(ev->motion.x, ev->motion.y, &px, &py);
         in_event(EV_MOUSE, ev->motion.xrel, ev->motion.yrel, now_mods, 0, px, py);
         at_x = px;
         at_y = py;
@@ -2822,7 +2819,7 @@ static void handle_event(SDL_Event *ev, int *quit) {
     case SDL_MOUSEBUTTONDOWN:
     case SDL_MOUSEBUTTONUP:
         in_button(ev->button.button, ev->type == SDL_MOUSEBUTTONDOWN);
-        if (!ren) window_pixel(ev->button.x, ev->button.y, &at_x, &at_y);
+        window_pixel(ev->button.x, ev->button.y, &at_x, &at_y);
         in_event(ev->type == SDL_MOUSEBUTTONDOWN ? EV_BUTTON : EV_BUTTON_UP, ev->button.button, 0, now_mods, ev->button.clicks, at_x, at_y);
         break;
     case SDL_MOUSEWHEEL: {
@@ -3347,9 +3344,7 @@ static inline void upload_picture(int canvas, int w, int h, const uint8_t *rgba,
             tex_gpu_h = h;
         }
         if (tex_gpu) { SDL_UpdateTexture(tex_gpu, NULL, rgba, w * 4); cur_tex = tex_gpu; }
-#ifdef _WIN32
         else cur_tex = tex;
-#endif
     } else {
         SDL_UpdateTexture(tex, NULL, pixels, fbw * (int)sizeof *pixels);
         cur_tex = tex;
@@ -3381,7 +3376,7 @@ void floor_window_loop(int *quit) {
 #if !defined(CB_DISPLAYLINK) && !defined(_WIN32)
     int retry = 0;
 #endif
-    int have_capture = 0, have_cursor = 1, have_shown = !(SDL_GetWindowFlags(win) & SDL_WINDOW_HIDDEN), boot_logical = 0;
+    int have_capture = 0, have_cursor = 1, have_shown = !(SDL_GetWindowFlags(win) & SDL_WINDOW_HIDDEN);
     pthread_t present_thread;
     int presenting = direct && pthread_create(&present_thread, NULL, present_main, quit) == 0;
     SDL_StartTextInput();
@@ -3521,21 +3516,24 @@ void floor_window_loop(int *quit) {
                 skipped_presents++;
                 pthread_mutex_unlock(&stats_mu);
             } else {
-                if (is_boot != boot_logical) {
-                    /* the boot picture is placed on the window's own pixels, not the buffer's */
-                    if (is_boot) SDL_RenderSetLogicalSize(ren, 0, 0);
-                    else SDL_RenderSetLogicalSize(ren, fbw, fbh);
-                    boot_logical = is_boot;
-                }
+                /* Fit the texture here. SDL_RenderSetLogicalSize would also
+                 * change the coordinates in every queued mouse event. */
+                int ww = __atomic_load_n(&win_pw, __ATOMIC_RELAXED), wh = __atomic_load_n(&win_ph, __ATOMIC_RELAXED);
+                int pw = cur_tex == tex_gpu ? tex_gpu_w : fbw, ph = cur_tex == tex_gpu ? tex_gpu_h : fbh;
+                double scale = fmin((double)ww / pw, (double)wh / ph);
+                int vw = (int)round(pw * scale), vh = (int)round(ph * scale);
+                if (vw < 1) vw = 1;
+                if (vh < 1) vh = 1;
+                SDL_Rect fit = { (ww - vw) / 2, (wh - vh) / 2, vw, vh };
                 SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
                 SDL_RenderClear(ren);
                 if (is_boot) boot_render();
-                else SDL_RenderCopy(ren, cur_tex, NULL, NULL);
+                else SDL_RenderCopy(ren, cur_tex, NULL, &fit);
 #if (defined(__linux__) || defined(_WIN32)) && defined(CB_NATIVE_GPU)
                 if (movie_recording()) {
                     static SDL_Texture *badge;
                     uint32_t px[62 * 15];
-                    int x, y, scale = movie_overlay(fbw, fbh, fbw, fbh, px, 0, &x, &y);
+                    int x, y, scale = movie_overlay(ww, wh, vw, vh, px, 0, &x, &y);
                     if (!badge) badge = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, 62, 15);
                     if (scale && badge) {
                         SDL_UpdateTexture(badge, NULL, px, 62 * 4);
