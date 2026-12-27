@@ -1506,8 +1506,9 @@ bound over the limit, cbang tries again as one file.
 
 `CBANG_LIGHT=1` makes a light build for repeated changes and tests. It runs
 the same program at `-O1` and may run more slowly. Many smaller pieces
-share tables of offsets and error locations. Changes of layout and lines
-can often rebuild just those tables. Each build kind has its own version.
+share tables of offsets and error locations. In a large program, neighbouring
+short files in the same directory can compile together. Changes of layout and
+lines can often rebuild just the tables. Each build kind has its own version.
 A running program already on this source keeps its current build.
 
 A program can opt in by including a file named

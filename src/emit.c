@@ -2669,11 +2669,22 @@ static int cmp_func_place(const void *a, const void *b) {
 
 /* Up to this many bytes of C a function is copied into the pieces that call it, to be inlined there. */
 #define LIGHT_DUP 600
+/* In a large program, share a compiler invocation among neighbouring small
+ * pieces. Count copies in the limit on code rebuilt after a small edit.
+ * Keep directories separate so shared sources still share the cache. */
+#define LIGHT_TINY (32 * 1024)
+#define LIGHT_BATCH (48 * 1024)
 /* A piece ends with its source file, or past LIGHT_MIN bytes at a function
  * whose name says so, so that a function added or removed moves no other
  * boundary; and past LIGHT_MAX at any. */
 #define LIGHT_MIN (64 * 1024)
 #define LIGHT_MAX (256 * 1024)
+
+static int same_directory(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    const char *x = strrchr(a, '/'), *y = strrchr(b, '/');
+    return x && y && x - a == y - b && !memcmp(a, b, (size_t)(x - a));
+}
 
 /* C as a file of its own, with the declarations it needs */
 static char *piece_file(Buf *body, int piece) {
@@ -2747,7 +2758,10 @@ char **cb_emit_light(Program *p, const char *code_hash, const char *source_hash,
     int *in = xalloc(sizeof(int) * (size_t)(n + 1)), *list = xalloc(sizeof(int) * (size_t)(n + 1));     /* in[i]: the last piece, + 1, that function i was put in */
     for (int k = 0; k < nhome; k++)
         if ((is_root(p, order[k]) || call_unknown) && !wanted[piece_of[order[k]]]) { wanted[piece_of[order[k]]] = 1; todo[ntodo++] = piece_of[order[k]]; }
-    char **by_piece = xalloc(sizeof *by_piece * (size_t)(np + 1));
+    /* Find reachable pieces before joining any. A neighbour must never
+     * bring in an unused piece or the external calls it makes. */
+    Run *copies = xalloc(sizeof *copies * (size_t)(np + 1));
+    int *extra = NULL, nextra = 0;
     while (ntodo) {
         int k = todo[--ntodo], nl = 0;
         for (int j = from[k]; j < from[k + 1]; j++) { in[order[j]] = k + 1; list[nl++] = order[j]; }
@@ -2757,6 +2771,35 @@ char **cb_emit_light(Program *p, const char *code_hash, const char *source_hash,
                 int g = callees[list[j]][c];
                 if (small[g]) { if (in[g] != k + 1) { in[g] = k + 1; list[nl++] = g; } }
                 else if (!func_at(p, g)->is_extern && !wanted[piece_of[g]]) { wanted[piece_of[g]] = 1; todo[ntodo++] = piece_of[g]; }
+            }
+        copies[k].from = nextra;
+        for (int j = 0; j < nl; j++) copies[k].size += texts[list[j]].n;
+        for (int j = nown; j < nl; j++) PUSH(extra, nextra, list[j]);
+        copies[k].to = nextra;
+    }
+
+    /* Neighbouring pieces can use the same helper. Keep just one copy in
+     * their C file, including when it is reached through other helpers. */
+    memset(in, 0, sizeof(int) * (size_t)n);
+    for (int k = 0; k < np; k++) {
+        if (!wanted[k]) continue;
+        int end = k + 1;
+        size_t bytes = copies[k].size;
+        if (np >= 64 && bytes <= LIGHT_TINY) {
+            while (end < np && wanted[end] && copies[end].size <= LIGHT_TINY && bytes + copies[end].size <= LIGHT_BATCH) {
+                Func *f = func_at(p, order[from[end]]);
+                if (f->is_migrate || !same_directory(f->loc.file, loc_of(order[from[k]]).file)) break;
+                /* A boundary by name, as within large files, keeps an insertion local. */
+                if (fnv1a(own_name(f), strlen(own_name(f)), FNV_SEED) % 8 == 0) break;
+                bytes += copies[end++].size;
+            }
+        }
+        int nown = from[end] - from[k], nl = nown;
+        memcpy(list, order + from[k], sizeof(int) * (size_t)nown);
+        for (int i = k; i < end; i++)
+            for (int j = copies[i].from; j < copies[i].to; j++) {
+                int g = extra[j];
+                if (in[g] != k + 1) { in[g] = k + 1; list[nl++] = g; }
             }
         qsort(list + nown, (size_t)(nl - nown), sizeof *list, cmp_func_place);
         Buf body = { 0 };
@@ -2770,11 +2813,12 @@ char **cb_emit_light(Program *p, const char *code_hash, const char *source_hash,
             O("%s", !small[i] ? "CB_FN " : func_at(p, i)->locals > APART_MIN / 1000 ? "static " APART : "static ");
             buf_putn(&body, texts[i].p + sig_at[i], texts[i].n - sig_at[i]);
         }
-        by_piece[k] = piece_file(&body, k);
+        pieces[nout++] = piece_file(&body, k);
+        k = end - 1;
     }
     out = &b;
-    for (int k = 0; k < np; k++)
-        if (by_piece[k]) pieces[nout++] = by_piece[k];
+    free(copies);
+    free(extra);
     /* a large constant table is a piece by itself, if one names it */
     for (int i = 0; i < p->nconsts; i++) {
         if (!p->consts[i]->table || !is_large(p->consts[i])) continue;
@@ -2819,7 +2863,6 @@ char **cb_emit_light(Program *p, const char *code_hash, const char *source_hash,
     free(todo);
     free(in);
     free(list);
-    free(by_piece);
     light = 0;
     *npieces = nout;
     return pieces;

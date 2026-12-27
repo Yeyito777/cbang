@@ -227,16 +227,28 @@ has "$("$CB" "$t/long" --headless --ticks 1)" "100% $name 42"
 # Many pieces in a directory with a long name: all their names are more than one argument of a command may be.
 part=$(printf '%0200d' 0)
 far="$t/$part/$part/$part"
-mkdir -p "$far/changeable"
-{ echo 'void init() {'
-  for k in $(seq 240); do
-    echo "int far_$k(int n) { int s = $k; for (int i = 0; i < n; i++) { s = s * 31 + i; print(\"far\", s); print(\"and\", i); } return s; }" > "$far/changeable/far$k.cbang"
+# Keep enough independent directories for a long argument list. In the
+# last one, many tiny files use the same helper, even from a single piece.
+mkdir -p "$far/changeable/together"
+{ echo 'int bump(int n) { return n + 1; }'
+  echo 'void init() {'
+  for k in $(seq 300); do
+    part=together
+    if [ "$k" -le 220 ]; then part=dir$k; mkdir "$far/changeable/$part"; fi
+    echo "int far_$k(int n) { int s = $k; for (int i = 0; i < n; i++) { s = try bump(s * 31 + i); print(\"far\", s); print(\"and\", i); } return s; }" > "$far/changeable/$part/far$k.cbang"
     echo "    try far_$k(1);"
   done
   echo '}'; echo 'void tick() {}'; } > "$far/changeable/main.cbang"
 compiled > /dev/null
 build "$far"
-[ "$(compiled)" -gt 220 ] || fail "too few pieces to test their names"
+n=$(compiled)
+[ "$n" -gt 220 ] || fail "too few pieces to test their names"
+[ "$n" -lt 280 ] || fail "a compiler started for every tiny file"
+sed 's/int s = 300/int s = 900/' "$far/changeable/together/far300.cbang" > "$t/new"
+cp "$t/new" "$far/changeable/together/far300.cbang"
+build "$far"
+[ "$(compiled)" -eq 2 ] || fail "one tiny edit should compile just its piece and the tables"
+has "$("$CB" "$far" --headless --ticks 1 2>&1)" "far 27901"
 
 # Keep the compiler command short enough to see a linker's diagnostic.
 mv "$far" "$t/relink"
@@ -278,7 +290,7 @@ X
 pch="$t/header"
 export CBANG_CACHE="$t/.header-cache"
 mkdir -p "$pch/changeable"
-for k in $(seq 20); do cp "$far/changeable/far$k.cbang" "$pch/changeable/"; done
+for k in $(seq 20); do cp "$far/changeable/dir$k/far$k.cbang" "$pch/changeable/"; done
 { sed '/try far_21(/,$d' "$far/changeable/main.cbang"; echo '} void tick() {}'; } > "$pch/changeable/main.cbang"
 : > "$t/headers"
 with CBANG_JOBS=1 build "$pch"
@@ -291,7 +303,7 @@ rm -rf "$pch/binary"
 touch "$t/reject"
 with CBANG_CACHE=off with CBANG_JOBS=1 build "$pch"
 [ -s "$t/rejected" ] || fail "the compiler did not try the header"
-has "$("$CB" "$pch" --headless --ticks 1 2>&1)" "far 620"
+has "$("$CB" "$pch" --headless --ticks 1 2>&1)" "far 621"
 
 # Another builder can fill the cache while the failed compiler runs.
 rm -rf "$pch/binary"
