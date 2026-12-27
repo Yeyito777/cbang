@@ -10,6 +10,7 @@ import argparse
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -118,12 +119,26 @@ def check(root, cross, native):
         assert "result 5000000003" in out, out
         # CreateProcessW may refuse a directory longer than MAX_PATH even
         # when the compiler only receives relative file names.
-        far = Path(app, *["x" * 200] * 3)
-        long_src = root / far / "changeable"
-        long_src.mkdir(parents=True)
-        (long_src / "main.cbang").write_text("void init() {} void tick() {}")
-        run(native, "build", far, CBANG_JOBS="1")
-        run(native, "build", far, CBANG_LIGHT="1")
+        far = Path(app, "long", *["x" * 200] * 3)
+        base = root
+        if os.name == "nt":
+            # Python itself can be subject to MAX_PATH. Keep the extended
+            # prefix confined to fixture setup and cleanup.
+            far = root.resolve() / far
+            path = str(root.resolve())
+            if path.startswith("\\\\"):
+                path = "UNC\\" + path[2:]
+            base = Path("\\\\?\\" + path)
+        start = base / app / "long"
+        start.mkdir()
+        try:
+            long_src = start.joinpath(*["x" * 200] * 3, "changeable")
+            long_src.mkdir(parents=True)
+            (long_src / "main.cbang").write_text("void init() {} void tick() {}")
+            run(native, "build", far, CBANG_JOBS="1")
+            run(native, "build", far, CBANG_LIGHT="1")
+        finally:
+            shutil.rmtree(start)
 
     # Refuse a new C file even when the same C! source was already built.
     extra_c = src / "math" / "extra.c"
