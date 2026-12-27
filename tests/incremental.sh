@@ -64,6 +64,23 @@ CBANG_LIGHT=0 "$CB" check "$d" >/dev/null
 # An earlier line moves a helper copied into other pieces. Check its error.
 rm "$d/changeable/.cbang-light-tests"
 awk 'BEGIN { for (i=0; i<1024; i++) print "int unused_" i "() { return " i "; }" }' > "$d/changeable/unused.cbang"
+# A pointer back to the owner names it without needing its definition.
+# The child has to be complete before the owner embeds it by value.
+g=$t/owner
+mkdir -p "$g/changeable"
+cp "$d/changeable/unused.cbang" "$g/changeable/"
+cat > "$g/changeable/main.cbang" <<'X'
+struct Child { Owner* parent; int value = 42; }
+struct Owner { Child child; }
+void init() { Child first; print(first.value); }
+void tick() { print("done"); }
+X
+for light in 0 1; do
+    out=$(CBANG_LIGHT=$light "$CB" "$g" --allow unsafe --headless --ticks 1)
+    [ "$out" = "42
+done" ] || fail 'child and owner in separate pieces'
+done
+
 cat > "$d/changeable/data.cbang" <<'X'
 struct Leaf { int n = 8; }
 struct Node { Leaf leaves[4]; }

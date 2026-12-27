@@ -80,19 +80,31 @@ static void named_in(const char *s, int **list, int *n) {
     }
 }
 
-/* writes a declaration into a piece, after those it needs */
-static void put_decl(Buf *b, int i, int piece) {
-    if (decls[i].piece == piece) return;
-    decls[i].piece = piece;
-    if (!decls[i].scanned) {
-        decls[i].scanned = 1;
-        int *needs = NULL, n = 0;
-        named_in(decls[i].text, &needs, &n);
-        decls[i].needs = needs;
-        decls[i].nneeds = n;
+static int cmp_decl(const void *a, const void *b) {
+    return *(const int *)a - *(const int *)b;
+}
+
+/* Follow every name, then keep the order in which emit_types defined
+ * the structs. A child can point back to an owner that embeds it by
+ * value. Walking the names depth first can put either one first. */
+static void put_decls(Buf *b, const char *body, int piece) {
+    int *list = NULL, n = 0, used = 0;
+    named_in(body, &list, &n);
+    for (int i = 0; i < n; i++) {
+        Decl *d = &decls[list[i]];
+        if (d->piece == piece) continue;
+        d->piece = piece;
+        list[used++] = list[i];
+        if (!d->scanned) {
+            d->scanned = 1;
+            named_in(d->text, &d->needs, &d->nneeds);
+        }
+        for (int k = 0; k < d->nneeds; k++)
+            if (decls[d->needs[k]].piece != piece) PUSH(list, n, d->needs[k]);
     }
-    for (int k = 0; k < decls[i].nneeds; k++) put_decl(b, decls[i].needs[k], piece);
-    buf_puts(b, decls[i].text);
+    if (used > 1) qsort(list, (size_t)used, sizeof *list, cmp_decl);
+    for (int i = 0; i < used; i++) buf_puts(b, decls[list[i]].text);
+    free(list);
 }
 static int abroad = 1;        /* what is written now is read where C's headers are not: pointers to what is C's are void * */
 static CInc *border;        /* the file of the function being written, if it knows C's names */
@@ -2712,10 +2724,7 @@ static int same_directory(const char *a, const char *b) {
 static char *piece_file(Buf *body, int piece) {
     Buf t = { 0 };
     buf_puts(&t, piece_head());
-    int *needs = NULL, nneeds = 0;
-    named_in(body->p, &needs, &nneeds);
-    for (int j = 0; j < nneeds; j++) put_decl(&t, needs[j], piece);
-    free(needs);
+    put_decls(&t, body->p, piece);
     buf_putn(&t, body->p, body->n);
     free(body->p);
     return t.p;
