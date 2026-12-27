@@ -78,7 +78,11 @@ static void *prepare_worker(void *unused) {
  * gpu_start calls us when the program first asks for one. */
 void gpu_prepare_begin(void) {
     if (!nprepared || state != 1 || lost || nbuilders) return;
+#ifdef _WIN32
+    int cores = (int)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+#else
     int cores = (int)sysconf(_SC_NPROCESSORS_ONLN);
+#endif
 #ifdef __linux__
     cpu_set_t set;
     if (!sched_getaffinity(0, sizeof set, &set)) cores = CPU_COUNT(&set);

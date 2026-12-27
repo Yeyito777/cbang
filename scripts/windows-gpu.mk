@@ -5,7 +5,7 @@ VULKAN_INCLUDE ?= /usr/include
 VK_HEADERS = build/windows/vk-include
 FEATURES += -DCB_NATIVE_GPU -I$(VK_HEADERS)
 SRC += src/gpu_vulkan.c src/pipe_win.c
-HDR += src/gpu_shader.h src/stage_cache.h src/gpu_draw.h src/gpu_present_vk.h src/gpu_win32.h scripts/windows-gpu.mk $(VK_HEADERS)/.ready src/movie_win.h src/movie_vk.h src/movie_common.h
+HDR += src/gpu_shader.h src/stage_cache.h src/gpu_draw.h src/gpu_present_vk.h src/gpu_win32.h src/prewarm.h src/gpu_prepare_vk.h scripts/windows-gpu.mk $(VK_HEADERS)/.ready src/movie_win.h src/movie_vk.h src/movie_common.h
 SHADER_LIB = build/translator/x86_64-pc-windows-gnu/release/libcbshader.a
 LIBS := $(SHADER_LIB) -lcrypt32 -lmfuuid -lkernel32 -lntdll -luserenv -lws2_32 -ldbghelp -lsynchronization $(LIBS)
 

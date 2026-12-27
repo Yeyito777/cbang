@@ -27,7 +27,11 @@ static int warm_read(CbCtx *c, CbSlice name, CbSlice dst, int32_t *out) {
     if (!take_name(name, rel)) return CB_E_BADNAME;
     const Asset *a = cb_manifest_find(w->after, rel);
     if (!a) return CB_E_NOTFOUND;
+#ifdef _WIN32
+    snprintf(path, sizeof path, "binary/assets/%s", a->hash);
+#else
     snprintf(path, sizeof path, "%s/binary/assets/%s", w->dir, a->hash);
+#endif
     return read_into(c, path, dst, out);
 }
 
@@ -53,7 +57,12 @@ static int warm_shader(CbCtx *c, CbSlice src, int32_t *out) {
     if (!src.n || src.n > 1024 * 1024) return CB_E_BOUNDS;
     if (w->shaders == 256) return CB_E_TOOMANY;
     c->budget -= src.n / 4 + 1000;
+#ifdef _WIN32
+    char *s = malloc((size_t)src.n + 1);
+    if (s) { memcpy(s, src.p, src.n); s[src.n] = 0; }
+#else
     char *s = strndup(src.p, src.n);
+#endif
     if (!s) return CB_E_NOMEM;
     w->sources[w->shaders++] = s;
     *out = w->shaders;
