@@ -8,11 +8,11 @@ trap 'rm -rf "$d"' EXIT
 mkdir "$d/changeable"
 cat >"$d/changeable/main.cbang" <<'GAME'
 int u; int big; int state; int one; int two; int slow; int oneBind; int twoBind; int slowBind;
-int frames; int asked; int over;
+int frames; int asked; int groups = 2048; int busy;
 int words[40000];
 int result[4];
 void init() {
-    if (!gpu_ok()) { print("reuse unavailable"); over = 1; return; }
+    if (!gpu_ok()) { print("reuse unavailable"); quit(); return; }
     // state: the frame the GPU has come to, wrong uniforms, wrong uploads, dispatches checked
     int a = try gpu_shader("@group(0) @binding(0) var<uniform> u:vec4u; @group(0) @binding(1) var<storage,read_write> s:array<u32,4>; @compute @workgroup_size(1) fn cs_main() { if (u.y != s[3]-s[0]*60u || u.x != s[0]*100u+u.y || u.z != u.x*7u+3u) { s[1] += 1u; } s[3] += 1u; }");
     one = try gpu_compute(a);
@@ -32,14 +32,21 @@ void init() {
     int r2[] = { big, state }; twoBind = try gpu_bind(two, r2);
 }
 void tick() {
-    if (over == 1) { return; }
     if (asked == 1) {
-        if (gpu_read_ints(state, 0, result) == 4) { print("reuse", result[0], result[1], result[2], result[3]); over = 1; }
+        if (gpu_read_ints(state, 0, result) == 4) { print("reuse", result[0], result[1], result[2], result[3]); quit(); }
         return;
     }
-    if (gpu_busy()) { return; }
+    // Enough extra work to leave frames in flight, even on a fast GPU.
+    // On a software device it can take hundreds of ticks. Trim only the
+    // extra work, never the uploads or the dispatches checking them.
+    if (gpu_busy()) {
+        busy++;
+        if (busy == 4 && groups > 1) { groups /= 2; }
+        return;
+    }
+    busy = 0;
     if (frames == 400) { try gpu_read_request(state); asked = 1; try gpu_begin(GPU_SCREEN, 0); try gpu_end(); return; }
-    try gpu_run(slow, slowBind, 2048, 1, 1);
+    try gpu_run(slow, slowBind, groups, 1, 1);
     for (int k = 0; k < 60; k++) {
         int x = frames * 100 + k;
         int v[] = { x, k, x * 7 + 3, 0 };
@@ -55,7 +62,9 @@ void tick() {
 }
 GAME
 "$cb" build "$d"
-"$cb" "$d" --headless --ticks 2400 --fps 480 >"$d/log" 2>&1 || { cat "$d/log"; exit 1; }
+# A slow software Vulkan device spends many ticks busy. Quit when the
+# readback arrives and keep a limit only to catch a stall.
+"$cb" "$d" --headless --ticks 14400 --fps 480 >"$d/log" 2>&1 || { cat "$d/log"; exit 1; }
 if grep -q "reuse unavailable" "$d/log"; then cat "$d/log"; exit 0; fi
 grep -q "reuse 400 0 0 24000" "$d/log" || { cat "$d/log"; exit 1; }
 echo "reused uploads passed"
