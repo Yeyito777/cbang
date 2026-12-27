@@ -33,9 +33,14 @@ DISPLAY=:$(cat "$d/display")
 export DISPLAY XAUTHORITY="$d/auth"
 mkdir "$d/changeable"
 cat >"$d/changeable/main.cbang" <<'CB'
-int wid; int frames;
+int wid; int frames; int presses; int letters;
 void init() { wid = window_id(); window_show(true); }
 void tick() {
+    int ev[9];
+    while (input_next(ev)) {
+        if (ev[0] == INPUT_KEY && ev[1] == KEY_E && ev[8] == 0) { presses++; }
+        if (ev[0] == INPUT_TEXT) { letters = letters * 256 + ev[1]; }
+    }
     clear(0xFF001100 + frames);
     if (key_pressed(KEY_A)) { frames = 1; }
     if (frames > 0 && frames < 8) { frames++; tick_wait_frame(); }
@@ -43,7 +48,8 @@ void tick() {
 }
 CB
 "$cb" build "$d"
-SDL_VIDEODRIVER=x11 CBANG_PRESENT=copy LIBGL_ALWAYS_SOFTWARE=1 timeout 40 "$cb" "$d" --hidden --size 160x120 --class probe,Test >"$d/log" 2>&1 &
+echo '<dead_acute> <e> : "é"' >"$d/Compose"
+XCOMPOSEFILE="$d/Compose" LC_ALL=C.UTF-8 XMODIFIERS=@im=none SDL_VIDEODRIVER=x11 CBANG_PRESENT=copy LIBGL_ALWAYS_SOFTWARE=1 timeout 40 "$cb" "$d" --hidden --size 160x120 --class probe,Test >"$d/log" 2>&1 &
 pid=$!
 fail() {
     echo "X11: $*"
@@ -77,6 +83,18 @@ until [ "$(value frames)" = 8 ] && [ "$(shown)" -gt "$last" ] 2>/dev/null; do
     i=$((i+1)); [ "$i" -lt 100 ] || fail "no refreshes after waking"
     sleep .02
 done
+# Some SDL builds send the physical key even when XIM has taken it.
+# Both builds should give one é, one e, and only one ordinary E press.
+if command -v xdotool >/dev/null && command -v setxkbmap >/dev/null; then
+    setxkbmap -layout es
+    xdotool windowfocus --sync "$id" key dead_acute e e
+    i=0
+    until [ "$(value letters)" = "$((233 * 256 + 101))" ]; do
+        i=$((i+1)); [ "$i" -lt 100 ] || fail "wrong committed text ($(value letters))"
+        sleep .02
+    done
+    [ "$(value presses)" = 1 ] || fail "expected one unfiltered E press, got $(value presses)"
+fi
 "$cb" quit "$d" >/dev/null && wait "$pid" || fail "the program did not exit cleanly"
 pid=
 echo "X11: window id, class, idle and wake passed"

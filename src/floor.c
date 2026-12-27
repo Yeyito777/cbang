@@ -807,7 +807,7 @@ enum { EV_KEY = 1, EV_KEY_UP, EV_TEXT, EV_MOUSE, EV_BUTTON, EV_BUTTON_UP, EV_WHE
 enum { MOD_SHIFT = 1, MOD_CTRL = 2, MOD_ALT = 4, MOD_CMD = 8, MOD_CAPS = 16, MOD_NUM = 32 };
 enum { WHEEL_STEPS, WHEEL_TOUCH, WHEEL_GLIDE, WHEEL_END };
 #define MAX_EVENTS 4096
-typedef struct { int32_t v[8]; } Event;
+typedef struct { int32_t v[9]; } Event;
 static Event coming[MAX_EVENTS], events[MAX_EVENTS];    /* being gathered (in_mu); this tick's (game thread) */
 static int ncoming, nlost, nevents, event_at;
 static int now_mods;                    /* held right now, by the events seen so far (in_mu) */
@@ -816,9 +816,11 @@ static int takes_events, takes_text;    /* the program has called input_next, te
 static int32_t f_time_ms(CbCtx *c);
 
 /* callers hold in_mu */
-static void in_event(int kind, int a, int b, int mods, int d, int e, int f) {
-    if (ncoming == MAX_EVENTS) { nlost++; return; }
-    coming[ncoming++] = (Event){ { kind, a, b, mods, d, e, f, f_time_ms(NULL) } };
+static Event *in_event(int kind, int a, int b, int mods, int d, int e, int f) {
+    if (ncoming == MAX_EVENTS) { nlost++; return NULL; }
+    Event *ev = &coming[ncoming++];
+    *ev = (Event){ { kind, a, b, mods, d, e, f, f_time_ms(NULL) } };
+    return ev;
 }
 
 /* typed text, one event for each character; bytes that are not UTF-8 are passed over */
@@ -848,7 +850,7 @@ static int32_t f_input_next(CbCtx *c, CbSlice ev) {
     if (event_at >= nevents) return 0;
     c->budget -= 1;
     const Event *e = &events[event_at++];
-    uint32_t n = ev.n < 8 ? ev.n : 8;
+    uint32_t n = ev.n < 9 ? ev.n : 9;
     memcpy(ev.p, e->v, n * sizeof(int32_t));
     if (ev.n > n) memset((int32_t *)ev.p + n, 0, (ev.n - n) * sizeof(int32_t));
     return 1;
@@ -2506,6 +2508,7 @@ static int mods_of(int k) {
  * 0 where it types nothing. The window system only says so by its own means;
  * elsewhere the second is guessed from the first. */
 #ifdef CB_X11
+static int x_keys, x_press;
 static int x_typed;                     /* of the X11 key press just seen, which SDL passes on right before its own event */
 
 static int keysym_char(KeySym k) {
@@ -2517,7 +2520,11 @@ static int keysym_char(KeySym k) {
 static void see_x_event(const SDL_Event *ev) {
     if (!ev->syswm.msg || ev->syswm.msg->subsystem != SDL_SYSWM_X11) return;
     const XEvent *x = &ev->syswm.msg->msg.x11.event;
-    if (x->type != KeyPress && x->type != KeyRelease) return;
+    x_press = 0;
+    x_typed = 0;
+    if ((x->type != KeyPress && x->type != KeyRelease) || !x->xkey.keycode) return;
+    x_keys = 1;
+    x_press = x->type == KeyPress;
     XKeyEvent k = x->xkey;
     k.state &= ~(unsigned)(ControlMask | Mod1Mask | Mod4Mask);
     char buf[32];
@@ -2778,7 +2785,16 @@ static void handle_event(SDL_Event *ev, int *quit) {
         in_key(0, symbol, down, ev->key.repeat);
         in_key(1, place, down, ev->key.repeat);
         now_mods = mods_of(ev->key.keysym.mod);
-        in_event(down ? EV_KEY : EV_KEY_UP, symbol, place, now_mods, ev->key.repeat, plain, typed);
+        Event *key = in_event(down ? EV_KEY : EV_KEY_UP, symbol, place, now_mods, ev->key.repeat, plain, typed);
+#ifdef CB_X11
+        /* SDL2 sends the physical press even when XFilterEvent consumed it,
+         * before the X event could be forwarded. Only infer that once we
+         * have actually seen native keys from this driver. */
+        if (key && down && x_keys && !x_press) key->v[8] = 1;
+        x_press = 0;
+#else
+        (void)key;
+#endif
         if (clip) in_text(clip);
         break;
     }
