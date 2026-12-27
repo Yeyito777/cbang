@@ -39,3 +39,8 @@ void tick() {}
 CB
 if "$cb" build-windows "$d" >"$d/log" 2>&1; then echo 'accepted oversized recursion'; exit 1; fi
 grep -q 'KB of stack' "$d/log" || { cat "$d/log"; exit 1; }
+
+# A descriptor of the program's C files cannot wake a Windows holder.
+echo 'void init() { tick_wait_fd(3); } void tick() {}' >"$d/changeable/main.cbang"
+if "$cb" build-windows "$d" >"$d/log" 2>&1; then echo 'accepted tick_wait_fd'; exit 1; fi
+grep -q 'tick_wait_fd.*not supported on Windows' "$d/log" || { cat "$d/log"; exit 1; }

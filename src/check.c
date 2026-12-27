@@ -1659,6 +1659,8 @@ static Type *check_call(Expr *e, int cov) {
     for (int i = 0; !fn && builtins[i].name; i++) {
         if (strcmp(builtins[i].name, e->name)) continue;
         const Builtin *b = &builtins[i];
+        if (!strcmp(b->name, "tick_wait_fd") && cb_target_windows())
+            diag(e->loc, "tick_wait_fd needs a POSIX file descriptor and is not supported on Windows");
         int np = (int)strlen(b->sig) - 1;
         e->bi = b;
         if (b->host || strstr(b->cfmt, "c->")) context(2);
