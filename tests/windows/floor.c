@@ -1,0 +1,129 @@
+/* In a throwaway Windows desktop (or under xvfb-run with Wine). Brings up
+ * SDL's real window, with a presenter that stands in for the GPU. Build in
+ * the repo root with the Windows compiler and SDL2 flags from the Makefile:
+ *
+ *   $CC $FLAGS -Isrc tests/windows/floor.c src/{desk,sound,speaker,keys}.c \
+ *       -lSDL2 -lbcrypt -ldxgi -ldxguid -ldwmapi -luser32 -pthread -o floor.exe
+ *
+ * SDL's dummy audio output still runs the device callback. */
+#include <assert.h>
+const char *cb_bundle(void) { return "Window test"; }
+#include "../../src/floor.c"
+
+static HWND window;
+static int shown, quit;
+static int closing;
+void cb_notify(void) {}
+void cb_refreshed(void) {}
+void cb_pictured(void) { __atomic_add_fetch(&shown, 1, __ATOMIC_RELEASE); }
+void cb_leave_game_group(void) {}
+int cb_waiting(void) { return 0; }
+int term_in_use(void) { return 0; }
+int mic_shutdown(void) { return 1; }
+void buf_printf(Buf *b, const char *fmt, ...) { (void)b; (void)fmt; }
+void buf_puts(Buf *b, const char *s) { (void)b; (void)s; }
+char *xstrdup(const char *s) { return strdup(s); }
+char *xfmt(const char *s, ...) { return strdup(s); }
+char *read_file(const char *path, size_t *n) { (void)path; *n = 0; return NULL; }
+FILE *cb_fopen(const char *path, const char *mode) { (void)path; (void)mode; return NULL; }
+void gpu_set_default_size(int w, int h) { (void)w; (void)h; }
+void gpu_fill_host(CbHost *h) { (void)h; }
+void gpu_shutdown(void) {}
+void gpu_restart(void) {}
+void gpu_tick_end(int patient) { (void)patient; }
+uint64_t gpu_frame_count(void) { return 0; }
+const uint8_t *gpu_capture(int *w, int *h, int wait_ms) { (void)w; (void)h; (void)wait_ms; return NULL; }
+void gpu_window_size(int w, int h) { (void)w; (void)h; }
+void gpu_picture_size(int canvas, int w, int h, int *pw, int *ph) { (void)canvas; *pw = w; *ph = h; }
+int gpu_window_attach(int kind, void *instance, void *hwnd, int hidden) {
+    assert(kind == 4 && instance && IsWindow(hwnd) && !hidden);
+    window = hwnd;
+    return 1;
+}
+int gpu_window_present(const uint32_t *p, int w, int h, int canvas) {
+    assert(p && w > 0 && h > 0 && !canvas);
+    if (__atomic_exchange_n(&closing, 0, __ATOMIC_ACQ_REL)) {
+        /* As if the driver were about to send a window message when the
+         * user closes the window. A plain join would deadlock. */
+        assert(PostMessageW(window, WM_CLOSE, 0, 0));
+        while (!__atomic_load_n(&quit, __ATOMIC_RELAXED)) SDL_Delay(1);
+        assert(SendMessageTimeoutW(window, WM_NULL, 0, 0, SMTO_BLOCK, 2000, NULL));
+    }
+    return 1;
+}
+
+#define WAIT(ok) do { int64_t end = sound_ms() + 5000; \
+    while (!(ok)) { if (sound_ms() > end) { fprintf(stderr, "Timed out: %s\n", #ok); exit(1); } SDL_Delay(1); } } while (0)
+
+static void enter(int down, int repeat, int mods) {
+    SDL_Event e = { .key = { .type = down ? SDL_KEYDOWN : SDL_KEYUP, .repeat = (Uint8)repeat,
+                              .keysym = { SDL_SCANCODE_RETURN, SDLK_RETURN, (Uint16)mods } } };
+    assert(SDL_PushEvent(&e) == 1);
+}
+
+static void *game(void *arg) {
+    (void)arg;
+    CbCtx c = {0};
+    f_clear(&c, 0x112233);
+    floor_publish();
+    WAIT(__atomic_load_n(&shown, __ATOMIC_ACQUIRE));
+    WAIT((floor_input_tick(), f_window_focused(&c)));
+    float samples[4096] = {0};
+    assert(f_audio_push(&c, (CbSlice){ samples, 4096 }) == 2048);
+    WAIT(__atomic_load_n(&au_state, __ATOMIC_ACQUIRE) == AU_OPEN && !f_audio_queued(&c));
+    assert(f_audio_rate(&c) == 48000);
+    int w = __atomic_load_n(&win_pw, __ATOMIC_RELAXED), h = __atomic_load_n(&win_ph, __ATOMIC_RELAXED);
+    printf("window %dx%d, desktop %dx%d, refresh %.3f ms\n", w, h, f_screen_width(&c), f_screen_height(&c), floor_refresh_ms());
+    assert(f_screen_width(&c) == GetSystemMetrics(SM_CXVIRTUALSCREEN));
+    assert(f_screen_height(&c) == GetSystemMetrics(SM_CYVIRTUALSCREEN));
+    assert(w == 640 && h == 400);
+    MONITORINFO m = { .cbSize = sizeof m };
+    assert(GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &m));
+    enter(1, 0, KMOD_LALT);
+    enter(1, 1, KMOD_LALT);
+    enter(0, 0, 0);
+    WAIT(__atomic_load_n(&win_pw, __ATOMIC_RELAXED) == m.rcMonitor.right - m.rcMonitor.left &&
+         __atomic_load_n(&win_ph, __ATOMIC_RELAXED) == m.rcMonitor.bottom - m.rcMonitor.top);
+    floor_input_tick();
+    assert(!f_key_pressed(&c, 13) && !f_key_released(&c, 13));
+    enter(1, 0, KMOD_LALT);
+    enter(0, 0, 0);
+    WAIT(__atomic_load_n(&win_pw, __ATOMIC_RELAXED) == w && __atomic_load_n(&win_ph, __ATOMIC_RELAXED) == h);
+    enter(1, 0, 0);
+    WAIT((floor_input_tick(), f_key(&c, 13)));
+    f_mouse_capture(&c, 1);
+    WAIT(SDL_GetRelativeMouseMode());
+    SDL_Event move = { .motion = { .type = SDL_MOUSEMOTION, .xrel = 19, .yrel = -9 } };
+    assert(SDL_PushEvent(&move) == 1);
+    WAIT((floor_input_tick(), f_mouse_dx(&c) == 19 && f_mouse_dy(&c) == -9));
+    floor_set_button(1, 1);
+    floor_input_tick();
+    assert(f_mouse_down(&c));
+    assert(!floor_window_show(0));
+    WAIT((floor_input_tick(), !f_window_focused(&c) && !f_window_visible(&c)));
+    assert(!f_key(&c, 13) && !f_mouse_down(&c));
+    WAIT(!SDL_GetRelativeMouseMode());
+    assert(!floor_window_show(1));
+    WAIT((floor_input_tick(), f_window_focused(&c) && f_window_visible(&c)));
+    WAIT(SDL_GetRelativeMouseMode());
+    f_mouse_capture(&c, 0);
+    WAIT(!SDL_GetRelativeMouseMode());
+    f_window_resize(&c, 480, 320);
+    WAIT(__atomic_load_n(&win_pw, __ATOMIC_RELAXED) == 480 && __atomic_load_n(&win_ph, __ATOMIC_RELAXED) == 320);
+    __atomic_store_n(&closing, 1, __ATOMIC_RELEASE);
+    floor_publish();
+    return NULL;
+}
+
+int main(void) {
+    SDL_setenv("SDL_AUDIODRIVER", "dummy", 1);
+    RunOpts o = { .width = 320, .height = 200, .scale = 2, .fps = 120 };
+    assert(!floor_init(&o, ".") && window);
+    pthread_t th;
+    assert(!pthread_create(&th, NULL, game, NULL));
+    floor_window_loop(&quit);
+    pthread_join(th, NULL);
+    floor_shutdown();
+    puts("Windows floor passed");
+    return 0;
+}

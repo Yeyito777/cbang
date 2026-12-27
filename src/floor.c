@@ -1508,6 +1508,24 @@ static void step_forward(int focus) {
 
 #ifdef CB_SDL
 static void window_asks(const Asks *a);
+#ifdef _WIN32
+/* A bundle has a default size, which can be larger than the desktop. Keep
+ * the title bar and all of the picture in the work area, in real pixels. */
+static void fit_window(void) {
+    int w, h, t, l, b, r;
+    SDL_Rect work;
+    SDL_GetWindowSize(win, &w, &h);
+    if (SDL_GetDisplayUsableBounds(SDL_GetWindowDisplayIndex(win), &work) ||
+        SDL_GetWindowBordersSize(win, &t, &l, &b, &r) || w < 1 || h < 1) return;
+    double scale = fmin((double)(work.w - l - r) / w, (double)(work.h - t - b) / h);
+    if (scale > 0 && scale < 1) {
+        w = (int)(scale * w);
+        h = (int)(scale * h);
+        SDL_SetWindowSize(win, w, h);
+        SDL_SetWindowPosition(win, work.x + l + (work.w - w - l - r) / 2, work.y + t + (work.h - h - t - b) / 2);
+    }
+}
+#endif
 #endif
 
 int floor_init(RunOpts *o, const char *title) {
@@ -1543,7 +1561,11 @@ int floor_init(RunOpts *o, const char *title) {
     SDL_SetMainReady();
 #ifdef _WIN32
     SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
+    SDL_SetHint(SDL_HINT_WINDOWS_DPI_SCALING, "0");   /* use real pixels even across monitors with different scale factors */
     SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_MODE_WARP, "0");
+    SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SCALING, "0"); /* raw counts even with the copying renderer */
+    SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1");
+    if (cb_bundle()) title = cb_bundle();
 #else
     const char *comma = o->class ? strchr(o->class, ',') : NULL, *class = comma ? comma + 1 : o->class;
     if (class) setenv("SDL_VIDEO_X11_WMCLASS", class, 1), setenv("SDL_VIDEO_WAYLAND_WMCLASS", class, 1);
@@ -1590,6 +1612,12 @@ int floor_init(RunOpts *o, const char *title) {
     SDL_SysWMinfo wm;
     SDL_VERSION(&wm.version);
     int have_wm = SDL_GetWindowWMInfo(win, &wm) == SDL_TRUE;
+#ifdef _WIN32
+    if (have_wm && wm.subsystem == SDL_SYSWM_WINDOWS) {
+        window_number = HandleToLong(wm.info.win.window);
+        if (cb_bundle()) fit_window();
+    }
+#endif
 #ifdef CB_X11
     if (have_wm && wm.subsystem == SDL_SYSWM_X11) {
         window_number = (int32_t)wm.info.x11.window;
@@ -2153,6 +2181,11 @@ static void update_window_pixels(void) {
     int changed = __atomic_exchange_n(&win_pw, w, __ATOMIC_RELAXED) != w;
     changed |= __atomic_exchange_n(&win_ph, h, __ATOMIC_RELAXED) != h;
     if (ww > 0 && w > 0) __atomic_store_n(&window_scale, (int32_t)((int64_t)w * 1000 / ww), __ATOMIC_RELAXED);
+#ifdef _WIN32
+    /* The virtual screen includes displays to the left of or above the primary. */
+    __atomic_store_n(&screen_w, GetSystemMetrics(SM_CXVIRTUALSCREEN), __ATOMIC_RELAXED);
+    __atomic_store_n(&screen_h, GetSystemMetrics(SM_CYVIRTUALSCREEN), __ATOMIC_RELAXED);
+#else
     int right = 0, bottom = 0;
     for (int i = 0; i < SDL_GetNumVideoDisplays(); i++) {
         SDL_Rect r;
@@ -2163,6 +2196,7 @@ static void update_window_pixels(void) {
     int32_t scale = __atomic_load_n(&window_scale, __ATOMIC_RELAXED);
     __atomic_store_n(&screen_w, (int32_t)((int64_t)right * scale / 1000), __ATOMIC_RELAXED);
     __atomic_store_n(&screen_h, (int32_t)((int64_t)bottom * scale / 1000), __ATOMIC_RELAXED);
+#endif
     gpu_window_size(w, h);
     if (changed) cb_notify();
 }
@@ -2392,6 +2426,26 @@ static void in_compose(const char *text, int at) {
 
 static void handle_event(SDL_Event *ev, int *quit) {
     if (ev->type == SDL_QUIT) { __atomic_store_n(quit, 1, __ATOMIC_RELAXED); return; }
+#ifdef _WIN32
+    /* On a bundled game Alt+Enter belongs to the window. Consume the key
+     * through release even if Alt comes up first (Enter can submit a form). */
+    static int fullscreen_key;
+    if (ev->type == SDL_WINDOWEVENT && ev->window.event == SDL_WINDOWEVENT_FOCUS_LOST) fullscreen_key = 0;
+    if ((ev->type == SDL_KEYDOWN || ev->type == SDL_KEYUP) && ev->key.keysym.sym == SDLK_RETURN && cb_bundle()) {
+        if (ev->type == SDL_KEYDOWN && !ev->key.repeat) {
+            fullscreen_key = (ev->key.keysym.mod & KMOD_ALT) != 0;
+            if (fullscreen_key) SDL_SetWindowFullscreen(win, SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+        }
+        if (fullscreen_key) {
+            if (ev->type == SDL_KEYUP) fullscreen_key = 0;
+            return;
+        }
+    }
+    if (ev->type == SDL_DISPLAYEVENT || (ev->type == SDL_WINDOWEVENT && ev->window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED)) {
+        update_display_period();
+        update_window_pixels();
+    }
+#endif
     if (ev->type == SDL_WINDOWEVENT && (ev->window.event == SDL_WINDOWEVENT_SIZE_CHANGED || ev->window.event == SDL_WINDOWEVENT_EXPOSED)) {
         update_window_pixels();
         show_again();
@@ -2436,6 +2490,11 @@ static void handle_event(SDL_Event *ev, int *quit) {
         break;
 #endif
     case SDL_MOUSEMOTION: {
+#ifdef _WIN32
+        /* Motion outside capture can be an absolute move to or from another
+         * application. Do not turn that into a look around on refocusing. */
+        if (__atomic_load_n(&want_capture, __ATOMIC_RELAXED) && (!pending.focused || !SDL_GetRelativeMouseMode())) break;
+#endif
         /* the event carries whole buffer pixels; ask for the exact place */
         int wx, wy;
         float lx = (float)ev->motion.x, ly = (float)ev->motion.y;
@@ -2476,6 +2535,10 @@ static void handle_event(SDL_Event *ev, int *quit) {
         else if (ev->window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
             /* key-ups that happen elsewhere never reach us: let everything go */
             pending.focused = 0;
+#ifdef _WIN32
+            pending.dx = pending.dy = 0;
+            pending.ncompose = pending.compose_at = 0;
+#endif
             for (int w = 0; w < 2; w++)
                 for (int k = 0; k < CBK_COUNT; k++)
                     if (pending.held[w][k]) in_key(w, k, 0, 0);
@@ -2988,19 +3051,19 @@ void floor_window_loop(int *quit) {
 #endif
         int visible = window_visible(), was = __atomic_exchange_n(&win_visible, visible, __ATOMIC_RELAXED);
         if (visible && !was) show_again();      /* what was drawn meanwhile was not shown */
+        int capture = __atomic_load_n(&want_capture, __ATOMIC_RELAXED), cursor = __atomic_load_n(&want_cursor, __ATOMIC_RELAXED);
+#ifdef _WIN32
+        if (!visible || SDL_GetKeyboardFocus() != win) { capture = 0; cursor = 1; }
+#endif
+        if (capture != have_capture) { SDL_SetRelativeMouseMode(capture ? SDL_TRUE : SDL_FALSE); have_capture = capture; }
+        if (cursor != have_cursor) { SDL_ShowCursor(cursor ? SDL_ENABLE : SDL_DISABLE); have_cursor = cursor; }
         if (direct) {
-            int capture = __atomic_load_n(&want_capture, __ATOMIC_RELAXED), cursor = __atomic_load_n(&want_cursor, __ATOMIC_RELAXED);
-            if (capture != have_capture) { SDL_SetRelativeMouseMode(capture ? SDL_TRUE : SDL_FALSE); have_capture = capture; }
-            if (cursor != have_cursor) { SDL_ShowCursor(cursor ? SDL_ENABLE : SDL_DISABLE); have_cursor = cursor; }
             double away = wall_ms() - busy0;
             pthread_mutex_lock(&stats_mu);
             if (away > window_busy_max) window_busy_max = away;
             pthread_mutex_unlock(&stats_mu);
             continue;
         }
-        int capture = __atomic_load_n(&want_capture, __ATOMIC_RELAXED), cursor = __atomic_load_n(&want_cursor, __ATOMIC_RELAXED);
-        if (capture != have_capture) { SDL_SetRelativeMouseMode(capture ? SDL_TRUE : SDL_FALSE); have_capture = capture; }
-        if (cursor != have_cursor) { SDL_ShowCursor(cursor ? SDL_ENABLE : SDL_DISABLE); have_cursor = cursor; }
 
         pthread_mutex_lock(&shown_mu);
         int dirty = shown_dirty, is_boot = shown_boot;
@@ -3084,6 +3147,14 @@ void floor_window_loop(int *quit) {
     }
     if (presenting) {
         show_again();
+#ifdef _WIN32
+        /* The Vulkan driver can be waiting in SendMessage on this very
+         * thread. Keep servicing sent messages until it is out. */
+        HANDLE th = pthread_gethandle(present_thread);
+        MSG msg;
+        while (th && MsgWaitForMultipleObjects(1, &th, FALSE, INFINITE, QS_SENDMESSAGE) == WAIT_OBJECT_0 + 1)
+            PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+#endif
         pthread_join(present_thread, NULL);
     }
 #else
