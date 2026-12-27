@@ -387,6 +387,7 @@ static const Builtin builtins[] = {
     { "window_is_fullscreen", "b", NULL, "window_is_fullscreen", 0, 37 },
     { "file_lock_at", "bis", NULL, "file_lock_at", 1, 38 },
     { "file_unlock_at", "vi", NULL, "file_unlock_at", 1, 38 },
+    { "gpu_preparing", "b", NULL, "gpu_preparing", 0, 39 },
     { NULL, NULL, NULL }
 };
 
@@ -1362,6 +1363,12 @@ static void warm_forbid(const char *what) {
 static void check_warm(Func *f) {
     if (f->warm_checked) return;
     f->warm_checked = 1;
+    /* Older holders have gpu_backend in live code but not in the
+     * private host that runs an asset recipe. */
+    if (f->warm_backend && P->floor_needed < 39) {
+        P->floor_needed = 39;
+        P->floor_needed_by = "gpu_backend in cbang_prewarm";
+    }
     if (f->warm_forbidden)
         diag(f->loc, "cbang_prewarm cannot use %s (in %s)", f->warm_forbidden, f->name);
     for (int i = 0; i < f->ncallees; i++) check_warm(f->callees[i]);
@@ -1681,10 +1688,11 @@ static Type *check_call(Expr *e, int cov) {
             game_only(e->loc, b->name);
         /* The prewarm entry has a private host. Admit only inline operations,
          * asset reads and pipeline construction, including through helpers. */
+        if (F && !strcmp(b->name, "gpu_backend")) F->warm_backend = 1;
         if (!(b->cfmt && !strstr(b->cfmt, "c->host")) && !(b->host && !strncmp(b->host, "cb_", 3))
             && strcmp(b->name, "asset_read") && strcmp(b->name, "asset_size") && strcmp(b->name, "asset_version")
             && strcmp(b->name, "gpu_shader") && strcmp(b->name, "gpu_pipeline_with") && strcmp(b->name, "gpu_compute")
-            && strcmp(b->name, "gpu_message") && strcmp(b->name, "gpu_free"))
+            && strcmp(b->name, "gpu_backend") && strcmp(b->name, "gpu_message") && strcmp(b->name, "gpu_free"))
             warm_forbid(b->name);
         if (b->level > P->floor_needed) { P->floor_needed = b->level; P->floor_needed_by = b->name; }
         if (b->fallible) need(cov, e->loc, xfmt("%s", b->name));

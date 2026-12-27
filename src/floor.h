@@ -162,6 +162,7 @@ void gpu_fill_host(CbHost *h);
 #ifdef CB_APP
 int cb_bundle_graphics(CbHost *h);
 #endif
+int32_t gpu_backend_code(CbCtx *c);
 void gpu_set_default_size(int w, int h);
 void gpu_tick_end(int patient);
 void gpu_prepare_begin(void);

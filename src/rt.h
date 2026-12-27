@@ -381,6 +381,8 @@ typedef struct CbHost {
     /* floor level 38 */
     int (*file_lock_at)(CbCtx *, int32_t slot, CbSlice name, int32_t *out);
     int (*file_unlock_at)(CbCtx *, int32_t slot);
+    /* floor level 39 */
+    int32_t (*gpu_preparing)(CbCtx *);
 } CbHost;
 
 struct CbCtx {

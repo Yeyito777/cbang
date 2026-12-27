@@ -1,4 +1,4 @@
-/* Included by holder.c on Metal. Run a program's optional shader recipes
+/* Included by holder.c with native graphics. Run a program's optional shader recipes
  * with private, default-initialized memory and the incoming asset snapshot.
  * The checker admits only these host calls in the entry and its callees. */
 
@@ -100,17 +100,30 @@ static int32_t warm_message(CbCtx *c, CbSlice dst) {
     return 0;
 }
 
+#ifdef __APPLE__
+#define warm_print h_print
+#else
+/* A diagnostic printed by a shared builder belongs to its live call. */
+static void warm_print(CbCtx *c, const char *fmt, ...) {
+    (void)fmt;
+    c->budget -= 64;
+}
+#endif
+
 static int run_warm(Lib lib, const char *dir, const Manifest *before, const Manifest *after) {
     int (*entry)(CbCtx *) = (int (*)(CbCtx *))dlsym(lib.dl, "cbang_prewarm_v1");
     if (!entry) return 0;
-    CbHost h = { .alloc = warm_alloc, .free_ = h_free, .errname = warm_errname, .print = h_print,
+    CbHost h = { .alloc = warm_alloc, .free_ = h_free, .errname = warm_errname, .print = warm_print,
                  .asset_read = warm_read, .asset_size = warm_size, .asset_version = warm_version,
+                 .gpu_backend = gpu_backend_code,
                  .gpu_shader = warm_shader, .gpu_pipeline_with = warm_draw, .gpu_compute = warm_compute,
                  .gpu_free = warm_free, .gpu_message = warm_message };
     Warm w = { .c = { .host = &h, .budget = 20000000 }, .m = lib.m, .dir = dir,
                .before = before, .after = after };
     if (reset_memory(w.m, &w.c, &w.used)) return 0;
+#ifdef __APPLE__
     if (before) gpu_prepare_begin();
+#endif
     int e = entry(&w.c);
     if (e) fprintf(stderr, "cbang: shader prewarm incomplete: %s in %s line %d\n",
                    err_name(w.m, e), w.c.err_fn ?: "cbang_prewarm", w.c.err_line);
@@ -119,6 +132,7 @@ static int run_warm(Lib lib, const char *dir, const Manifest *before, const Mani
     return w.pipes;
 }
 
+#ifdef __APPLE__
 static void *legacy_warm(void *arg) {
     Warm *w = arg;
     w->pipes = run_warm(cur, w->dir, NULL, w->after);
@@ -143,3 +157,4 @@ void cb_prewarm_legacy(const char *dir, const char *path, char id[17]) {
     dlclose(cur.dl);
     cur = (Lib){0};
 }
+#endif

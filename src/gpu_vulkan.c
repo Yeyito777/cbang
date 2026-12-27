@@ -3,12 +3,19 @@
  * secondary buffer so writes during a pass precede the entire pass, and a
  * pass abandoned by the program can simply be left out of the submission.
  * All shared images stay in GENERAL after initialization. */
+#ifdef __linux__
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <sched.h>
+#endif
+#include <unistd.h>
 #include "cbang.h"
 #include "rt.h"
 #include "floor.h"
 #ifdef _WIN32
 /* No private POSIX cache directory. Always check and translate the source. */
-#include "gpu_shader.h"
+#include "stage_cache.h"
 #define cb_stage_validate cb_shader_validate
 #define cb_stage_translate cb_shader_translate
 #define VK_USE_PLATFORM_WIN32_KHR
@@ -77,6 +84,7 @@ enum { R_FREE, R_SHADER, R_BUFFER, R_TEXTURE, R_PIPELINE, R_BIND, R_COMPUTE };
 
 static VkInstance inst;
 static VkDevice dev;
+static VkPipelineCache pipeline_cache;
 static VkPhysicalDevice phys;
 static VkPhysicalDeviceProperties props;
 static VkPhysicalDeviceMemoryProperties memory;
@@ -320,9 +328,13 @@ typedef struct {
     VkDeviceSize stage_bytes;
     unsigned joined_ticks;
     Res *retired, *reads;
-    int frame, capture;
+    int frame, capture, timed_out;
 } Batch;
 #define MAX_BATCHES 8
+/* Count all chunks in use, including the open command buffer. Spare
+ * chunks are bounded separately (32 MiB plus one CHUNK per slot). */
+#define UPLOAD_BUDGET (320 * 1024 * 1024)
+static VkDeviceSize staged;
 static Batch batches[MAX_BATCHES], *active;
 static VkQueryPool timestamps;
 static uint64_t timestamp_mask;
@@ -409,6 +421,7 @@ static void recycle(Batch *b) {
         b->retired = r->next;
         release(r);
     }
+    staged -= b->stage_bytes;
     while (b->chunks) {
         Chunk *k = b->chunks;
         b->chunks = k->next;
@@ -436,10 +449,32 @@ static void pump(void) {
     }
 }
 
+static int full(void) {
+    return pending == MAX_BATCHES || staged >= UPLOAD_BUDGET;
+}
+
+/* Even combined uploads can fill the queue on a very slow device. A
+ * single tick may need more than the budget (e.g. a large texture).
+ * Finish submitting that tick, then retire enough work to make room
+ * before starting another batch. Never hold a presentation lock here. */
+static void make_room(void) {
+    pump();
+    double until = ms_now() + 60000;
+    while (!lost && full()) {
+        Batch *first = &batches[head];
+        if (first->timed_out) return;   /* not another minute for every write */
+        double left = until - ms_now();
+        VkResult result = left > 0 ? vkWaitForFences(dev, 1, &first->fence, VK_TRUE, (uint64_t)(left * 1e6)) : VK_TIMEOUT;
+        if (result == VK_TIMEOUT) { first->timed_out = 1; return; }
+        if (result) { lost = 1; return; }
+        pump();
+    }
+}
+
 static int start_batch(void) {
     if (active) return !lost;
-    if (pending == MAX_BATCHES) pump();
-    if (lost || pending == MAX_BATCHES) return 0;
+    if (full()) make_room();
+    if (lost || full()) return 0;
     Batch *b = &batches[(head + pending) % MAX_BATCHES];
     VkCommandPoolCreateInfo pc = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, .queueFamilyIndex = family };
@@ -507,7 +542,11 @@ static void barrier(VkCommandBuffer cmd) {
 }
 
 static int stage(const void *src, size_t n, VkBuffer *buffer, VkDeviceSize *offset) {
-    if (!start_batch()) return 0;
+    if (!start_batch()) {
+        if (lost) return fail(CB_E_GPU, "Vulkan device lost during upload");
+        if (full()) return fail(CB_E_GPU, "Vulkan upload queue full after waiting 60 seconds for the GPU");
+        return fail(CB_E_GPU, "could not begin a Vulkan upload command buffer");
+    }
     Chunk *k = active->chunks;
     if (!k || k->size - k->used < n) {
         if (active->kept && n <= CHUNK) {
@@ -515,22 +554,26 @@ static int stage(const void *src, size_t n, VkBuffer *buffer, VkDeviceSize *offs
             active->kept = NULL;
         } else if (!(k = take_spare(n))) {
             k = calloc(1, sizeof *k);
-            if (!k) return 0;
+            if (!k) return fail(CB_E_GPU, "out of host memory for Vulkan upload metadata");
             /* A long run of uploads can otherwise exhaust Vulkan's limit
              * on simultaneous memory allocations before it runs out of bytes. */
             size_t minimum = active->stage_bytes >= 16 * 1024 * 1024 ? 4 * CHUNK : CHUNK;
             k->size = n < minimum ? minimum : (n + 15) & ~(size_t)15;
-            if (!make_buffer(&k->staging, k->size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1)) { free_chunk(k); return 0; }
+            if (!make_buffer(&k->staging, k->size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1)) {
+                free_chunk(k);
+                return fail(CB_E_GPU, "could not allocate or map a Vulkan staging buffer");
+            }
         }
         k->next = active->chunks;
         active->chunks = k;
         active->stage_bytes += k->size;
+        staged += k->size;
     }
     *buffer = k->staging.buffer;
     *offset = k->used;
     memcpy((char *)k->staging.map + k->used, src, n);
     k->used += (n + 15) & ~(size_t)15;
-    return 1;
+    return 0;
 }
 
 static int new_image(Image *im, int w, int h, int format, int samples, int levels, int dimension, int layers) {
@@ -644,7 +687,55 @@ static int open_device(VkPhysicalDevice candidate, int rank) {
     return 1;
 }
 
-#ifndef _WIN32
+/* The outer checksum also covers the exact device and driver. Check
+ * Vulkan's own header before handing opaque data back to the driver.
+ * A missing, rejected or unavailable cache must never prevent startup. */
+static int pipeline_header(const void *data, size_t bytes) {
+    if (bytes < sizeof(VkPipelineCacheHeaderVersionOne)) return 0;
+    VkPipelineCacheHeaderVersionOne h;
+    memcpy(&h,data,sizeof h);
+    return h.headerSize == sizeof h && h.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+           h.vendorID == props.vendorID && h.deviceID == props.deviceID &&
+           !memcmp(h.pipelineCacheUUID,props.pipelineCacheUUID,VK_UUID_SIZE);
+}
+
+static void open_pipeline_cache(void) {
+    size_t n;
+    void *data = cb_pipe_cache_read(&n);
+    VkPipelineCacheCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+    if (pipeline_header(data,n)) { ci.initialDataSize = n; ci.pInitialData = data; }
+    if (vkCreatePipelineCache(dev,&ci,NULL,&pipeline_cache)) {
+        pipeline_cache = VK_NULL_HANDLE;
+        if (ci.initialDataSize) {
+            ci.initialDataSize = 0;
+            ci.pInitialData = NULL;
+            if (vkCreatePipelineCache(dev,&ci,NULL,&pipeline_cache)) pipeline_cache = VK_NULL_HANDLE;
+        }
+    }
+    free(data);
+}
+
+/* No EXTERNALLY_SYNCHRONIZED flag. Vulkan serializes access even when
+ * a live creation overlaps our snapshot. Ignore VK_INCOMPLETE if it grew. */
+static void save_pipeline_cache(void) {
+    if (!pipeline_cache || !cb_pipe_cache_enabled()) return;
+    size_t n = 0;
+    if (!lost && !vkGetPipelineCacheData(dev,pipeline_cache,&n,NULL) &&
+        n > sizeof(VkPipelineCacheHeaderVersionOne) && n <= CB_PIPE_CACHE_LIMIT) {
+        void *data = malloc(n);
+        if (data && !vkGetPipelineCacheData(dev,pipeline_cache,&n,data) && pipeline_header(data,n))
+            cb_pipe_cache_write(data,n);
+        free(data);
+    }
+}
+
+static void close_pipeline_cache(void) {
+    if (!pipeline_cache) return;
+    save_pipeline_cache();
+    vkDestroyPipelineCache(dev,pipeline_cache,NULL);
+    pipeline_cache = VK_NULL_HANDLE;
+}
+
 /* Use only fixed-width properties. In particular, the pNext chains
  * and their padding are never part of the on-disk identity. */
 static void open_stage_cache(void) {
@@ -660,7 +751,6 @@ static void open_stage_cache(void) {
     memcpy(key + sizeof ids + 3 * VK_UUID_SIZE, &features, sizeof features);
     cb_stage_open(cb_program_dir(), CB_SPV, key, sizeof key);
 }
-#endif
 
 static int gpu_start(void) {
     if (state) return state == 1 && !lost;
@@ -696,10 +786,10 @@ static int gpu_start(void) {
             for (int rank = 0; rank < 3; rank++)
                 for (uint32_t i = 0; i < n; i++) if (open_device(gpus[i], rank)) {
                     if (make_canvas(canvas_w, canvas_h)) return 0;
-#ifndef _WIN32
                     open_stage_cache();
-#endif
+                    open_pipeline_cache();
                     state = 1;
+                    gpu_prepare_begin();
                     return 1;
                 }
     }
@@ -811,7 +901,7 @@ static int g_write(CbCtx *c, int32_t buffer, int32_t offset, CbSlice data) {
     if (!n) return 0;
     VkBuffer src;
     VkBufferCopy region = { .dstOffset = offset, .size = n };
-    if (!stage(data.p, n, &src, &region.srcOffset)) return fail(CB_E_GPU, "could not stage a buffer write");
+    if (stage(data.p, n, &src, &region.srcOffset)) return CB_E_GPU;
     barrier(active->cmd);
     vkCmdCopyBuffer(active->cmd, src, r->buffer.buffer, 1, &region);
     return 0;
@@ -911,10 +1001,9 @@ static void upload(Res *r, int level, int x, int y, int w, int h, const void *da
     VkBuffer src;
     VkBufferImageCopy copy = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level, r->vol ? 0 : upload_layer, 1 },
         .imageOffset = { x, y, r->vol ? upload_layer : 0 }, .imageExtent = { w, h, upload_depth } };
-    if (!stage(data, (size_t)w * h * bytes_per_pixel * upload_depth, &src, &copy.bufferOffset)) {
-        upload_error = fail(CB_E_GPU, "could not stage a texture write");
-        return;
-    }
+    if (upload_error) return;
+    upload_error = stage(data, (size_t)w * h * bytes_per_pixel * upload_depth, &src, &copy.bufferOffset);
+    if (upload_error) return;
     barrier(active->cmd);
     vkCmdCopyBufferToImage(active->cmd, src, r->texture.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
 }
@@ -1178,7 +1267,7 @@ static int graphics(Pipeline *p, int form) {
         .stageCount = d->ntargets ? 2 : 1, .pStages = stages, .layout = p->layout, .pVertexInputState = &vertices, .pInputAssemblyState = &input,
         .pViewportState = &viewport, .pRasterizationState = &raster, .pMultisampleState = &ms,
         .pDepthStencilState = &ds, .pColorBlendState = &bs, .pDynamicState = &dyn };
-    return !vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &p->variant[form]);
+    return !vkCreateGraphicsPipelines(dev, pipeline_cache, 1, &ci, NULL, &p->variant[form]);
 }
 
 static int compile_pipeline(Pipeline *p, const char *text, size_t size, int compute, int guess, char err[1024]) {
@@ -1210,7 +1299,7 @@ static int compile_pipeline(Pipeline *p, const char *text, size_t size, int comp
         if (compute) {
             VkComputePipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                 .stage = shader_stage(p, 0, VK_SHADER_STAGE_COMPUTE_BIT), .layout = p->layout };
-            if (!vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &p->variant[0])) return 1;
+            if (!vkCreateComputePipelines(dev, pipeline_cache, 1, &ci, NULL, &p->variant[0])) return 1;
         } else if (graphics(p, 0)) return 1;
     }
     snprintf(err, 1024, "Vulkan could not create this pipeline");
@@ -1276,6 +1365,9 @@ void gpu_warm(const char *old_hash, const char *new_hash, const void *text, size
     pthread_mutex_unlock(&warm_mu);
 }
 
+static const char *read_options(CbSlice options, PipeDesc *desc);
+#include "gpu_prepare_vk.h"
+
 static int build_pipeline(CbCtx *c, int32_t shader, const PipeDesc *pd, int32_t *out) {
     Res *s = get(shader, R_SHADER);
     if (!s) return fail(CB_E_BADHANDLE, "not a live GPU shader");
@@ -1291,13 +1383,15 @@ static int build_pipeline(CbCtx *c, int32_t shader, const PipeDesc *pd, int32_t 
     r->pipe = calloc(1, sizeof *r->pipe);
     if (!r->pipe) { drop(r); return fail(CB_E_NOMEM, "out of memory"); }
     r->pipe->desc = pd ? *pd : (PipeDesc){ .ntargets = -1 };
-    if (!compile_pipeline(r->pipe, s->text, strlen(s->text), !pd, 0, gpu_msg)) { drop(r); return CB_E_GPU; }
+    if (!take_prepared(r->pipe, s->text)) {
+        if (!compile_pipeline(r->pipe, s->text, strlen(s->text), !pd, 0, gpu_msg)) { drop(r); return CB_E_GPU; }
+        built(B_PIPELINE, t0);
+    }
     if (pd) {
         for (int i = 0; i < pd->nv; i++) r->vstride += attr_bytes(pd->v[i]);
         for (int i = 0; i < pd->ni; i++) r->istride += attr_bytes(pd->i[i]);
     }
     remember(s->text_hash, &r->pipe->desc);
-    built(B_PIPELINE, t0);
     return 0;
 }
 
@@ -1322,8 +1416,7 @@ static int g_pipeline(CbCtx *c, int32_t shader, CbSlice attrs, int32_t flags, in
 /* options: a list of keys, each followed by its value or values. Zeros between
  * entries are skipped, so a longer array than needed is fine. */
 enum { K_ATTRS = 1001, K_INSTANCE_ATTRS, K_BLEND, K_TOPOLOGY, K_DEPTH, K_CULL, K_TARGETS, K_DEPTH_BIAS };
-static int g_pipeline_with(CbCtx *c, int32_t shader, CbSlice options, int32_t *out) {
-    NEED_GPU();
+static const char *read_options(CbSlice options, PipeDesc *desc) {
     PipeDesc pd;
     memset(&pd, 0, sizeof pd);
     const int32_t *o = options.p;
@@ -1337,21 +1430,30 @@ static int g_pipeline_with(CbCtx *c, int32_t shader, CbSlice options, int32_t *o
             int max = key == K_TARGETS ? MAX_TARGETS : MAX_ATTRS;
             *count = 0;
             while (i < options.n && o[i] != 0 && o[i] < 1000) {
-                if (*count == max) return fail(CB_E_BOUNDS, key == K_TARGETS ? "a pipeline draws to at most 4 targets" : "a pipeline takes at most 8 attributes of each kind");
+                if (*count == max) return key == K_TARGETS ? "a pipeline draws to at most 4 targets" : "a pipeline takes at most 8 attributes of each kind";
                 list[(*count)++] = o[i++];
             }
         } else if (key == K_BLEND || key == K_TOPOLOGY || key == K_DEPTH || key == K_CULL || key == K_DEPTH_BIAS) {
-            if (i >= options.n) return fail(CB_E_BOUNDS, "a pipeline option is missing its value");
+            if (i >= options.n) return "a pipeline option is missing its value";
             int32_t v = o[i++];
             if (key == K_BLEND) pd.blend = v;
-            else if (key == K_TOPOLOGY) { if (v < 0 || (v & 15)) return fail(CB_E_BOUNDS, "unknown topology"); pd.topo = v >> 4; }
+            else if (key == K_TOPOLOGY) { if (v < 0 || (v & 15)) return "unknown topology"; pd.topo = v >> 4; }
             else if (key == K_DEPTH) pd.depth = v;
             else if (key == K_DEPTH_BIAS) pd.bias = v;
             else pd.cull = v;
-        } else return fail(CB_E_BOUNDS, "pipeline options are GPU_ATTRS, GPU_INSTANCE_ATTRS, GPU_BLEND, GPU_TOPOLOGY, GPU_DEPTH_TEST, GPU_DEPTH_BIAS, GPU_CULL and GPU_TARGETS, each followed by its value");
+        } else return "pipeline options are GPU_ATTRS, GPU_INSTANCE_ATTRS, GPU_BLEND, GPU_TOPOLOGY, GPU_DEPTH_TEST, GPU_DEPTH_BIAS, GPU_CULL and GPU_TARGETS, each followed by its value";
     }
     if (!pd.ntargets) { pd.ntargets = 1; pd.targets[0] = F_RGBA8; }
     if (pd.ntargets == 1 && pd.targets[0] == -2) pd.ntargets = 0;      /* GPU_NONE */
+    *desc = pd;
+    return NULL;
+}
+
+static int g_pipeline_with(CbCtx *c, int32_t shader, CbSlice options, int32_t *out) {
+    NEED_GPU();
+    PipeDesc pd;
+    const char *why = read_options(options, &pd);
+    if (why) return fail(CB_E_BOUNDS, why);
     return build_pipeline(c, shader, &pd, out);
 }
 
@@ -1998,7 +2100,7 @@ static VkResult wait_last_batch(void) {
  * away, a finished frame is set aside for the window, and whatever the GPU
  * has finished is noticed. `patient` waits for the GPU to catch up, which is
  * what stepping by hand wants: the same steps then always give the same
- * result. A running game never waits. */
+ * result. A running game only waits if it has filled the upload queue. */
 void gpu_tick_end(int patient) {
     if (state != 1 || lost) return;
     if (in_pass) end_pass(0);
@@ -2012,14 +2114,12 @@ void gpu_tick_end(int patient) {
     if (!tick_drew && pending >= 2) {
         pump();
         if (lost) return;
-        /* On a slow device the first two frames can stay in flight for
-         * seconds. No further frame can start until one completes, but
-         * uploads for it must still fit. Use larger batches only while
-         * both frames are outstanding. As soon as a fence retires the
-         * next frame can submit the accumulated work as usual. */
+        /* A cold driver can hold two frames for thousands of catch-up
+         * ticks. Until a frame retires there is no new one to draw. Keep
+         * its uploads together by size regardless of the tick rate. */
         int behind = frames_sent - frames_finished >= 2;
-        if (pending >= 2 && active && active->stage_bytes < (behind ? 128 : 16) * 1024 * 1024 &&
-            active->joined_ticks < (behind ? 1024u : 32u) &&
+        if (pending >= 2 && active && staged < UPLOAD_BUDGET &&
+            (behind || (active->stage_bytes < 16 * 1024 * 1024 && active->joined_ticks < 32)) &&
             (!patient || wait_last_batch() == VK_TIMEOUT)) {
             active->joined_ticks++;
             return;
@@ -2131,6 +2231,7 @@ static void g_stats(Buf *b) {
     double ahead_ms = warm_ms;
     pthread_mutex_unlock(&recipe_mu);
     if (ahead) buf_printf(b, "  %llu changed shader files were compiled ahead of their swap, in the background (%.0f ms in all)\n", (unsigned long long)ahead, ahead_ms);
+    if (reused) buf_printf(b, "  %d prepared pipelines reused in ticks\n", reused);
     static const char *names[3] = { "shaders", "pipelines", "binding sets" };
     for (int k = 0; k < 3; k++)
         if (build_n[k])
@@ -2153,9 +2254,9 @@ static void g_restart(void) {
 static void g_shutdown(void) {
     state = -1;
     pthread_mutex_lock(&warm_mu);
-#ifndef _WIN32
+    stop_preparing();
+    close_pipeline_cache();
     cb_stage_close();
-#endif
     if (dev) {
         vkDeviceWaitIdle(dev);
         vk_present_shutdown();

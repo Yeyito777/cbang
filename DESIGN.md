@@ -177,9 +177,9 @@ below exists to keep the two cleanly separable.
 - Opus, the sound of calls, works on the calling thread, a packet at a time.
   Decoding beside the program would only add delay, which in a conversation is
   what matters most.
-- No floor call waits. Whatever takes time (a name lookup, the compiler, the
-  GPU) happens elsewhere, and the call says `Busy` or returns a state to ask
-  about later.
+- Floor calls normally return `Busy` or a state to ask about later when
+  work takes time (a name lookup, the compiler, the GPU). The bounded
+  exception for a full Vulkan upload queue is described below.
 
 ## Threads in the holder
 
@@ -238,8 +238,12 @@ below exists to keep the two cleanly separable.
   never supplies device pointers or executable code.
 - GPU objects are integer handles checked on every use, held in the floor, so
   they survive swaps.
-- A tick never waits for the GPU. A frame still in progress makes the next one
-  Busy.
+- A tick skips a frame when the GPU is busy. Uploads must survive even
+  the skipped frames. On Vulkan, a device many seconds behind can fill
+  every submission slot or the 320 MiB upload budget. Only then may the
+  game wait for the oldest submissions to finish. After a minute it
+  returns an Error and does not wait again on the stuck fence. This
+  never waits for the display or holds a presentation lock.
 - Compiling a shader is the driver's slow step, and it happens inside the tick
   that builds the pipeline. For shader files that arrive with a change, the
   swap's background thread builds them first on a scratch device (the driver

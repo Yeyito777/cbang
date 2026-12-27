@@ -88,7 +88,7 @@ endif
 LIBS += -framework Metal -framework QuartzCore -framework CoreGraphics
 else
 SRC += src/gpu_vulkan.c
-HDR += src/gpu_present_vk.h src/movie_vk.h
+HDR += src/gpu_prepare_vk.h src/gpu_present_vk.h src/movie_vk.h
 FEATURES += $(shell pkg-config --cflags vulkan)
 LIBS += -lvulkan
 ifneq ($(shell pkg-config --atleast-version=3.0 libcrypto 2>/dev/null && echo yes),)
