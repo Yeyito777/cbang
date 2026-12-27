@@ -29,7 +29,8 @@ static BOOL CALLBACK look(HWND h, LPARAM arg) {
     DWORD pid;
     (void)arg;
     GetWindowThreadProcessId(h, &pid);
-    if (pid == game.dwProcessId && GetWindowTextLengthW(h) && !GetWindow(h, GW_OWNER)) { window = h; return FALSE; }
+    /* An NVIDIA driver window can be first in Z order and have a title too. */
+    if (pid == game.dwProcessId && IsWindowVisible(h) && GetWindowTextLengthW(h) && !GetWindow(h, GW_OWNER)) { window = h; return FALSE; }
     return TRUE;
 }
 
