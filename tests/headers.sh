@@ -936,4 +936,34 @@ stop
 "$CB" "$d" --headless --allow unsafe --ticks 1 >"$d/out" 2>"$d/err" || { cat "$d/err"; exit 1; }
 has "$(cat "$d/out")" '-1 -1 -128 255'
 
+# A change in C should not recompile any of a large program's C! bodies.
+clear
+echo 'int one(void);' > "$src/one.h"
+echo 'int one(void) { return 1; }' > "$src/one.c"
+echo 'include "one.h"; int get() { unsafe { return one(); } }' > "$src/get.cbang"
+{
+    printf 'void init() { print(try get()); }\nvoid tick() { print("'
+    head -c 1048576 /dev/zero | tr '\000' x
+    echo '"); }'
+} > "$src/main.cbang"
+cat > "$d/cc" <<'C'
+#!/bin/sh
+for arg do
+    case $arg in
+        *.u[0-9]*.c) grep -q '^CB_FN .* fn_\(init\|tick\)(' "$arg" && echo "$arg" >> "$BUILT";;
+    esac
+done
+exec $REAL_CC "$@"
+C
+chmod +x "$d/cc"
+(
+    export REAL_CC=${CBANG_CC:-cc} CBANG_CC="$d/cc" CBANG_JOBS=2 BUILT="$d/built" CBANG_CACHE="$d/cache"
+    "$CB" build "$d" >/dev/null
+    [ "$(wc -l < "$BUILT")" -eq 2 ]
+    : > "$BUILT"
+    echo 'int one(void) { return 2; }' > "$src/one.c"
+    "$CB" build "$d" >/dev/null
+    [ ! -s "$BUILT" ] || { echo 'C edit recompiled C! functions'; exit 1; }
+)
+
 echo 'C headers passed'

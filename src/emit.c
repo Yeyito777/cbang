@@ -2405,6 +2405,7 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
             O("CB_FN "); emit_sig(f); O(";\n");
             if (local_headers) decl(f->is_migrate ? own_name(f) : xfmt("fn_%s", own_name(f)), b.p + at);
         }
+    int split_module = 0;
     for (int k = 0; k < units; k++) {
         char *ink = in + (size_t)k * (size_t)n;
         Buf piece = { 0 };
@@ -2420,6 +2421,8 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
         O("\n");
         for (int i = 0; i < n; i++) {
             if (!ink[i] || (i < p->nfuncs && p->funcs[i]->is_extern)) continue;
+            /* Leave a function in the last piece for clang's stack report. */
+            if (k == own - 1 && external[i]) split_module = 1;
             const Buf *t = k != unit_of[i] && plain[i].n ? &plain[i] : &texts[i];
             size_t at = t == &texts[i] ? sig_at[i] : plain_at[i];
             buf_putn(out, t->p, at);
@@ -2449,6 +2452,10 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     /* Keep all the same functions together. Only the build id needs another
      * piece, so that an edit elsewhere leaves the last piece cached too. */
     int split_id = own > 1 && !p->nincs && total >= 1024 * 1024 && can_split_id(p);
+    /* With headers the program's C may already have names like cb_module.
+     * Keep the module private, but compile it apart from the last group
+     * of functions. A change in C then need not recompile that group. */
+    if (split_module && own > 1 && p->nincs && total >= 1024 * 1024) O("%s", CB_UNIT_MARK);
     emit_module(p, code_hash, source_hash, schema_hash, from_hash, split_id);
     if (split_id) {
         O("%s", CB_UNIT_MARK);
