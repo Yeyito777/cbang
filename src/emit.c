@@ -39,7 +39,7 @@ static void note_call(Func *fn) {
  * for it: a piece gets those whose names occur in it, and what they name. */
 typedef struct { const char *name, *text; int *needs, nneeds, scanned, piece; } Decl;
 static Decl *decls;
-static int ndecls, local_headers;
+static int ndecls, type_end, local_headers;
 static char *uses_line;
 static NameMap decl_at;     /* name -> its index + 1 */
 static unsigned char decl_prefix[256][256];     /* most names in a body are locals, temporaries or C's own */
@@ -88,13 +88,16 @@ static int cmp_decl(const void *a, const void *b) {
  * the structs. A child can point back to an owner that embeds it by
  * value. Walking the names depth first can put either one first. */
 static void put_decls(Buf *b, const char *body, int piece) {
-    int *list = NULL, n = 0, used = 0;
+    int *list = NULL, n = 0, used = 0, *types = NULL, ntypes = 0;
     named_in(body, &list, &n);
     for (int i = 0; i < n; i++) {
         Decl *d = &decls[list[i]];
         if (d->piece == piece) continue;
         d->piece = piece;
-        list[used++] = list[i];
+        /* Keep independent tables and prototypes in order of use, so
+         * moving one in the source does not recompile its callers. */
+        if (list[i] < type_end) PUSH(types, ntypes, list[i]);
+        else list[used++] = list[i];
         if (!d->scanned) {
             d->scanned = 1;
             named_in(d->text, &d->needs, &d->nneeds);
@@ -102,7 +105,9 @@ static void put_decls(Buf *b, const char *body, int piece) {
         for (int k = 0; k < d->nneeds; k++)
             if (decls[d->needs[k]].piece != piece) PUSH(list, n, d->needs[k]);
     }
-    if (used > 1) qsort(list, (size_t)used, sizeof *list, cmp_decl);
+    if (ntypes > 1) qsort(types, (size_t)ntypes, sizeof *types, cmp_decl);
+    for (int i = 0; i < ntypes; i++) buf_puts(b, decls[types[i]].text);
+    free(types);
     for (int i = 0; i < used; i++) buf_puts(b, decls[list[i]].text);
     free(list);
 }
@@ -2145,6 +2150,7 @@ static void emit_types(Program *p) {
     }
     O("\n");
     emit_schema();
+    type_end = ndecls;
     O("\n");
 }
 

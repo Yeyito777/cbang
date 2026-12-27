@@ -81,6 +81,19 @@ for light in 0 1; do
 done" ] || fail 'child and owner in separate pieces'
 done
 
+# Reordering independent tables leaves their callers in the cache.
+echo 'void init() { int i = 0; print(try A[i], try B[i]); } void tick() { print("done"); }' > "$g/changeable/main.cbang"
+a='const int A[2] = { 10, 12 };'
+b='const int B[2] = { 17, 19 };'
+for light in 0 1; do
+    echo "$a $b" > "$g/changeable/tables.cbang"
+    CBANG_LIGHT=$light "$CB" build "$g" >/dev/null
+    echo "$b $a" > "$g/changeable/tables.cbang"
+    : > "$t/jobs"
+    CBANG_LIGHT=$light "$CB" build "$g" >/dev/null
+    [ "$(wc -l < "$t/jobs")" -eq 1 ] || fail 'reordered tables recompiled their caller'
+done
+
 cat > "$d/changeable/data.cbang" <<'X'
 struct Leaf { int n = 8; }
 struct Node { Leaf leaves[4]; }
