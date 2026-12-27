@@ -887,7 +887,7 @@ static void ee_place(Expr *e) {
             int id = ++label;
             O("(*({ CbHandle __h%d = ", id);
             ee(e->a);
-            O("; %s *__p%d = (%s *)cb_object(c, %s, __h%d, sizeof(%s)); if (CB_RARE(!__p%d)) ", sname(e->sd), id, sname(e->sd), pool_of(e->sd), id, sname(e->sd), id);
+            O("; %s *__p%d = (%s *)cb_object(c, %s, __h%d, sizeof(%s)); if (!__p%d) ", sname(e->sd), id, sname(e->sd), pool_of(e->sd), id, sname(e->sd), id);
             raise("CB_E_STALE", e->loc.line);
             if (e->a->kind == EX_IDENT && e->a->ident_kind == ID_VAR && e->a->var->reused && !in_parallel) O(" __o_%s = __p%d;", vname(e->a->var), id);
             O(" __p%d; })).f_%s", id, cb_cname(e->name));
