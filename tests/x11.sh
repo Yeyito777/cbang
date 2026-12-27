@@ -10,6 +10,7 @@ d=$(mktemp -d "${TMPDIR:-/tmp}/cbang-x11.XXXXXX")
 pid=
 cleanup() {
     if [ -n "$pid" ]; then
+        touch "$d/release"
         "$cb" quit "$d" >/dev/null 2>&1 || :
         wait "$pid" || :
     fi
@@ -78,3 +79,88 @@ done
 "$cb" quit "$d" >/dev/null && wait "$pid" || fail "the program did not exit cleanly"
 pid=
 echo "X11: window id, class, idle and wake passed"
+
+# On a single queue SDL shows a copy of the GPU canvas. Hold the copy
+# past the handover timeout, then let it finish while the program sleeps.
+cat >"$d/changeable/main.cbang" <<'CB'
+int wid; int ticks; int drawn;
+void init() {
+    if (gpu_backend() != GPU_VULKAN || !gpu_ok()) { print("no Vulkan"); quit(); return; }
+    wid = window_id(); window_show(true);
+}
+void tick() {
+    ticks++;
+    int color = 0;
+    if (key_pressed(KEY_R)) { color = 0xff0000; }
+    if (key_pressed(KEY_G)) { color = 0x00ff00; }
+    if (key_pressed(KEY_B)) { color = 0x0000ff; }
+    if (key_pressed(KEY_Y)) { color = 0xffff00; }
+    if (key_pressed(KEY_M)) { try gpu_resize(96, 72); color = 0xff00ff; }
+    if (color != 0) { try gpu_begin(GPU_SCREEN, color); try gpu_end(); drawn++; }
+    else if (drawn == 0) { clear(0); }
+    tick_wait(-1);
+}
+CB
+"$cb" build "$d"
+"$cb" "$d" --headless --ticks 1 >"$d/log" 2>&1
+if grep -q 'no Vulkan' "$d/log"; then echo 'X11 GPU copy skipped (no Vulkan)'; exit 0; fi
+cat >"$d/pixel.c" <<'C'
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <stdlib.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    Display *d = XOpenDisplay(NULL);
+    Window w = strtoul(argv[1], NULL, 0);
+    unsigned long want = strtoul(argv[2], NULL, 16);
+    for (int i = 0; i < 200; i++) {
+        XImage *image = XGetImage(d, w, 80, 60, 1, 1, AllPlanes, ZPixmap);
+        unsigned long rgb = XGetPixel(image, 0, 0);
+        XDestroyImage(image);
+        if (rgb == want) return 0;
+        usleep(10000);
+    }
+    return 1;
+}
+C
+${CC:-cc} -shared -fPIC "$(dirname "$0")/gpu-fences.c" -ldl -o "$d/fences.so"
+${CC:-cc} "$d/pixel.c" -lX11 -o "$d/pixel"
+asan=$(ldd "$cb" | awk '/libasan\.so/ {print $3 ":"}')
+touch "$d/release"
+SDL_VIDEODRIVER=x11 CBANG_PRESENT=copy LIBGL_ALWAYS_SOFTWARE=1 CB_RELEASE="$d/release" \
+    timeout 40 env LD_PRELOAD="$asan$d/fences.so" "$cb" "$d" --hidden --size 160x120 >"$d/log" 2>&1 &
+pid=$!
+i=0
+until [ "$(shown)" -gt 0 ] 2>/dev/null; do
+    i=$((i+1)); kill -0 "$pid" && [ "$i" -lt 250 ] || fail "no initial picture"
+    sleep .02
+done
+id=$(value wid)
+draw() {
+    rm -f "$d/release"
+    "$cb" key "$d" "KEY_$1" 1 >/dev/null
+    i=0
+    until [ "$(value drawn)" = "$2" ]; do
+        i=$((i+1)); [ "$i" -lt 100 ] || fail "did not draw $1"
+        sleep .02
+    done
+}
+check() {
+    before=$(value ticks)
+    touch "$d/release"
+    "$d/pixel" "$id" "$1" || fail "last frame $1 never arrived"
+    [ "$(value ticks)" = "$before" ] || fail "showing a late picture woke the program"
+}
+draw R 1
+check ff0000
+# The pending readback is green, but a newer frame has since been drawn.
+draw G 2
+draw B 3
+check 0000ff
+# A late copy of a canvas of the old size cannot be used even briefly.
+draw Y 4
+draw M 5
+check ff00ff
+"$cb" quit "$d" >/dev/null && wait "$pid" || fail "the program did not exit cleanly"
+pid=
+echo "X11: late GPU copies caught up while the program slept"

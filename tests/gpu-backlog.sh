@@ -46,32 +46,7 @@ GAME
 "$cb" build "$d"
 "$cb" "$d" --headless --ticks 1 >"$d/log" 2>&1
 if grep -q 'no Vulkan' "$d/log"; then echo 'Vulkan backlog test skipped'; exit 0; fi
-cat >"$d/fences.c" <<'C'
-#define _GNU_SOURCE
-#include <dlfcn.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <unistd.h>
-#include <vulkan/vulkan.h>
-static int released;
-VkResult vkGetFenceStatus(VkDevice dev, VkFence fence) {
-    if (!released && access(getenv("CB_RELEASE"), F_OK)) return VK_NOT_READY;
-    PFN_vkGetFenceStatus next = dlsym(RTLD_NEXT, "vkGetFenceStatus");
-    return next(dev, fence);
-}
-VkResult vkWaitForFences(VkDevice dev, uint32_t count, const VkFence *fences,
-                         VkBool32 all, uint64_t timeout) {
-    if (!released && timeout != UINT64_MAX && access(getenv("CB_RELEASE"), F_OK)) {
-        if (timeout <= 500000000ULL) return VK_TIMEOUT;
-        fprintf(stderr, "full queue wait\n");
-        if (!getenv("CB_UNBLOCK")) return VK_TIMEOUT;
-        released = 1;
-    }
-    PFN_vkWaitForFences next = dlsym(RTLD_NEXT, "vkWaitForFences");
-    return next(dev, count, fences, all, timeout);
-}
-C
-${CC:-cc} -shared -fPIC "$d/fences.c" -ldl -o "$d/fences.so"
+${CC:-cc} -shared -fPIC "$(dirname "$0")/gpu-fences.c" -ldl -o "$d/fences.so"
 # Keep the sanitizer runtime first in the loader's list.
 asan=$(ldd "$cb" | awk '/libasan\.so/ {print $3 ":"}')
 CB_RELEASE="$d/data/release" LD_PRELOAD="$asan$d/fences.so" \

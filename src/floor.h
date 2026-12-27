@@ -61,6 +61,7 @@ void floor_ticks_begin(int by_display);
 void floor_ticks_at(double ms);
 void floor_set_behind(int n);
 void floor_publish(void);
+int floor_retry_picture(void);
 int floor_has_sound(void);
 void floor_audio_tick(void);
 void floor_audio_stats(Buf *b);
@@ -171,7 +172,8 @@ void gpu_tick_end(int patient);
 void gpu_prepare_begin(void);
 int gpu_prepare_pipeline(const char *text, size_t len, const CbSlice *options);
 void gpu_warm(const char *old_hash, const char *new_hash, const void *text, size_t n);
-const uint8_t *gpu_capture(int *w, int *h, int wait_ms);
+/* Set *again if this copy is still in flight or a newer frame needs a copy. */
+const uint8_t *gpu_capture(int *w, int *h, int wait_ms, int *again);
 #ifdef CB_NATIVE_GPU
 void movie_start(const char *path, int fd, ShotReply reply);
 void movie_stop(int fd, ShotReply reply);

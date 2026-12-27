@@ -3094,8 +3094,12 @@ static double wall_ms(void) {
 }
 #endif
 
+static int copy_late;                   /* game thread only: SDL still needs the last GPU picture */
+
 /* The game thread hands over the picture it just finished. */
-void floor_publish(void) {
+static void publish(int wait_ms) {
+    copy_late = 0;
+    (void)wait_ms;
     if (headless) return;
 #ifdef CB_SDL
     if (booting) {
@@ -3125,7 +3129,7 @@ void floor_publish(void) {
         return;
     }
     int gw = 0, gh = 0;
-    const uint8_t *g = show_gpu ? gpu_capture(&gw, &gh, 6) : NULL;
+    const uint8_t *g = show_gpu ? gpu_capture(&gw, &gh, wait_ms, &copy_late) : NULL;
     if (show_gpu && !g) return;         /* not back from the GPU yet: the last picture stays up */
     pthread_mutex_lock(&shown_mu);
     if (g) {
@@ -3156,6 +3160,15 @@ void floor_publish(void) {
     pthread_mutex_unlock(&shown_mu);
     if (!was_dirty) floor_wake();
 #endif
+}
+
+void floor_publish(void) { publish(6); }
+
+/* A sleeping program may never draw again. Collect a late copy without
+ * waiting on the GPU or making the program take another tick. */
+int floor_retry_picture(void) {
+    if (copy_late) publish(0);
+    return copy_late;
 }
 
 /* for tests: asks the window thread to take the window off the screen, or put it back */
@@ -3721,7 +3734,7 @@ void floor_shot(const char *path, int fd, ShotReply reply) {
     }
 #endif
     int w = 0, h = 0;
-    const uint8_t *g = show_gpu ? gpu_capture(&w, &h, 2000) : NULL;
+    const uint8_t *g = show_gpu ? gpu_capture(&w, &h, 2000, NULL) : NULL;
     int failed = g ? write_ppm(path, w, h, g, (size_t)w * 4, NULL)
                    : write_ppm(path, fbw, fbh, NULL, 0, fb);
     reply(fd, path, failed);
