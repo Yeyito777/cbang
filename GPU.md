@@ -70,8 +70,8 @@ device too. CUDA kernels use their own compiler.
 
 Windows checks and translates the WGSL afresh. Packaged applications
 can keep one pipeline cache in `%LOCALAPPDATA%\<app>\cache\pipelines@1`.
-Windows Data Protection binds it to the user and the device key. The
-holder checks the checksum and the driver header before reuse. A missing
+Windows Data Protection binds the SHA-256 digest to the user and the
+device key. The holder checks the digest and driver header before reuse. A missing
 or incompatible file, or a driver that supplies no data, is a cache miss.
 Windows currently skips disk reuse for development builds and when
 either cache environment variable below has a nonempty value.

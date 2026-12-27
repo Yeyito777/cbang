@@ -63,6 +63,10 @@ static void check_cache(const char *name) {
     assert(!cb_game_put(root, file, buf, bytes));
     miss();
     buf[0] ^= 1;
+    buf[bytes - 1] ^= 1;
+    assert(!cb_game_put(root, file, buf, bytes));
+    miss();                          /* Driver byte changed after sealing. */
+    buf[bytes - 1] ^= 1;
     assert(!cb_game_put(root, file, buf, bytes / 2));
     miss();
     cb_stage_close();

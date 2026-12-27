@@ -39,34 +39,41 @@ static int digest(const void *p, DWORD n, BYTE out[32]) {
     return ok;
 }
 
-/* The file contains a digest of the payload followed by its DPAPI blob.
- * Verify the result independently, then let Vulkan check the inner header. */
+/* Protect only the digest. Passing a full driver cache through DPAPI
+ * blocked the window thread for over 1.5 s on an 18 MB cache. The file is
+ * a DWORD length, that many protected bytes, then the ordinary driver data.
+ * Bound the header before calling DPAPI, and verify every byte of the
+ * payload before the caller checks the Vulkan header. */
+enum { HEADER_LIMIT = 4096 };
+
 void *cb_pipe_cache_read(size_t *bytes) {
     *bytes = 0;
     if (!device.cbData) return NULL;
     int64_t n;
     int fd = cb_game_open(cb_win_appdir(), file, &n);
     if (fd < 0) return NULL;
-    BYTE *buf = n > 32 && n <= CB_PIPE_CACHE_LIMIT + 4096 ? malloc((size_t)n) : NULL;
-    int ok = buf && _read(fd, buf, (unsigned)n) == n;
-    _close(fd);
-    void *data = NULL;
-    if (ok) {
-        DATA_BLOB blob = { (DWORD)n - 32, buf + 32 }, plain;
-        if (CryptUnprotectData(&blob, NULL, &device, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &plain)) {
-            if (plain.cbData && plain.cbData <= CB_PIPE_CACHE_LIMIT &&
-                digest(plain.pbData, plain.cbData, loaded) && !memcmp(loaded, buf, 32)) {
-                data = malloc(plain.cbData);
-                if (data) {
-                    memcpy(data, plain.pbData, plain.cbData);
-                    *bytes = plain.cbData;
+    BYTE header[HEADER_LIMIT], *data = NULL;
+    DWORD len;
+    if (_read(fd, &len, sizeof len) == sizeof len && len && len <= sizeof header &&
+        _read(fd, header, len) == (int)len) {
+        n -= (int64_t)sizeof len + len;
+        DATA_BLOB blob = { len, header }, plain;
+        if (n > 0 && n <= CB_PIPE_CACHE_LIMIT &&
+            CryptUnprotectData(&blob, NULL, &device, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &plain)) {
+            if (plain.cbData == sizeof loaded && (data = malloc((size_t)n))) {
+                if (_read(fd, data, (unsigned)n) == n && digest(data, (DWORD)n, loaded) &&
+                    !memcmp(loaded, plain.pbData, sizeof loaded)) {
+                    *bytes = (size_t)n;
                     hit = 1;
+                } else {
+                    free(data);
+                    data = NULL;
                 }
             }
             LocalFree(plain.pbData);
         }
     }
-    free(buf);
+    _close(fd);
     return data;
 }
 
@@ -74,15 +81,17 @@ void cb_pipe_cache_write(const void *data, size_t n) {
     BYTE sum[32];
     if (!device.cbData || !data || !n || n > CB_PIPE_CACHE_LIMIT ||
         !digest(data, (DWORD)n, sum) || (hit && !memcmp(loaded, sum, 32))) return;
-    DATA_BLOB plain = { (DWORD)n, (BYTE *)data }, blob;
+    DATA_BLOB plain = { sizeof sum, sum }, blob;
     if (!CryptProtectData(&plain, NULL, &device, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &blob)) return;
-    if (blob.cbData <= CB_PIPE_CACHE_LIMIT + 4096 - 32) {
-        BYTE *buf = malloc(blob.cbData + 32);
+    if (blob.cbData && blob.cbData <= HEADER_LIMIT) {
+        size_t prefix = sizeof blob.cbData + blob.cbData;
+        BYTE *buf = malloc(prefix + n);
         if (buf) {
-            memcpy(buf, sum, 32);
-            memcpy(buf + 32, blob.pbData, blob.cbData);
-            if (!cb_game_put(cb_win_appdir(), file, buf, blob.cbData + 32)) {
-                memcpy(loaded, sum, 32);
+            memcpy(buf, &blob.cbData, sizeof blob.cbData);
+            memcpy(buf + sizeof blob.cbData, blob.pbData, blob.cbData);
+            memcpy(buf + prefix, data, n);
+            if (!cb_game_put(cb_win_appdir(), file, buf, prefix + n)) {
+                memcpy(loaded, sum, sizeof loaded);
                 hit = 1;
             }
             free(buf);
