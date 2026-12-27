@@ -200,14 +200,16 @@ static int put(const wchar_t *path, const void *data, size_t n, int save) {
     memcpy(tmp, path, dir * sizeof *tmp);
     for (size_t i = 0; leaf[i]; i++) tmp[dir+i] = (wchar_t)leaf[i];
     free(leaf);
-    HANDLE h = CreateFileW(tmp, GENERIC_WRITE | DELETE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    /* As soon as it is renamed readers can reach this handle, even
+     * before we get to CloseHandle. They must be able to open it. */
+    HANDLE h = CreateFileW(tmp, GENERIC_WRITE | DELETE, FILE_SHARE_READ, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
     DWORD err = GetLastError();
     free(tmp);
     if (h == INVALID_HANDLE_VALUE) return failed(err);
 
     /* If interrupted while filling a save, leave no unfinished file. */
     FILE_DISPOSITION_INFO drop = { TRUE };
-    if (save) SetFileInformationByHandle(h, FileDispositionInfo, &drop, sizeof drop);
+    int marked = save && SetFileInformationByHandle(h, FileDispositionInfo, &drop, sizeof drop);
     const uint8_t *p = data;
     while (n) {
         DWORD chunk = n > (1u << 24) ? 1u << 24 : (DWORD)n, wrote;
@@ -217,7 +219,7 @@ static int put(const wchar_t *path, const void *data, size_t n, int save) {
     }
     if (save) {
         FILE_DISPOSITION_INFO keep = { FALSE };
-        if (!FlushFileBuffers(h) || !SetFileInformationByHandle(h, FileDispositionInfo, &keep, sizeof keep)) goto bad;
+        if (!FlushFileBuffers(h) || (marked && !SetFileInformationByHandle(h, FileDispositionInfo, &keep, sizeof keep))) goto bad;
     }
     DWORD bytes = (DWORD)wcslen(path) * sizeof *path;
     DWORD len = sizeof(FILE_RENAME_INFO) + bytes;
@@ -225,9 +227,20 @@ static int put(const wchar_t *path, const void *data, size_t n, int save) {
     r->ReplaceIfExists = TRUE;
     r->FileNameLength = bytes;
     memcpy(r->FileName, path, bytes);
-    BOOL done = SetFileInformationByHandle(h, FileRenameInfo, r, len);
+    /* A reader may still hold the old file, even with FILE_SHARE_DELETE.
+     * Give it a chance to close. Never wait indefinitely for another app. */
+    for (int attempt = 0; ; attempt++) {
+        if (SetFileInformationByHandle(h, FileRenameInfo, r, len)) {
+            free(r);
+            CloseHandle(h);
+            return 0;
+        }
+        err = GetLastError();
+        if (attempt == 64 || (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED)) break;
+        SwitchToThread();
+    }
     free(r);
-    if (done) { CloseHandle(h); return 0; }
+    SetLastError(err);
 bad:
     err = GetLastError();
     SetFileInformationByHandle(h, FileDispositionInfo, &drop, sizeof drop);
@@ -254,8 +267,9 @@ static char *known_folder(REFKNOWNFOLDERID id) {
 }
 
 /* Keep a directory in place while using its children. A junction is a
- * reparse point too. Check the handle we keep, never a separate stat. */
-static HANDLE directory(const wchar_t *path, int create, int writable) {
+ * reparse point too. Check the handle we keep, as well as the name for
+ * filesystems that only expose link attributes through the directory. */
+static HANDLE directory(const wchar_t *path, int create, int writable, DWORD *volume) {
     if (create && !CreateDirectoryW(path, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
         failed(GetLastError()); return NULL;
     }
@@ -265,9 +279,10 @@ static HANDLE directory(const wchar_t *path, int create, int writable) {
     if (h == INVALID_HANDLE_VALUE) { failed(GetLastError()); return NULL; }
     BY_HANDLE_FILE_INFORMATION info;
     if (!GetFileInformationByHandle(h, &info) || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
-        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || (GetFileAttributesW(path) & FILE_ATTRIBUTE_REPARSE_POINT)) {
         CloseHandle(h); errno = EACCES; return NULL;
     }
+    if (volume) *volume = info.dwVolumeSerialNumber;
     return h;
 }
 
@@ -282,13 +297,13 @@ int cb_win_data(const char *app) {
     char *dir = xfmt("%s/%s", base, app);
     free(base);
     wchar_t *w = cb_wpath(dir);
-    HANDLE pin = w ? directory(w, 1, 0) : NULL;
+    HANDLE pin = w ? directory(w, 1, 0, NULL) : NULL;
     free(w);
     if (!pin) { free(dir); return -1; }
     char *data = xfmt("%s/data", dir);
     w = cb_wpath(data);
     free(data);
-    HANDLE d = w ? directory(w, 1, 1) : NULL;
+    HANDLE d = w ? directory(w, 1, 1, NULL) : NULL;
     free(w);
     if (!d) { CloseHandle(pin); free(dir); return -1; }
     CloseHandle(d);
@@ -299,7 +314,7 @@ int cb_win_data(const char *app) {
 /* The root is the program directory, or an application directory above.
  * A program's own names have already passed cb_name_ok (at most 200
  * bytes). Pin each parent without permitting rename or deletion. */
-typedef struct { wchar_t *path; HANDLE parent[104]; int n; } Guard;
+typedef struct { wchar_t *path; HANDLE parent[104]; int n; DWORD volume; } Guard;
 
 static void release(Guard *g) {
     int saved = errno;
@@ -325,7 +340,7 @@ static int below(Guard *g, const char *root, const char *rel, int create, int wr
             continue;
         }
         if (g->n >= (int)(sizeof g->parent / sizeof *g->parent)) { errno = ENAMETOOLONG; release(g); return -1; }
-        HANDLE h = directory(g->path, create, writable && !strchr(p + 1, '/'));
+        HANDLE h = directory(g->path, create, writable && !strchr(p + 1, '/'), &g->volume);
         if (!h) { release(g); return -1; }
         g->parent[g->n++] = h;
         g->path[n++] = L'\\';
@@ -333,13 +348,47 @@ static int below(Guard *g, const char *root, const char *rel, int create, int wr
     return 0;
 }
 
-static int plain(HANDLE h, int64_t *size, int own) {
+/* Some filesystems expose a link as its target even when opened with
+ * OPEN_REPARSE_POINT. Check the actual file against its pinned parent too.
+ * The root itself may legitimately have a different spelling. */
+static FILE_NAME_INFO *volume_name(HANDLE h) {
+    /* FileNameInfo is relative to the volume. It works for long paths
+     * even where GetFinalPathNameByHandleW stops at MAX_PATH. */
+    for (int large = 0; large < 2; large++) {
+        DWORD len = sizeof(FILE_NAME_INFO) + (large ? 32768 : 512) * sizeof(wchar_t);
+        FILE_NAME_INFO *info = malloc(len + sizeof(wchar_t));
+        if (!info) return NULL;
+        if (GetFileInformationByHandleEx(h, FileNameInfo, info, len)) {
+            info->FileName[info->FileNameLength / sizeof(wchar_t)] = 0;
+            return info;
+        }
+        DWORD err = GetLastError();
+        free(info);
+        if (err != ERROR_MORE_DATA && err != ERROR_INSUFFICIENT_BUFFER) break;
+    }
+    return NULL;
+}
+
+static int same_child(HANDLE h, const Guard *g, DWORD volume) {
+    if (!g->n || g->volume != volume) return 0;
+    FILE_NAME_INFO *file = volume_name(h), *parent = volume_name(g->parent[g->n-1]);
+    wchar_t *slash = file ? wcsrchr(file->FileName, L'\\') : NULL;
+    int ok = slash && parent && !_wcsicmp(slash, wcsrchr(g->path, L'\\'));
+    if (ok) { *slash = 0; ok = !_wcsicmp(file->FileName, parent->FileName); }
+    free(file);
+    free(parent);
+    return ok;
+}
+
+static int plain(HANDLE h, int64_t *size, const Guard *own) {
     if (h == INVALID_HANDLE_VALUE) return failed(GetLastError());
     BY_HANDLE_FILE_INFORMATION info;
-    if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &info) ||
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
-        (own && info.nNumberOfLinks > 1)) {
-        CloseHandle(h); errno = ENOENT; return -1;
+    if (GetFileType(h) != FILE_TYPE_DISK) { CloseHandle(h); errno = ENOENT; return -1; }
+    if (!GetFileInformationByHandle(h, &info)) { CloseHandle(h); errno = EIO; return -1; }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { CloseHandle(h); errno = ENOENT; return -1; }
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        (own && (info.nNumberOfLinks > 1 || !same_child(h, own, info.dwVolumeSerialNumber)))) {
+        CloseHandle(h); errno = EACCES; return -1;
     }
     *size = ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
     return descriptor(h);
@@ -350,7 +399,7 @@ int cb_game_open(const char *root, const char *rel, int64_t *size) {
     if (below(&g, root, rel, 0, 0)) return -1;
     HANDLE h = CreateFileW(g.path, GENERIC_READ, SHARE_ALL, NULL, OPEN_EXISTING,
                            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    int fd = plain(h, size, 1);
+    int fd = plain(h, size, &g);
     release(&g);
     return fd;
 }
@@ -387,7 +436,7 @@ int cb_game_lock(const char *root, const char *rel) {
     HANDLE h = CreateFileW(g.path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            NULL, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     int64_t size;
-    int fd = plain(h, &size, 1);
+    int fd = plain(h, &size, &g);
     release(&g);
     if (fd < 0) return -1;
     /* A byte far beyond the end: readers may still read the lock file. */
@@ -420,7 +469,7 @@ int cb_disk_open(const char *path, int64_t *size) {
     if (!w) return -1;
     HANDLE h = CreateFileW(w, GENERIC_READ, SHARE_ALL, NULL, OPEN_EXISTING,
                            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    int fd = plain(h, size, 0);
+    int fd = plain(h, size, NULL);
     free(w);
     return fd;
 }
