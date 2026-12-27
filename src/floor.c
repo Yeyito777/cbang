@@ -2721,16 +2721,17 @@ static void watch_option(void) {
 
 /* The copied texture and the pointer must agree which side gets an
  * odd spare pixel. Use the same integer rectangle for both. */
-static SDL_Rect copy_fit(int w, int h, int pw, int ph) {
+static SDL_Rect texture_fit(int w, int h) {
+    int pw = fbw, ph = fbh;
+    if (tex_gpu && cur_tex == tex_gpu && tex_gpu_w > 0 && tex_gpu_h > 0) {
+        pw = tex_gpu_w;
+        ph = tex_gpu_h;
+    }
     double scale = fmin((double)w / pw, (double)h / ph);
     int vw = (int)round(pw * scale), vh = (int)round(ph * scale);
     if (vw < 1) vw = 1;
     if (vh < 1) vh = 1;
     return (SDL_Rect){ (w - vw) / 2, (h - vh) / 2, vw, vh };
-}
-
-static SDL_Rect texture_fit(int w, int h) {
-    return cur_tex == tex_gpu ? copy_fit(w, h, tex_gpu_w, tex_gpu_h) : copy_fit(w, h, fbw, fbh);
 }
 
 /* Where a point of the window falls on the picture, in pixel-buffer
