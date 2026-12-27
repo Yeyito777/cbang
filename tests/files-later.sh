@@ -134,6 +134,10 @@ C
     grep -q "^sync failed true 0" "$d/log" || { cat "$d/log"; exit 1; }
     FAIL_DIR=1 LD_PRELOAD="$asan$d/fail.so" "$cb" "$d/sync" --headless --ticks 60 >"$d/log" 2>&1
     grep -q "^sync failed false 0" "$d/log" || { cat "$d/log"; exit 1; }
+    chmod 300 "$d/sync/data/sub"
+    "$cb" "$d/sync" --headless --ticks 60 >"$d/log" 2>&1
+    chmod 700 "$d/sync/data/sub"
+    grep -q "^sync ok" "$d/log" || { cat "$d/log"; exit 1; }
     # A filesystem may have no directory fsync. Keep normal creation
     # permissions and still reject an unsupported sync of the data itself.
     for err in 22 95; do  # Linux EINVAL, ENOTSUP

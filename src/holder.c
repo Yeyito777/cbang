@@ -1066,7 +1066,8 @@ static int put_batch(Later *first, int count) {
     // may have made part of the path for the first time.
     for (;;) {
         int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (fd < 0) failed = 1;
+        // A searchable, writable directory need not be readable.
+        if (fd < 0) { if (errno != EACCES) failed = 1; }
         else {
             if (sync_save(fd) && errno != EINVAL && errno != ENOTSUP) failed = 1;
             close(fd);
