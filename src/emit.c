@@ -2417,7 +2417,13 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     }
 
     int units = max_units < 1 ? 1 : max_units;
-    if (unit_min && (size_t)units > total / unit_min) units = (int)(total / unit_min);
+    if (unit_min) {
+        size_t fit = total / unit_min;
+        /* At a megabyte or more, starting a few more compilers pays off
+         * if at least half the cores would otherwise sit idle. */
+        if (!p->nincs && fit >= 4 && 2 * fit <= (size_t)units) fit *= 2;
+        if ((size_t)units > fit) units = (int)fit;
+    }
     if (units > n) units = n;
     if (units < 1) units = 1;
     /* One piece per core can leave a small edit compiling megabytes on

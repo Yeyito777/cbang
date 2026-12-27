@@ -130,6 +130,21 @@ echo 'migrate Leaf(old, new) { new.extra = try 16 / old.n; }' > "$d/changeable/m
 "$CB" quit "$d" >/dev/null
 wait "$pid"
 
+write_functions() {
+    head -c "$2" /dev/zero | tr '\000' x > "$t/pad"
+    {
+        for i in $(seq "$1"); do
+            printf 'void f%s(int n) { if (n == 0) { print("' "$i"
+            cat "$t/pad"
+            echo '"); } try shared(n); }'
+        done
+        echo 'void init() {'
+        for i in $(seq "$1"); do echo "try f$i(1);"; done
+        echo '} void tick() {}'
+    } > "$g/changeable/main.cbang"
+    { printf 'void shared(int n) { if (n == 2) { print("'; head -c 3000 "$t/pad"; echo '"); } }'; } > "$g/changeable/share.cbang"
+}
+
 # When the default groups would run into megabytes, split the work
 # further. Check both the number of pieces and a change to a shared
 # helper: it need not be compiled again in every piece.
@@ -140,18 +155,7 @@ if [ "$cores" -ge 2 ] && [ "$cores" -le 32 ]; then (
     g=$t/big
     mkdir -p "$g/changeable"
     cp "$d/changeable/unused.cbang" "$g/changeable/"
-    head -c 524288 /dev/zero | tr '\000' x > "$t/pad"
-    {
-        for i in $(seq $((3 * cores))); do
-            printf 'void f%s(int n) { if (n == 0) { print("' "$i"
-            cat "$t/pad"
-            echo '"); } try shared(n); }'
-        done
-        echo 'void init() {'
-        for i in $(seq $((3 * cores))); do echo "try f$i(1);"; done
-        echo '} void tick() {}'
-    } > "$g/changeable/main.cbang"
-    { printf 'void shared(int n) { if (n == 2) { print("'; head -c 3000 "$t/pad"; echo '"); } }'; } > "$g/changeable/share.cbang"
+    write_functions $((3 * cores)) 524288
     : > "$t/jobs"
     "$CB" build "$g" >/dev/null
     [ "$(wc -l < "$t/jobs")" -gt $((cores + 1)) ] || fail 'a small edit still rebuilds a full group'
@@ -160,6 +164,18 @@ if [ "$cores" -ge 2 ] && [ "$cores" -le 32 ]; then (
     : > "$t/jobs"
     "$CB" build "$g" >/dev/null
     [ "$(wc -l < "$t/jobs")" -eq 2 ] || fail 'editing a shared helper rebuilt its callers'
+); fi
+
+# A megabyte of functions can still keep eight compilers busy.
+if [ "$cores" -ge 8 ]; then (
+    unset CBANG_JOBS
+    export CBANG_TOTAL_JOBS=2
+    g=$t/medium
+    mkdir -p "$g/changeable"
+    write_functions 16 65536
+    : > "$t/jobs"
+    "$CB" build "$g" >/dev/null
+    [ "$(wc -l < "$t/jobs")" -ge 8 ] || fail 'too few groups for spare cores'
 ); fi
 
 # No overlap even with different compilations and a four-way split.

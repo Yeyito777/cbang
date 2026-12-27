@@ -1492,8 +1492,10 @@ that it was already built, and is what to run before handing a program over to
 be started: the start then loads it at once instead of compiling. Builds of one
 program take turns.
 
-Ordinary builds compile C at `-O2`, in pieces of about 256 KB or more,
-normally one group per logical CPU where there is enough code. Very large
+Ordinary builds compile C at `-O2`, normally one group per logical CPU
+with about 256 KB or more in each. From a megabyte of functions up, a
+program without C includes can use groups as small as 128 KB if at
+least half the logical CPUs would otherwise sit idle. Very large
 programs can use two or three groups per CPU so a small edit rebuilds
 less. Functions from a file stay together where they fit. Small functions
 are copied into the groups that call them for inlining. Large programs

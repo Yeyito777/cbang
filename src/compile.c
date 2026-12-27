@@ -560,8 +560,8 @@ static int say_static_libs(const char *trace) {
 #endif
 
 /* How many pieces to compile at once: CBANG_JOBS, else one for each core,
- * none smaller than UNIT_MIN bytes of C, where starting another compiler costs
- * more than it saves. */
+ * with a target of at least UNIT_MIN bytes of C per piece. cb_emit_units
+ * can split further when there is enough work and many cores to spare. */
 #define UNIT_MIN (256 * 1024)
 static int cc_jobs(size_t *unit_min) {
     const char *env = getenv("CBANG_JOBS");
