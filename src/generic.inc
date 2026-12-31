@@ -162,7 +162,9 @@ void cb_specialize(Program *p) {
         pattern = g;
         binding = in;
         int ns = p->nstructs, nf = p->nfuncs;
+        int before = cb_nerrors;
         parse_toplevel();
+        diag_instance(in, before);
         binding = NULL;
         pattern = NULL;
         if (panic_stop || pos != g->end ||
@@ -172,10 +174,12 @@ void cb_specialize(Program *p) {
         }
         if (g->is_struct) {
             StructDecl *sd = p->structs[p->nstructs - 1];
+            sd->instance = in;
             sd->name = in->name;
             sd->loc = in->loc;
         } else {
             Func *f = p->funcs[p->nfuncs - 1];
+            f->instance = in;
             f->name = in->name;
             f->loc = in->loc;
         }

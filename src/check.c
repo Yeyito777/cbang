@@ -2819,6 +2819,7 @@ static void declare_types(Program *p) {
 
     for (int i = 0; i < p->nstructs; i++) {
         StructDecl *sd = p->structs[i];
+        int before = cb_nerrors;
         for (int k = 0; k < sd->nfields; k++) {
             Field *f = sd->fields[k];
             for (int j = 0; j < k; j++)
@@ -2827,6 +2828,7 @@ static void declare_types(Program *p) {
             p->pointers |= holds_pointer(f->type);
             not_c(f);
         }
+        diag_instance(sd->instance, before);
     }
     for (int k = 0; k < st->nfields; k++) {
         Field *f = st->fields[k];
@@ -2879,8 +2881,12 @@ static void declare_types(Program *p) {
     if (p->nstructs + p->nstorage > INT16_MAX || p->nenums > INT16_MAX)
         diag((Loc){ 0 }, "too many types for the schema");
     if (cb_nerrors) return;
-    for (int i = 0; i < p->nstructs; i++)
-        for (int k = 0; k < p->structs[i]->nfields; k++) check_default(p->structs[i]->fields[k], p->structs[i]->name);
+    for (int i = 0; i < p->nstructs; i++) {
+        StructDecl *sd = p->structs[i];
+        int before = cb_nerrors;
+        for (int k = 0; k < sd->nfields; k++) check_default(sd->fields[k], sd->name);
+        diag_instance(sd->instance, before);
+    }
     for (int k = 0; k < st->nfields; k++) check_default(st->fields[k], "state");
     for (int i = 0; i < p->nconsts; i++)
         if (p->consts[i]->table) check_table(p, p->consts[i]);
@@ -3118,6 +3124,7 @@ void cb_check(Program *p, const char *entry_file) {
     /* signatures first, so calls can be checked in any order */
     for (int i = 0; i < p->nfuncs; i++) {
         Func *f = p->funcs[i];
+        int before = cb_nerrors;
         f->index = i;
         const Func *other = find_func(f->name);
         if (other != f && f->is_extern != other->is_extern && (f->is_export || other->is_export)) diag(f->is_extern ? f->loc : other->loc, "%s is written in C! now, in %s: take this extern away, it is called like any function", f->name, short_path(f->is_extern ? other->loc.file : f->loc.file));
@@ -3143,6 +3150,7 @@ void cb_check(Program *p, const char *entry_file) {
                 else f->depth_limit = (int)cv.i;
             }
         }
+        diag_instance(f->instance, before);
     }
     if (cb_nerrors) return;
     check_externs(p);
@@ -3193,7 +3201,12 @@ void cb_check(Program *p, const char *entry_file) {
     }
     if (cb_nerrors) return;
 
-    for (int i = 0; i < p->nfuncs; i++) check_func(p->funcs[i]);
+    for (int i = 0; i < p->nfuncs; i++) {
+        Func *f = p->funcs[i];
+        int before = cb_nerrors;
+        check_func(f);
+        diag_instance(f->instance, before);
+    }
     for (int i = 0; i < p->nmigrates; i++) {
         Func *f = p->migrates[i];
         if (!f->mig_sd) continue;

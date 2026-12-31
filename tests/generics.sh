@@ -159,6 +159,35 @@ instantiate bad(M::S) as f;
 void init() {} void tick() {}
 GAME
 
+# One template location, several independent checks. Only the bad
+# specializations should be named, and each note points to its own file.
+cat >"$src" <<'GAME'
+generic(T) T ratio(T a, T b) { return a / b; }
+GAME
+reject "integer division can fail" <<'GAME'
+instantiate ratio(float) as ok;
+instantiate ratio(int) as ints;
+instantiate ratio(uint) as unsigneds;
+void init() {} void tick() {}
+GAME
+require "$out" "templates.cbang:1:"
+require "$out" "main.cbang:2:27: note: instantiated 'ratio' as 'ints' here"
+require "$out" "main.cbang:3:28: note: instantiated 'ratio' as 'unsigneds' here"
+[ "$(printf '%s\n' "$out" | grep -c 'note:')" -eq 2 ]
+rm "$src"
+reject "instantiated 'Link' as 'Bad' here" <<'GAME'
+enum Choice { A, B }
+generic(T) struct Link { T@ next; }
+instantiate Link(Choice) as Bad;
+void init() {} void tick() {}
+GAME
+reject "instantiated 'read' as 'bad_read' here" <<'GAME'
+enum Choice { A, B }
+generic(T) void read(T@ item) {}
+instantiate read(Choice) as bad_read;
+void init() {} void tick() {}
+GAME
+
 reject "needs numbers" <<'GAME'
 generic(T) T least(T a, T b) { return a < b ? a : b; }
 instantiate least(int) as good;
