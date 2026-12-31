@@ -39,7 +39,6 @@ static int window_w, window_h;      /* the window in physical pixels, told to us
 #define MAX_CANVAS 8192
 #define MAX_TEXTURE 8192
 #define MAX_BUFFER_BYTES (256 * 1024 * 1024)
-#define MAX_TOTAL_BYTES ((int64_t)2048 * 1024 * 1024)
 #define MAX_DRAW_COUNT (64 * 1024 * 1024)
 #define MAX_ATTRS 8
 #define MAX_TARGETS 4
@@ -113,9 +112,9 @@ typedef struct {
     int vstride, istride;
     Entry *entries;
     int nentries;
-    uint32_t writable;
+    uint64_t writable;
     int bind_pipeline;      /* the pipeline handle a binding set was made for */
-    int32_t made_of[32];    /* ... and the buffers and textures it holds: it is only usable while all are alive */
+    int32_t made_of[CB_GPU_BINDINGS];    /* ... and the buffers and textures it holds: it is only usable while all are alive */
     int nmade;
 } Res;
 
@@ -577,7 +576,7 @@ static int g_buffer(CbCtx *c, int32_t bytes, int32_t usage, int32_t *out) {
     if (bytes < 4 || bytes > MAX_BUFFER_BYTES) return fail(CB_E_BOUNDS, "a buffer must be between 4 bytes and 256 MB");
     if (usage < 1 || usage > 4) return fail(CB_E_BOUNDS, "the buffer kind must be GPU_VERTEX, GPU_INDEX, GPU_UNIFORM or GPU_STORAGE");
     int64_t size = ((int64_t)bytes + 3) & ~(int64_t)3;
-    if (total_bytes + size > MAX_TOTAL_BYTES) return fail(CB_E_NOMEM, "GPU memory limit reached");
+    if (total_bytes + size > CB_GPU_TOTAL_BYTES) return fail(CB_E_NOMEM, "GPU memory limit reached");
     c->budget -= size / 256 + 100;
     Res *r;
     int e = take_slot(R_BUFFER, &r, out);
@@ -718,7 +717,7 @@ static int texture_make(CbCtx *c, int32_t w, int32_t h, int32_t format, int32_t 
     if ((flags & 4) && format != F_DEPTH)
         for (int s = w > h ? w : h; s > 1; s >>= 1) mips++;
     int64_t size = (int64_t)w * h * formats[format].bytes * (mips > 1 ? 4 : 3) / 3 * nl * (smooth ? 5 : 1);
-    if (total_bytes + size > MAX_TOTAL_BYTES) return fail(CB_E_NOMEM, "GPU memory limit reached");
+    if (total_bytes + size > CB_GPU_TOTAL_BYTES) return fail(CB_E_NOMEM, "GPU memory limit reached");
     c->budget -= size / 256 + 100;
     Res *r;
     int e = take_slot(R_TEXTURE, &r, out);
@@ -757,7 +756,7 @@ static int g_texture_3d(CbCtx *c, int32_t w, int32_t h, int32_t d, int32_t forma
     if (format < 1 || format >= F_COUNT || format == F_DEPTH) return fail(CB_E_BOUNDS, "a 3D texture is GPU_RGBA8, GPU_R8, GPU_RGBA16F, GPU_RGBA32F or GPU_R32F");
     if (flags & ~3) return fail(CB_E_BOUNDS, "the flags of a 3D texture are GPU_LINEAR and GPU_REPEAT");
     int64_t size = (int64_t)w * h * d * formats[format].bytes;
-    if (total_bytes + size > MAX_TOTAL_BYTES) return fail(CB_E_NOMEM, "GPU memory limit reached");
+    if (total_bytes + size > CB_GPU_TOTAL_BYTES) return fail(CB_E_NOMEM, "GPU memory limit reached");
     c->budget -= size / 256 + 100;
     Res *r;
     int e = take_slot(R_TEXTURE, &r, out);
@@ -1035,11 +1034,11 @@ static int compile_stage(Res *r, int place, const void *text, size_t len, int ki
         [lib release];
         if (!s->function) return fail(CB_E_GPU,"missing Metal entry point");
     }
-    if (s->info.nsizes > 64 || s->info.nbindings > 32) return fail(CB_E_GPU,"too many Metal bindings");
+    if (s->info.nsizes > 64 || s->info.nbindings > CB_GPU_BINDINGS) return fail(CB_E_GPU,"too many Metal bindings");
     for (uint32_t j = 0; j < s->info.nbindings; j++) {
         CbShaderBinding *b = &s->info.bindings[j];
         uint32_t limit = b->kind == CB_TEXTURE ? 128 : b->kind >= CB_SAMPLER ? 16 : CB_MSL_SIZES;
-        if (b->binding >= 32 || b->slot >= limit || b->size_index >= (int)s->info.nsizes)
+        if (b->binding >= CB_GPU_BINDINGS || b->slot >= limit || b->size_index >= (int)s->info.nsizes)
             return fail(CB_E_GPU,"shader exceeds the Metal binding limits");
         r->required = MAX(r->required,(int)b->binding + 1);
     }
@@ -1404,14 +1403,14 @@ static int g_bind(CbCtx *c, int32_t pipeline, CbSlice resources, int32_t *out) {
     Res *p = get(pipeline, R_PIPELINE), *cp = get(pipeline, R_COMPUTE);
     if (!p && !cp) return fail(CB_E_BADHANDLE, "not a live GPU pipeline");
     if (!p) p = cp;
-    Res *objects[32];
-    uint32_t kinds[32];
+    Res *objects[CB_GPU_BINDINGS];
+    uint32_t kinds[CB_GPU_BINDINGS];
     const int32_t *hs = resources.p;
-    int32_t made_of[32];
+    int32_t made_of[CB_GPU_BINDINGS];
     int n = 0, bare = 0, nmade = 0;
     for (uint32_t i = 0; i < resources.n && hs[i] != 0; i++) {
         if (hs[i] == -1) { bare = 1; continue; }
-        if (n + 2 > 32) return fail(CB_E_BOUNDS, "too many resources in one binding set");
+        if (n >= CB_GPU_BINDINGS) return fail(CB_E_BOUNDS, "too many resources in one binding set");
         made_of[nmade++] = hs[i];
         Res *b = get(hs[i], R_BUFFER), *t = get(hs[i], R_TEXTURE);
         if (b && (b->usage == 3 || b->usage == 4)) {
@@ -1422,6 +1421,7 @@ static int g_bind(CbCtx *c, int32_t pipeline, CbSlice resources, int32_t *out) {
             objects[n] = t;
             kinds[n++] = CB_TEXTURE;
             if (!bare) {
+                if (n >= CB_GPU_BINDINGS) return fail(CB_E_BOUNDS, "too many resources in one binding set");
                 objects[n] = t;
                 kinds[n++] = t->format == F_DEPTH ? CB_COMPARISON : CB_SAMPLER;
             }
@@ -1431,7 +1431,7 @@ static int g_bind(CbCtx *c, int32_t pipeline, CbSlice resources, int32_t *out) {
     c->budget -= 500;
     double t0 = ms_now();
     if (p->required != n) return fail(CB_E_GPU,"resource count does not match the shader");
-    uint32_t seen = 0, writable = 0;
+    uint64_t seen = 0, writable = 0;
     for (int i = 0; i < 2 && p->stages[i]; i++) {
         CbShader *s = &p->stages[i]->info;
         for (uint32_t j = 0; j < s->nbindings; j++) {
@@ -1448,13 +1448,13 @@ static int g_bind(CbCtx *c, int32_t pipeline, CbSlice resources, int32_t *out) {
                 if (dim != b->dimension || (r->format == F_DEPTH) != b->depth)
                     return fail(CB_E_GPU,"the shader expects a different texture type");
             }
-            seen |= 1u << k;
-            if (b->kind == CB_STORAGE_RW) writable |= 1u << k;
+            seen |= UINT64_C(1) << k;
+            if (b->kind == CB_STORAGE_RW) writable |= UINT64_C(1) << k;
         }
     }
     for (int i = 0; i < n; i++) {
-        if (!(seen & (1u << i))) return fail(CB_E_GPU,"unused binding in this pipeline");
-        if (writable & (1u << i)) for (int j = 0; j < n; j++)
+        if (!(seen & (UINT64_C(1) << i))) return fail(CB_E_GPU,"unused binding in this pipeline");
+        if (writable & (UINT64_C(1) << i)) for (int j = 0; j < n; j++)
             if (i != j && objects[i] == objects[j]) return fail(CB_E_GPU,"writable storage bindings overlap");
     }
     Res *r;
@@ -1684,7 +1684,7 @@ static int bind_draw(int32_t pipeline, int32_t bindings, const DrawSet *d) {
         return fail(CB_E_GPU,"this pipeline requires a binding set");
     }
     if (bg && bg->writable) {
-        for (int i = 0; i < bg->nentries; i++) if (bg->writable & (1u << i)) {
+        for (int i = 0; i < bg->nentries; i++) if (bg->writable & (UINT64_C(1) << i)) {
             id resource = bg->entries[i].object;
             if ((d->vb && d->vb->buffer == resource) || (d->nb && d->nb->buffer == resource))
                 return fail(CB_E_GPU,"vertex data cannot also be a writable storage binding");

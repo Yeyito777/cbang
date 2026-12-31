@@ -12,6 +12,7 @@ use std::ffi::{c_char, c_int, c_void};
 use std::{cell::Cell, panic, ptr, rc::Rc, slice, str};
 
 // Keep in sync with src/gpu_shader.h.
+const MAX_BINDINGS: usize = 64;
 const SPV: c_int = 1;
 const MSL: c_int = 2;
 const VERTEX: c_int = 1;
@@ -53,7 +54,7 @@ pub struct CbShader {
     shared: [u32; 16],
     nbindings: u32,
     nsizes: u32,
-    bindings: [Resource; 64],
+    bindings: [Resource; MAX_BINDINGS],
     inputs: [u32; 16],
     outputs: u32,
     writes_depth: u32,
@@ -384,7 +385,7 @@ fn resources(module: &Module, info: &ModuleInfo, target: c_int, out: &mut CbShad
             out.nshared += 1;
         }
         let Some(key) = var.binding else { continue };
-        if key.group != 0 || key.binding >= 64 {
+        if key.group != 0 || key.binding >= MAX_BINDINGS as u32 {
             return Err("GPU bindings must be in group 0 with a binding number below 64".into());
         }
         let mut rec = Resource {
@@ -444,7 +445,7 @@ fn resources(module: &Module, info: &ModuleInfo, target: c_int, out: &mut CbShad
             },
             _ => return Err("unsupported GPU address space".into()),
         }
-        if buffers > MSL_SIZES.into() || textures > 16 || samplers > 16 {
+        if buffers > MSL_SIZES.into() || samplers > 16 || out.nbindings as usize >= MAX_BINDINGS {
             return Err("too many resources in one shader stage".into());
         }
         if target == SPV {

@@ -142,7 +142,7 @@ static int read_all(int fd, void *data, size_t n) {
 static int unpack(int fd, int target, size_t bytes, Record *r, CbShader *out) {
     CbShader s = {0};
     memcpy((char *)&s + offsetof(CbShader,bytes),r->info,sizeof r->info);
-    if (s.bytes != bytes || !!out != !!bytes || s.nbindings > 64 || s.nshared > 16 ||
+    if (s.bytes != bytes || !!out != !!bytes || s.nbindings > CB_GPU_BINDINGS || s.nshared > 16 ||
         s.nsizes > 64 || !memchr(s.entry,0,sizeof s.entry)) return 0;
     if (out) {
         unsigned char *p = malloc(bytes + 1);

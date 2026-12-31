@@ -55,7 +55,6 @@ static int window_w, window_h;      /* the window in physical pixels, told to us
 #define MAX_CANVAS 8192
 #define MAX_TEXTURE 8192
 #define MAX_BUFFER_BYTES (256 * 1024 * 1024)
-#define MAX_TOTAL_BYTES ((int64_t)2048 * 1024 * 1024)
 #define MAX_DRAW_COUNT (64 * 1024 * 1024)
 #define MAX_ATTRS 8
 #define MAX_TARGETS 4
@@ -220,8 +219,8 @@ typedef struct {
     VkPipelineLayout layout;
     VkPipeline variant[4];    /* +1 ignore depth, +2 four samples */
     unsigned count;
-    CbShaderBinding bindings[32];
-    VkDescriptorSetLayoutBinding slots[32];
+    CbShaderBinding bindings[CB_GPU_BINDINGS];
+    VkDescriptorSetLayoutBinding slots[CB_GPU_BINDINGS];
 } Pipeline;
 
 typedef struct Res Res;
@@ -242,10 +241,10 @@ struct Res {
     int vstride, istride;
     VkDescriptorPool pool;
     VkDescriptorSet bind;
-    int32_t bind_pipeline, made_of[32];
-    Res *owner, *held[32];
+    int32_t bind_pipeline, made_of[CB_GPU_BINDINGS];
+    Res *owner, *held[CB_GPU_BINDINGS];
     int nmade;
-    uint32_t writable;          /* bit i marks a writable object in held[] */
+    uint64_t writable;          /* bit i marks a writable object in held[] */
     uint64_t last_pass;
     int last_write;
 };
@@ -1057,7 +1056,7 @@ static int g_buffer(CbCtx *c, int32_t bytes, int32_t usage, int32_t *out) {
     if (bytes < 4 || bytes > MAX_BUFFER_BYTES) return fail(CB_E_BOUNDS, "a buffer must be between 4 bytes and 256 MB");
     if (usage < 1 || usage > 4) return fail(CB_E_BOUNDS, "the buffer kind must be GPU_VERTEX, GPU_INDEX, GPU_UNIFORM or GPU_STORAGE");
     int64_t size = ((int64_t)bytes + 3) & ~(int64_t)3;
-    if (total_bytes + size > MAX_TOTAL_BYTES) return fail(CB_E_NOMEM, "GPU memory limit reached");
+    if (total_bytes + size > CB_GPU_TOTAL_BYTES) return fail(CB_E_NOMEM, "GPU memory limit reached");
     c->budget -= size / 256 + 100;
     Res *r;
     int e = take_slot(R_BUFFER, &r, out);
@@ -1152,7 +1151,7 @@ static int texture_make(CbCtx *c, int32_t w, int32_t h, int32_t format, int32_t 
     if ((flags & 4) && format != F_DEPTH)
         for (int s = w > h ? w : h; s > 1; s >>= 1) mips++;
     int64_t size = (int64_t)w * h * formats[format].bytes * (mips > 1 ? 4 : 3) / 3 * nl * (smooth ? 5 : 1);
-    if (total_bytes + size > MAX_TOTAL_BYTES) return fail(CB_E_NOMEM, "GPU memory limit reached");
+    if (total_bytes + size > CB_GPU_TOTAL_BYTES) return fail(CB_E_NOMEM, "GPU memory limit reached");
     c->budget -= size / 256 + 100;
     Res *r;
     int e = take_slot(R_TEXTURE, &r, out);
@@ -1174,7 +1173,7 @@ static int g_texture_3d(CbCtx *c, int32_t w, int32_t h, int32_t d, int32_t forma
     if (format < 1 || format >= F_COUNT || format == F_DEPTH) return fail(CB_E_BOUNDS, "a 3D texture is GPU_RGBA8, GPU_R8, GPU_RGBA16F, GPU_RGBA32F or GPU_R32F");
     if (flags & ~3) return fail(CB_E_BOUNDS, "the flags of a 3D texture are GPU_LINEAR and GPU_REPEAT");
     int64_t size = (int64_t)w * h * d * formats[format].bytes;
-    if (total_bytes + size > MAX_TOTAL_BYTES) return fail(CB_E_NOMEM, "GPU memory limit reached");
+    if (total_bytes + size > CB_GPU_TOTAL_BYTES) return fail(CB_E_NOMEM, "GPU memory limit reached");
     c->budget -= size / 256 + 100;
     Res *r;
     int e = take_slot(R_TEXTURE, &r, out);
@@ -1378,7 +1377,7 @@ static const char *stage_info(Pipeline *p, CbShader *s, VkShaderStageFlagBits st
     uint32_t counts[8] = {0};
     for (unsigned i = 0; i < s->nbindings; i++) {
         CbShaderBinding b = s->bindings[i];
-        if (b.binding >= 32 || b.kind < CB_UNIFORM || b.kind > CB_COMPARISON) return "unsupported shader resource";
+        if (b.binding >= CB_GPU_BINDINGS || b.kind < CB_UNIFORM || b.kind > CB_COMPARISON) return "unsupported shader resource";
         if (b.kind == CB_STORAGE_RW && stage == VK_SHADER_STAGE_FRAGMENT_BIT && !features.fragmentStoresAndAtomics)
             return "this device does not support writable storage in a fragment shader";
         CbShaderBinding *old = &p->bindings[b.binding];
@@ -1479,8 +1478,21 @@ static int compile_pipeline(Pipeline *p, const char *text, size_t size, int comp
         cb_shader_free(&s);
         if (problem) { snprintf(err, 1024, "%s", problem); return 0; }
     }
-    for (unsigned i = 0; i < p->count; i++) if (!p->bindings[i].kind) {
-        snprintf(err, 1024, "shader bindings must be consecutive starting at zero");
+    /* The merged set can exceed a device limit even when each stage fits. */
+    uint32_t counts[8] = {0};
+    for (unsigned i = 0; i < p->count; i++) {
+        if (!p->bindings[i].kind) {
+            snprintf(err, 1024, "shader bindings must be consecutive starting at zero");
+            return 0;
+        }
+        counts[p->slots[i].descriptorType]++;
+    }
+    VkPhysicalDeviceLimits l = props.limits;
+    if (counts[VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER] > l.maxDescriptorSetUniformBuffers ||
+        counts[VK_DESCRIPTOR_TYPE_STORAGE_BUFFER] > l.maxDescriptorSetStorageBuffers ||
+        counts[VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE] > l.maxDescriptorSetSampledImages ||
+        counts[VK_DESCRIPTOR_TYPE_SAMPLER] > l.maxDescriptorSetSamplers) {
+        snprintf(err, 1024, "too many resources in one shader binding set");
         return 0;
     }
     VkDescriptorSetLayoutCreateInfo si = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -1676,16 +1688,16 @@ static int g_bind(CbCtx *c, int32_t pipeline, CbSlice resources, int32_t *out) {
     Res *p = get(pipeline, R_PIPELINE), *cp = get(pipeline, R_COMPUTE);
     if (!p && !cp) return fail(CB_E_BADHANDLE, "not a live GPU pipeline");
     Pipeline *layout = (p ? p : cp)->pipe;
-    Res *objects[32];
-    int kinds[32];
+    Res *objects[CB_GPU_BINDINGS];
+    int kinds[CB_GPU_BINDINGS];
     const int32_t *hs = resources.p;
-    int32_t made_of[32];
+    int32_t made_of[CB_GPU_BINDINGS];
     int n = 0, bare = 0, nmade = 0;
-    uint32_t writable = 0;
+    uint64_t writable = 0;
     for (uint32_t i = 0; i < resources.n && hs[i] != 0; i++) {
         if (hs[i] == -1) { bare = 1; continue; }
-        if (n + 2 > 32) return fail(CB_E_BOUNDS, "too many resources in one binding set");
-        if (layout->bindings[n].kind == CB_STORAGE_RW) writable |= 1u << nmade;
+        if (n >= CB_GPU_BINDINGS) return fail(CB_E_BOUNDS, "too many resources in one binding set");
+        if (layout->bindings[n].kind == CB_STORAGE_RW) writable |= UINT64_C(1) << nmade;
         made_of[nmade++] = hs[i];
         Res *b = get(hs[i], R_BUFFER), *t = get(hs[i], R_TEXTURE);
         if (b && (b->usage == 3 || b->usage == 4)) {
@@ -1696,6 +1708,7 @@ static int g_bind(CbCtx *c, int32_t pipeline, CbSlice resources, int32_t *out) {
             objects[n] = t;
             kinds[n++] = CB_TEXTURE;
             if (!bare) {
+                if (n >= CB_GPU_BINDINGS) return fail(CB_E_BOUNDS, "too many resources in one binding set");
                 objects[n] = t;
                 kinds[n++] = t->format == F_DEPTH ? CB_COMPARISON : CB_SAMPLER;
             }
@@ -1704,10 +1717,10 @@ static int g_bind(CbCtx *c, int32_t pipeline, CbSlice resources, int32_t *out) {
     }
     c->budget -= 500;
     if ((unsigned)n != layout->count) return fail(CB_E_GPU, "binding count does not match the shader");
-    VkWriteDescriptorSet write[32];
-    VkDescriptorBufferInfo bi[32];
-    VkDescriptorImageInfo ii[32];
-    VkDescriptorPoolSize sizes[32];
+    VkWriteDescriptorSet write[CB_GPU_BINDINGS];
+    VkDescriptorBufferInfo bi[CB_GPU_BINDINGS];
+    VkDescriptorImageInfo ii[CB_GPU_BINDINGS];
+    VkDescriptorPoolSize sizes[CB_GPU_BINDINGS];
     for (int i = 0; i < n; i++) {
         Res *obj = objects[i];
         CbShaderBinding b = layout->bindings[i];

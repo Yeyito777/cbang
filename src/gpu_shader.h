@@ -2,7 +2,9 @@
 #define CB_GPU_SHADER_H
 #include <stdint.h>
 #include <stddef.h>
+#define CB_GPU_TOTAL_BYTES (INT64_C(3072) * 1024 * 1024)
 /* Shared checked shader translation. Identifiers refer to group 0. */
+enum { CB_GPU_BINDINGS = 64 }; /* one bit per binding in the drivers */
 enum { CB_SPV = 1, CB_MSL = 2 };
 /* CB_STRIP_VERTEX (MSL): vs_main for one indexed draw of many short strips.
  * An index is CB_STRIP_PLACES * instance + place, the vertex that much after
@@ -27,7 +29,7 @@ typedef struct {
     uint32_t workgroup[3];
     uint32_t nshared, shared[16]; /* bytes of each var<workgroup> used, for Metal, whose kernels take them as arguments */
     uint32_t nbindings, nsizes;
-    CbShaderBinding bindings[64]; /* statically used by this entry only */
+    CbShaderBinding bindings[CB_GPU_BINDINGS]; /* statically used by this entry only */
     uint32_t inputs[16];  /* vertex attr code by location (0 absent, 1..4 f32, 11 u32, 12 i32) */
     uint32_t outputs;     /* mask of fragment color output locations */
     uint32_t writes_depth;

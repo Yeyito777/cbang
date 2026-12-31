@@ -448,3 +448,33 @@ fn workgroup_memory_has_no_layout() {
     );
     assert!(shared.contains(&buffer));
 }
+
+#[test]
+fn wide_bindings() {
+    let mut source = String::new();
+    let mut sum = String::from("0u");
+    for i in 0..3 {
+        source += &format!("@group(0) @binding({i}) var<uniform> v{i}: u32;\n");
+    }
+    for i in 3..24 {
+        source += &format!("@group(0) @binding({i}) var t{i}: texture_2d<f32>;\n");
+        sum += &format!(" + textureDimensions(t{i}).x");
+    }
+    for i in 24..40 {
+        source += &format!("@group(0) @binding({i}) var<storage,read> b{i}: array<u32>;\n");
+        sum += &format!(" + b{i}[0]");
+    }
+    source += "@vertex fn vs_main() -> @builtin(position) vec4f { return vec4f(f32(v0+v1+v2)); }";
+    source +=
+        &format!("@fragment fn fs_main() -> @location(0) vec4f {{ return vec4f(f32({sum})); }}");
+    for target in [SPV, MSL] {
+        let (vs, _) = compile(&source, target, VERTEX).unwrap();
+        let (fs, _) = compile(&source, target, FRAGMENT).unwrap();
+        assert_eq!((vs.nbindings, fs.nbindings), (3, 37));
+        let last = fs.bindings[36];
+        assert_eq!((last.binding, last.kind), (39, STORAGE));
+        assert_eq!(last.slot, if target == MSL { 15 } else { 39 });
+        let invalid = source.replace("binding(39)", "binding(64)");
+        assert!(compile(&invalid, target, FRAGMENT).is_err());
+    }
+}
