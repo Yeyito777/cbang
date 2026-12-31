@@ -142,7 +142,7 @@ static int extra_transfer(Stream *s) {
     Buf b = { 0 };
     buf_puts(&b, "");
     if (!s->load) {
-        x.slept = slept_ms;
+        x.slept = clock_sleep_ms();
         x.shape = (uint32_t)floor_shape();
         if (pty_generations(x.ptys, 0)) return -1;
         x.ptys[0] = decode_serial(0);           /* there is no pty 0 */

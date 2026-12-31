@@ -85,13 +85,17 @@ static void scan_dir(const char *dir, int depth) {
         int directory = cb_dir_isdir(d);
 #else
     DIR *d = opendir(dir);
-    if (!d) return;
+    if (!d) { diag((Loc){ 0 }, "cannot read source directory %s: %s", dir, strerror(errno)); return; }
     struct dirent *de;
-    while ((de = readdir(d))) {
+    /* A partial scan looks like a deletion, which would drop live state. */
+    for (;;) {
+        errno = 0;
+        de = readdir(d);
+        if (!de) break;
         if (de->d_name[0] == '.') continue;
         char *path = xfmt("%s/%s", dir, de->d_name);
         struct stat st;
-        if (stat(path, &st)) continue;
+        if (stat(path, &st)) { diag((Loc){ 0 }, "cannot inspect %s: %s", path, strerror(errno)); continue; }
         const char *name = de->d_name;
         int directory = S_ISDIR(st.st_mode);
 #endif
@@ -102,8 +106,8 @@ static void scan_dir(const char *dir, int depth) {
             if (n > 6 && !strcmp(path + n - 6, ".cbang")) PUSH(files, nfiles, path);
         }
     }
-#ifdef _WIN32
     if (errno) diag((Loc){ 0 }, "cannot finish reading source directory %s", dir);
+#ifdef _WIN32
     cb_closedir(d);
 #else
     closedir(d);
@@ -677,7 +681,20 @@ static uint64_t source_seed(void) {
     return h;
 }
 
-static Program *load_program(const char *dir, const char *from_text, char **main_path, char **migrate_src, uint64_t *src_hash) {
+/* The lexer stops at a zero byte. Never let a partial file become a
+ * complete change, dropping everything that came after it. */
+static char *read_source(const char *path, size_t *len) {
+    char *src = read_file(path, len);
+    if (!src) diag((Loc){ 0 }, "cannot read %s", path);
+    else if (memchr(src, 0, *len)) {
+        diag((Loc){ 0 }, "%s contains a zero byte", path);
+        free(src);
+        return NULL;
+    }
+    return src;
+}
+
+static Program *load_program(const char *dir, const char *from_text, char **main_path, char **migration, uint64_t *src_hash) {
     char *changeable = xfmt("%s/changeable", dir);
     Loc none = { 0 };
     files = NULL;
@@ -692,13 +709,13 @@ static Program *load_program(const char *dir, const char *from_text, char **main
     }
     Program *p = xalloc(sizeof *p);
     uint64_t h = source_seed();
-    *migrate_src = NULL;
+    *migration = NULL;
     int may = 0;
     for (int i = 0; i < nfiles; i++) {
+        if (!strcmp(files[i], migrate_path)) { *migration = migrate_path; continue; }
         size_t len;
-        char *src = read_file(files[i], &len);
-        if (!src) { diag(none, "cannot read %s", files[i]); continue; }
-        if (!strcmp(files[i], migrate_path)) { *migrate_src = src; continue; }
+        char *src = read_source(files[i], &len);
+        if (!src) continue;
         const char *name = !strcmp(files[i], *main_path) ? *main_path : files[i];
         h = fnv1a(files[i] + strlen(changeable), strlen(files[i]) - strlen(changeable), h);
         h = fnv1a(src, len + 1, h);
@@ -751,7 +768,7 @@ static uint64_t source_hash(const char *dir, int also) {
         if (!strcmp(files[i], migrate_path)) continue;
         size_t len;
         char *src = read_file(files[i], &len);
-        if (!src) return 0;
+        if (!src || memchr(src, 0, len)) { free(src); return 0; }
         h = fnv1a(files[i] + strlen(changeable), strlen(files[i]) - strlen(changeable), h);
         h = fnv1a(src, len + 1, h);
         may |= knows_c(src);
@@ -840,18 +857,18 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
     memset(res, 0, sizeof *res);
     diag_reset();
     Loc none = { 0 };
-    char *main_path, *migrate_src;
+    char *main_path, *migration;
     uint64_t h;
     if (!from_schema || !from_text) from_schema = from_text = NULL;
-    Program *p = load_program(dir, from_text, &main_path, &migrate_src, &h);
+    Program *p = load_program(dir, from_text, &main_path, &migration, &h);
     if (!p) return -1;
 
     /* The schema is needed before the migrate file can be judged, so check once
      * without it; if the layout changed, parse it and check again. */
-    int with_migrate = 0;
+    char *migrate_src = NULL;
     /* The game must also compile after the one-shot helpers disappear.
      * Defer comparison with the running schema to the second pass. */
-    if (migrate_src) p->old = NULL;
+    if (migration) p->old = NULL;
     p->from_state = from_code ? xfmt("%s/binary/%s.cstate", dir, from_code) : NULL;
     cb_check(p, main_path);
     if (cb_nerrors) return -1;
@@ -861,17 +878,21 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
     /* A migration is a part of the change also where the layout stays: what a value means may be all that
      * changes. Not if the program has this source already, as a copy that was changed before the others. */
     int changed = from_schema && schema && strcmp(schema_hash, from_schema);
-    if (from_schema && schema && !changed && migrate_src && from_source) {
+    if (from_schema && schema && !changed && migration && from_source) {
         char now[17];
         hash_hex(h, now);
         changed = strcmp(now, from_source) != 0;
     }
-    if (changed && migrate_src) {
+    if (changed && migration) {
         diag_reset();
-        p = load_program(dir, from_text, &main_path, &migrate_src, &h);
-        if (!p || !migrate_src) { diag(none, "migration source changed during compilation; retry"); return -1; }
+        uint64_t checked = h;
+        p = load_program(dir, from_text, &main_path, &migration, &h);
+        if (!p || !migration || h != checked) { diag(none, "migration source changed during compilation; retry"); return -1; }
+        size_t len;
+        migrate_src = read_source(migration, &len);
+        if (!migrate_src) return -1;
         int globals = p->nglobals, structs = p->nstructs, enums = p->nenums;
-        p->migration_file = xfmt("%s/changeable/migrate.cbang", dir);
+        p->migration_file = migration;
         cb_parse(p, p->migration_file, migrate_src);
         if (cb_target_windows() && p->nincs) diag(none, "C headers and exports are not supported on Windows");
         if (globals != p->nglobals || structs != p->nstructs || enums != p->nenums)
@@ -879,7 +900,6 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
         if (cb_nerrors) return -1;
         p->from_state = from_code ? xfmt("%s/binary/%s.cstate", dir, from_code) : NULL;
         cb_check(p, main_path);
-        with_migrate = 1;
         if (!cb_nerrors) {
             schema = cb_schema_text(p);
             hash_hex(fnv1a(schema, strlen(schema), FNV_SEED), schema_hash);
@@ -902,7 +922,7 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
     if (p->own_layout) h = fnv1a(schema_hash, 16, h);       /* the same source with other places is other code */
     if (changed) {
         h = fnv1a(from_schema, strlen(from_schema), h);
-        if (with_migrate) h = fnv1a(migrate_src, strlen(migrate_src) + 1, h);
+        if (migrate_src) h = fnv1a(migrate_src, strlen(migrate_src) + 1, h);
     }
     /* what C files are built to depends on what the running program has in memory */
     if (cfiles && from_code) h = fnv1a(from_code, strlen(from_code), h);
@@ -911,7 +931,7 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
     hash_hex(h, res->code_hash);
     strcpy(res->schema_hash, schema_hash);
     res->schema_changed = changed;
-    res->used_migrate = with_migrate && (p->nmigrates || p->nrenames);
+    if (migrate_src && (p->nmigrates || p->nrenames)) res->used_migrate = migrate_src;
     res->same_layout = changed && !strcmp(schema_hash, from_schema);
     res->migration_v2 = p->migration_v2;
 
@@ -1251,9 +1271,9 @@ again:
 
 char *cb_emit_only(const char *dir) {
     diag_reset();
-    char *main_path, *migrate_src;
+    char *main_path, *migration;
     uint64_t h;
-    Program *p = load_program(dir, NULL, &main_path, &migrate_src, &h);
+    Program *p = load_program(dir, NULL, &main_path, &migration, &h);
     if (!p) return NULL;
     cb_check(p, main_path);
     if (cb_nerrors) return NULL;

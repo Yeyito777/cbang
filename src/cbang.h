@@ -483,7 +483,8 @@ typedef struct {
     char schema_hash[17];
     char lib_path[1200];
     int cached;
-    int used_migrate, migration_v2;
+    const char *used_migrate;   /* exact one-shot source compiled into this change, or NULL */
+    int migration_v2;
     int same_layout;        /* it migrates, to the layout it comes from */
     int schema_changed;
     long stack_bound;

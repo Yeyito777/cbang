@@ -284,6 +284,47 @@ typedef struct {
     int built_as;                       /* the copy whose build it shares: one that ran the same version */
 } Running;
 
+/* DIR@N changes a single copy, but migrate.cbang belongs to them all.
+ * Keep it until the last copy reaches the new source. */
+static int other_copy_needs_migration(const char *dir, int number, const char *source) {
+    int numbers[CB_MAX_COPIES], n = cb_copies(dir, numbers, CB_MAX_COPIES);
+    for (int i = 0; i < n; i++) {
+        if (numbers[i] == number) continue;
+        char lib[17], code[17], schema[17], assets[17];
+        if (!running_version(xfmt("%s@%d", dir, numbers[i]), lib, code, schema, assets) ||
+            strcmp(code, source)) return 1;
+    }
+    return 0;
+}
+
+/* The editor may have saved the next migration while we were compiling.
+ * Archive the conversion that ran, and leave any new work in place. */
+static void archive_migration(const char *dir, const char *path, const CompileResult *used) {
+    char *mdir = xfmt("%s/binary/migrations", dir);
+    char *dest = xfmt("%s/%s.cbang", mdir, used->code_hash);
+#ifdef _WIN32
+    cb_mkdir(mdir);
+#else
+    mkdir(mdir, 0755);
+#endif
+    size_t len = strlen(used->used_migrate), n;
+    char *current = read_file(path, &n);
+    if (current && n == len && !memcmp(current, used->used_migrate, len)) {
+#ifdef _WIN32
+        int moved = !cb_rename(path, dest);
+#else
+        int moved = !rename(path, dest);
+#endif
+        if (moved) printf("migrate.cbang was used and moved to %s\n", dest);
+        else fprintf(stderr, "warning: cannot move migrate.cbang to %s; remove it before the next change\n", dest);
+    } else {
+        if (write_file(dest, used->used_migrate, len))
+            fprintf(stderr, "warning: cannot archive the migration in %s\n", dest);
+        if (file_exists(path)) printf("note: migrate.cbang was left in place: it changed during apply\n");
+    }
+    free(current);
+}
+
 static int cmd_apply(const char *arg, int check_only, int quick) {
     static Running run[CB_MAX_COPIES];
     int numbers[CB_MAX_COPIES], number, n = 0, failed = 0;
@@ -317,7 +358,8 @@ static int cmd_apply(const char *arg, int check_only, int quick) {
         return 0;
     }
     char *migrate_path = xfmt("%s/changeable/migrate.cbang", dir), assets_new[17] = "";
-    int used_migrate = 0, schema_changed = 0, swapped = 0, same = 0;
+    const CompileResult *used = NULL;
+    int schema_changed = 0, swapped = 0, same = 0;
     for (int i = 0; i < n; i++) {
         Running *r = &run[i];
         for (int j = 0; j < i; j++)
@@ -366,7 +408,7 @@ static int cmd_apply(const char *arg, int check_only, int quick) {
         if (r->res.notes && !strncmp(r->reply, "ok", 2)) printf("%s", r->res.notes);
         if (strncmp(r->reply, "ok", 2)) { failed = 1; r->reply = NULL; continue; }
         swapped++;
-        used_migrate |= r->res.used_migrate;
+        if (r->res.used_migrate) used = &r->res;
         schema_changed |= r->res.schema_changed || r->res.has_c;
     }
     if (same == n) {
@@ -374,26 +416,16 @@ static int cmd_apply(const char *arg, int check_only, int quick) {
         if (file_exists(migrate_path)) printf("note: migrate.cbang was left in place: it runs with a change of the source\n");
         return 0;
     }
-    for (int i = 0; i < n; i++)
-        if (run[i].reply) report_after_swap(run[i].dir, run[i].reply, quick, run[i].who);
     if (!swapped) return 1;
-    if (used_migrate && !failed) {
-        /* a migration runs once; keep a copy and clear the way for the next change */
-        char *mdir = xfmt("%s/binary/migrations", dir);
-        char *dest = xfmt("%s/%s.cbang", mdir, run[0].res.code_hash);
-#ifdef _WIN32
-        cb_mkdir(mdir);
-        int moved = !cb_rename(migrate_path, dest);
-#else
-        mkdir(mdir, 0755);
-        int moved = !rename(migrate_path, dest);
-#endif
-        if (moved) printf("migrate.cbang was used and moved to %s\n", dest);
-    } else if (used_migrate) {
+    if (used && !failed && (!number || !other_copy_needs_migration(dir, number, used->source_hash))) {
+        archive_migration(dir, migrate_path, used);
+    } else if (used) {
         printf("note: migrate.cbang was left in place: not every copy has changed yet\n");
     } else if (file_exists(migrate_path)) {
         printf("note: migrate.cbang was not needed for this change and was left in place\n");
     }
+    for (int i = 0; i < n; i++)
+        if (run[i].reply) report_after_swap(run[i].dir, run[i].reply, quick, run[i].who);
     if (schema_changed && !getenv("CBANG_NO_BACKGROUND_BUILD")) {
         printf("a fresh start's build of this version is being made in the background, at low priority\n");
         fflush(stdout);

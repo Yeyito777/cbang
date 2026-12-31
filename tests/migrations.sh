@@ -4,9 +4,17 @@ set -eu
 CB=${CBANG:-"$PWD/cbang"}
 export CBANG_NO_BACKGROUND_BUILD=1 CBANG_JOBS=2 CBANG_BUDGET=1000
 d=$(mktemp -d /tmp/cbang-migrations.XXXXXX)
-mkdir "$d/changeable"
+mkdir -p "$d/changeable/assets" "$d/parts" "$d/maps"
+echo 'int experience = 27;' > "$d/parts/player.cbang"
+echo 'level one' > "$d/maps/level.txt"
+ln -s ../parts "$d/changeable/parts"
+ln -s ../../maps "$d/changeable/assets/maps"
 cleanup() {
-    "$CB" quit "$d" >/dev/null 2>&1 || :
+    if [ -n "${second:-}" ]; then
+        "$CB" quit "$d@2" >/dev/null 2>&1 || :
+        wait "$second" || cat "$d/second" >&2
+    fi
+    "$CB" quit "$d@1" >/dev/null 2>&1 || :
     if [ -n "${pid:-}" ]; then wait "$pid" || cat "$d/log" >&2; fi
     rm -rf "$d"
 }
@@ -55,7 +63,38 @@ refuse() {
     test -f "$mig"
     test "$before" = "$("$CB" dump "$d")"
 }
+# A directory the scanner cannot reach must not be mistaken for a
+# deletion. Even a successful retry would lose the dropped state.
 before=$("$CB" dump "$d")
+has "$before" 'experience = 27'
+running=$("$CB" status "$d")
+for part in parts maps; do
+    mv "$d/$part" "$d/away"
+    if out=$("$CB" apply "$d" --quick 2>&1); then echo "accepted missing $part: $out" >&2; exit 1; fi
+    has "$out" "$part"
+    mv "$d/away" "$d/$part"
+    test "$running" = "$("$CB" status "$d")"
+    test "$before" = "$("$CB" dump "$d")"
+done
+# A failed seek must not turn the source into an empty file. Keep the
+# pipe open for both ends so a blocking open would not hang the test.
+rm "$d/parts/player.cbang"
+mkfifo "$d/parts/player.cbang"
+if out=$("$CB" apply "$d" --quick 3<>"$d/parts/player.cbang" 2>&1); then echo "accepted a pipe: $out" >&2; exit 1; fi
+has "$out" 'cannot read'
+rm "$d/parts/player.cbang"
+# An embedded zero is not end of file. A truncated source would drop
+# experience, and a truncated migration would run only its first part.
+printf '\000int experience = 27;\n' > "$d/parts/player.cbang"
+if out=$("$CB" apply "$d" --quick 2>&1); then echo "accepted truncated source: $out" >&2; exit 1; fi
+has "$out" 'zero byte'
+echo 'int experience = 27;' > "$d/parts/player.cbang"
+echo '// new code' >> "$main"
+printf 'migrate state(old, new) { new.points = 1; }\000bad\n' > "$mig"
+if out=$("$CB" apply "$d" --quick 2>&1); then echo "accepted truncated migration: $out" >&2; exit 1; fi
+has "$out" 'zero byte'
+test "$before" = "$("$CB" dump "$d")"
+rm "$mig"
 cat > "$main" <<'X'
 void update() {}
 void init() {}
@@ -239,7 +278,10 @@ cat > "$main" <<'X'
 int reward;
 int factor = 3;
 void init() {}
-void tick() { reward = try abs(-8) * factor; }
+void tick() {
+    if (asset_version("maps/level.txt") == 0) { fail NotFound; }
+    reward = try abs(-8) * factor;
+}
 X
 cat > "$mig" <<'X'
 const int factor = 100;
@@ -251,4 +293,59 @@ test ! -f "$mig"
 has "$("$CB" dump "$d")" 'reward = 105'
 "$CB" step "$d" 1 >/dev/null
 has "$("$CB" dump "$d")" 'reward = 24'
+# Fixing an asset without changing the code starts a new error report.
+mv "$d/maps/level.txt" "$d/level.txt"
+has "$("$CB" apply "$d" --quick)" 'assets updated'
+"$CB" step "$d" 1 >/dev/null
+has "$("$CB" errors "$d")" 'NotFound'
+mv "$d/level.txt" "$d/maps/level.txt"
+out=$("$CB" apply "$d")
+case $out in *NotFound*) echo "$out" >&2; exit 1 ;; esac
+"$CB" step "$d" 1 >/dev/null
+has "$("$CB" errors "$d")" 'no uncaught Errors'
+# A subsequent edit may arrive while the C compiler is still working.
+# Only the file whose contents actually ran may be consumed.
+echo '// convert reward again' >> "$main"
+echo 'migrate state(old, new) { new.reward = old.reward + 1; }' > "$mig"
+cp "$mig" "$d/used"
+echo 'migrate state(old, new) { new.reward = old.reward * 2; }' > "$d/next"
+cat > "$d/edit-cc" <<EOF
+#!/bin/sh
+for a; do
+    case \$a in *.c) cp "$d/next" "$mig";; esac
+done
+exec ${CBANG_CC:-cc} "\$@"
+EOF
+chmod +x "$d/edit-cc"
+out=$(CBANG_CC="$d/edit-cc" CBANG_CACHE=off "$CB" apply "$d" --quick)
+has "$out" 'memory migrated'
+has "$("$CB" dump "$d")" 'reward = 25'
+cmp "$d/next" "$mig"
+version=$("$CB" status "$d" | sed 's/^running code=//;s/ .*//')
+cmp "$d/used" "$d/binary/migrations/$version.cbang"
+has "$out" 'migrate.cbang was left in place'
+echo '// apply second edit' >> "$main"
+has "$("$CB" apply "$d" --quick)" 'memory migrated'
+has "$("$CB" dump "$d")" 'reward = 50'
+test ! -f "$mig"
+# Applying a rename to one copy must leave it available for the rest.
+"$CB" "$d" --headless --paused --many >"$d/second" 2>&1 &
+second=$!
+i=0
+until "$CB" status "$d@2" >/dev/null 2>&1; do
+    i=$((i + 1))
+    if [ "$i" -ge 200 ] || ! kill -0 "$second" 2>/dev/null; then cat "$d/second" >&2; exit 1; fi
+    sleep 0.05
+done
+"$CB" step "$d@2" 1 >/dev/null
+has "$("$CB" dump "$d@2")" 'reward = 24'
+sed 's/reward/prize/g' "$main" > "$d/new"
+mv "$d/new" "$main"
+echo 'migrate state.reward to prize;' > "$mig"
+has "$("$CB" apply "$d@1" --quick)" 'memory migrated'
+has "$("$CB" dump "$d@1")" 'prize = 50'
+has "$("$CB" dump "$d@2")" 'reward = 24'
+has "$("$CB" apply "$d@2" --quick)" 'memory migrated'
+has "$("$CB" dump "$d@2")" 'prize = 24'
+test ! -f "$mig"
 echo 'checked migrations passed'

@@ -127,6 +127,7 @@ static int waiting;                     /* as of the last tick (read by the pres
 static double asleep_ms;                /* in all, and how many times, for `cbang perf` */
 static uint64_t sleeps;
 static double slept_ms;                 /* without a window: what sleeping has added to the program's clock */
+static double sleeping_since;           /* a counted sleep still in progress during a command */
 
 #ifdef _WIN32
 static HANDLE tick_timer_new(void) {
@@ -203,6 +204,11 @@ static double now_ms(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+}
+
+/* A step or upgrade may run from inside doze, before it charges this sleep. */
+static double clock_sleep_ms(void) {
+    return slept_ms + (sleeping_since ? now_ms() - sleeping_since : 0);
 }
 
 static void stat_add(Stat *s, double ms, double limit) {
@@ -288,6 +294,16 @@ static const char *err_name(const CbModule *m, int code) {
 
 /* They can come from any thread (h_export_error). */
 static pthread_mutex_t errlog_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Every successful swap starts a new report, including an asset-only
+ * fix. Change the module used for Error names under the same lock. */
+static void begin_error_report(const Lib *next) {
+    pthread_mutex_lock(&errlog_lock);
+    if (next) cur = *next;
+    nerrlog = 0;
+    err_total = 0;
+    pthread_mutex_unlock(&errlog_lock);
+}
+
 static void log_error(CbCtx *c, int code, const char *where) {
     err_total++;
     const char *fn = c->err_fn ? c->err_fn : "?";
@@ -2255,11 +2271,7 @@ static void swap_finish(Lib nl, double load_ms, Buf *reply) {
     cfiles_carry(&nl, nl.m, ctx.state, 0);
     cfiles_swap(&nl);
     retire_module(cur.dl);
-    pthread_mutex_lock(&errlog_lock);
-    cur = nl;
-    nerrlog = 0;
-    err_total = 0;
-    pthread_mutex_unlock(&errlog_lock);
+    begin_error_report(&nl);
     SwapRec *r = &swaps[nswaps++ % 8];
     r->tick = tick_no;
     r->load_ms = load_ms;
@@ -2305,7 +2317,10 @@ static void swap_poll(int wait) {
             assets = pend.man;
             pend.man = NULL;
             if (pend.has_lib) { reply.p[--reply.n] = 0; buf_puts(&reply, "; assets updated\n"); }
-            else buf_printf(&reply, "ok: assets updated at tick %ld, code and memory untouched\n", tick_no);
+            else {
+                begin_error_report(NULL);
+                buf_printf(&reply, "ok: assets updated at tick %ld, code and memory untouched\n", tick_no);
+            }
         }
         cb_manifest_free(pend.man);
     }
@@ -2605,7 +2620,7 @@ static int handle_command(char *line, Buf *reply) {
 /* the program's clock where there is no window: it goes by ticks, and by what it slept */
 /* without a window or a terminal, time is counted in ticks, so that the same steps give the same result */
 static int counted_time(void) { return run_opts->headless && !run_opts->terminal; }
-static int64_t program_ms(void) { return (int64_t)tick_no * 1000 / (tick_hz > 0 ? tick_hz : 60) + (int64_t)slept_ms; }
+static int64_t program_ms(void) { return (int64_t)tick_no * 1000 / (tick_hz > 0 ? tick_hz : 60) + (int64_t)clock_sleep_ms(); }
 
 static void run_tick(void) {
     /* what happened up to here, this tick sees; what happens from here on wakes it again */
@@ -2920,6 +2935,7 @@ static int doze(void) {
     static struct pollfd p[MAX_WAITS];
     double begun = now_ms(), end = wait_len < 0 ? INFINITY : begun + wait_len, soonest = begun + frame_ms;
     int by_frame = wait_frame, refreshes = 0, copy_ms = 1;
+    if (run_opts->headless && !by_frame) sleeping_since = begun;
     if (!sleeper) frame_slept = begun;
     sleeps_between(1);
     if (by_frame) {
@@ -3042,7 +3058,8 @@ static int doze(void) {
     double slept = now_ms() - begun;
     asleep_ms += slept;
     sleeps++;
-    if (run_opts->headless && !by_frame) slept_ms += slept;     /* a frame's time is its tick's own */
+    if (sleeping_since) slept_ms += slept;     /* a frame's time is its tick's own */
+    sleeping_since = 0;
     return refreshes;
 }
 
