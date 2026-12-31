@@ -85,13 +85,17 @@ static void scan_dir(const char *dir, int depth) {
         int directory = cb_dir_isdir(d);
 #else
     DIR *d = opendir(dir);
-    if (!d) return;
+    if (!d) { diag((Loc){ 0 }, "cannot read source directory %s: %s", dir, strerror(errno)); return; }
     struct dirent *de;
-    while ((de = readdir(d))) {
+    /* A partial scan looks like a deletion, which would drop live state. */
+    for (;;) {
+        errno = 0;
+        de = readdir(d);
+        if (!de) break;
         if (de->d_name[0] == '.') continue;
         char *path = xfmt("%s/%s", dir, de->d_name);
         struct stat st;
-        if (stat(path, &st)) continue;
+        if (stat(path, &st)) { diag((Loc){ 0 }, "cannot inspect %s: %s", path, strerror(errno)); continue; }
         const char *name = de->d_name;
         int directory = S_ISDIR(st.st_mode);
 #endif
@@ -102,8 +106,8 @@ static void scan_dir(const char *dir, int depth) {
             if (n > 6 && !strcmp(path + n - 6, ".cbang")) PUSH(files, nfiles, path);
         }
     }
-#ifdef _WIN32
     if (errno) diag((Loc){ 0 }, "cannot finish reading source directory %s", dir);
+#ifdef _WIN32
     cb_closedir(d);
 #else
     closedir(d);

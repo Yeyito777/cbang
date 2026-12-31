@@ -6,9 +6,9 @@
  * at the same tick boundary as the code, so a half-edited file is never seen
  * and a level and the code that reads it arrive together. */
 #include "cbang.h"
+#include <errno.h>
 #ifdef _WIN32
 #include "winfs.h"
-#include <errno.h>
 #include <io.h>
 #else
 #include <dirent.h>
@@ -73,16 +73,23 @@ static void walk(const char *root, const char *rel, const char *store) {
         int64_t size = cb_dir_size(d);
 #else
     char *dir = rel[0] ? xfmt("%s/%s", root, rel) : xstrdup(root);
-    DIR *d = opendir(dir);
-    if (!d) return;
-    struct dirent *de;
     Loc none = { 0 };
-    while ((de = readdir(d))) {
+    DIR *d = opendir(dir);
+    if (!d) {
+        /* Only the root is optional. Every child was just listed. */
+        if (*rel || errno != ENOENT) diag(none, "cannot open asset directory %s: %s", dir, strerror(errno));
+        return;
+    }
+    struct dirent *de;
+    for (;;) {
+        errno = 0;
+        de = readdir(d);
+        if (!de) break;
         if (de->d_name[0] == '.') continue;
         char *name = rel[0] ? xfmt("%s/%s", rel, de->d_name) : xstrdup(de->d_name);
         char *path = xfmt("%s/%s", root, name);
         struct stat st;
-        if (stat(path, &st)) continue;
+        if (stat(path, &st)) { diag(none, "cannot inspect asset %s: %s", path, strerror(errno)); continue; }
         if (S_ISDIR(st.st_mode)) { walk(root, name, store); continue; }
         if (!S_ISREG(st.st_mode)) continue;
         int64_t size = st.st_size;
@@ -117,8 +124,8 @@ static void walk(const char *root, const char *rel, const char *store) {
         free(data);
         PUSH(entries, nentries, e);
     }
-#ifdef _WIN32
     if (errno) diag(none, "cannot list asset directory %s", dir);
+#ifdef _WIN32
     cb_closedir(d);
 #else
     closedir(d);

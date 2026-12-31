@@ -4,7 +4,11 @@ set -eu
 CB=${CBANG:-"$PWD/cbang"}
 export CBANG_NO_BACKGROUND_BUILD=1 CBANG_JOBS=2 CBANG_BUDGET=1000
 d=$(mktemp -d /tmp/cbang-migrations.XXXXXX)
-mkdir "$d/changeable"
+mkdir -p "$d/changeable/assets" "$d/parts" "$d/maps"
+echo 'int experience = 27;' > "$d/parts/player.cbang"
+echo 'level one' > "$d/maps/level.txt"
+ln -s ../parts "$d/changeable/parts"
+ln -s ../../maps "$d/changeable/assets/maps"
 cleanup() {
     "$CB" quit "$d" >/dev/null 2>&1 || :
     if [ -n "${pid:-}" ]; then wait "$pid" || cat "$d/log" >&2; fi
@@ -55,7 +59,19 @@ refuse() {
     test -f "$mig"
     test "$before" = "$("$CB" dump "$d")"
 }
+# A directory the scanner cannot reach must not be mistaken for a
+# deletion. Even a successful retry would lose the dropped state.
 before=$("$CB" dump "$d")
+has "$before" 'experience = 27'
+running=$("$CB" status "$d")
+for part in parts maps; do
+    mv "$d/$part" "$d/away"
+    if out=$("$CB" apply "$d" --quick 2>&1); then echo "accepted missing $part: $out" >&2; exit 1; fi
+    has "$out" "$part"
+    mv "$d/away" "$d/$part"
+    test "$running" = "$("$CB" status "$d")"
+    test "$before" = "$("$CB" dump "$d")"
+done
 cat > "$main" <<'X'
 void update() {}
 void init() {}
