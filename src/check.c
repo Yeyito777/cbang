@@ -669,11 +669,13 @@ static int const_ident(Expr *e, CV *out, int quiet) {
         out->f = cd->f;
         return 1;
     }
-    if (find_var(e->name)) return 0;
+    /* As in cx, a global wins over an enum member, Error or built-in.
+     * Never prove an index or a divisor using the hidden constant. */
+    if ((F && find_var(e->name)) || (P->state && find_field(P->state, e->name))) return 0;
     if (find_enum_member(e->name, &ed, &v)) { out->kind = TY_ENUM; out->ed = ed; out->i = v; return 1; }
     if (find_error(e->name, &v)) { out->kind = TY_ERR; out->i = v; return 1; }
     if (find_builtin_const(e->name, &v)) { out->kind = TY_INT; out->i = v; return 1; }
-    CName *n = P->state && find_field(P->state, e->name) ? NULL : cinc_name(P, e->loc, e->name);
+    CName *n = cinc_name(P, e->loc, e->name);
     if (n && (n->kind == CN_INT || n->kind == CN_REAL)) { out->kind = n->type->kind; out->i = n->i; out->f = n->f; return 1; }
     return 0;
 }
@@ -2796,6 +2798,15 @@ static void declare_types(Program *p) {
     idx_reset();
     for (int i = 0; i < p->nstructs; i++) p->structs[i]->index = i;
     for (int i = 0; i < p->nenums; i++) p->enums[i]->index = i;
+    /* Make global names visible to constant folding even in earlier declarations. */
+    StructDecl *st = xalloc(sizeof *st);
+    st->name = "state";
+    st->is_old = p->is_old;
+    st->fields = p->globals;
+    st->nfields = p->nglobals;
+    st->index = p->nstructs;
+    p->state = st;
+
     /* A stable code derived from the name, so stored Errors survive swaps; constant tables and defaults hold them. */
     for (int i = 0; i < p->nerrors; i++)
         p->errors[i]->code = CB_E_USER + (int)(fnv1a(p->errors[i]->name, strlen(p->errors[i]->name), FNV_SEED) % 2000000000u);
@@ -2817,14 +2828,6 @@ static void declare_types(Program *p) {
             not_c(f);
         }
     }
-    /* globals become the fields of one struct named 'state' */
-    StructDecl *st = xalloc(sizeof *st);
-    st->name = "state";
-    st->is_old = p->is_old;
-    st->fields = p->globals;
-    st->nfields = p->nglobals;
-    st->index = p->nstructs;
-    p->state = NULL;    /* not visible as a type name while resolving */
     for (int k = 0; k < st->nfields; k++) {
         Field *f = st->fields[k];
         /* Globals are sorted by name. Only the adjacent run can match. */
@@ -2834,7 +2837,6 @@ static void declare_types(Program *p) {
         p->pointers |= holds_pointer(f->type);
         not_c(f);
     }
-    p->state = st;
     if (p->pointers) p->uses_unsafe = 1;
     if (p->is_old && p->pointers) {
         st->laid = 1;

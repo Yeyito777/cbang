@@ -21,6 +21,27 @@ reject() {
         exit 1
     fi
 }
+# A global can have the name of a built-in, an Error or an enum member.
+# The ordinary expression and the constant folder must read the same name.
+reject 'indexing can fail' 'int KEY_A; int a[128]; int f() { return a[KEY_A]; }'
+reject 'integer division can fail' 'int KEY_A; int f() { return 3 / KEY_A; }'
+reject 'integer division can fail' 'enum Flag { OFF, ON } int ON; int f() { return 3 / (int)ON; }'
+reject 'known at compile time' 'const int N = KEY_A; int KEY_A;'
+reject 'known at compile time' 'int KEY_A; void f() { switch (1) { case KEY_A: return; } }'
+reject 'known at compile time' 'int BadName; const int T[] = { (int)BadName };'
+cat >"$main" <<'CB'
+int KEY_A;
+void init() {
+    int a[128];
+    a[1] = 42;
+    KEY_A = 1;
+    print(try a[KEY_A], KEY_B);
+}
+void tick() {}
+CB
+got=$("$CB" "$d" --quiet --headless --ticks 1)
+[ "$got" = "42 66" ] || { echo "global index, built-in key: $got"; exit 1; }
+
 E='enum K { A, B } struct S { int a = 1; byte t[3]; K k; } struct H { S@ s; }'
 reject "'T' is constant" 'const int T[2] = { 1, 2 }; void f(int i) { try T[i] = 3; }'
 reject "'T' is constant" 'const int T[2] = { 1, 2 }; void f(int i) { T[1] += 3; }'
