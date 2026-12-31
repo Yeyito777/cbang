@@ -23,6 +23,11 @@ static int type_param(Token *t) {
     return t->kind == T_IDENT && param_index(t->text) >= 0;
 }
 
+/* Only during the syntax pass. On replay, const must qualify a real pointer. */
+static int unbound_param(Type *ty) {
+    return !binding && ty->kind == TY_NAMED && !ty->is_handle && param_index(ty->name) >= 0;
+}
+
 /* Called only for a named type, before name resolution. */
 static void bind_type(Type *ty) {
     if (!binding) return;
@@ -169,7 +174,7 @@ void cb_specialize(Program *p) {
         pattern = NULL;
         if (panic_stop || pos != g->end ||
             p->nstructs != ns + g->is_struct || p->nfuncs != nf + !g->is_struct) {
-            diag(in->loc, "could not specialize '%s' as '%s'", g->name, in->name);
+            if (cb_nerrors == before) diag(in->loc, "could not specialize '%s' as '%s'", g->name, in->name);
             return;
         }
         if (g->is_struct) {
