@@ -76,6 +76,13 @@ for part in parts maps; do
     test "$running" = "$("$CB" status "$d")"
     test "$before" = "$("$CB" dump "$d")"
 done
+# A failed seek must not turn the source into an empty file. Keep the
+# pipe open for both ends so a blocking open would not hang the test.
+rm "$d/parts/player.cbang"
+mkfifo "$d/parts/player.cbang"
+if out=$("$CB" apply "$d" --quick 3<>"$d/parts/player.cbang" 2>&1); then echo "accepted a pipe: $out" >&2; exit 1; fi
+has "$out" 'cannot read'
+rm "$d/parts/player.cbang"
 # An embedded zero is not end of file. A truncated source would drop
 # experience, and a truncated migration would run only its first part.
 printf '\000int experience = 27;\n' > "$d/parts/player.cbang"

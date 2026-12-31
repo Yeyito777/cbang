@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <bcrypt.h>
 #else
+#include <fcntl.h>
 #include <sys/random.h>          /* getentropy */
 #include <sys/stat.h>
 #endif
@@ -91,11 +92,14 @@ char *read_file(const char *path, size_t *len) {
     int64_t n;
     if (_fseeki64(f, 0, SEEK_END) || (n = _ftelli64(f)) < 0 || _fseeki64(f, 0, SEEK_SET)) { fclose(f); return NULL; }
 #else
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    /* A pipe in the source tree has no length. Do not wait for a
+     * writer or mistake a failed seek for an empty file. */
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return NULL;
+    FILE *f = fdopen(fd, "rb");
+    if (!f) { close(fd); return NULL; }
+    long n;
+    if (fseek(f, 0, SEEK_END) || (n = ftell(f)) < 0 || fseek(f, 0, SEEK_SET)) { fclose(f); return NULL; }
 #endif
     char *p = xalloc((size_t)n + 1);
     if (n > 0 && fread(p, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(p); return NULL; }
