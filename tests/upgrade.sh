@@ -3,6 +3,7 @@ set -eu
 cb=${CBANG:-$PWD/cbang}
 d=$(mktemp -d "${TMPDIR:-/tmp}/cbang-upgrade.XXXXXX")
 cleanup() {
+    "$cb" quit "$d/sleeper" >/dev/null 2>&1 || :
     "$cb" quit "$d" >/dev/null 2>&1 || :
     rm -rf "$d"
 }
@@ -83,4 +84,27 @@ grep 'network sockets' "$d/report"
 "$cb" step "$d" 1
 "$cb" dump "$d" | grep 'result = 50'
 "$cb" errors "$d" | grep 'no uncaught'
+# Upgrading a sleeping game must count the time it has already slept,
+# even though no tick has woken it to finish accounting for that wait.
+mkdir -p "$d/sleeper/changeable"
+cat >"$d/sleeper/changeable/main.cbang" <<'CB'
+int elapsed;
+void init() {}
+void tick() { tick_wait(-1); }
+bool cbang_restore() { elapsed = time_ms(); return true; }
+CB
+"$cb" "$d/sleeper" --headless --fps 100 >"$d/sleeper/log" 2>&1 &
+sleeping=$!
+i=0
+until "$cb" status "$d/sleeper" 2>/dev/null | grep -q 'tick=1 '; do
+    i=$((i+1))
+    if [ "$i" -gt 500 ] || ! kill -0 "$sleeping"; then cat "$d/sleeper/log"; exit 1; fi
+    sleep .02
+done
+sleep .1
+"$cb" upgrade "$d/sleeper"
+wait "$sleeping"
+elapsed=$("$cb" dump "$d/sleeper" elapsed | sed -n 's/^.*elapsed = //p')
+[ "$elapsed" -ge 80 ] || { echo "upgrade lost the current sleep ($elapsed ms)"; exit 1; }
+"$cb" quit "$d/sleeper" >/dev/null
 echo 'upgrade passed'
