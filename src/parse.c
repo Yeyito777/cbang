@@ -320,7 +320,12 @@ static Expr *parse_primary(void) {
             }
             expect(")");
             bind_call(e);
-            if (!strcmp(e->name, "count") && e->nargs == 1 && e->args[0]->kind == EX_IDENT) remember_type(&e->args[0]->name, e->args[0]->loc);
+            if (!strcmp(e->name, "count") && e->nargs == 1 && e->args[0]->kind == EX_IDENT) {
+                /* Resolve the argument with its call: a module may still
+                 * declare a function called count later in the file. */
+                if (prog->nrefs && prog->refs[prog->nrefs - 1].expr == e->args[0]) prog->nrefs--;
+                if (!scope) remember_type(&e->args[0]->name, e->args[0]->loc);
+            }
         }
         remember_use(e);
         return e;

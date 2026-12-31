@@ -12,11 +12,27 @@ const char *cb_cname(const char *name) {
     return !strncmp(name, "cbm_", 4) ? xfmt("cbm_0_%s", name) : name;
 }
 
+static void resolve_type_name(Program *p, TypeRef ref) {
+    if (strchr(*ref.name, ':')) {
+        Module *owner = nmap_get(&p->private_types, *ref.name);
+        if (owner && owner != ref.scope) diag(ref.loc, "'%s' is private to module %s", *ref.name, owner->name);
+    } else if (ref.scope) {
+        const char *full = nmap_get(&ref.scope->types, *ref.name);
+        if (full) *ref.name = full;
+    }
+}
+
 static void resolve_use(Program *p, ModuleRef ref) {
     Expr *e = ref.expr;
     if (!strchr(e->name, ':')) {
         if (e->kind == EX_CALL) {
             Func *f = nmap_get(&ref.scope->functions, e->name);
+            /* The built-in counts a pool. A module method takes a value. */
+            if (!strcmp(e->name, "count") && e->nargs == 1 && e->args[0]->kind == EX_IDENT) {
+                Expr *arg = e->args[0];
+                if (f) resolve_use(p, (ModuleRef){ ref.scope, arg });
+                else resolve_type_name(p, (TypeRef){ ref.scope, &arg->name, arg->loc });
+            }
             if (f) e->name = f->name;
         } else {
             const char *full = nmap_get(&ref.scope->values, e->name);
@@ -27,16 +43,6 @@ static void resolve_use(Program *p, ModuleRef ref) {
     } else {
         Module *owner = nmap_get(&p->private_names, e->name);
         if (owner && owner != ref.scope) diag(e->loc, "'%s' is private to module %s", e->name, owner->name);
-    }
-}
-
-static void resolve_type_name(Program *p, TypeRef ref) {
-    if (strchr(*ref.name, ':')) {
-        Module *owner = nmap_get(&p->private_types, *ref.name);
-        if (owner && owner != ref.scope) diag(ref.loc, "'%s' is private to module %s", *ref.name, owner->name);
-    } else if (ref.scope) {
-        const char *full = nmap_get(&ref.scope->types, *ref.name);
-        if (full) *ref.name = full;
     }
 }
 
