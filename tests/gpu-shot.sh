@@ -23,6 +23,10 @@ void tick() {
     frame++;
 }
 GAME
+# A portable build needs no Vulkan headers. Check the backend before
+# compiling the driver shim, as the backlog and preparation tests do.
+"$cb" "$d" --headless --ticks 1 --size 320x200 >"$d/log" 2>&1 || { cat "$d/log"; exit 1; }
+if grep -q 'no Vulkan' "$d/log"; then echo 'Vulkan screenshot test skipped'; exit 0; fi
 ${CC:-cc} -shared -fPIC "$(dirname "$0")/gpu-fences.c" -ldl -o "$d/fences.so"
 # Keep the sanitizer runtime first in the loader's list.
 asan=$(ldd "$cb" | awk '$1 ~ /^lib(asan|clang_rt\.asan-[^.]+)\.so/ {print $3 ":"}')
@@ -35,7 +39,6 @@ until "$cb" status "$d" >/dev/null 2>&1; do
     [ "$tries" -le 100 ] && kill -0 "$pid" || { cat "$d/log"; exit 1; }
     sleep 0.05
 done
-if grep -q 'no Vulkan' "$d/log"; then echo 'Vulkan screenshot test skipped'; exit 0; fi
 fail() { echo "$1"; cat "$d/reply" "$d/log"; exit 1; }
 # is FILE a 64x48 picture of one colour, given in hexadecimal?
 is() {
