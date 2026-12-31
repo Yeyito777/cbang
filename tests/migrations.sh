@@ -76,6 +76,18 @@ for part in parts maps; do
     test "$running" = "$("$CB" status "$d")"
     test "$before" = "$("$CB" dump "$d")"
 done
+# An embedded zero is not end of file. A truncated source would drop
+# experience, and a truncated migration would run only its first part.
+printf '\000int experience = 27;\n' > "$d/parts/player.cbang"
+if out=$("$CB" apply "$d" --quick 2>&1); then echo "accepted truncated source: $out" >&2; exit 1; fi
+has "$out" 'zero byte'
+echo 'int experience = 27;' > "$d/parts/player.cbang"
+echo '// new code' >> "$main"
+printf 'migrate state(old, new) { new.points = 1; }\000bad\n' > "$mig"
+if out=$("$CB" apply "$d" --quick 2>&1); then echo "accepted truncated migration: $out" >&2; exit 1; fi
+has "$out" 'zero byte'
+test "$before" = "$("$CB" dump "$d")"
+rm "$mig"
 cat > "$main" <<'X'
 void update() {}
 void init() {}
