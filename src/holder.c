@@ -1347,9 +1347,10 @@ static int h_file_unlock(CbCtx *c) { return h_file_unlock_at(c, 0); }
 /* ticks per second this program is run at; 0 if it runs as fast as it can */
 static int tick_hz;
 static int window_rate = -1;            /* -1: original --fps pacing, 0: follow the display */
+static int valid_window_rate(int hz) { return hz == 0 || (hz >= 10 && hz <= 1000); }
 static void h_window_tick_rate(CbCtx *c, int32_t hz) {
     (void)c;
-    if (!floor_headless() && (hz == 0 || (hz >= 10 && hz <= 1000))) window_rate = hz;
+    if (!floor_headless() && valid_window_rate(hz)) window_rate = hz;
 }
 static int32_t h_tick_rate(CbCtx *c) { (void)c; return tick_hz; }
 
@@ -2636,6 +2637,30 @@ static void run_tick(void) {
     __atomic_store_n(&waiting, wait_asked ? 1 + wait_frame : 0, __ATOMIC_RELAXED);
 }
 
+/* Apply a request between batches, before waiting at the new rate. A
+ * manual step can itself be a batch, even inside an indefinite doze. */
+static CbPacing pacing;
+static double grid, last_pass;
+
+static int update_rate(void) {
+    double signal_ms = floor_refresh_ms();
+    if (window_rate < 0) { display_ms = signal_ms; return 0; }
+    int hz = pace_window(window_rate, run_opts->fps, floor_mode_hz(), &signal_ms);
+    int changed = hz != tick_hz || (signal_ms > 0) != (display_ms > 0);
+    if (changed) {
+        tick_hz = hz;
+        frame_ms = 1000.0 / (hz > 0 ? hz : 60);
+        floor_tick_rate(hz);
+        pacing = (CbPacing){0};
+        /* Time at the old rate (including a wait before a monitor
+         * change) cannot count as a backlog of ticks at the new one. */
+        grid = last_pass = now_ms();
+        if (signal_ms > 0 && !display_ms) floor_skip_refreshes();
+    }
+    display_ms = signal_ms;
+    return changed;
+}
+
 static void server_poll(void) {
     for (;;) {
 #ifdef _WIN32
@@ -2709,6 +2734,7 @@ static void server_poll(void) {
         if (stepping && pending_steps > 0) {
             /* run the requested ticks before answering, so the caller sees their effect */
             stepped = 1;
+            if (window_rate >= 0) update_rate();
             while (pending_steps > 0 && !quitting()) {
                 swap_poll(0);
                 if (counted_time()) floor_set_virtual_ms(program_ms());
@@ -2721,6 +2747,7 @@ static void server_poll(void) {
                 pending_steps--;
                 if (__atomic_load_n(&want_restart, __ATOMIC_RELAXED) && !quitting()) do_restart();
             }
+            if (window_rate >= 0) update_rate();
         }
         send_reply(fd, &reply);
     }
@@ -3106,37 +3133,21 @@ static void *game_main(void *arg) {
     }
     floor_publish();
 
-    double T = o->fps > 0 ? 1000.0 / o->fps : 0;
-    if (T > 0) frame_ms = T;
-    CbPacing pacing = {0};
-    double last = now_ms(), grid = last, timer_until = 0;
+    if (tick_hz > 0) frame_ms = 1000.0 / tick_hz;
+    double timer_until = 0;
+    grid = last_pass = now_ms();
     int misses = 0, woken = 1, woken_by = 0;            /* the first tick follows at once */
     while (!quitting() && (!o->ticks || tick_no < o->ticks)) {
         /* wait for the display's next refresh, if a display is pacing us */
         int by_display = woken_by;  /* how many refreshes the game is being told of now (one, unless it ran long) */
         woken_by = 0;
-        double signal_ms = o->headless ? 0 : floor_refresh_ms();
-        if (window_rate >= 0) {
-            int hz = pace_window(window_rate, o->fps, floor_mode_hz(), &signal_ms);
-            if (hz != tick_hz || (signal_ms > 0) != (display_ms > 0)) {
-                tick_hz = hz;
-                T = hz > 0 ? 1000.0 / hz : 0;
-                frame_ms = T > 0 ? T : 1000.0 / 60;
-                floor_tick_rate(hz);
-                pacing = (CbPacing){0};
-                grid = now_ms();
-                if (signal_ms > 0 && !display_ms) floor_skip_refreshes();
-            }
-        }
-        display_ms = signal_ms;
+        update_rate();
         if (display_ms > 0 && !woken && now_ms() >= timer_until) {
             by_display = floor_wait_vblank(display_ms + 4.0);
             if (by_display) misses = 0;
             else if (++misses >= 3) { timer_until = now_ms() + 2000; misses = 0; }      /* no signal: use the timer for a while */
         }
         double loop0 = now_ms();
-        double G = T;                       /* the period one pass should take */
-        if (by_display && (G <= 0 || display_ms < G)) G = display_ms;
 
         server_poll();
 #if defined(__APPLE__) && defined(CB_NATIVE_GPU)
@@ -3146,8 +3157,15 @@ static void *game_main(void *arg) {
         apply_poll();
         if (__atomic_load_n(&want_restart, __ATOMIC_RELAXED) && !quitting()) do_restart();
 
-        double elapsed = loop0 - last;
-        last = loop0;
+        if (last_pass > loop0) {             /* a manual batch changed the rate after the wait */
+            loop0 = last_pass;
+            by_display = 0;
+        }
+        double T = tick_hz > 0 ? frame_ms : 0;
+        double G = T;                       /* the period one pass should take */
+        if (by_display && (G <= 0 || display_ms < G)) G = display_ms;
+        double elapsed = loop0 - last_pass;
+        last_pass = loop0;
         if (!paused && T > 0) {
             if (woken) grid = loop0;
             else stat_add(&st_interval, elapsed, G * 1.5);
@@ -3194,6 +3212,7 @@ static void *game_main(void *arg) {
             /* A manual step has no next tick or doze to collect a late copy. */
             floor_retry_picture();
         }
+        int changed = due > 0 && window_rate >= 0 && update_rate();
         if (due > 0 && !paused && cb_waiting() && wake_ready()) {
             if (o->ticks && tick_no >= o->ticks) break;
             woken_by = doze();
@@ -3203,7 +3222,10 @@ static void *game_main(void *arg) {
         if (due > 0) sleeps_between(0);
 
         double n = now_ms();
-        if (by_display) { grid = n; continue; }
+        if (changed) {
+            if (display_ms > 0 && n >= timer_until) continue;
+            G = tick_hz > 0 ? frame_ms : 0;
+        } else if (by_display) { grid = n; continue; }
         if (paused) G = 2.0;                /* stay responsive to commands */
         if (G <= 0) continue;
         grid += G;

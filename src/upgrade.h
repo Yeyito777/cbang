@@ -149,6 +149,12 @@ static int extra_transfer(Stream *s) {
         for (int i = 0; i < desk_arg_count(); i++) { put_text(&b, "arg"); put_text(&b, desk_arg(i)); }
         /* A paused program may be quit before its next call to closing(). */
         if (asks_closing) { put_text(&b, "closing"); put_text(&b, "1"); }
+        /* upgrade-info carries the current rate. Following a different
+         * display needs the request and the original --fps fallback too. */
+        if (window_rate >= 0) {
+            put_text(&b, "window-rate");
+            put_text(&b, xfmt_tmp("%d/%d", window_rate, run_opts->fps));
+        }
         if (floor_title()) { put_text(&b, "title"); put_text(&b, floor_title()); }
         if (floor_asked(0)) { put_text(&b, "class"); put_text(&b, floor_asked(0)); }
         if (floor_asked(1)) { put_text(&b, "window"); put_text(&b, floor_asked(1)); }
@@ -183,7 +189,14 @@ static int extra_transfer(Stream *s) {
             argv = more;
             argv[argc++] = (char *)a;
         } else if (!strcmp(kind, "closing")) asks_closing = 1;
-        else if (!strcmp(kind, "title")) title = a;
+        else if (!strcmp(kind, "window-rate")) {
+            int rate;
+            long long fallback;
+            if (run_opts->headless || sscanf(a, "%4d/%10lld", &rate, &fallback) != 2 ||
+                !valid_window_rate(rate) || fallback < 0 || fallback > INT_MAX) return -1;
+            window_rate = rate;
+            run_opts->fps = (int)fallback;
+        } else if (!strcmp(kind, "title")) title = a;
         else if (!strcmp(kind, "class")) floor_ask_again(0, a);
         else if (!strcmp(kind, "window")) floor_ask_again(1, a);
         else if (!strcmp(kind, "sound")) floor_ask_again(2, a);
