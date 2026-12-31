@@ -68,6 +68,7 @@ typedef struct Func Func;
 typedef struct Var Var;
 typedef struct Program Program;
 typedef struct Module Module;
+typedef struct Instance Instance;
 
 enum { TY_VOID, TY_INT, TY_FLOAT, TY_BOOL, TY_ERR, TY_ENUM, TY_STRUCT, TY_HANDLE, TY_ARRAY,
        TY_STR, TY_NULL, TY_NAMED, TY_BAD, TY_BYTE, TY_SLICE, TY_VECTOR, TY_LONG, TY_DOUBLE, TY_PTR,
@@ -111,6 +112,7 @@ struct Field {
 
 struct StructDecl {
     const char *name;
+    Instance *instance;
     Field **fields;
     int nfields;
     Loc loc;
@@ -294,6 +296,7 @@ struct Stmt {
 
 struct Func {
     Module *module;
+    Instance *instance;
     Func *contract;         /* registry method implemented by this function */
     const char *name;
     Type *ret;
@@ -364,11 +367,12 @@ struct Module {
 typedef struct { Module *scope; Expr *expr; } ModuleRef;
 typedef struct { Module *scope; const char **name; Loc loc; } TypeRef;     /* where a type is named */
 
-typedef struct {
+struct Instance {
     const char *generic, *name;
     Loc loc;
     Type **args; int nargs;
-} Instance;
+};
+void diag_instance(const Instance *in, int before);
 typedef struct {
     Loc loc;
     const char *owner;       /* new struct name, NULL for a struct rename */

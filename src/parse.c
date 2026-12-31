@@ -8,6 +8,7 @@ static int panic_stop;
 static Module *scope;
 
 static int type_param(Token *t);
+static int unbound_param(Type *ty);
 static void bind_type(Type *ty);
 static const char *pool_type(const char *name, Loc loc);
 static void bind_call(Expr *e);
@@ -115,7 +116,7 @@ static Type *pointer_to(Type *elem, Loc loc) {
 
 /* `const T*`: what is pointed to, the last * aside, is only read */
 static int make_readonly(Type *ty) {
-    if (ty->kind != TY_PTR) return 0;
+    if (ty->kind != TY_PTR) return unbound_param(ty);
     while (ty->elem->kind == TY_PTR) ty = ty->elem;
     ty->readonly = 1;
     return 1;
@@ -301,7 +302,7 @@ static Expr *parse_primary(void) {
         return e;
     case T_IDENT:
         advance();
-        if (!strcmp(t->text, "sizeof") && at("(") && (is_type_kw(peekn(1)) || (peekn(1)->kind == T_IDENT && (is_tok(peekn(2), ")") || is_tok(peekn(2), "::") || is_tok(peekn(2), "@") || is_tok(peekn(2), "*"))))) {
+        if (!strcmp(t->text, "sizeof") && at("(") && (is_type_kw(peekn(1)) || is_tok(peekn(1), "const") || (peekn(1)->kind == T_IDENT && (is_tok(peekn(2), ")") || is_tok(peekn(2), "::") || is_tok(peekn(2), "@") || is_tok(peekn(2), "*"))))) {
             advance();
             e = new_expr(EX_SIZEOF, t->loc);
             e->cast_to = parse_type();
@@ -320,7 +321,12 @@ static Expr *parse_primary(void) {
             }
             expect(")");
             bind_call(e);
-            if (!strcmp(e->name, "count") && e->nargs == 1 && e->args[0]->kind == EX_IDENT) remember_type(&e->args[0]->name, e->args[0]->loc);
+            if (!strcmp(e->name, "count") && e->nargs == 1 && e->args[0]->kind == EX_IDENT) {
+                /* Resolve the argument with its call: a module may still
+                 * declare a function called count later in the file. */
+                if (prog->nrefs && prog->refs[prog->nrefs - 1].expr == e->args[0]) prog->nrefs--;
+                if (!scope) remember_type(&e->args[0]->name, e->args[0]->loc);
+            }
         }
         remember_use(e);
         return e;
@@ -396,6 +402,7 @@ static int wide_cast(Token *name, Token *arg) {
 static int pointer_cast(void) {
     if (!at("(")) return 0;
     int k = is_tok(peekn(1), "const") ? 2 : 1;
+    if (k == 2 && type_param(peekn(k)) && is_tok(peekn(k + 1), ")")) return 1;  /* (const P) */
     if (peekn(k)->kind != T_IDENT && !is_type_kw(peekn(k))) return 0;
     k += member_name_at(k);
     if (is_tok(peekn(k), "@")) k++;
@@ -411,7 +418,7 @@ static Expr *parse_unary(void) {
         Expr *e = new_expr(EX_CAST, t->loc);
         e->cast_to = parse_type();
         expect(")");
-        e->a = parse_unary();
+        if (!panic_stop) e->a = parse_unary();
         return e;
     }
     if (at("&") || at("*")) {
@@ -991,7 +998,11 @@ static void parse_toplevel(void) {
         prog->uses_unsafe = 1;
         return;
     }
-    if (scope && (at("migrate") || (scope->is_registry && (at("struct") || at("enum") || at("error") || at("const") || at("depth"))))) {
+    /* A leading const can belong to a pointer return type, including
+     * one in a registry and one supplied as a generic argument. */
+    int named = 1 + member_name_at(1);
+    int const_pointer = at("const") && (type_param(peekn(1)) || is_tok(peekn(named + is_tok(peekn(named), "@")), "*"));
+    if (scope && (at("migrate") || (scope->is_registry && (at("struct") || at("enum") || at("error") || (at("const") && !const_pointer) || at("depth"))))) {
         diag(t->loc, scope->is_registry ? "a registry contains function signatures" :
              "`migrate` stands outside of modules: `migrate %s::T(...)`", scope->name);
         panic_stop = 1;
@@ -1016,7 +1027,6 @@ static void parse_toplevel(void) {
         expect(";");
         return;
     }
-    int named = 1 + member_name_at(1), const_pointer = at("const") && is_tok(peekn(named + is_tok(peekn(named), "@")), "*");    /* a global `const T* p` */
     if (!const_pointer && accept("const")) {
         ConstDecl *cd = xalloc(sizeof *cd);
         cd->type = parse_type();
@@ -1096,7 +1106,7 @@ static void parse_toplevel(void) {
     }
     if (is_main && !is_export) diag(t->loc, "`main` belongs to `export`: a function that C calls on the program's own thread only");
     if (is_export && is_extern) { diag(t->loc, "a function is C's (`extern`) or for C (`export`), not both"); is_export = 0; }
-    if (!is_type_kw(peek()) && peek()->kind != T_IDENT && !((is_unsafe || is_export || const_pointer) && at("const"))) {
+    if (!is_type_kw(peek()) && peek()->kind != T_IDENT && !at("const")) {
         diag(t->loc, "expected a declaration but found '%s'", t->text);
         panic_stop = 1;
         return;
@@ -1133,7 +1143,12 @@ static void parse_toplevel(void) {
                 int is_const = accept("const");
                 Type *pt = parse_type();
                 /* `const T* const[] name`: a view that is only read, of pointers to what is only read */
-                if (at("const") && is_tok(peekn(1), "[") && pt->kind == TY_PTR) {
+                if (at("const") && is_tok(peekn(1), "[")) {
+                    if (pt->kind != TY_PTR && !unbound_param(pt)) {
+                        diag(peek()->loc, "only pointers take 'const' here. For a read-only view write `const %s[] name`", type_str(pt));
+                        panic_stop = 1;
+                        return;
+                    }
                     advance();
                     if (is_const) make_readonly(pt);
                     is_const = 1;

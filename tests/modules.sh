@@ -89,6 +89,39 @@ void init() {}
 void tick() { parallel { try R::f(0); try R::f(1); } }
 EOF
 
+# count(T) takes a type, even beside a value of that name. A module's
+# own count function still takes a value, including a forward reference.
+reject "'A::Item' is private to module A" <<'EOF'
+module A { struct Item { int x; } pub int Item; }
+void init() { print(count(A::Item)); }
+void tick() {}
+EOF
+cat > "$main" <<'EOF'
+struct Item { int x; }
+module A { pub struct Part { int x; } int Part; }
+module B {
+    int Item;
+    pub int total() { return count(Item) + count(A::Part); }
+}
+int amount;
+module C {
+    struct amount { int x; }
+    pub int total() { return try count(amount); }
+    int count(int n) { return n + 10; }
+}
+generic(T) int total() { return count(T); }
+instantiate total(A::Part) as parts;
+void init() {
+    Item@ x = try new Item;
+    A::Part@ y = try new A::Part;
+    amount = 4;
+    print(count(A::Part), try B::total(), try C::total(), try parts());
+}
+void tick() {}
+EOF
+"$CB" "$D" --headless --ticks 1 >"$D/log" 2>"$D/err" || { cat "$D/err"; exit 1; }
+echo '1 2 14 1' | diff -u - "$D/log"
+
 # Compatible root names, colliding members, file order, mutable views,
 # read-only views, stable sort, catches, recursion limits and empty registry.
 cat > "$main" <<'EOF'

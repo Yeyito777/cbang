@@ -235,6 +235,12 @@ int header = try sum(packet[0:20]);
 try parse(packet[20:]);
 ```
 
+When `?:` or `catch` chooses between a view and an array or another view
+of the same element type, the result is a view. If either side is read-only,
+the result is read-only too. For example, `print(packet[:4] catch "short");`
+works with a writable buffer. The same rule for read-only access applies
+when choosing between two pointers to the same type.
+
 Text is an array of `byte`. A string literal is a `const byte[]`, and a
 character literal such as `'a'` is an `int`. In both, `\n`, `\r`, `\t`, `\f`, `\e` (escape, 27), `\0`,
 `\\`, `\"` and `\'` stand for those characters, and `\x` with two hex digits for any byte (`\x7f`):

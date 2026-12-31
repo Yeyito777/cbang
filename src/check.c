@@ -669,11 +669,13 @@ static int const_ident(Expr *e, CV *out, int quiet) {
         out->f = cd->f;
         return 1;
     }
-    if (find_var(e->name)) return 0;
+    /* As in cx, a global wins over an enum member, Error or built-in.
+     * Never prove an index or a divisor using the hidden constant. */
+    if ((F && find_var(e->name)) || (P->state && find_field(P->state, e->name))) return 0;
     if (find_enum_member(e->name, &ed, &v)) { out->kind = TY_ENUM; out->ed = ed; out->i = v; return 1; }
     if (find_error(e->name, &v)) { out->kind = TY_ERR; out->i = v; return 1; }
     if (find_builtin_const(e->name, &v)) { out->kind = TY_INT; out->i = v; return 1; }
-    CName *n = P->state && find_field(P->state, e->name) ? NULL : cinc_name(P, e->loc, e->name);
+    CName *n = cinc_name(P, e->loc, e->name);
     if (n && (n->kind == CN_INT || n->kind == CN_REAL)) { out->kind = n->type->kind; out->i = n->i; out->f = n->f; return 1; }
     return 0;
 }
@@ -1183,6 +1185,33 @@ static Type *common_number(Expr **a, Expr **b) {
     coerce(a, t);
     coerce(b, t);
     return t;
+}
+
+/* Neither arm of ?: or catch may discard the other's const. This
+ * concerns only the outer pointer or view, never its element type. */
+static Type *common_access(Expr **a, Expr **b) {
+    Type *x = (*a)->type, *y = (*b)->type;
+    if (x->kind == TY_PTR && y->kind == TY_PTR && type_eq(x->elem, y->elem)) {
+        Type *t = x->readonly ? x : y;
+        coerce(a, t);
+        coerce(b, t);
+        return t;
+    }
+    if (x->kind != TY_SLICE && y->kind != TY_SLICE) return NULL;
+    if ((x->kind != TY_SLICE && x->kind != TY_ARRAY) ||
+        (y->kind != TY_SLICE && y->kind != TY_ARRAY) ||
+        x->one || y->one || !type_eq(x->elem, y->elem)) return NULL;
+
+    Type *view = x->kind == TY_SLICE ? x : y;
+    if (x->kind == TY_SLICE && y->kind == TY_SLICE) return x->readonly ? x : y;
+    Expr **array = x->kind == TY_ARRAY ? a : b;
+    if (!view->readonly && !is_lvalue(*array, 0)) {
+        Type *ro = xalloc(sizeof *ro);
+        *ro = *view;
+        ro->readonly = 1;
+        view = ro;
+    }
+    return coerce_view(array, view, 1) ? view : NULL;
 }
 
 static int nonzero(Expr *e) {
@@ -2156,6 +2185,8 @@ static Type *cx(Expr *e, int cov) {
         Type *tb = cx(e->b, cov);
         t = ta;
         if (ta->kind == TY_BAD || tb->kind == TY_BAD) break;
+        Type *access = common_access(&e->a, &e->b);
+        if (access) { t = access; break; }
         if (ta->kind == TY_VECTOR || ta->kind == TY_ARRAY) { diag(e->loc, "a whole array cannot be used as a value"); break; }
         if (ta->kind == TY_VOID) { diag(e->loc, "this has no value, so 'catch' needs a { block } instead of a fallback value"); break; }
         if (ta->kind == TY_NULL && (tb->kind == TY_HANDLE || tb->kind == TY_PTR || tb->kind == TY_CFUNC)) { type_null(e->a, tb); t = tb; break; }
@@ -2173,6 +2204,8 @@ static Type *cx(Expr *e, int cov) {
         if (tc->kind != TY_BOOL && tc->kind != TY_BAD) diag(e->a->loc, "a condition must be bool, not %s", type_str(tc));
         t = ta;
         if (ta->kind == TY_BAD || tb->kind == TY_BAD) break;
+        Type *access = common_access(&e->b, &e->c);
+        if (access) { t = access; break; }
         if (ta->kind == TY_VECTOR) { diag(e->loc, "a whole array cannot be used as a value"); break; }
         if (ta->kind == TY_NULL && (tb->kind == TY_HANDLE || tb->kind == TY_PTR || tb->kind == TY_CFUNC)) { type_null(e->b, tb); t = tb; break; }
         if (!type_eq(ta, tb) && (small(ta->kind) || small(tb->kind))) { ta = promote(&e->b); tb = promote(&e->c); t = ta; }     /* a byte beside an int is one */
@@ -2796,6 +2829,15 @@ static void declare_types(Program *p) {
     idx_reset();
     for (int i = 0; i < p->nstructs; i++) p->structs[i]->index = i;
     for (int i = 0; i < p->nenums; i++) p->enums[i]->index = i;
+    /* Make global names visible to constant folding even in earlier declarations. */
+    StructDecl *st = xalloc(sizeof *st);
+    st->name = "state";
+    st->is_old = p->is_old;
+    st->fields = p->globals;
+    st->nfields = p->nglobals;
+    st->index = p->nstructs;
+    p->state = st;
+
     /* A stable code derived from the name, so stored Errors survive swaps; constant tables and defaults hold them. */
     for (int i = 0; i < p->nerrors; i++)
         p->errors[i]->code = CB_E_USER + (int)(fnv1a(p->errors[i]->name, strlen(p->errors[i]->name), FNV_SEED) % 2000000000u);
@@ -2808,6 +2850,7 @@ static void declare_types(Program *p) {
 
     for (int i = 0; i < p->nstructs; i++) {
         StructDecl *sd = p->structs[i];
+        int before = cb_nerrors;
         for (int k = 0; k < sd->nfields; k++) {
             Field *f = sd->fields[k];
             for (int j = 0; j < k; j++)
@@ -2816,15 +2859,8 @@ static void declare_types(Program *p) {
             p->pointers |= holds_pointer(f->type);
             not_c(f);
         }
+        diag_instance(sd->instance, before);
     }
-    /* globals become the fields of one struct named 'state' */
-    StructDecl *st = xalloc(sizeof *st);
-    st->name = "state";
-    st->is_old = p->is_old;
-    st->fields = p->globals;
-    st->nfields = p->nglobals;
-    st->index = p->nstructs;
-    p->state = NULL;    /* not visible as a type name while resolving */
     for (int k = 0; k < st->nfields; k++) {
         Field *f = st->fields[k];
         /* Globals are sorted by name. Only the adjacent run can match. */
@@ -2834,7 +2870,6 @@ static void declare_types(Program *p) {
         p->pointers |= holds_pointer(f->type);
         not_c(f);
     }
-    p->state = st;
     if (p->pointers) p->uses_unsafe = 1;
     if (p->is_old && p->pointers) {
         st->laid = 1;
@@ -2877,8 +2912,12 @@ static void declare_types(Program *p) {
     if (p->nstructs + p->nstorage > INT16_MAX || p->nenums > INT16_MAX)
         diag((Loc){ 0 }, "too many types for the schema");
     if (cb_nerrors) return;
-    for (int i = 0; i < p->nstructs; i++)
-        for (int k = 0; k < p->structs[i]->nfields; k++) check_default(p->structs[i]->fields[k], p->structs[i]->name);
+    for (int i = 0; i < p->nstructs; i++) {
+        StructDecl *sd = p->structs[i];
+        int before = cb_nerrors;
+        for (int k = 0; k < sd->nfields; k++) check_default(sd->fields[k], sd->name);
+        diag_instance(sd->instance, before);
+    }
     for (int k = 0; k < st->nfields; k++) check_default(st->fields[k], "state");
     for (int i = 0; i < p->nconsts; i++)
         if (p->consts[i]->table) check_table(p, p->consts[i]);
@@ -3116,6 +3155,7 @@ void cb_check(Program *p, const char *entry_file) {
     /* signatures first, so calls can be checked in any order */
     for (int i = 0; i < p->nfuncs; i++) {
         Func *f = p->funcs[i];
+        int before = cb_nerrors;
         f->index = i;
         const Func *other = find_func(f->name);
         if (other != f && f->is_extern != other->is_extern && (f->is_export || other->is_export)) diag(f->is_extern ? f->loc : other->loc, "%s is written in C! now, in %s: take this extern away, it is called like any function", f->name, short_path(f->is_extern ? other->loc.file : f->loc.file));
@@ -3141,6 +3181,7 @@ void cb_check(Program *p, const char *entry_file) {
                 else f->depth_limit = (int)cv.i;
             }
         }
+        diag_instance(f->instance, before);
     }
     if (cb_nerrors) return;
     check_externs(p);
@@ -3191,7 +3232,12 @@ void cb_check(Program *p, const char *entry_file) {
     }
     if (cb_nerrors) return;
 
-    for (int i = 0; i < p->nfuncs; i++) check_func(p->funcs[i]);
+    for (int i = 0; i < p->nfuncs; i++) {
+        Func *f = p->funcs[i];
+        int before = cb_nerrors;
+        check_func(f);
+        diag_instance(f->instance, before);
+    }
     for (int i = 0; i < p->nmigrates; i++) {
         Func *f = p->migrates[i];
         if (!f->mig_sd) continue;

@@ -124,6 +124,63 @@ instantiate store(const int*) as put;
 void init() {} void tick() {}
 GAME
 
+# A type parameter may itself stand for a pointer. Decide whether const
+# is meaningful when the argument is known, without changing other uses.
+cat >"$main" <<'GAME'
+generic(P) const P borrow(const P x) {
+    const P result = x;
+    return result;
+}
+generic(P) unsafe P first(P const[] xs) { return xs[0]; }
+generic(P) unsafe void change(P x) {
+    const P held = (const P)x;
+    *x = *held + sizeof(const P);
+}
+instantiate borrow(int*) as borrow_int;
+instantiate first(int*) as first_int;
+instantiate change(int*) as change_int;
+registry Reader { const int* read(); }
+module Source : Reader { const int* read() { return null; } }
+inline const int* as_const(int* p) { return p; }
+depth(3) const int* again(int* p) { return try as_const(p); }
+void init() {
+    int n = 3;
+    unsafe {
+        int* a[1];
+        a[0] = &n;
+        change_int(first_int(a));
+        const int* held = try borrow_int(a[0]);
+        print(*held == 3 + sizeof(const int*), held == try again(&n), try Reader::read(0) == null);
+    }
+}
+void tick() {}
+GAME
+got=$("$CB" "$d" --headless --quiet --allow unsafe --ticks 1)
+[ "$got" = "true true true" ] || { echo "generic pointers: $got"; exit 1; }
+reject "this pointer is const" <<'GAME'
+generic(P) unsafe void store(const P x) { *x = 2; }
+instantiate store(int*) as put_int;
+void init() {} void tick() {}
+GAME
+reject "this view is const" <<'GAME'
+generic(P) unsafe void store(P const[] xs) { xs[0] = null; }
+instantiate store(int*) as put_int;
+void init() {} void tick() {}
+GAME
+reject "a value parameter is already a copy" <<'GAME'
+generic(P) void take(const P x) {}
+instantiate take(int) as take_int;
+void init() {} void tick() {}
+GAME
+
+reject "only pointers take 'const' here" <<'GAME'
+generic(P) void scan(P const[] xs) {}
+instantiate scan(int) as scan_int;
+void init() {} void tick() {}
+GAME
+require "$out" "instantiated 'scan' as 'scan_int' here"
+[ "$(printf '%s\n' "$out" | grep -c 'error:')" -eq 1 ]
+
 # Two leading identifiers can start a function with a named return type.
 cat >"$main" <<'GAME'
 generic(T) unsafe T identity(T x) { return x; }
@@ -156,6 +213,35 @@ reject "cannot cast int to M::S" <<'GAME'
 module M { pub struct S { int v; } }
 generic(T) T bad(int n) { return (T)n; }
 instantiate bad(M::S) as f;
+void init() {} void tick() {}
+GAME
+
+# One template location, several independent checks. Only the bad
+# specializations should be named, and each note points to its own file.
+cat >"$src" <<'GAME'
+generic(T) T ratio(T a, T b) { return a / b; }
+GAME
+reject "integer division can fail" <<'GAME'
+instantiate ratio(float) as ok;
+instantiate ratio(int) as ints;
+instantiate ratio(uint) as unsigneds;
+void init() {} void tick() {}
+GAME
+require "$out" "templates.cbang:1:"
+require "$out" "main.cbang:2:27: note: instantiated 'ratio' as 'ints' here"
+require "$out" "main.cbang:3:28: note: instantiated 'ratio' as 'unsigneds' here"
+[ "$(printf '%s\n' "$out" | grep -c 'note:')" -eq 2 ]
+rm "$src"
+reject "instantiated 'Link' as 'Bad' here" <<'GAME'
+enum Choice { A, B }
+generic(T) struct Link { T@ next; }
+instantiate Link(Choice) as Bad;
+void init() {} void tick() {}
+GAME
+reject "instantiated 'read' as 'bad_read' here" <<'GAME'
+enum Choice { A, B }
+generic(T) void read(T@ item) {}
+instantiate read(Choice) as bad_read;
 void init() {} void tick() {}
 GAME
 

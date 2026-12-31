@@ -235,10 +235,20 @@ void diag_reset(void) {
     if (cb_diag.p) cb_diag.p[0] = 0;
 }
 
+enum { MAX_ERRORS = 40 };
+
+/* Point from the template's error back to the declaration that caused it,
+ * once per failed specialization, without counting a second error. */
+void diag_instance(const Instance *in, int before) {
+    if (!in || cb_nerrors == before || cb_nerrors >= MAX_ERRORS) return;
+    buf_printf(&cb_diag, "%s:%d:%d: note: instantiated '%s' as '%s' here\n",
+               in->loc.file, in->loc.line, in->loc.col, in->generic, in->name);
+}
+
 void diag(Loc loc, const char *fmt, ...) {
     cb_nerrors++;
-    if (cb_nerrors > 40) return;
-    if (cb_nerrors == 40) { buf_puts(&cb_diag, "too many errors, stopping here\n"); return; }
+    if (cb_nerrors > MAX_ERRORS) return;
+    if (cb_nerrors == MAX_ERRORS) { buf_puts(&cb_diag, "too many errors, stopping here\n"); return; }
     va_list ap;
     va_start(ap, fmt);
     char msg[1024];

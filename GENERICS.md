@@ -39,6 +39,9 @@ void tick() {}
   Use an already named specialization to build another. Write array lengths
   and view brackets in the declaration, as in `T data[4]` or `const T[] xs`.
   A view still exists only during a call. `void` cannot be a type argument.
+  With `int*` as the argument for `P`, `const P p` means `const int* p`,
+  and `P const[] xs` is a read-only view of pointers. These declarations
+  require a pointer when the template is specialized.
 - A type parameter can stand wherever a type is required, including `new T`,
   `count(T)`, `for (T@ item in T)` and a cast `(T)x`. The concrete type
   must support the operation. Field names stay literal. Inside a generic
