@@ -271,7 +271,10 @@ cat > "$main" <<'X'
 int reward;
 int factor = 3;
 void init() {}
-void tick() { reward = try abs(-8) * factor; }
+void tick() {
+    if (asset_version("maps/level.txt") == 0) { fail NotFound; }
+    reward = try abs(-8) * factor;
+}
 X
 cat > "$mig" <<'X'
 const int factor = 100;
@@ -283,6 +286,16 @@ test ! -f "$mig"
 has "$("$CB" dump "$d")" 'reward = 105'
 "$CB" step "$d" 1 >/dev/null
 has "$("$CB" dump "$d")" 'reward = 24'
+# Fixing an asset without changing the code starts a new error report.
+mv "$d/maps/level.txt" "$d/level.txt"
+has "$("$CB" apply "$d" --quick)" 'assets updated'
+"$CB" step "$d" 1 >/dev/null
+has "$("$CB" errors "$d")" 'NotFound'
+mv "$d/level.txt" "$d/maps/level.txt"
+out=$("$CB" apply "$d")
+case $out in *NotFound*) echo "$out" >&2; exit 1 ;; esac
+"$CB" step "$d" 1 >/dev/null
+has "$("$CB" errors "$d")" 'no uncaught Errors'
 # A subsequent edit may arrive while the C compiler is still working.
 # Only the file whose contents actually ran may be consumed.
 echo '// convert reward again' >> "$main"

@@ -294,6 +294,16 @@ static const char *err_name(const CbModule *m, int code) {
 
 /* They can come from any thread (h_export_error). */
 static pthread_mutex_t errlog_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Every successful swap starts a new report, including an asset-only
+ * fix. Change the module used for Error names under the same lock. */
+static void begin_error_report(const Lib *next) {
+    pthread_mutex_lock(&errlog_lock);
+    if (next) cur = *next;
+    nerrlog = 0;
+    err_total = 0;
+    pthread_mutex_unlock(&errlog_lock);
+}
+
 static void log_error(CbCtx *c, int code, const char *where) {
     err_total++;
     const char *fn = c->err_fn ? c->err_fn : "?";
@@ -2261,11 +2271,7 @@ static void swap_finish(Lib nl, double load_ms, Buf *reply) {
     cfiles_carry(&nl, nl.m, ctx.state, 0);
     cfiles_swap(&nl);
     retire_module(cur.dl);
-    pthread_mutex_lock(&errlog_lock);
-    cur = nl;
-    nerrlog = 0;
-    err_total = 0;
-    pthread_mutex_unlock(&errlog_lock);
+    begin_error_report(&nl);
     SwapRec *r = &swaps[nswaps++ % 8];
     r->tick = tick_no;
     r->load_ms = load_ms;
@@ -2311,7 +2317,10 @@ static void swap_poll(int wait) {
             assets = pend.man;
             pend.man = NULL;
             if (pend.has_lib) { reply.p[--reply.n] = 0; buf_puts(&reply, "; assets updated\n"); }
-            else buf_printf(&reply, "ok: assets updated at tick %ld, code and memory untouched\n", tick_no);
+            else {
+                begin_error_report(NULL);
+                buf_printf(&reply, "ok: assets updated at tick %ld, code and memory untouched\n", tick_no);
+            }
         }
         cb_manifest_free(pend.man);
     }
