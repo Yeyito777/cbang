@@ -61,7 +61,7 @@ int schedule_batch(int cost, int held, int limit) {
     int left = schedule_due - tick_us();
     int minimum = !schedule_busy && held <= 0 ? 1 : 0;
     if (held < 0) { held = 0; }
-    if (left < held) { return minimum; }
+    if (left <= held) { return minimum; }
     if (cost <= 0) { return limit; }
     int room = try (left - held) / cost;
     if (room < minimum) { return minimum; }
@@ -107,9 +107,9 @@ ScheduleCost schedule_measure(ScheduleCost cost, ScheduleCost mark, int units) {
 int schedule_capacity(ScheduleCost cost, int limit) {
     int n = try schedule_batch(cost.us, 0, limit);
     if (n == 0) { return 0; }
-    if (cost.work <= 0) { return 1; }   // measure the first unit
     int left = budget_left() - schedule_reserve;
     if (left <= 0) { return 0; }
+    if (cost.work <= 0) { return 1; }   // measure the first unit
     // Reserve headroom for uneven distribution and expensive inputs.
     int room = try (left - left / 4) / cost.work;
     if (room == 0 && !schedule_busy && budget_left() >= cost.work) { return 1; }
