@@ -2134,7 +2134,7 @@ struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 X
 cat > "$d/changeable/main.cbang" <<'X'
 int ready; int refused; int frames;
-int pFlat; int pFlatDepth; int tri; int pSky; int bSky; int sky; int quads; int pShow; int bShow; int soft; int softDepth; int ground; int pBias;
+int pFlat; int pFlatDepth; int tri; int pSky; int bSky; int sky; int quads; int pShow; int bShow; int soft; int softDepth; int thin; int ground; int pBias;
 byte msg[400]; byte src[3000];
 
 int shader(const byte[] name) {
@@ -2180,6 +2180,7 @@ void setup() {
     pShow = try gpu_pipeline_with(try shader("show.wgsl"), oUv);
     int rShow[] = { soft };
     bShow = try gpu_bind(pShow, rShow);
+    thin = try gpu_texture_array(256, 1, 4, GPU_MIPS);
     ground = try gpu_texture_with(8, 8, GPU_RGBA8, GPU_ANISOTROPIC + GPU_MIPS + GPU_REPEAT);
     ready = 1;
 }
@@ -2199,7 +2200,7 @@ void misuse() {
 }
 
 void draw() {
-    if (frames == 3) { try gpu_antialias(true); }
+    if (frames == 3) { try gpu_free(thin); try gpu_antialias(true); }
     try gpu_begin_depth(soft, softDepth, 0xFF000000);
     try gpu_draw(pFlatDepth, 0, tri, 0, 3);
     try gpu_end();
@@ -2233,8 +2234,12 @@ start "$d" && {
     "$CB" step "$d" 2 >/dev/null
     out=$("$CB" dump "$d")
     if echo "$out" | grep -q "ready = 1"; then
+        # 5 colour and 4 depth samples plus plain depth at 16x16, 228 bytes of buffers,
+        # 120 of cube and 340 of ground. The thin array adds 4 layers of 511 RGBA texels.
+        has "GPU budget counts all mip levels in a narrow array" "$("$CB" gpu "$d")" "objects, 18 KB"
         "$CB" shot "$d" "$d/hard.ppm" >/dev/null
         "$CB" step "$d" 4 >/dev/null
+        has "GPU budget releases the array and counts only four depth samples" "$("$CB" gpu "$d")" "objects, 10 KB"
         "$CB" shot "$d" "$d/soft.ppm" >/dev/null
         out=$("$CB" dump "$d")
         has "misuse of cube and antialiased textures is an Error" "$out" "refused = 7"

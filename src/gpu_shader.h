@@ -3,6 +3,25 @@
 #include <stdint.h>
 #include <stddef.h>
 #define CB_GPU_TOTAL_BYTES (INT64_C(3072) * 1024 * 1024)
+
+/* Charge the texels in each level. Each side halves independently down to
+ * one. Antialiasing adds a four-sample target at full size only. A depth
+ * target has no separate single-sample texture to resolve into. */
+static inline int64_t cb_gpu_texture_bytes(int w, int h, int bytes, int layers, int flags, int depth, int *mips) {
+    int64_t base = (int64_t)w * h, texels = base;
+    *mips = 1;
+    if ((flags & 4) && !depth) {
+        while (w > 1 || h > 1) {
+            if (w > 1) w /= 2;
+            if (h > 1) h /= 2;
+            texels += (int64_t)w * h;
+            (*mips)++;
+        }
+    }
+    if (flags & 8) texels = 4 * base + (depth ? 0 : texels);
+    return texels * bytes * layers;
+}
+
 /* Shared checked shader translation. Identifiers refer to group 0. */
 enum { CB_GPU_BINDINGS = 64 }; /* one bit per binding in the drivers */
 enum { CB_SPV = 1, CB_MSL = 2 };

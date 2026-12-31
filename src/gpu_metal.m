@@ -713,10 +713,8 @@ static int texture_make(CbCtx *c, int32_t w, int32_t h, int32_t format, int32_t 
     if (layers && (cube || smooth || format != F_RGBA8)) return fail(CB_E_BOUNDS, "an array texture is GPU_RGBA8, and neither a cube nor antialiased");
     if (cube && (w != h || format != F_RGBA8 || smooth)) return fail(CB_E_BOUNDS, "a cube texture is square, GPU_RGBA8 and not antialiased");
     if (smooth && (format == F_RGBA32F || format == F_R32F)) return fail(CB_E_BOUNDS, "32-bit float textures cannot be antialiased");
-    int mips = 1;
-    if ((flags & 4) && format != F_DEPTH)
-        for (int s = w > h ? w : h; s > 1; s >>= 1) mips++;
-    int64_t size = (int64_t)w * h * formats[format].bytes * (mips > 1 ? 4 : 3) / 3 * nl * (smooth ? 5 : 1);
+    int mips;
+    int64_t size = cb_gpu_texture_bytes(w, h, formats[format].bytes, nl, flags, format == F_DEPTH, &mips);
     if (total_bytes + size > CB_GPU_TOTAL_BYTES) return fail(CB_E_NOMEM, "GPU memory limit reached");
     c->budget -= size / 256 + 100;
     Res *r;
