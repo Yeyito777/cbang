@@ -84,6 +84,17 @@ reject 'has parts' 'int x[*]; int n(const int[] a) { return len(a); } int f() { 
 reject 'int, not float' 'int x[5]; int n(const int[] a) { return len(a); } int f() { return try n(x[1.0:2]); }'
 reject 'every job shares' 'int x[8]; void w(int[] a, int v) { fill(a, v); } void f() { parallel for (int i = 0; i < 4; i++) { try w(x[i:i + 1], i); } }'
 
+# Choosing a view preserves const in either order. A fallback literal
+# makes the result read-only even though the original buffer is writable.
+reject 'const view' 'void f(byte[] x) { fill(true ? x : "abc", 0); }'
+reject 'const view' 'void f(byte[] x) { fill(false ? "abc" : x, 0); }'
+reject 'const view' 'void f(byte[] x) { fill(x[:3] catch "abc", 0); }'
+reject 'const view' 'const byte T[] = "abc"; void f(byte[] x) { fill(true ? T : x, 0); }'
+reject 'both branches' 'void f(int[] x) { print(len(true ? x : "abc")); }'
+reject 'this pointer is const' 'unsafe void f(int* p, const int* q) { *(true ? p : q) = 1; }'
+reject 'both branches' 'unsafe void f(int** p, const int** q) { print((long)(true ? p : q)); }'
+reject 'every job shares' 'byte x[8]; byte y[8]; void f() { parallel for (int i = 0; i < 4; i++) { try fill(i == 0 ? x : y[:], 1); } }'
+
 cat >"$main" <<'CB'
 enum Kind { Gif, Png, Jpeg }
 struct Rgb { byte r; byte g; byte b = 7; }
@@ -147,6 +158,9 @@ void tick() {
     try set(cells[3:6], 100);
     print("written", try sum(cells), try inner(cells), try sum(GRID[0]), try sum(GRID[0][1:3]), try sum(WIDE[998:]));
     copy(h.text, "hello world");
+    try print("views", true ? h.text[:5] : "none", false ? "none" : h.text[:5], true ? h.text : "none");
+    print("fallback", h.text[:5] catch "none", h.text[:99] catch "none", NAMES[k] catch "none");
+    unsafe { byte* p = h.text; const byte* q = "x"; print("pointed", *(true ? p : q), *(true ? q : p)); }
     try print("text", h.text[6:], try length("abc"[1:]), try length(TEXT[1:3]), len(h.text[1:4]));
     print("copy", try copy(h.text[2:5], "XYZW"), h.text);
     try fill(h.text[0:2], '-');
@@ -182,6 +196,9 @@ module 9 5
 parts 45 5 3 17 0 0 45
 not parts -1 -2 -3 -4 -5
 written 333 324 10 5 77
+views hello hello hello world
+fallback hello none none
+pointed 104 120
 text world 2 2 3
 copy 3 heXYZ world
 fill --XYZ world

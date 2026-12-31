@@ -1187,6 +1187,33 @@ static Type *common_number(Expr **a, Expr **b) {
     return t;
 }
 
+/* Neither arm of ?: or catch may discard the other's const. This
+ * concerns only the outer pointer or view, never its element type. */
+static Type *common_access(Expr **a, Expr **b) {
+    Type *x = (*a)->type, *y = (*b)->type;
+    if (x->kind == TY_PTR && y->kind == TY_PTR && type_eq(x->elem, y->elem)) {
+        Type *t = x->readonly ? x : y;
+        coerce(a, t);
+        coerce(b, t);
+        return t;
+    }
+    if (x->kind != TY_SLICE && y->kind != TY_SLICE) return NULL;
+    if ((x->kind != TY_SLICE && x->kind != TY_ARRAY) ||
+        (y->kind != TY_SLICE && y->kind != TY_ARRAY) ||
+        x->one || y->one || !type_eq(x->elem, y->elem)) return NULL;
+
+    Type *view = x->kind == TY_SLICE ? x : y;
+    if (x->kind == TY_SLICE && y->kind == TY_SLICE) return x->readonly ? x : y;
+    Expr **array = x->kind == TY_ARRAY ? a : b;
+    if (!view->readonly && !is_lvalue(*array, 0)) {
+        Type *ro = xalloc(sizeof *ro);
+        *ro = *view;
+        ro->readonly = 1;
+        view = ro;
+    }
+    return coerce_view(array, view, 1) ? view : NULL;
+}
+
 static int nonzero(Expr *e) {
     CV cv;
     return const_eval(e, &cv, 1) && integral(cv.kind) && cv.i != 0;
@@ -2158,6 +2185,8 @@ static Type *cx(Expr *e, int cov) {
         Type *tb = cx(e->b, cov);
         t = ta;
         if (ta->kind == TY_BAD || tb->kind == TY_BAD) break;
+        Type *access = common_access(&e->a, &e->b);
+        if (access) { t = access; break; }
         if (ta->kind == TY_VECTOR || ta->kind == TY_ARRAY) { diag(e->loc, "a whole array cannot be used as a value"); break; }
         if (ta->kind == TY_VOID) { diag(e->loc, "this has no value, so 'catch' needs a { block } instead of a fallback value"); break; }
         if (ta->kind == TY_NULL && (tb->kind == TY_HANDLE || tb->kind == TY_PTR || tb->kind == TY_CFUNC)) { type_null(e->a, tb); t = tb; break; }
@@ -2175,6 +2204,8 @@ static Type *cx(Expr *e, int cov) {
         if (tc->kind != TY_BOOL && tc->kind != TY_BAD) diag(e->a->loc, "a condition must be bool, not %s", type_str(tc));
         t = ta;
         if (ta->kind == TY_BAD || tb->kind == TY_BAD) break;
+        Type *access = common_access(&e->b, &e->c);
+        if (access) { t = access; break; }
         if (ta->kind == TY_VECTOR) { diag(e->loc, "a whole array cannot be used as a value"); break; }
         if (ta->kind == TY_NULL && (tb->kind == TY_HANDLE || tb->kind == TY_PTR || tb->kind == TY_CFUNC)) { type_null(e->b, tb); t = tb; break; }
         if (!type_eq(ta, tb) && (small(ta->kind) || small(tb->kind))) { ta = promote(&e->b); tb = promote(&e->c); t = ta; }     /* a byte beside an int is one */
