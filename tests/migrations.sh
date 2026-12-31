@@ -10,7 +10,11 @@ echo 'level one' > "$d/maps/level.txt"
 ln -s ../parts "$d/changeable/parts"
 ln -s ../../maps "$d/changeable/assets/maps"
 cleanup() {
-    "$CB" quit "$d" >/dev/null 2>&1 || :
+    if [ -n "${second:-}" ]; then
+        "$CB" quit "$d@2" >/dev/null 2>&1 || :
+        wait "$second" || cat "$d/second" >&2
+    fi
+    "$CB" quit "$d@1" >/dev/null 2>&1 || :
     if [ -n "${pid:-}" ]; then wait "$pid" || cat "$d/log" >&2; fi
     rm -rf "$d"
 }
@@ -291,5 +295,25 @@ has "$out" 'migrate.cbang was left in place'
 echo '// apply second edit' >> "$main"
 has "$("$CB" apply "$d" --quick)" 'memory migrated'
 has "$("$CB" dump "$d")" 'reward = 50'
+test ! -f "$mig"
+# Applying a rename to one copy must leave it available for the rest.
+"$CB" "$d" --headless --paused --many >"$d/second" 2>&1 &
+second=$!
+i=0
+until "$CB" status "$d@2" >/dev/null 2>&1; do
+    i=$((i + 1))
+    if [ "$i" -ge 200 ] || ! kill -0 "$second" 2>/dev/null; then cat "$d/second" >&2; exit 1; fi
+    sleep 0.05
+done
+"$CB" step "$d@2" 1 >/dev/null
+has "$("$CB" dump "$d@2")" 'reward = 24'
+sed 's/reward/prize/g' "$main" > "$d/new"
+mv "$d/new" "$main"
+echo 'migrate state.reward to prize;' > "$mig"
+has "$("$CB" apply "$d@1" --quick)" 'memory migrated'
+has "$("$CB" dump "$d@1")" 'prize = 50'
+has "$("$CB" dump "$d@2")" 'reward = 24'
+has "$("$CB" apply "$d@2" --quick)" 'memory migrated'
+has "$("$CB" dump "$d@2")" 'prize = 24'
 test ! -f "$mig"
 echo 'checked migrations passed'

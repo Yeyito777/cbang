@@ -284,6 +284,19 @@ typedef struct {
     int built_as;                       /* the copy whose build it shares: one that ran the same version */
 } Running;
 
+/* DIR@N changes a single copy, but migrate.cbang belongs to them all.
+ * Keep it until the last copy reaches the new source. */
+static int other_copy_needs_migration(const char *dir, int number, const char *source) {
+    int numbers[CB_MAX_COPIES], n = cb_copies(dir, numbers, CB_MAX_COPIES);
+    for (int i = 0; i < n; i++) {
+        if (numbers[i] == number) continue;
+        char lib[17], code[17], schema[17], assets[17];
+        if (!running_version(xfmt("%s@%d", dir, numbers[i]), lib, code, schema, assets) ||
+            strcmp(code, source)) return 1;
+    }
+    return 0;
+}
+
 /* The editor may have saved the next migration while we were compiling.
  * Archive the conversion that ran, and leave any new work in place. */
 static void archive_migration(const char *dir, const char *path, const CompileResult *used) {
@@ -404,7 +417,7 @@ static int cmd_apply(const char *arg, int check_only, int quick) {
         return 0;
     }
     if (!swapped) return 1;
-    if (used && !failed) {
+    if (used && !failed && (!number || !other_copy_needs_migration(dir, number, used->source_hash))) {
         archive_migration(dir, migrate_path, used);
     } else if (used) {
         printf("note: migrate.cbang was left in place: not every copy has changed yet\n");

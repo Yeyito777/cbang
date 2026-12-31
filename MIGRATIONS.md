@@ -7,7 +7,10 @@ change it was written for. That can be one that leaves the layout as it is: a
 time that was in seconds and is now in milliseconds. A successful swap moves
 the file to `binary/migrations/`. If you edited it during the build, cbang
 archives the conversion that ran and leaves your new edit in place. A
-fresh start ignores it, and so does an apply that finds the source unchanged. A conversion cannot declare
+fresh start ignores it, and so does an apply that finds the source unchanged.
+With several copies, an apply to `DIR@N` leaves the migration in place while
+other copies still need the change. Apply it to the remaining copies before
+editing the source again. A conversion cannot declare
 globals, structs or enums. Its helper functions may live in the file.
 
 ## Renaming without losing data
