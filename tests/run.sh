@@ -52,6 +52,13 @@ start() { "$CB" "$1" --headless --paused >"$1/out.txt" 2>"$1/err.txt" &
     bad "could not start $1" "$(cat "$1/err.txt")"; return 1; }
 
 echo "== compile-time rules"
+d=$(mkprog window_rate)
+cat > "$d/changeable/main.cbang" <<'X'
+void init() { window_tick_rate(240); }
+void tick() { print("still", tick_rate()); window_tick_rate(0); }
+X
+out=$("$CB" "$d" --headless --fps 73 --ticks 2 2>&1)
+[ "$(echo "$out" | grep -c 'still 73')" = 2 ] && ok || bad "window rate leaves headless runs alone" "$out"
 
 accept "minimal program" <<'X'
 void init() { }

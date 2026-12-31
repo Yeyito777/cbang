@@ -51,6 +51,14 @@ static int test(const char *name, int advertised, double actual, int rate, int m
 
 int main(void) {
     int failed = 0;
+    double d = 16.683;
+    if (pace_window(0, 120, 0, &d) != 60 || d != 1000.0 / 60) failed++;
+    d = 6.944;
+    if (pace_window(0, 120, 60, &d) != 144 || d != 1000.0 / 144) failed++;
+    if (pace_window(73, 120, 60, &d) != 73 || !d) failed++;
+    if (pace_window(240, 120, 60, &d) != 240 || d) failed++;
+    if (pace_window(0, 120, 165, &d) != 165 || d) failed++;
+    if (pace_window(0, 120, 0, &d) != 120 || d) failed++;
     failed += test("60", 60, 60, 120, FIXED, 2);
     failed += test("120", 120, 120, 120, FIXED, 2);
     failed += test("144", 144, 144, 144, FIXED, 1);

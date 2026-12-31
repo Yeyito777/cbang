@@ -1346,6 +1346,11 @@ static int h_file_unlock(CbCtx *c) { return h_file_unlock_at(c, 0); }
 
 /* ticks per second this program is run at; 0 if it runs as fast as it can */
 static int tick_hz;
+static int window_rate = -1;            /* -1: original --fps pacing, 0: follow the display */
+static void h_window_tick_rate(CbCtx *c, int32_t hz) {
+    (void)c;
+    if (!floor_headless() && (hz == 0 || (hz >= 10 && hz <= 1000))) window_rate = hz;
+}
 static int32_t h_tick_rate(CbCtx *c) { (void)c; return tick_hz; }
 
 /* the program asks to end, as if its window were closed: the tick under way finishes, and no other begins */
@@ -3110,7 +3115,20 @@ static void *game_main(void *arg) {
         /* wait for the display's next refresh, if a display is pacing us */
         int by_display = woken_by;  /* how many refreshes the game is being told of now (one, unless it ran long) */
         woken_by = 0;
-        display_ms = o->headless ? 0 : floor_refresh_ms();
+        double signal_ms = o->headless ? 0 : floor_refresh_ms();
+        if (window_rate >= 0) {
+            int hz = pace_window(window_rate, o->fps, floor_mode_hz(), &signal_ms);
+            if (hz != tick_hz || (signal_ms > 0) != (display_ms > 0)) {
+                tick_hz = hz;
+                T = hz > 0 ? 1000.0 / hz : 0;
+                frame_ms = T > 0 ? T : 1000.0 / 60;
+                floor_tick_rate(hz);
+                pacing = (CbPacing){0};
+                grid = now_ms();
+                if (signal_ms > 0 && !display_ms) floor_skip_refreshes();
+            }
+        }
+        display_ms = signal_ms;
         if (display_ms > 0 && !woken && now_ms() >= timer_until) {
             by_display = floor_wait_vblank(display_ms + 4.0);
             if (by_display) misses = 0;
@@ -3271,6 +3289,7 @@ static void fill_host(void) {
     host.file_lock_at = h_file_lock_at;
     host.file_unlock_at = h_file_unlock_at;
     host.tick_rate = h_tick_rate;
+    host.window_tick_rate = h_window_tick_rate;
     host.source_write = h_source_write;
     host.source_read = h_source_read;
     host.source_size = h_source_size;

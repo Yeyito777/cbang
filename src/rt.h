@@ -393,6 +393,8 @@ typedef struct CbHost {
     int32_t (*gpu_preparing)(CbCtx *);
     /* floor level 40 */
     int (*file_save_later)(CbCtx *, CbSlice name, CbSlice src, int32_t n);
+    /* floor level 41 */
+    void (*window_tick_rate)(CbCtx *, int32_t hz);
 } CbHost;
 
 struct CbCtx {
