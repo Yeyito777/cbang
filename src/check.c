@@ -389,6 +389,7 @@ static const Builtin builtins[] = {
     { "file_lock_at", "bis", NULL, "file_lock_at", 1, 38 },
     { "file_unlock_at", "vi", NULL, "file_unlock_at", 1, 38 },
     { "gpu_preparing", "i", NULL, "gpu_preparing", 0, 39 },
+    { "window_tick_rate", "vi", NULL, "window_tick_rate", 0, 41 },
     { NULL, NULL, NULL }
 };
 

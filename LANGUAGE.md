@@ -628,7 +628,12 @@ itself.
 
 **Time**: `tick_rate()` is how many times a second `tick` is called (60
 unless the program was started with `--fps N`; a first-person game on a
-120 Hz display wants `--fps 120`). `time_ms()` is milliseconds since start; `tick_us()` is microseconds since
+120 Hz display wants `--fps 120`). A windowed program can call
+`window_tick_rate(hz)` to change the rate after the current batch of ticks.
+0 follows the window's display (falling back to the launch rate if unknown).
+10 through 1000 request a fixed rate, timed independently when above the
+display rate. Other values and calls without a window are ignored.
+`tick_rate()` always describes the current tick. `time_ms()` is milliseconds since start; `tick_us()` is microseconds since
 this tick was due to begin (the display's refresh it belongs to), for work
 that must fit in what is left of the tick: a tick that begins late, because
 the one before it ran long, finds that much of its time already gone (0 in a

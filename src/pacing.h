@@ -9,6 +9,17 @@ typedef struct {
     int tracking;
 } CbPacing;
 
+/* A live window rate uses the display signal up to the refresh rate and
+ * the timer above it. Use the nominal period for tick accounting, so that
+ * e.g. a 59.94 Hz display gets one 60 Hz tick on every refresh. */
+static inline int pace_window(int request, int fallback, int mode, double *display) {
+    int hz = *display > 0 ? (int)round(1000.0 / *display) : mode;
+    if (hz < 10 || hz > 1000) hz = 0;
+    int rate = request ? request : hz ? hz : fallback;
+    if (*display > 0) *display = hz && rate <= hz ? 1000.0 / hz : 0;
+    return rate;
+}
+
 static inline double pace_elapsed(CbPacing *p, double elapsed, double tick, double display, int refreshes) {
     double grid = refreshes && display ? fmin(tick, display) : tick;
     double k = floor(elapsed / grid + 0.5);

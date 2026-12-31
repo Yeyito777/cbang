@@ -58,6 +58,8 @@ typedef void (*ShotReply)(int fd, const char *path, int failed);
 #define SHOT_NO_PICTURE 2      /* why a screenshot failed: the GPU's picture did not come; any other: the file */
 void floor_shot(const char *path, int fd, ShotReply reply);
 double floor_refresh_ms(void);
+int floor_mode_hz(void);
+void floor_tick_rate(int hz);
 void floor_ticks_begin(int by_display);
 void floor_ticks_at(double ms);
 void floor_set_behind(int n);

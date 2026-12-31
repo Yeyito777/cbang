@@ -199,6 +199,8 @@ static int shown_boot;                  /* the window shows the boot picture: th
 static int no_boot;                     /* started hidden: the program shows the window itself, with a picture of its own */
 static int booting;                     /* the program has not drawn a frame since it started: the window keeps what it shows */
 static uint64_t booting_frames;         /* GPU frames finished before it started */
+static int mode_hz;                     /* even without a working vblank signal */
+int floor_mode_hz(void) { return __atomic_load_n(&mode_hz, __ATOMIC_RELAXED); }
 static uint32_t display_us;             /* refresh period of the display that paces us in microseconds, or 0 */
 static pthread_mutex_t stats_mu = PTHREAD_MUTEX_INITIALIZER;
 static double started_ms, window_at, boot_at, first_at;     /* start-up: the process began; the window opened; the boot picture, the first frame were shown */
@@ -428,6 +430,7 @@ static double au_sumsq;
 enum { AU_NONE, AU_OPEN, AU_ABSENT, AU_CLOSED };
 static int au_state;                    /* the sound device: not asked for yet; open; there is none; closed until there is something to play */
 static int au_hz = 60;                  /* ticks per second, for a queue that drains by the tick */
+void floor_tick_rate(int hz) { au_hz = hz > 0 ? hz : 60; }
 static int64_t au_clock;                /* atomic: how far a queue without a device has been drained, by the clock (ns) */
 
 static uint32_t au_left(void) { return __atomic_load_n(&au_w, __ATOMIC_SEQ_CST) - __atomic_load_n(&au_r, __ATOMIC_SEQ_CST); }
@@ -1637,7 +1640,7 @@ int floor_init(RunOpts *o, const char *title) {
     fbh = o->height;
     fbscale = o->scale;
     headless = o->headless;
-    au_hz = o->fps > 0 ? o->fps : 60;
+    floor_tick_rate(o->fps);
     const char *profile = getenv("CBANG_PROFILE_CLOCK");
     profile_clock = headless && profile && !strcmp(profile,"1");
     fb = calloc((size_t)fbw * (size_t)fbh, sizeof *fb);
@@ -2389,6 +2392,10 @@ void floor_link_rest(int on) {
 
 #ifdef CB_SDL
 static void update_display_period(void) {
+    SDL_DisplayMode mode;
+    int display = SDL_GetWindowDisplayIndex(win);
+    int hz = display >= 0 && SDL_GetCurrentDisplayMode(display, &mode) == 0 ? mode.refresh_rate : 0;
+    __atomic_store_n(&mode_hz, hz, __ATOMIC_RELAXED);
 #ifdef _WIN32
     if (link_on) {
         __atomic_store_n(&dxgi_want, MonitorFromWindow(dxgi_window, MONITOR_DEFAULTTONEAREST), __ATOMIC_RELAXED);
@@ -2398,8 +2405,7 @@ static void update_display_period(void) {
 #ifdef CB_DRMLINK
     if (link_on) {      /* the link's thread keeps the period itself; tell it which display the window is on */
         SDL_Rect r;
-        int d = SDL_GetWindowDisplayIndex(win);
-        if (d >= 0 && SDL_GetDisplayBounds(d, &r) == 0) {
+        if (display >= 0 && SDL_GetDisplayBounds(display, &r) == 0) {
             __atomic_store_n(&drm_want_x, r.x, __ATOMIC_RELAXED);
             __atomic_store_n(&drm_want_y, r.y, __ATOMIC_RELAXED);
         }
@@ -2410,10 +2416,7 @@ static void update_display_period(void) {
 #ifdef CB_DISPLAYLINK
     paced = display_link_on;
 #endif
-    SDL_DisplayMode mode;
-    int display = SDL_GetWindowDisplayIndex(win);
-    uint32_t us = 0;
-    if (paced && display >= 0 && SDL_GetCurrentDisplayMode(display, &mode) == 0 && mode.refresh_rate > 0) us = (uint32_t)(1000000 / mode.refresh_rate);
+    uint32_t us = paced && hz > 0 ? (uint32_t)(1000000 / hz) : 0;
     __atomic_store_n(&display_us, us, __ATOMIC_RELAXED);
 }
 
