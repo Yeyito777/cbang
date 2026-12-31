@@ -208,7 +208,7 @@ if [ "$cores" -ge 2 ] && [ "$cores" -le 32 ]; then (
     g=$t/big
     mkdir -p "$g/changeable"
     cp "$d/changeable/unused.cbang" "$g/changeable/"
-    write_functions $((3 * cores)) 524288
+    write_functions $((2 * cores)) 524288
     : > "$t/jobs"
     "$CB" build "$g" >/dev/null
     [ "$(wc -l < "$t/jobs")" -gt $((cores + 1)) ] || fail 'a small edit still rebuilds a full group'
@@ -218,6 +218,22 @@ if [ "$cores" -ge 2 ] && [ "$cores" -le 32 ]; then (
     "$CB" build "$g" >/dev/null
     [ "$(wc -l < "$t/jobs")" -eq 2 ] || fail 'editing a shared helper rebuilt its callers'
 ); fi
+
+# A medium program can have many pieces too. A shared helper is
+# compiled once, and a change to its body leaves the callers alone.
+(
+    g=$t/common
+    mkdir -p "$g/changeable"
+    head -n 256 "$d/changeable/unused.cbang" > "$g/changeable/unused.cbang"
+    write_functions 32 32768
+    export CBANG_JOBS=16 CBANG_TOTAL_JOBS=2
+    "$CB" build "$g" >/dev/null
+    sed 's/n == 2/n == 3/' "$g/changeable/share.cbang" > "$t/new"
+    mv "$t/new" "$g/changeable/share.cbang"
+    : > "$t/jobs"
+    "$CB" build "$g" >/dev/null
+    [ "$(wc -l < "$t/jobs")" -eq 2 ] || fail 'a shared helper rebuilt unrelated pieces in a medium program'
+)
 
 # A megabyte of functions can still keep eight compilers busy.
 if [ "$cores" -ge 8 ]; then (

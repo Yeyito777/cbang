@@ -2421,7 +2421,10 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     out = &b;
     P = p;
     light = 0;
-    local_headers = max_units > 1 && !p->nincs && p->nfuncs >= 1024 && can_split_id(p);
+    /* Even a few hundred functions can produce many copies of the
+     * same helpers on a machine with enough cores for a wide split. */
+    local_headers = max_units > 1 && !p->nincs &&
+                    (p->nfuncs >= 1024 || (max_units >= 16 && p->nfuncs >= 256)) && can_split_id(p);
     if (local_headers) begin_decls();
     emit_types(p);
     int n = p->nfuncs + p->nmigrates;
@@ -2457,10 +2460,11 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
     if (units > n) units = n;
     if (units < 1) units = 1;
     /* One piece per core can leave a small edit compiling megabytes on
-     * one core. When the average reaches 1.5 MiB of function bodies,
-     * split it further. The number of compilers running stays the same.
+     * one core. Even 1 MiB of bodies can grow to nearly 2 MiB with
+     * headers and helper copies. Split those groups further without
+     * changing the number of compilers running at once.
      * An explicit CBANG_JOBS chooses the piece count too (unit_min is 0). */
-    int finer = local_headers && unit_min && units <= 32 && total / (size_t)units >= 6 * unit_min;
+    int finer = local_headers && unit_min && units <= 32 && total / (size_t)units >= 4 * unit_min;
     if (finer) units *= units <= 64 / 3 ? 3 : 2;
     int *unit_of = xalloc(sizeof(int) * (size_t)(n + 1));
     /* a file that knows C's names is a piece of its own, after the others, for the C files' part of the build */
@@ -2486,13 +2490,14 @@ char *cb_emit_units(Program *p, const char *code_hash, const char *source_hash, 
      * helpers with several call sites. Keeping the usual limit for one
      * or two preserves inlining in AnyCraft's world generator. Leave
      * explicit inlining and loop calls alone. */
-    int *calls = finer ? xalloc(sizeof *calls * (size_t)n) : NULL;
-    if (finer) for (int i = 0; i < n; i++)
+    int many = finer || (local_headers && units >= 8);
+    int *calls = many ? xalloc(sizeof *calls * (size_t)n) : NULL;
+    if (many) for (int i = 0; i < n; i++)
         for (int k = 0; k < ncallees[i]; k++) calls[callees[i][k]]++;
     const size_t tree_limit = 32 * 1024;
     for (int i = 0; local_headers && i < p->nfuncs; i++) {
         if (!small[i] || !used[i] || p->funcs[i]->is_inline || p->funcs[i]->in_loop) continue;
-        if (finer && calls[i] > 2 && texts[i].n > 2304) { small[i] = 0; continue; }
+        if (many && calls[i] > 2 && texts[i].n > 2304) { small[i] = 0; continue; }
         todo[0] = i;
         if (include_calls(&copies, in, 1, tree_limit) >= tree_limit) small[i] = 0;
     }
