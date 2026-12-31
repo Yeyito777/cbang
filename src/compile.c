@@ -915,7 +915,7 @@ int cb_compile(const char *dir, const char *from_code, const char *from_source, 
     hash_hex(h, res->code_hash);
     strcpy(res->schema_hash, schema_hash);
     res->schema_changed = changed;
-    res->used_migrate = with_migrate && (p->nmigrates || p->nrenames);
+    if (with_migrate && (p->nmigrates || p->nrenames)) res->used_migrate = migrate_src;
     res->same_layout = changed && !strcmp(schema_hash, from_schema);
     res->migration_v2 = p->migration_v2;
 

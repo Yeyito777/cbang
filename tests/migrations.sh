@@ -267,4 +267,29 @@ test ! -f "$mig"
 has "$("$CB" dump "$d")" 'reward = 105'
 "$CB" step "$d" 1 >/dev/null
 has "$("$CB" dump "$d")" 'reward = 24'
+# A subsequent edit may arrive while the C compiler is still working.
+# Only the file whose contents actually ran may be consumed.
+echo '// convert reward again' >> "$main"
+echo 'migrate state(old, new) { new.reward = old.reward + 1; }' > "$mig"
+cp "$mig" "$d/used"
+echo 'migrate state(old, new) { new.reward = old.reward * 2; }' > "$d/next"
+cat > "$d/edit-cc" <<EOF
+#!/bin/sh
+for a; do
+    case \$a in *.c) cp "$d/next" "$mig";; esac
+done
+exec ${CBANG_CC:-cc} "\$@"
+EOF
+chmod +x "$d/edit-cc"
+out=$(CBANG_CC="$d/edit-cc" CBANG_CACHE=off "$CB" apply "$d" --quick)
+has "$out" 'memory migrated'
+has "$("$CB" dump "$d")" 'reward = 25'
+cmp "$d/next" "$mig"
+version=$("$CB" status "$d" | sed 's/^running code=//;s/ .*//')
+cmp "$d/used" "$d/binary/migrations/$version.cbang"
+has "$out" 'migrate.cbang was left in place'
+echo '// apply second edit' >> "$main"
+has "$("$CB" apply "$d" --quick)" 'memory migrated'
+has "$("$CB" dump "$d")" 'reward = 50'
+test ! -f "$mig"
 echo 'checked migrations passed'
