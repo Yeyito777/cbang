@@ -34,6 +34,9 @@
 #include <stdatomic.h>
 #include <math.h>
 #include <pthread.h>
+#ifdef __linux__
+#include <dirent.h>
+#endif
 #include <time.h>
 
 static char gpu_msg[1024] = "";
@@ -927,6 +930,50 @@ static void open_stage_cache(void) {
     cb_stage_open(cb_program_dir(), CB_SPV, key, sizeof key);
 }
 
+#ifdef __linux__
+/*
+ * Radeon RX 5000 cards (Navi 1x) can hang for good in the geometry engine
+ * when Mesa's RADV runs vertex work through NGG: the ring times out, its
+ * reset fails, and the whole machine can go down with it (GPU.md). These
+ * cards still have the older geometry path, so use that. RADV reads the
+ * option only while it creates the instance, so nothing started from here
+ * inherits it.
+ */
+static int navi1x_present(void) {
+    DIR *d = opendir("/sys/bus/pci/drivers/amdgpu");
+    if (!d) return 0;
+    int found = 0;
+    for (struct dirent *e; !found && (e = readdir(d));) {
+        char path[320], id[16] = "";
+        snprintf(path, sizeof path, "/sys/bus/pci/drivers/amdgpu/%s/device", e->d_name);
+        FILE *f = strchr(e->d_name, ':') ? fopen(path, "r") : NULL;
+        if (!f) continue;
+        if (fgets(id, sizeof id, f)) {
+            unsigned long dev = strtoul(id, NULL, 16);
+            found = (dev >= 0x7310 && dev <= 0x731f) || (dev >= 0x7340 && dev <= 0x734f) || (dev >= 0x7360 && dev <= 0x7362);
+        }
+        fclose(f);
+    }
+    closedir(d);
+    return found;
+}
+
+static VkResult create_instance(const VkInstanceCreateInfo *ci) {
+    const char *own = getenv("RADV_DEBUG");
+    if ((own && strstr(own, "ngg")) || getenv("CBANG_NGG") || !navi1x_present()) return vkCreateInstance(ci, NULL, &inst);
+    char *before = own ? strdup(own) : NULL, with[512];
+    snprintf(with, sizeof with, "%s%snongg", before ? before : "", before && *before ? "," : "");
+    setenv("RADV_DEBUG", with, 1);
+    VkResult result = vkCreateInstance(ci, NULL, &inst);
+    if (before) setenv("RADV_DEBUG", before, 1);
+    else unsetenv("RADV_DEBUG");
+    free(before);
+    return result;
+}
+#else
+static VkResult create_instance(const VkInstanceCreateInfo *ci) { return vkCreateInstance(ci, NULL, &inst); }
+#endif
+
 static int gpu_start(void) {
     if (state) return state == 1 && !lost;
     state = -1;
@@ -962,7 +1009,7 @@ static int gpu_start(void) {
     gpu_prepare_begin();
     return 1;
 #else
-    if (!vkCreateInstance(&ci, NULL, &inst)) {
+    if (!create_instance(&ci)) {
         VkPhysicalDevice gpus[32];
         n = 32;
         if (!vkEnumeratePhysicalDevices(inst, &n, gpus))

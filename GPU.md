@@ -119,6 +119,18 @@ writer is busy and publishes complete files by atomic rename. At most
 are kept. When a key's candidate slots fill, the oldest of them is replaced.
 Deleting the cache is safe. The next launch rebuilds what it uses.
 
+## Radeon RX 5000 (Navi 1x) on Linux
+
+C! creates its Vulkan instance with `RADV_DEBUG=nongg` on these cards. With
+NGG, Mesa's RADV can leave the geometry engine stuck: `ring gfx_0.0.0 timeout`,
+`Ring gfx_0.0.0 reset failed`, then a full reset that loses the desktop or takes
+the machine down. It happened to AnyCraft on an RX 5700 four times from Dec 17,
+2026 to Jan 1, 2027 (Mesa 26.0.5), the last time after 23 hours of play; others
+report the same on Mesa 26.3.1. The Dec 22 register dump shows the geometry
+front end busy with the pixel side idle. That the option ends the hangs is
+likely, not proved. `CBANG_NGG=1` keeps NGG, and an `ngg` option already in
+`RADV_DEBUG` is left alone.
+
 ## Measure
 
 Floor level 20 adds three infallible queries.
